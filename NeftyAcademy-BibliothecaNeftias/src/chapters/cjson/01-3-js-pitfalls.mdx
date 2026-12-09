@@ -1,0 +1,122 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '규격은 허락하지만 프로그램마다 다른 곳: 큰 수와 자릿수, 유니코드 이스케이프, 같은 이름 두 번';
+export const terms = [];
+
+문법에 맞는 JSON이라고 해서 어디서나 똑같이 읽히는 것은 아닙니다. 규격이 정하지 않고 남겨 둔 곳이 있고, 거기서 라이브러리마다 다르게 굽니다. 셋이 대표입니다. 수가 얼마나 크고 정밀할 수 있는가, 글자를 어떻게 적는가, 객체에 같은 이름이 두 번 나오면 어떻게 되는가입니다. cJSON이 어떻게 하는지 돌려 봅니다.
+
+```c nocheck pkg=libcjson
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <string.h>
+
+/* 읽었다가 다시 적어 본다 */
+static void round_trip(const char *label, const char *text)
+{
+    cJSON *item = cJSON_Parse(text);
+    char *printed = item != NULL ? cJSON_PrintUnformatted(item) : NULL;
+
+    printf("  %-25s %-22s -> %s\n", label, text,
+           printed != NULL ? printed : "(refused)");
+    cJSON_free(printed);
+    cJSON_Delete(item);
+}
+
+int main(void)
+{
+    cJSON *object;
+
+    printf("numbers:\n");
+    round_trip("a plain decimal", "0.1");
+    round_trip("an integer", "1000000");
+    round_trip("2 to the 53rd, plus 1", "9007199254740993");
+    round_trip("too large for a double", "1e400");
+    round_trip("minus zero", "-0");
+    round_trip("exponent form", "2.5e3");
+
+    printf("strings:\n");
+    round_trip("an escaped letter", "\"\\u0041\"");
+    round_trip("an escaped Korean letter", "\"\\uac00\"");
+    round_trip("a surrogate pair", "\"\\ud83d\\ude00\"");
+    round_trip("half a surrogate pair", "\"\\ud83d\"");
+    round_trip("an escaped zero", "\"a\\u0000b\"");
+    round_trip("a control character", "\"a\\u0001b\"");
+
+    printf("the same name twice:\n");
+    object = cJSON_Parse("{\"temp\": 1, \"temp\": 2}");
+    printf("  cJSON_GetObjectItemCaseSensitive finds %g\n",
+           cJSON_GetObjectItemCaseSensitive(object, "temp")->valuedouble);
+    cJSON_Delete(object);
+
+    printf("names that differ only in case:\n");
+    object = cJSON_Parse("{\"Temp\": 1, \"temp\": 2}");
+    printf("  cJSON_GetObjectItem(\"temp\") finds %g\n",
+           cJSON_GetObjectItem(object, "temp")->valuedouble);
+    printf("  cJSON_GetObjectItemCaseSensitive(\"temp\") finds %g\n",
+           cJSON_GetObjectItemCaseSensitive(object, "temp")->valuedouble);
+    cJSON_Delete(object);
+    return 0;
+}
+```
+
+```text
+numbers:
+  a plain decimal           0.1                    -> 0.1
+  an integer                1000000                -> 1000000
+  2 to the 53rd, plus 1     9007199254740993       -> 9.00719925474099e+15
+  too large for a double    1e400                  -> null
+  minus zero                -0                     -> 0
+  exponent form             2.5e3                  -> 2500
+strings:
+  an escaped letter         "\u0041"               -> "A"
+  an escaped Korean letter  "\uac00"               -> "가"
+  a surrogate pair          "\ud83d\ude00"         -> "😀"
+  half a surrogate pair     "\ud83d"               -> (refused)
+  an escaped zero           "a\u0000b"             -> "a"
+  a control character       "a\u0001b"             -> "a\u0001b"
+the same name twice:
+  cJSON_GetObjectItemCaseSensitive finds 1
+names that differ only in case:
+  cJSON_GetObjectItem("temp") finds 1
+  cJSON_GetObjectItemCaseSensitive("temp") finds 2
+```
+
+## 수
+
+- **규격은 수의 크기를 정하지 않는다**: 자릿수가 몇이든 문법에는 맞습니다. 읽는 쪽이 얼마나 담을 수 있는지는 저마다입니다
+- **cJSON은 `double`에 담는다**: 2의 53제곱을 넘는 정수는 온전히 담기지 않습니다. 9007199254740993을 읽어 다시 적으니 `9.00719925474099e+15`가 되었습니다([「큰 정수」](#/read/cjson/nm-int64))
+- **너무 큰 수는 `null`로 적힌다**: `1e400`은 읽히지만 `double`의 끝을 넘어 무한대가 되고, 적을 때 `null`이 됩니다. 수가 값 없음으로 바뀝니다
+- **`-0`의 부호가 사라졌다**
+- **적힌 꼴은 달라질 수 있다**: `2.5e3`이 `2500`으로 나옵니다. 값은 같습니다. 글자가 같은지로 견주지 않습니다([「자릿수」](#/read/cjson/nm-precision))
+
+## 글자
+
+- **`\u` 뒤의 네 자리가 유니코드 번호다**: cJSON은 읽을 때 UTF-8로 바꿔 담고, 적을 때에는 그대로 UTF-8로 적습니다. `\uac00`이 `가`로 나옵니다([「UTF-8」](#/read/cjson/sg-utf8))
+- **번호가 네 자리를 넘는 글자는 둘로 나눠 적는다**: 대리 쌍이라고 합니다. 쌍의 반쪽만 있으면 cJSON은 거절합니다. 받아 주는 파서도 있습니다
+- **`\u0000`에서 문자열이 잘린다**: `"a\u0000b"`가 `"a"`가 되었습니다. 오류도 나지 않았습니다. cJSON은 0이 든 문자열을 다루지 못한다고 README가 적습니다
+- **제어 글자는 적을 때 다시 `\u`로 적힌다**
+- **UTF-8이 아닌 바이트는 그대로 지나간다**: cJSON은 거의 확인하지 않고 받은 대로 담았다가 내보냅니다. 확인은 받는 쪽의 몫입니다([「믿을 수 없는 입력」](#/read/cjson/vl-untrusted))
+
+## 같은 이름
+
+- **규격은 이름이 겹치지 않아야 한다고 권할 뿐이다**: 겹쳐도 문법에는 맞습니다. 어느 것을 쓸지는 정해져 있지 않습니다
+- **cJSON은 앞의 것을 돌려준다**: `{"temp": 1, "temp": 2}`에서 1을 찾았습니다. 같은 글을 파이썬의 `json`과 jq에 주면 뒤의 것(2)을 씁니다
+- **둘 다 나무에는 남아 있다**: 다시 적으면 둘 다 나옵니다. 차례로 돌면 둘 다 만납니다([「객체에서 찾기」](#/read/cjson/ac-object))
+- **`cJSON_GetObjectItem`은 대소문자를 가리지 않는다**: `"temp"`를 찾았는데 앞에 있던 `"Temp"`가 나왔습니다. JSON의 이름은 대소문자를 가리므로 `cJSON_GetObjectItemCaseSensitive`를 씁니다
+- **내보내는 쪽이 이름을 겹치지 않게 한다**: 겹친 이름은 읽는 쪽마다 다른 값을 봅니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 지어 돌렸습니다. 파이썬(3.13)과 jq(1.7.1)가 뒤의 값을 쓴다는 것은 같은 글을 넣어 본 것입니다. 쌍의 반쪽을 파이썬은 받았고 jq는 거절했습니다. UTF-8이 아닌 바이트(`0xff`)가 든 문자열은 cJSON이 받아 그대로 내보냈습니다. 수의 범위, 이름의 겹침, 대리 쌍에 관한 규격의 말은 RFC 8259의 4절, 6절, 7절, 8.2절에서, cJSON의 한계는 README의 Caveats에서 읽었습니다. `-0`과 `1e400`의 결과는 이 판에서 본 것입니다. `\u0000`이 잘리는 까닭은 소스(cJSON.c)에서 읽었습니다. 거절하지 않고 0 바이트로 바꿔 `valuestring`에 넣는데, C의 문자열이 거기서 끝나므로 뒤가 보이지 않습니다.
+{/* 확인 필요: 1.7.17 보다 새 판의 cJSON 에서도 \u0000 을 받아 자르는지 볼 것. 새 판을 지어 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- cJSON은 수를 `double`에 담는다. 2의 53제곱을 넘는 정수와 아주 큰 수는 온전히 오가지 못한다
+- `\u`로 적은 글자는 UTF-8로 바뀌어 담긴다. `\u0000`에서 문자열이 잘린다
+- 같은 이름이 두 번 나오면 cJSON은 앞의 것을, 다른 파서들은 뒤의 것을 쓴다. 이름은 대소문자를 가려 찾는다
+
+## 참고 문서
+
+- [RFC 8259: The JavaScript Object Notation (JSON) Data Interchange Format](https://www.rfc-editor.org/rfc/rfc8259.txt)
+- [cJSON 1.7.17: README(Caveats)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)

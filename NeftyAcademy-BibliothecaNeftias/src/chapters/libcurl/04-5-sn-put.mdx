@@ -1,0 +1,101 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'CUSTOMREQUEST는 메서드 이름만 바꾼다, PUT과 PATCH, 남은 몸통과 헤더를 치우고 DELETE, HEAD는 NOBODY로';
+export const terms = ['CURLOPT_CUSTOMREQUEST', 'CURLOPT_NOBODY'];
+
+REST API는 메서드로 할 일을 가릅니다. 만들 때 POST, 바꿀 때 PUT이나 PATCH, 지울 때 DELETE를 씁니다. libcurl에는 GET, POST, HEAD, PUT을 위한 옵션이 따로 있고, 그 밖의 메서드는 `CURLOPT_CUSTOMREQUEST`로 이름을 바꿔 보냅니다.
+
+## 보내기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    struct curl_slist *json =
+        curl_slist_append(NULL, "Content-Type: application/json");
+    if (!json)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/echo");
+
+    /* PUT과 PATCH: 몸통은 POSTFIELDS로, 메서드 이름만 바꾼다 */
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, json);
+    curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, "PUT");
+    curl_easy_setopt(h, CURLOPT_POSTFIELDS, "{\"temp\":22.0}");
+    curl_easy_perform(h);
+    putchar('\n');
+    curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, "PATCH");
+    curl_easy_setopt(h, CURLOPT_POSTFIELDS, "{\"temp\":22.5}");
+    curl_easy_perform(h);
+    putchar('\n');
+
+    /* DELETE: 남은 몸통과 헤더를 치우고 이름만 바꾼다 */
+    curl_easy_setopt(h, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, NULL);
+    curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, "DELETE");
+    curl_easy_perform(h);
+
+    /* HEAD: 이름이 아니라 NOBODY로 */
+    curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, NULL);
+    curl_easy_setopt(h, CURLOPT_NOBODY, 1L);
+    curl_easy_perform(h);
+    long code = 0;
+    curl_off_t len = -1;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_getinfo(h, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &len);
+    printf("HEAD: 상태 %ld, 몸통이 있다면 %" CURL_FORMAT_CURL_OFF_T "바이트\n",
+           code, len);
+
+    curl_easy_cleanup(h);
+    curl_slist_free_all(json);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+PUT /echo
+Content-Type: application/json
+
+{"temp":22.0}
+PATCH /echo
+Content-Type: application/json
+
+{"temp":22.5}
+DELETE /echo
+Content-Type: -
+
+HEAD: 상태 200, 몸통이 있다면 28바이트
+```
+
+- **CUSTOMREQUEST는 이름만 바꾼다**: libcurl이 하는 일은 그대로이고 요청 첫 줄의 메서드 글자만 바뀝니다. POSTFIELDS를 건 핸들이라 PUT과 PATCH는 몸통을 실은 POST처럼 움직였습니다
+- **옵션은 남는다**: DELETE 앞에서 `CURLOPT_HTTPGET`으로 몸통을, `CURLOPT_HTTPHEADER`에 NULL을 걸어 JSON 헤더를 치웠습니다. 치우지 않았다면 DELETE에 앞의 몸통과 Content-Type이 실려 갔을 것입니다
+- **HEAD는 NOBODY로 한다**: CUSTOMREQUEST로 "HEAD"라고만 바꾸면 libcurl은 여전히 몸통을 기다립니다. `CURLOPT_NOBODY`를 걸면 진짜 HEAD를 보내고 몸통을 기다리지 않습니다. 몸통의 길이는 헤더에서 읽어 `CURLINFO_CONTENT_LENGTH_DOWNLOAD_T`로 알 수 있습니다
+- **NULL로 되돌린다**: 다른 요청을 하기 전에 CUSTOMREQUEST를 NULL로 걸어 libcurl이 메서드를 다시 고르게 합니다
+
+## 조심할 것
+
+- **리다이렉트와 섞으면 꼬인다**: libcurl은 301, 302, 303을 따라갈 때 POST를 GET으로 바꾸는데, CUSTOMREQUEST는 그 판단을 덮어씁니다. 메서드를 바꾼 요청에서 리다이렉트를 따라가게 할 때는 어떤 메서드로 갈지 확인합니다([「리다이렉트」](#/read/libcurl/rb-redirect))
+- **요청 전체를 CUSTOMREQUEST에 넣지 않는다**: 헤더나 몸통까지 이 문자열로 꾸미면 서버를 헷갈리게 하는 요청이 나갑니다. 헤더는 HTTPHEADER로, 몸통은 POSTFIELDS로 겁니다
+- **PUT에는 다른 길도 있다**: `CURLOPT_UPLOAD`를 걸면 libcurl이 진짜 PUT으로 몸통을 읽기 콜백에서 가져갑니다. 파일처럼 큰 것을 올릴 때 씁니다([「읽기 콜백」](#/read/libcurl/sn-read))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 메서드와 몸통이 갔습니다. CUSTOMREQUEST와 NOBODY, 리다이렉트에서 메서드가 바뀌는 규칙은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- POST, GET, HEAD, PUT 말고는 `CURLOPT_CUSTOMREQUEST`로 메서드 이름을 바꾼다. 몸통은 POSTFIELDS로 싣는다
+- 몸통, 헤더, 메서드는 핸들에 남는다. 다른 요청 전에 HTTPGET, HTTPHEADER NULL, CUSTOMREQUEST NULL로 치운다
+- HEAD는 CUSTOMREQUEST가 아니라 NOBODY로 한다
+
+## 참고 문서
+
+- [CURLOPT_CUSTOMREQUEST](https://curl.se/libcurl/c/CURLOPT_CUSTOMREQUEST.html)
+- [CURLOPT_NOBODY](https://curl.se/libcurl/c/CURLOPT_NOBODY.html)
+- [CURLOPT_FOLLOWLOCATION(리다이렉트와 메서드)](https://curl.se/libcurl/c/CURLOPT_FOLLOWLOCATION.html)

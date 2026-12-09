@@ -1,0 +1,177 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '작은 OLED 화면 SSD1306: 명령과 데이터를 가르는 첫 바이트, 세로 여덟 점의 버퍼, 켜는 순서';
+export const terms = [];
+
+SSD1306은 128x64 점짜리 작은 단색 OLED 패널을 모는 칩입니다. 네 줄짜리 모듈로 흔히 팔리고, 주소는 0x3C(모듈에 따라 0x3D)입니다. 센서와 달리 읽을 것이 없습니다. 명령을 보내 켜고, 점의 켜짐과 꺼짐을 담은 1024바이트를 보내면 그대로 보입니다.
+
+## 첫 바이트가 갈래를 정한다
+
+- **주소 다음의 한 바이트**: 뒤따르는 바이트들이 명령인지 화면 데이터인지를 알리는 바이트입니다. 레지스터 번호가 아닙니다
+- **0x00이면 명령**: 뒤의 바이트들이 모두 명령과 그 인자입니다
+- **0x40이면 화면 데이터**: 뒤의 바이트들이 화면 기억 장소에 차례로 들어갑니다
+- **읽기는 없다**: I2C로는 화면 기억 장소를 읽을 수 없다고 데이터시트가 적습니다. 화면의 내용은 프로그램이 버퍼로 들고 있어야 합니다
+
+## 버퍼의 꼴
+
+```c
+// SSD1306의 화면 기억 장소와 같은 꼴의 버퍼에 점을 찍는다
+#include <stdint.h>
+#include <stdio.h>
+
+enum { WIDTH = 128, HEIGHT = 64, PAGES = HEIGHT / 8 };
+
+// 한 바이트가 세로로 여덟 점이다. 쪽(page) 하나가 여덟 줄, 한 쪽에 128바이트
+static uint8_t frame[PAGES * WIDTH];
+
+static void set_pixel(int x, int y, bool on) {
+    if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT)
+        return;
+    uint8_t* byte = &frame[y / 8 * WIDTH + x];
+    uint8_t bit = (uint8_t)(1u << (y % 8));    // 0번 비트가 맨 윗줄
+    *byte = on ? (*byte | bit) : (*byte & (uint8_t)~bit);
+}
+
+static bool get_pixel(int x, int y) {
+    return (frame[y / 8 * WIDTH + x] >> (y % 8) & 1) != 0;
+}
+
+int main(void) {
+    for (int i = 0; i < 12; ++i) {
+        set_pixel(i, 0, true);     // 윗변
+        set_pixel(i, 9, true);     // 아랫변: 둘째 쪽으로 넘어간다
+        set_pixel(i, i, true);     // 대각선
+    }
+    for (int y = 0; y < 10; ++y) {
+        set_pixel(0, y, true);
+        set_pixel(11, y, true);
+    }
+
+    for (int y = 0; y < 12; ++y) {
+        for (int x = 0; x < 16; ++x)
+            putchar(get_pixel(x, y) ? '#' : '.');
+        putchar('\n');
+    }
+    for (int page = 0; page < 2; ++page) {
+        printf("page %d:", page);
+        for (int x = 0; x < 12; ++x)
+            printf(" %02X", frame[page * WIDTH + x]);
+        printf("\n");
+    }
+}
+```
+
+```text
+############....
+##.........#....
+#.#........#....
+#..#.......#....
+#...#......#....
+#....#.....#....
+#.....#....#....
+#......#...#....
+#.......#..#....
+############....
+..........#.....
+...........#....
+page 0: FF 03 05 09 11 21 41 81 01 01 01 FF
+page 1: 03 02 02 02 02 02 02 02 03 02 06 0B
+```
+
+- **한 바이트가 세로로 여덟 점이다**: 화면은 여덟 줄씩 묶인 쪽(page) 여덟 개로 나뉘고, 한 쪽은 가로 128바이트입니다. 한 바이트의 0번 비트가 그 쪽의 맨 윗줄, 7번 비트가 맨 아랫줄입니다
+- **첫 쪽의 첫 바이트가 0xFF**: 왼쪽 변이 0번 줄부터 7번 줄까지 내리 켜져 있기 때문입니다. 둘째 바이트 0x03은 윗변(0번 줄)과 대각선(1번 줄)입니다
+- **아랫변은 둘째 쪽에 있다**: 9번 줄은 둘째 쪽의 1번 비트입니다. 그래서 둘째 쪽의 바이트들이 0x02입니다
+- **글자와 그림은 프로그램의 일이다**: 칩은 점만 압니다. 글자를 찍으려면 글꼴의 점 모양을 프로그램이 들고 있어야 합니다
+
+## 켜고 보내기
+
+```c nocheck frag
+// SSD1306에 명령과 화면 데이터를 보낸다
+#include <errno.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+
+enum { OLED = 0x3C, WIDTH = 128, PAGES = 8 };
+
+// 첫 바이트가 "뒤따르는 것이 무엇인가"를 알린다: 0x00은 명령, 0x40은 화면 데이터
+static int oled_send(int fd, uint8_t control, const uint8_t* bytes, size_t len) {
+    uint8_t out[1 + WIDTH * PAGES];
+    if (len > sizeof out - 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    out[0] = control;
+    memcpy(out + 1, bytes, len);
+    struct i2c_msg msg = {.addr = OLED, .flags = 0, .buf = out};
+    msg.len = (uint16_t)(1 + len);
+    struct i2c_rdwr_ioctl_data xfer = {.msgs = &msg, .nmsgs = 1};
+    return ioctl(fd, I2C_RDWR, &xfer) < 0 ? -1 : 0;
+}
+
+// 128x64 패널을 켠다
+int oled_init(int fd) {
+    static const uint8_t commands[] = {
+        0xAE,          // 화면 끔
+        0xD5, 0x80,    // 클럭 나눔
+        0xA8, 0x3F,    // 줄 수 64
+        0xD3, 0x00,    // 세로 밀기 없음
+        0x40,          // 시작 줄 0
+        0x8D, 0x14,    // 전압 올리는 회로 켬
+        0x20, 0x00,    // 가로로 채워 가는 방식
+        0xA1, 0xC8,    // 좌우와 위아래의 방향
+        0xDA, 0x12,    // 줄 배선의 꼴
+        0x81, 0x7F,    // 밝기
+        0xA4,          // 기억 장소의 내용을 보인다
+        0xA6,          // 뒤집지 않음
+        0xAF,          // 화면 켬
+    };
+    return oled_send(fd, 0x00, commands, sizeof commands);
+}
+
+// 버퍼 1024바이트를 화면 전체에 보낸다
+int oled_show(int fd, const uint8_t frame[WIDTH * PAGES]) {
+    static const uint8_t window[] = {
+        0x21, 0, WIDTH - 1,    // 칸 0~127
+        0x22, 0, PAGES - 1,    // 쪽 0~7
+    };
+    if (oled_send(fd, 0x00, window, sizeof window) < 0)
+        return -1;
+    return oled_send(fd, 0x40, frame, WIDTH * PAGES);
+}
+```
+
+- **켜진 직후에는 화면이 꺼져 있다**: 명령을 보내 켜야 합니다. 순서의 뼈대는 데이터시트의 보기에서 왔습니다
+- **0x8D, 0x14를 빼면 아무것도 안 보인다**: 패널을 밝히는 데는 높은 전압이 필요하고, 모듈은 칩 안의 전압 올리는 회로로 그것을 만듭니다. 이 회로는 처음에 꺼져 있습니다
+- **0x20, 0x00이 채우는 방식을 정한다**: 가로 방식에서는 한 줄을 다 채우면 다음 쪽으로 넘어가고, 끝까지 가면 처음으로 돌아옵니다. 그래서 1024바이트를 한 번에 보낼 수 있습니다. 처음 값은 쪽 안에서만 도는 방식입니다
+- **0x21과 0x22로 채울 범위를 정한다**: 화면 전체를 보내기 전에 칸 0~127, 쪽 0~7로 맞춰 둡니다. 어디까지 채웠는지와 상관없이 늘 왼쪽 위부터 채워집니다
+- **뒤집혀 보이면**: 0xA1과 0xC8이 좌우와 위아래의 방향입니다. 0xA0, 0xC0으로 바꾸면 뒤집힙니다. 모듈을 어느 쪽으로 다느냐에 맞춥니다
+
+## 한 화면에 걸리는 시간
+
+- **1025바이트가 한 전송이다**: 첫 바이트와 1024바이트입니다. 한 메시지에 넉넉히 들어갑니다([「I2C_RDWR: 반복 시작을 낀 전송」](#/read/i2c-dev/ap-rdwr))
+- **100kHz에서 92ms**: 주소까지 1026바이트에 바이트마다 아홉 클럭이니 9234클럭입니다. 1초에 열 장쯤입니다
+- **400kHz에서 23ms**: 이 칩은 클럭 한 주기가 2.5µs까지 짧아도 된다고 적혀 있어 400kHz를 받습니다. 움직이는 것을 보이려면 버스 속도를 올립니다([「속도 바꾸기」](#/read/i2c-dev/pi-baudrate))
+- **바뀐 곳만 보낼 수도 있다**: 0x21과 0x22로 범위를 좁히면 그 네모만 보낼 수 있습니다
+
+## 커널에 맡기기
+
+- **`dtoverlay=ssd1306`**: 커널의 드라이버가 이 패널을 화면 장치로 붙입니다. 프로그램은 I2C가 아니라 화면 장치에 그리게 됩니다([「사용자 공간 대신 드라이버에 맡기기」](#/read/i2c-dev/kd-bind))
+- **오버레이의 설명도 속도를 말한다**: `i2c_baudrate=400000`이면 화면이 빨라진다고 적혀 있습니다
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 둘째 코드는 조각이라 컴파일만 했고, 패널에 보내 보지는 못했습니다. 주소, 첫 바이트의 두 비트(Co와 D/C#), 화면 기억 장소의 꼴과 "D0이 맨 윗줄", 채우는 방식 셋과 처음 값, 명령들의 번호, 켜진 직후 화면이 꺼져 있다는 것, I2C로는 읽지 못한다는 것, 클럭 주기 2.5µs, 전압 올리는 회로를 켜는 순서(0x8D, 0x14, 0xAF)와 켜는 보기는 Solomon Systech의 SSD1306 데이터시트 1.1판과 거기 붙은 응용 노트에서 확인했습니다. 0x00과 0x40이라는 값은 두 비트의 자리에서 제가 지은 것이고, 데이터시트에 그 숫자로 적혀 있지는 않습니다. 켜는 순서는 데이터시트의 보기에 0xAE와 0x20, 0x00을 더하고 0xDA의 값을 0x12로 바꾼 것입니다. 데이터시트의 보기는 0x02이고, 0x12는 이 명령의 처음 값입니다. {/* 확인 필요: 128x64 모듈에서 oled_init 뒤 oled_show로 위의 네모가 왼쪽 위에 바로 보이는지 볼 것. 0xDA가 0x12와 0x02 가운데 어느 쪽이어야 줄이 건너뛰지 않는지, 0xA1/0xC8에서 방향이 맞는지 확인할 것. 128x32 모듈은 0xA8과 0xDA의 값이 다름 */}
+</Note>
+
+## 정리
+
+- 주소 다음의 첫 바이트가 0x00이면 명령, 0x40이면 화면 데이터다
+- 화면은 한 바이트가 세로 여덟 점인 1024바이트이고, 0번 비트가 위쪽이다. 읽을 수 없으니 프로그램이 버퍼를 들고 있는다
+- 켜는 명령들을 보낸 뒤, 범위를 화면 전체로 맞추고 버퍼를 한 전송으로 보낸다
+
+## 참고 문서
+
+- [Solomon Systech: SSD1306 데이터시트 1.1판(I2C 쓰기, 화면 기억 장소, 명령 표, 응용 노트의 켜는 순서)](https://cdn-shop.adafruit.com/datasheets/SSD1306.pdf)
+- [Raspberry Pi 펌웨어: 오버레이 README(ssd1306)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

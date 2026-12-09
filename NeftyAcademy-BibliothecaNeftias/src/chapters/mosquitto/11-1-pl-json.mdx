@@ -1,0 +1,235 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '내용을 JSON으로: snprintf와 cJSON으로 만들기, 받은 것을 확인하며 읽기, 수에서 틀리기 쉬운 곳';
+export const terms = [];
+
+MQTT는 내용을 바이트 묶음으로만 나릅니다. 그 안의 꼴은 내가 정합니다. 가장 흔한 것이 JSON입니다. `mosquitto_sub`으로 그대로 읽히고 어느 언어에서나 읽을 수 있습니다. C에서는 cJSON을 씁니다. cJSON 자체는 「cJSON」에서 다루고, 여기서는 MQTT의 내용으로 쓸 때의 것만 봅니다.
+
+```c nocheck pkg=libmosquitto libs=-lcjson
+#include <cjson/cJSON.h>
+#include <math.h>
+#include <mosquitto.h>
+#include <stdio.h>
+#include <string.h>
+
+#define TOPIC "home/node7/state/climate"
+
+struct reading {
+    double temp;
+    double rh;
+    int seq;
+};
+
+/* 만들기 1: 열쇠가 정해져 있고 값이 수뿐이면 snprintf 로 충분하다 */
+static int reading_print(char *text, size_t size, const struct reading *reading)
+{
+    int length = snprintf(text, size, "{\"temp\":%.1f,\"rh\":%.1f,\"seq\":%d}",
+                          reading->temp, reading->rh, reading->seq);
+
+    return length > 0 && (size_t)length < size ? length : -1;
+}
+
+/* 만들기 2: cJSON 으로. 글자열 안의 따옴표를 알아서 바꿔 적는다 */
+static int reading_print_cjson(char *text, int size,
+                               const struct reading *reading, const char *place)
+{
+    cJSON *object = cJSON_CreateObject();
+    bool ok = object != NULL
+              && cJSON_AddNumberToObject(object, "temp", reading->temp) != NULL
+              && cJSON_AddNumberToObject(object, "rh", reading->rh) != NULL
+              && cJSON_AddNumberToObject(object, "seq", reading->seq) != NULL
+              && cJSON_AddStringToObject(object, "place", place) != NULL
+              && cJSON_PrintPreallocated(object, text, size, false);
+
+    cJSON_Delete(object);
+    return ok ? (int)strlen(text) : -1;
+}
+
+/* 읽기: 받은 것을 믿지 않고 하나씩 확인한다. 문제가 있으면 까닭을 돌려준다 */
+static const char *reading_parse(struct reading *reading, const void *payload,
+                                 int length)
+{
+    cJSON *object = cJSON_ParseWithLength(payload, (size_t)length);
+    const cJSON *temp = cJSON_GetObjectItemCaseSensitive(object, "temp");
+    const cJSON *rh = cJSON_GetObjectItemCaseSensitive(object, "rh");
+    const cJSON *seq = cJSON_GetObjectItemCaseSensitive(object, "seq");
+    const char *problem = NULL;
+
+    if (object == NULL) {
+        return "not JSON";
+    }
+    if (!cJSON_IsObject(object)) {
+        problem = "not an object";
+    } else if (!cJSON_IsNumber(temp) || !cJSON_IsNumber(rh)) {
+        problem = "temp or rh is missing or not a number";
+    } else if (!cJSON_IsNumber(seq)) {
+        problem = "seq is missing or not a number";
+    } else if (temp->valuedouble < -40.0 || temp->valuedouble > 125.0) {
+        problem = "temp out of range";
+    } else {
+        reading->temp = temp->valuedouble;
+        reading->rh = rh->valuedouble;
+        reading->seq = seq->valueint;
+    }
+    cJSON_Delete(object);
+    return problem;
+}
+
+static void on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)obj;
+    if (rc == 0) {
+        mosquitto_subscribe(mosq, NULL, TOPIC, 1);
+    }
+}
+
+static void on_subscribe(struct mosquitto *mosq, void *obj, int mid,
+                         int qos_count, const int *granted_qos)
+{
+    (void)mosq;
+    (void)mid;
+    (void)qos_count;
+    (void)granted_qos;
+    ((int *)obj)[0]++;
+}
+
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message)
+{
+    struct reading reading;
+    const char *problem = reading_parse(&reading, message->payload,
+                                        message->payloadlen);
+
+    (void)mosq;
+    printf("  %.*s\n", message->payloadlen, (const char *)message->payload);
+    if (problem != NULL) {
+        printf("      refused: %s\n", problem);
+    } else {
+        printf("      temp %.1f rh %.1f seq %d\n", reading.temp, reading.rh,
+               reading.seq);
+    }
+    ((int *)obj)[1]++;
+}
+
+int main(void)
+{
+    static const char *const samples[] = {
+        "{\"temp\":21.5,\"rh\":40.2,\"seq\":41}",
+        "{\"seq\":42,\"rh\":40.1,\"temp\":21.6,\"fw\":\"1.4\"}",
+        "{\"temp\":21.5,\"seq\":43}",
+        "{\"temp\":\"hot\",\"rh\":40.2,\"seq\":44}",
+        "{\"temp\":999,\"rh\":40.2,\"seq\":45}",
+        "{\"temp\":21.5,\"rh\":40.2,\"se",
+        "21.5",
+    };
+    const int sample_count = (int)(sizeof samples / sizeof samples[0]);
+    struct reading reading = {.temp = 21.5, .rh = 40.2, .seq = 41};
+    float measured = 21.3f;
+    int counters[2] = {0, 0};       /* 구독된 수, 받은 수 */
+    char text[96];
+
+    printf("making:\n");
+    reading_print(text, sizeof text, &reading);
+    printf("  snprintf: %s\n", text);
+    reading_print_cjson(text, sizeof text, &reading, "door \"A\"");
+    printf("  cJSON:    %s\n", text);
+    reading.temp = measured;                        /* float 을 그대로 */
+    reading_print_cjson(text, sizeof text, &reading, "");
+    printf("  a float:  %s\n", text);
+    reading.temp = round((double)measured * 10.0) / 10.0;
+    reading_print_cjson(text, sizeof text, &reading, "");
+    printf("  rounded:  %s\n", text);
+    reading.temp = NAN;                             /* 재지 못했을 때 */
+    reading_print(text, sizeof text, &reading);
+    printf("  NAN with snprintf: %s\n", text);
+    reading_print_cjson(text, sizeof text, &reading, "");
+    printf("  NAN with cJSON:    %s\n", text);
+
+    mosquitto_lib_init();
+    struct mosquitto *mosq = mosquitto_new("pl-json", true, counters);
+    mosquitto_connect_callback_set(mosq, on_connect);
+    mosquitto_subscribe_callback_set(mosq, on_subscribe);
+    mosquitto_message_callback_set(mosq, on_message);
+    mosquitto_connect(mosq, "localhost", 1883, 60);
+    for (int i = 0; i < 100 && counters[0] == 0; i++) {
+        mosquitto_loop(mosq, 10, 1);
+    }
+    printf("reading what arrives:\n");
+    for (int i = 0; i < sample_count; i++) {
+        mosquitto_publish(mosq, NULL, TOPIC, (int)strlen(samples[i]),
+                          samples[i], 1, false);
+    }
+    for (int i = 0; i < 200 && counters[1] < sample_count; i++) {
+        mosquitto_loop(mosq, 10, 1);
+    }
+    mosquitto_disconnect(mosq);
+    mosquitto_destroy(mosq);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+making:
+  snprintf: {"temp":21.5,"rh":40.2,"seq":41}
+  cJSON:    {"temp":21.5,"rh":40.2,"seq":41,"place":"door \"A\""}
+  a float:  {"temp":21.299999237060547,"rh":40.2,"seq":41,"place":""}
+  rounded:  {"temp":21.3,"rh":40.2,"seq":41,"place":""}
+  NAN with snprintf: {"temp":nan,"rh":40.2,"seq":41}
+  NAN with cJSON:    {"temp":null,"rh":40.2,"seq":41,"place":""}
+reading what arrives:
+  {"temp":21.5,"rh":40.2,"seq":41}
+      temp 21.5 rh 40.2 seq 41
+  {"seq":42,"rh":40.1,"temp":21.6,"fw":"1.4"}
+      temp 21.6 rh 40.1 seq 42
+  {"temp":21.5,"seq":43}
+      refused: temp or rh is missing or not a number
+  {"temp":"hot","rh":40.2,"seq":44}
+      refused: temp or rh is missing or not a number
+  {"temp":999,"rh":40.2,"seq":45}
+      refused: temp out of range
+  {"temp":21.5,"rh":40.2,"se
+      refused: not JSON
+  21.5
+      refused: not an object
+```
+
+## 만들기
+
+- **열쇠가 정해져 있고 값이 수뿐이면 `snprintf`로 충분하다**: 돌려준 길이로 잘렸는지를 봅니다
+- **글자열이 들어가면 라이브러리에 맡긴다**: 따옴표와 역빗금을 바꿔 적어야 합니다. 둘째 줄의 `\"`가 그것입니다
+- **`float`을 그대로 넣으면 자릿수가 길어진다**: `21.3f`가 `21.299999237060547`이 되었습니다. 소수 자리를 정해 반올림해서 넣습니다
+- **재지 못한 값을 조심한다**: JSON에는 NaN도 무한대도 없습니다. `snprintf`는 `nan`이라고 적어 JSON이 아닌 것을 만들고, cJSON은 `null`을 적습니다. 재지 못했으면 그 열쇠를 빼는 쪽이 낫습니다
+- **`setlocale`을 부른 프로그램에서는 `snprintf`가 쉼표를 찍을 수 있다**: 독일어 로캘로 바꿔 돌려 보니 `{"temp":21,5}`가 나왔습니다. cJSON은 `21.5`로 적었습니다
+- **`cJSON_PrintPreallocated`는 내 버퍼에 적는다**: 모자라면 실패를 돌려줍니다(「cJSON」의 [「미리 잡은 버퍼에」](#/read/cjson/pr-buffer))
+
+## 읽기
+
+- **`cJSON_ParseWithLength`에 길이를 준다**: 받은 내용이 0으로 끝난다는 약속이 없습니다([「메시지 콜백」](#/read/mosquitto/sb-message), 「cJSON」의 [「길이를 아는 버퍼」](#/read/cjson/ps-length))
+- **하나씩 확인한다**: 객체인지, 열쇠가 있는지, 수인지, 범위 안인지를 봅니다. `cJSON_IsNumber`는 없는 열쇠(`NULL`)에도 거짓을 돌려주므로 한 번에 됩니다(「cJSON」의 [「타입 확인」](#/read/cjson/ac-check))
+- **모르는 열쇠는 지나친다**: 둘째 메시지의 `fw`입니다. 그래야 나중에 값을 더할 수 있습니다([「버전과 스키마」](#/read/mosquitto/pl-schema))
+- **열쇠의 차례에 기대지 않는다**: 둘째 메시지는 차례가 다릅니다
+- **다 쓰면 `cJSON_Delete`로 푼다**: 메시지마다 읽고 풉니다
+
+## 정할 것
+
+- **같은 때에 잰 값은 한 객체에 묶는다**: 온도와 습도를 토픽 둘로 따로 보내면 받는 쪽이 짝을 맞춰야 합니다. 서로 상관없는 값은 토픽을 나눕니다([「이름 규칙」](#/read/mosquitto/ds-naming))
+- **수는 수로 보낸다**: `"21.5"`처럼 따옴표 안에 넣지 않습니다
+- **큰 정수는 글자열로 보낸다**: 2의 53제곱을 넘는 정수는 받는 쪽마다 값이 달라질 수 있습니다. cJSON은 수를 `double`로 간직하고, `valueint`는 `int`의 끝에서 멈춥니다
+- **단위를 적어 둔다**: 섭씨인지, 퍼센트인지를 토픽의 표에 적습니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 돌렸고, cJSON은 그 배포판의 꾸러미(1.7.17)입니다. 로캘의 것은 `setlocale(LC_ALL, "de_DE.utf8")`을 부른 작은 프로그램으로 따로 돌려 보았습니다. 9007199254740993을 읽어 다시 적게 하니 `9.00719925474099e+15`가 나왔고 `valueint`는 2147483647이었습니다. NaN과 무한대가 없다는 것과 정수의 범위는 RFC 8259에서 읽었습니다. cJSON 1.7.17은 올바른 JSON의 뒤에 다른 글자가 붙어 있어도 읽어 냈고, 같은 열쇠가 둘이면 앞의 것을 돌려주었습니다. 묶을 것과 단위에 관한 것은 제 생각입니다.
+{/* 확인 필요: 라즈베리파이 OS 의 cJSON 꾸러미 판을 볼 것. 아주 큰 내용(수십 kB)을 읽을 때의 시간과 메모리는 재지 않았다 */}
+</Note>
+
+## 정리
+
+- 값이 수뿐이면 `snprintf`로, 글자열이 들어가면 cJSON으로 만든다. NaN과 `float`의 자릿수를 조심한다
+- 받은 것은 길이를 주어 읽고, 타입과 범위를 하나씩 확인한다. 모르는 열쇠는 지나친다
+- 같은 때에 잰 값은 한 객체에 묶는다
+
+## 참고 문서
+
+- [RFC 8259: The JavaScript Object Notation (JSON) Data Interchange Format](https://www.rfc-editor.org/rfc/rfc8259.txt)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)

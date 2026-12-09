@@ -1,0 +1,81 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'multipart/form-data를 mime API로, 글 부분과 파일 부분, 파일은 보내면서 읽는다, mime을 푸는 때';
+export const terms = ['CURLOPT_MIMEPOST', 'curl_mime_init', 'curl_mime_filedata', 'curl_mime_free', 'curl_mime_addpart'];
+
+파일을 올리는 웹 폼은 `multipart/form-data`로 보냅니다. 몸통을 경계 문자열로 나눠 부분마다 이름과 내용을 담는 방식입니다. libcurl에서는 mime API로 부분을 하나씩 만들어 `CURLOPT_MIMEPOST`에 겁니다. 시험 서버의 `/form`은 받은 부분마다 이름, 파일 이름, 바이트 수를 돌려줍니다.
+
+## 올리기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    FILE *f = fopen("sensor.csv", "w");
+    if (!f)
+        return 1;
+    for (int i = 1; i <= 1000; i++)
+        fprintf(f, "%04d,%.1f\n", i, 20.0 + (i % 50) / 10.0);
+    fclose(f);
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+
+    curl_mime *form = curl_mime_init(h);
+    curl_mimepart *part = curl_mime_addpart(form);
+    curl_mime_name(part, "note");
+    curl_mime_data(part, "거실 온도", CURL_ZERO_TERMINATED);
+
+    part = curl_mime_addpart(form);
+    curl_mime_name(part, "log");
+    curl_mime_filedata(part, "sensor.csv");     /* 올릴 때 파일에서 읽는다 */
+    curl_mime_type(part, "text/csv");
+
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/form");
+    curl_easy_setopt(h, CURLOPT_MIMEPOST, form);
+    CURLcode rc = curl_easy_perform(h);
+    printf("결과 %d\n", (int)rc);
+
+    curl_easy_cleanup(h);
+    curl_mime_free(form);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+note - 13
+log sensor.csv 10000
+결과 0
+```
+
+- **부분마다 이름을 단다**: 서버는 `note`, `log` 같은 이름으로 값을 찾습니다. HTML 폼의 `<input name>`에 해당합니다
+- **글은 curl_mime_data로**: `CURL_ZERO_TERMINATED`를 주면 strlen으로 길이를 잽니다. "거실 온도"는 한글 넷이 3바이트씩, 빈칸이 1바이트라 13바이트입니다
+- **파일은 curl_mime_filedata로**: 파일을 미리 읽지 않고 보내는 동안 조금씩 읽으므로 큰 파일도 메모리를 적게 씁니다. 그 대신 전송이 끝날 때까지 파일을 바꾸면 안 됩니다. 서버에 알리는 파일 이름은 경로의 마지막 부분이 되고, 다르게 하려면 `curl_mime_filename`을 씁니다
+- **부분의 Content-Type은 curl_mime_type으로**: 걸지 않으면 파일 부분은 파일 이름의 확장자로 짐작하고, 짐작하지 못하면 `application/octet-stream`이 됩니다
+
+## 풀기와 다시 쓰기
+
+- **mime은 전송이 끝난 뒤에 푼다**: `curl_mime_free`에는 맨 위의 mime 하나만 넘기면 그 안의 부분까지 풀립니다
+- **경계는 요청마다 다르다**: libcurl이 부분 사이의 경계 문자열을 무작위로 짓습니다. 그래서 몸통을 그대로 찍으면 돌릴 때마다 다르고, 시험 서버도 부분을 풀어 요약해서 돌려줍니다
+- **옛 방식은 쓰지 않는다**: `CURLOPT_HTTPPOST`와 `curl_formadd`는 7.56.0부터 권하지 않고, mime API가 그 자리를 이었습니다. 옛 예제를 옮길 때 바꿔 둡니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 결과가 나왔습니다. mime 함수들의 약속은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- 파일을 올리는 폼은 mime API로 짓는다. `curl_mime_init`, `curl_mime_addpart`, 이름, 데이터나 파일, 그리고 `CURLOPT_MIMEPOST`
+- 파일 부분은 보내는 동안 파일에서 읽으므로, 전송이 끝날 때까지 파일을 지킨다
+- mime은 전송이 끝난 뒤 맨 위 하나만 `curl_mime_free`로 푼다
+
+## 참고 문서
+
+- [curl_mime_init](https://curl.se/libcurl/c/curl_mime_init.html)
+- [curl_mime_filedata](https://curl.se/libcurl/c/curl_mime_filedata.html)
+- [CURLOPT_MIMEPOST](https://curl.se/libcurl/c/CURLOPT_MIMEPOST.html)

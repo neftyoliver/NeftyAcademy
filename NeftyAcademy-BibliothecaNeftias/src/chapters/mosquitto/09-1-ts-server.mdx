@@ -1,0 +1,195 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'TLS로 브로커 확인하기: CA와 서버 인증서, 브로커 설정, mosquitto_tls_set, 이름이나 CA가 틀릴 때';
+export const terms = [];
+
+암호화하지 않은 MQTT는 지나가는 길목에서 누구나 읽을 수 있습니다. 이름과 암호도 그대로 보입니다. TLS를 쓰면 내용이 가려지고, 클라이언트는 붙은 상대가 진짜 내 브로커인지 확인합니다. 확인은 인증서로 합니다. 브로커가 인증서를 내밀고, 클라이언트는 그것이 믿는 CA의 서명을 받았는지와 이름이 맞는지를 봅니다.
+
+## 인증서 만들기
+
+```sh
+# 내 CA: 열쇠와 스스로 서명한 인증서
+openssl req -new -x509 -days 3650 -nodes -newkey rsa:2048 \
+    -keyout ca.key -out ca.crt -subj "/CN=Demo MQTT CA"
+
+# 브로커의 열쇠와 서명 요청
+openssl req -new -nodes -newkey rsa:2048 \
+    -keyout server.key -out server.csr -subj "/CN=localhost"
+
+# CA 로 서명한다. 클라이언트가 부를 이름을 subjectAltName 에 넣는다
+printf "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n" > server.ext
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+    -out server.crt -days 825 -extfile server.ext
+```
+
+- **CA는 서명하는 쪽이다**: `ca.key`로 서명하고, `ca.crt`를 클라이언트들에게 나눠 줍니다. 집이나 작업장 안에서 쓸 것이면 이렇게 내 CA를 만들어 씁니다
+- **`ca.key`가 새면 끝이다**: 그것으로 가짜 브로커의 인증서를 만들 수 있습니다. 브로커에도 기기에도 두지 않고 따로 간수합니다
+- **`subjectAltName`에 클라이언트가 부를 이름을 적는다**: 여기서는 `localhost`입니다. 실제로는 `broker.home.example` 같은 이름이나 `IP:192.168.0.20` 같은 주소입니다. 클라이언트가 다른 이름으로 붙으면 거절됩니다
+- **`-nodes`는 열쇠에 암호를 걸지 않는다**: 브로커는 뜰 때 사람 없이 열쇠를 읽어야 합니다. 대신 파일의 권한으로 지킵니다
+- **날수를 정한다**: 인증서는 끝나는 날이 있습니다. 끝나면 붙지 못합니다. 바꿀 날을 적어 둡니다
+
+## 브로커
+
+```text
+listener 8883
+certfile /etc/mosquitto/certs/server.crt
+keyfile /etc/mosquitto/certs/server.key
+allow_anonymous true
+```
+
+```sh
+sudo cp server.crt server.key /etc/mosquitto/certs/
+sudo chown mosquitto:mosquitto /etc/mosquitto/certs/server.*
+sudo chmod 600 /etc/mosquitto/certs/server.key
+sudo cp ca.crt /etc/mosquitto/ca_certificates/
+```
+
+- **`certfile`과 `keyfile`을 적은 리스너가 TLS로 받는다**: 8883이 TLS를 쓰는 MQTT의 포트입니다([「리스너」](#/read/mosquitto/br-listeners))
+- **열쇠는 `mosquitto` 사용자만 읽게 둔다**: 브로커는 그 사용자로 돕니다
+- **TLS는 암호화와 브로커 확인까지다**: 누가 붙는지는 여전히 이름과 암호, 또는 클라이언트 인증서로 가립니다. 위의 설정은 시험하려고 이름 없이 받습니다([「사용자와 암호」](#/read/mosquitto/br-auth), [「클라이언트 인증서」](#/read/mosquitto/ts-client))
+- **인증서를 바꾸면 SIGHUP을 보낸다**: 브로커가 인증서를 다시 읽습니다
+
+## 클라이언트
+
+```c nocheck pkg=libmosquitto libs=-lssl,-lcrypto
+#include <mosquitto.h>
+#include <openssl/ssl.h>
+#include <stdio.h>
+#include <string.h>
+
+#define OUR_CA "/etc/mosquitto/ca_certificates/ca.crt"
+#define SYSTEM_CAS "/etc/ssl/certs/ca-certificates.crt"
+
+struct app {
+    int state;      /* 0: 기다리는 중, 1: 붙었다, -1: 끊겼다 */
+};
+
+static void on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    struct app *app = obj;
+
+    if (rc == 0) {
+        const SSL *ssl = mosquitto_ssl_get(mosq);
+
+        printf("  connected, %s\n", ssl ? SSL_get_version(ssl) : "no TLS");
+        app->state = 1;
+    }
+}
+
+static void on_disconnect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)mosq;
+    printf("  disconnected: %s\n", mosquitto_strerror(rc));
+    ((struct app *)obj)->state = -1;
+}
+
+/* 라이브러리가 오류로 남긴 로그만 찍는다 */
+static void on_log(struct mosquitto *mosq, void *obj, int level, const char *str)
+{
+    (void)mosq;
+    (void)obj;
+    if (level == MOSQ_LOG_ERR) {
+        printf("  ! %s\n", str);
+    }
+}
+
+static void try_connect(const char *label, const char *host, const char *cafile,
+                        bool insecure)
+{
+    struct app app = {.state = 0};
+    struct mosquitto *mosq = mosquitto_new("ts-server", true, &app);
+
+    printf("%s\n", label);
+    mosquitto_connect_callback_set(mosq, on_connect);
+    mosquitto_disconnect_callback_set(mosq, on_disconnect);
+    mosquitto_log_callback_set(mosq, on_log);
+    if (cafile) {
+        /* 이 CA 가 서명한 인증서를 가진 브로커만 믿는다 */
+        mosquitto_tls_set(mosq, cafile, NULL, NULL, NULL, NULL);
+        mosquitto_tls_insecure_set(mosq, insecure);
+    }
+
+    int rc = mosquitto_connect(mosq, host, 8883, 60);
+    if (rc != MOSQ_ERR_SUCCESS) {
+        printf("  connect failed: %s\n", mosquitto_strerror(rc));
+    }
+    for (int i = 0; i < 50 && rc == MOSQ_ERR_SUCCESS && app.state == 0; i++) {
+        rc = mosquitto_loop(mosq, 50, 1);
+    }
+    if (app.state == 1) {
+        mosquitto_disconnect(mosq);
+    }
+    mosquitto_destroy(mosq);
+}
+
+int main(void)
+{
+    mosquitto_lib_init();
+    try_connect("our CA, host localhost:", "localhost", OUR_CA, false);
+    try_connect("our CA, host 127.0.0.1:", "127.0.0.1", OUR_CA, false);
+    try_connect("our CA, host 127.0.0.1, insecure:", "127.0.0.1", OUR_CA, true);
+    try_connect("system CAs only:", "localhost", SYSTEM_CAS, false);
+    try_connect("no TLS at all:", "localhost", NULL, false);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+our CA, host localhost:
+  connected, TLSv1.3
+  disconnected: No error.
+our CA, host 127.0.0.1:
+  ! Error: host name verification failed.
+  ! OpenSSL Error[0]: error:0A000086:SSL routines::certificate verify failed
+  disconnected: Protocol error
+our CA, host 127.0.0.1, insecure:
+  connected, TLSv1.3
+  disconnected: No error.
+system CAs only:
+  ! OpenSSL Error[0]: error:0A000086:SSL routines::certificate verify failed
+  disconnected: Protocol error
+no TLS at all:
+  disconnected: The connection was lost.
+```
+
+- **`mosquitto_tls_set`의 둘째 인자가 믿을 CA의 파일이다**: 연결하기 전에 부릅니다. 뒤의 넷은 클라이언트 인증서를 쓸 때의 것이라 여기서는 `NULL`입니다
+- **이름까지 맞아야 붙는다**: 인증서에는 `localhost`만 적혀 있어서, 같은 브로커인데도 `127.0.0.1`로 붙으면 `host name verification failed`입니다. 가로채서 다른 브로커로 이은 것을 막는 검사입니다
+- **`mosquitto_tls_insecure_set(mosq, true)`는 이름을 보지 않는다**: 셋째 줄이 그것으로 붙었습니다. 시험할 때에만 씁니다. 헤더는 실제 시스템에서 쓰지 말라고 적습니다
+- **믿는 CA가 다르면 붙지 않는다**: 넷째는 운영체제에 깔린 CA들만 주었습니다. 내 CA는 거기에 없으니 `certificate verify failed`입니다. 공인된 인증서를 받은 브로커라면 이쪽이 맞습니다
+- **TLS 없이 붙으면 끊긴다**: 다섯째입니다. 브로커의 로그에는 `wrong version number`가 찍힙니다
+- **실패는 끊김 콜백으로 온다**: `mosquitto_connect`는 0을 돌려주고, 악수가 틀어지면 끊김 콜백이 불립니다. 까닭은 로그 콜백에 옵니다. 로그 콜백을 걸어 두지 않으면 `Protocol error`만 보입니다
+- **`mosquitto_ssl_get`으로 OpenSSL의 것을 꺼낼 수 있다**: 보기는 맺어진 판(`TLSv1.3`)을 찍습니다
+
+## 명령줄에서
+
+```sh
+mosquitto_pub -h localhost -p 8883 --cafile ca.crt -t demo/tls -m hi
+mosquitto_pub -h localhost -p 8883 -t demo/tls -m hi
+```
+
+```text
+Error: Protocol error
+```
+
+- **`--cafile`이 믿을 CA다**: 첫 줄은 갔습니다. `-d`를 붙이면 실패한 까닭이 함께 찍힙니다
+- **포트가 8883이면 옵션이 없어도 TLS로 건다**: 이때에는 운영체제의 CA들을 믿습니다. 둘째 줄이 실패한 것은 TLS를 쓰지 않아서가 아니라 내 CA를 몰라서입니다
+- **`--insecure`가 이름 검사를 끈다**: C의 `mosquitto_tls_insecure_set`과 같습니다
+
+<Note>
+인증서는 우분투 24.04의 OpenSSL 3.0.13으로 위의 명령 그대로 만들었습니다. 실제로 친 것에는 CA에 `basicConstraints`와 `keyUsage`를 넣는 `-addext` 둘이 더 있었고, 쪽에서는 줄였습니다. `sudo`가 붙은 넉 줄은 root로 같은 일을 했습니다. 브로커의 설정은 `listener 8883 127.0.0.1`과 `socket_domain ipv4`로 이 컴퓨터 안에만 열어 돌렸습니다. 보기는 GCC 14와 clang 18로 지어 그 브로커(Mosquitto 2.0.18)에 대고 돌렸고, 로그의 OpenSSL 오류 글은 판에 따라 다를 수 있습니다. 함수의 뜻은 헤더(mosquitto.h)에서, 브로커의 설정과 SIGHUP은 mosquitto.conf(5)에서, 인증서를 만드는 큰 줄기는 mosquitto-tls(7)에서 읽었습니다. 포트가 8883일 때 도구가 운영체제의 CA로 TLS를 켠다는 것은 소스(client/client_shared.c)에서 읽고 돌려서 확인했습니다. 다른 컴퓨터에서 랜을 건너 붙어 본 것이 아닙니다.
+{/* 확인 필요: 라즈베리파이의 브로커에 다른 기기에서 IP 주소로 붙을 때 subjectAltName 에 IP: 를 넣어 되는지 볼 것. 인증서가 끝난 날 뒤에 어떤 오류가 나는지 볼 것. Let's Encrypt 같은 공인 인증서는 써 보지 않았다 */}
+</Note>
+
+## 정리
+
+- 브로커의 리스너에 `certfile`과 `keyfile`을 적고, 클라이언트는 `mosquitto_tls_set`에 CA의 파일을 준다
+- 클라이언트는 서명한 CA와 인증서에 적힌 이름을 모두 확인한다. 이름 검사를 끄는 것은 시험할 때뿐이다
+- 실패의 까닭은 로그 콜백이나 `-d`로 본다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mosquitto.h(TLS support 절)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Debian Manpages: mosquitto-tls(7)(2.0.21)](https://manpages.debian.org/trixie/mosquitto/mosquitto-tls.7.en.html)
+- [Debian Manpages: mosquitto.conf(5)(certfile, keyfile)](https://manpages.debian.org/trixie/mosquitto/mosquitto.conf.5.en.html)
+- [Mosquitto 2.0.18: client/client_shared.c(포트 8883)](https://github.com/eclipse/mosquitto/blob/v2.0.18/client/client_shared.c)

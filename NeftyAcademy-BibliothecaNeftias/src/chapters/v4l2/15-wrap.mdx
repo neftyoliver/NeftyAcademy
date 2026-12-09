@@ -1,0 +1,79 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'V4L2를 감싸는 층들: libv4l, FFmpeg, GStreamer, OpenCV, libcamera의 호환 층과 고르는 법';
+export const terms = [];
+
+이 책은 ioctl을 직접 불렀습니다. 실제 프로그램은 그 위에 놓인 라이브러리를 쓰는 일이 더 많습니다. 어떤 층이 있고, 저마다 무엇을 대신해 주고 무엇을 가리는지 알면 고르기 쉽습니다. 아래의 층들은 모두 속에서 이 책의 ioctl을 부릅니다.
+
+## libv4l
+
+v4l-utils에 함께 든 얇은 라이브러리입니다. `open`, `ioctl`, `mmap`과 꼴이 같은 `v4l2_open`, `v4l2_ioctl`, `v4l2_mmap`을 주고, 사이에서 한 가지 일을 합니다. 장치가 주지 않는 픽셀 포맷을 주는 것처럼 꾸며 줍니다.
+
+- **포맷을 바꿔 준다**: 웹캠이 MJPEG과 YUYV만 주어도, 프로그램이 RGB24나 YUV420을 청하면 libv4l이 안에서 풀고 바꿔서 줍니다. 오래된 웹캠의 별난 압축 포맷도 풀어 줍니다
+- **코드가 거의 그대로다**: 함수 이름 앞에 `v4l2_`만 붙이면 됩니다. 캡처 루프의 나머지는 같습니다([「캡처 루프」](#/read/v4l2/st-loop))
+- **대가**: 바꾸는 일은 CPU로 하고 복사가 더해집니다. 어떤 포맷이 진짜이고 어떤 것이 꾸민 것인지 프로그램에서 가리기 어려워집니다([「복사 세기」](#/read/v4l2/pf-copy))
+- **v4l2-ctl의 -w**: `v4l2-ctl -w`는 모든 접근을 이 라이브러리를 거쳐 합니다. 꾸민 포맷이 목록에 더해져 보입니다([「v4l2-ctl」](#/read/v4l2/tl-ctl))
+
+## FFmpeg
+
+```sh
+ffmpeg -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 30 \
+    -i /dev/video0 -frames:v 1 shot.jpg
+```
+
+- **입력 장치로 읽는다**: `-f v4l2`가 V4L2 장치를 입력으로 엽니다. `-input_format`이 픽셀 포맷, `-video_size`가 크기, `-framerate`가 프레임 속도입니다. 이 책에서 `VIDIOC_S_FMT`와 `VIDIOC_S_PARM`으로 하던 것입니다
+- **뒤에 무엇이든 붙는다**: 받은 프레임을 인코딩하고, 파일로 쓰고, 네트워크로 보내는 것까지 한 줄에 됩니다. 녹화나 중계가 목적이면 프로그램을 짜기 전에 이것으로 되는지 먼저 봅니다
+- **라이브러리로도**: 프로그램에서는 libavdevice와 libavformat으로 같은 일을 합니다
+
+## GStreamer
+
+```sh
+gst-launch-1.0 v4l2src device=/dev/video0 ! \
+    image/jpeg,width=1280,height=720,framerate=30/1 ! \
+    jpegdec ! videoconvert ! autovideosink
+```
+
+- **v4l2src가 캡처한다**: 뒤의 캡스(`image/jpeg,...`)가 포맷과 크기와 프레임 속도의 협상입니다
+- **조각을 이어 붙인다**: 푸는 조각, 바꾸는 조각, 인코더, 화면을 `!`로 잇습니다. 하드웨어 코덱과 dmabuf 넘기기도 조각들이 알아서 맞춥니다([「다른 장치에 넘기기」](#/read/v4l2/dm-import))
+- **M2M 장치도 조각으로**: 하드웨어 인코더와 디코더가 `v4l2h264enc` 같은 이름의 조각으로 보입니다([「H.264 인코딩」](#/read/v4l2/mm-encode))
+
+## OpenCV
+
+- **VideoCapture**: 장치 번호나 경로를 주면 프레임을 행렬로 줍니다. 리눅스에서는 보통 V4L2 백엔드를 씁니다([「V4L2, libcamera, GStreamer의 자리」](#/read/v4l2/ov-stack))
+- **늘 BGR로 바꿔 준다**: 편하지만 변환이 꼭 들어갑니다. 포맷과 크기는 속성으로 청할 수 있고, 청한 대로 됐는지는 다시 읽어 봐야 합니다
+- **버퍼를 쥐고 있다**: 안에 버퍼를 두고 차례로 주기 때문에, 처리가 느리면 오래된 프레임을 받습니다([「지연 재기」](#/read/v4l2/pf-latency))
+
+## libcamera의 V4L2 호환 층
+
+- **거꾸로 감싸는 것**: 라즈베리파이의 CSI 카메라는 V4L2만으로는 원본까지만 쉽게 나옵니다. libcamera는 V4L2만 아는 프로그램을 위해, V4L2 호출을 가로채 libcamera로 바꿔 주는 층을 가지고 있습니다. `libcamerify 프로그램`처럼 앞에 붙여 띄웁니다
+- **모든 것이 되지는 않는다**: 기본적인 캡처만 흉내 냅니다. 새로 짜는 프로그램이라면 libcamera를 직접 쓰는 것이 맞습니다
+
+## 고르기
+
+| 하려는 일 | 맞는 층 |
+| --- | --- |
+| 녹화, 중계, 포맷 바꾸기 | FFmpeg이나 GStreamer |
+| 영상 처리 알고리즘을 빨리 시험하기 | OpenCV |
+| 지연과 버퍼를 손에 쥐어야 하는 일 | V4L2를 직접 |
+| 웹캠의 포맷이 제각각인데 RGB만 필요할 때 | libv4l |
+| 라즈베리파이의 CSI 카메라 | libcamera |
+
+- **아래를 알면 위가 쉽다**: 위의 층에서 "포맷 협상 실패"나 "장치가 바쁘다"가 나왔을 때, 그 아래에서 어떤 ioctl이 무엇을 돌려준 것인지 짐작할 수 있습니다. `v4l2-ctl`로 같은 설정을 직접 해 보면 탓이 어디 있는지 가려집니다
+- **섞어도 된다**: 캡처는 V4L2로 직접 하고 인코딩만 라이브러리에 맡기는 식으로 나눠 쓸 수 있습니다
+
+<Note>
+libv4l의 함수와 하는 일은 v4l-utils의 libv4l 문서를, FFmpeg과 GStreamer의 옵션과 조각 이름은 각 프로젝트의 문서를 따랐습니다. 이 쪽의 명령은 영상 장치가 없는 곳에서 써서 돌려 보지 못했습니다. {/* 확인 필요: 웹캠에서 ffmpeg과 gst-launch-1.0 명령이 그대로 도는지, 라즈베리파이 OS에 libcamerify가 어느 꾸러미로 들어 있는지 볼 것 */}
+</Note>
+
+## 정리
+
+- libv4l은 장치에 없는 픽셀 포맷을 안에서 바꿔 주고, FFmpeg과 GStreamer는 캡처 뒤의 인코딩과 전송까지 맡는다
+- 감싸는 층은 편한 대신 변환과 버퍼를 안에 숨기므로, 지연과 복사를 다스려야 하면 V4L2를 직접 쓴다
+- 아래의 ioctl을 알고 있으면 위의 층에서 난 오류의 까닭을 짚을 수 있다
+
+## 참고 문서
+
+- [v4l-utils 저장소: lib/libv4l2](https://git.linuxtv.org/v4l-utils.git/tree/lib/libv4l2)
+- [FFmpeg: video4linux2, v4l2 입력 장치](https://ffmpeg.org/ffmpeg-devices.html#video4linux2_002c-v4l2)
+- [GStreamer: v4l2src](https://gstreamer.freedesktop.org/documentation/video4linux2/v4l2src.html)
+- [libcamera 문서](https://docs.libcamera.org/master/)

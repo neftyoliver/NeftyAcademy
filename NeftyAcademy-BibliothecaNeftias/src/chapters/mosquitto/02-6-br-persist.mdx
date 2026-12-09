@@ -1,0 +1,130 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '브로커를 껐다 켜도 남는 것: persistence, 저장되는 때, 갑자기 꺼졌을 때 잃는 것, 폴더의 권한';
+export const terms = [];
+
+브로커는 보관 메시지와 끊긴 클라이언트의 세션을 맡아 둡니다. 그런데 기본으로는 메모리에만 들고 있습니다. 브로커가 꺼지면 모두 사라집니다. 지속성(persistence)을 켜면 이것들을 파일에 적어 두었다가 다시 뜰 때 읽어 들입니다. 언제 적는지를 알아야 무엇을 잃을 수 있는지도 압니다.
+
+## 켜지 않으면
+
+```sh
+mosquitto_pub -p 18870 -t state/lamp -m on -r
+mosquitto_sub -p 18870 -t 'state/#' -v -W 1
+# 여기서 브로커를 껐다 켠다
+mosquitto_sub -p 18870 -t 'state/#' -v -W 1
+```
+
+```text
+state/lamp on
+Timed out
+Timed out
+```
+
+- **보관 메시지가 사라졌다**: 껐다 켜기 전에는 `state/lamp on`이 왔고, 뒤에는 아무것도 오지 않았습니다. 설정에 `persistence`를 적지 않은 브로커입니다
+- **세션도 사라진다**: 끊긴 클라이언트의 구독과 그 앞으로 쌓인 메시지도 메모리에만 있었습니다([「세션과 keep-alive」](#/read/mosquitto/mq-session))
+- **기본값이 꺼짐이다**: 다만 데비안 계열의 꾸러미가 깔아 주는 설정에는 켜져 있습니다([「설정 파일」](#/read/mosquitto/br-conf))
+
+## 켜면
+
+```text
+listener 18871 127.0.0.1
+socket_domain ipv4
+allow_anonymous true
+connection_messages false
+
+persistence true
+persistence_location /home/claude/na/mq/ch2/store
+```
+
+```sh
+mosquitto_pub -p 18871 -t state/lamp -m on -r
+mosquitto_sub -p 18871 -i logger -c -q 1 -t 'sensors/#' -v -W 1
+mosquitto_pub -p 18871 -q 1 -t sensors/node7/temp -m 21.5
+mosquitto_pub -p 18871 -q 1 -t sensors/node7/temp -m 21.6
+# 여기서 브로커를 껐다 켠다
+mosquitto_sub -p 18871 -t 'state/#' -v -W 1
+mosquitto_sub -p 18871 -i logger -c -q 1 -t 'sensors/#' -v -W 1
+```
+
+```text
+Timed out
+state/lamp on
+Timed out
+sensors/node7/temp 21.5
+sensors/node7/temp 21.6
+Timed out
+```
+
+- **`persistence true`가 켜는 줄이고, `persistence_location`이 적어 둘 폴더다**: 파일 이름은 `mosquitto.db`입니다. `persistence_file`로 바꿀 수 있습니다
+- **보관 메시지가 살아남았다**: 다시 뜬 브로커에서 `state/lamp on`이 왔습니다
+- **세션도 살아남았다**: `logger`는 `-c`로 세션을 남기고 끊었습니다. 그 사이에 발행된 둘이 브로커를 껐다 켠 뒤에 다시 붙었을 때 왔습니다. 구독을 다시 하지 않았는데도 그렇습니다
+- **브로커가 꺼져 있는 동안의 것은 어쩔 수 없다**: 그동안에는 발행할 곳이 없습니다. 그 몫은 발행하는 쪽이 챙깁니다([「끊긴 동안 쌓아 두기」](#/read/mosquitto/rc-offline))
+
+## 언제 적는가
+
+```text
+mosquitto version 2.0.18 terminating
+Saving in-memory database to store/mosquitto.db.
+```
+
+- **곱게 끝날 때 적는다**: 위는 브로커를 끌 때의 로그입니다. 끄기 전에는 폴더가 비어 있었고, 끈 뒤에 495바이트짜리 파일이 생겼습니다
+- **돌고 있는 동안에는 `autosave_interval`마다 적는다**: 기본값이 1800초, 곧 30분입니다. 0으로 하면 끝날 때와 SIGUSR1을 받았을 때에만 적습니다
+- **SIGUSR1을 보내면 그 자리에서 적는다**
+- **`autosave_on_changes true`를 주면 세는 것이 바뀐다**: 초가 아니라 바뀐 횟수를 셉니다. 구독, 보관 메시지, 쌓인 메시지가 `autosave_interval`번 넘게 바뀌면 적습니다
+
+## 갑자기 꺼지면
+
+`autosave_interval 3`으로 띄우고 `kill -9`로 죽여 보았습니다. 전원이 뽑힌 것과 비슷한 일입니다.
+
+| 한 일 | 다시 띄운 뒤 |
+|---|---|
+| 보관 발행을 하고 바로 죽였다 | 없다 |
+| 보관 발행을 하고 4초 뒤에 죽였다 | 있다 |
+| 보관 발행을 하고 SIGUSR1을 보낸 뒤 죽였다 | 있다 |
+
+- **마지막으로 적은 뒤의 것을 잃는다**: 기본값대로라면 길게는 30분 치입니다
+- **주기를 줄이면 덜 잃고 더 자주 쓴다**: 적을 때마다 맡아 둔 것 전부를 새 파일에 쓰고, 다 쓴 뒤에 이름을 바꿔 옛 파일과 갈아 끼웁니다. 쓰는 도중에 꺼져도 옛 파일은 남습니다. 대신 조금만 바뀌어도 통째로 쓰니, SD 카드를 쓰는 보드에서는 쓰기가 잦은 것도 걱정거리입니다. 무엇을 잃어도 되는지를 보고 정합니다
+- **잃어도 되게 짜는 쪽이 낫다**: 상태는 주기적으로 다시 발행하고, 노드는 붙을 때마다 제 상태를 보관 메시지로 다시 올리게 하면 브로커의 파일에 덜 기댑니다([「상태와 이벤트 나누기」](#/read/mosquitto/ds-state))
+
+## 폴더의 권한
+
+폴더의 주인을 root로 두고 띄웠더니, 뜰 때에는 아무 말이 없다가 적을 때 이렇게 나왔습니다.
+
+```text
+Saving in-memory database to store2/mosquitto.db.
+Error saving in-memory database, unable to open store2/mosquitto.db.new for
+    writing.
+Error: Permission denied.
+```
+
+- **`mosquitto` 사용자가 쓸 수 있는 폴더여야 한다**: 브로커는 그 사용자로 돕니다. 꾸러미가 만든 `/var/lib/mosquitto/`는 주인이 `mosquitto`입니다
+- **뜰 때에는 모른다**: 브로커는 멀쩡히 돌고, 발행도 됩니다. 적는 때가 되어서야 로그에 오류가 남습니다. 폴더를 바꿨으면 SIGUSR1을 보내 한 번 적혀 보는지 봅니다
+- **만들어진 파일은 `mosquitto`만 읽는다**: 권한이 `-rw-------`였습니다. 안에 보관 메시지와 쌓인 메시지의 내용이 들어 있습니다
+
+## 얼마나 쌓이나
+
+| 설정 | 기본값 | 뜻 |
+|---|---|---|
+| `max_queued_messages` | 1000 | 끊긴 클라이언트 하나 앞으로 쌓아 두는 개수. 넘으면 버린다 |
+| `queue_qos0_messages` | `false` | QoS 0도 쌓을지 |
+| `persistent_client_expiration` | 없음 | 이만큼 지나도록 안 오는 세션을 지운다 |
+
+- **기본으로는 세션이 영영 남는다**: 한 번 `-c`로 붙었다가 다시 오지 않는 클라이언트의 구독과 쌓인 메시지가 계속 자리를 차지합니다. `persistent_client_expiration 14d`처럼 적어 둡니다
+- **QoS 0은 쌓이지 않는다**: 끊긴 동안의 것을 받으려면 구독과 발행이 모두 QoS 1 이상이어야 합니다([「QoS 0, 1, 2」](#/read/mosquitto/mq-qos))
+
+<Note>
+명령은 우분투 24.04의 Mosquitto 2.0.18에서 실제로 돌렸고, 화면은 그때 나온 것입니다. 경로는 제 작업 폴더의 것입니다. 껐다 켜는 줄은 주석으로만 적었는데, 실제로는 `kill`로 끄고 같은 설정으로 다시 띄웠습니다. 로그는 앞의 시각을 빼고 경로를 줄였으며 긴 줄 하나를 접었습니다. 표의 세 줄은 한 번씩 해 본 것입니다. 기본값과 `autosave_on_changes`, `persistent_client_expiration`의 뜻은 mosquitto.conf(5) 매뉴얼(2.0.21)에서 읽었습니다. 적을 때 `mosquitto.db.new`에 전부를 쓰고 `fsync`를 한 뒤 이름을 바꾼다는 것은 Mosquitto 2.0.18의 소스(src/persist_write.c)에서 읽었습니다. `max_queued_messages`를 넘겨 보지는 않았습니다.
+{/* 확인 필요: 라즈베리파이의 SD 카드에서 autosave 가 얼마나 쓰는지는 재 보지 않았다. 전원을 실제로 뽑았을 때 옛 파일이 남는지도 해 보지 않았다(kill -9 로만 보았다) */}
+</Note>
+
+## 정리
+
+- `persistence true`를 켜야 보관 메시지와 세션이 브로커를 껐다 켜도 남는다
+- 적는 때는 곱게 끝날 때, `autosave_interval`마다, SIGUSR1을 받았을 때다. 그 사이의 것은 갑자기 꺼지면 잃는다
+- 적어 둘 폴더는 `mosquitto` 사용자가 쓸 수 있어야 하고, 틀리면 적을 때에야 드러난다
+
+## 참고 문서
+
+- [Debian Manpages: mosquitto.conf(5)(2.0.21)](https://manpages.debian.org/trixie/mosquitto/mosquitto.conf.5.en.html)
+- [Debian Manpages: mosquitto(8)(2.0.21)](https://manpages.debian.org/trixie/mosquitto/mosquitto.8.en.html)
+- [Mosquitto 2.0.18: src/persist_write.c(파일에 적는 차례)](https://github.com/eclipse/mosquitto/blob/v2.0.18/src/persist_write.c)

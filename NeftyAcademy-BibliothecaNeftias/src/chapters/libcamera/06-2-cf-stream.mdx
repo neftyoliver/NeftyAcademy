@@ -1,0 +1,110 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '스트림의 크기, 픽셀 포맷, 버퍼 수 고치기, 고를 수 있는 것 보기, validate가 채우는 stride';
+export const terms = ['StreamConfiguration', 'StreamFormats', 'PixelFormat', 'formats::YUV420'];
+
+구성 안의 스트림 하나하나는 `StreamConfiguration`입니다. 그림의 크기, 픽셀 포맷, 버퍼를 몇 개 쓸지가 여기 있고, 프로그램은 이 필드를 직접 고칩니다.
+
+## 필드
+
+| 필드 | 뜻 | 누가 정하나 |
+| --- | --- | --- |
+| `size` | 너비와 높이 | 프로그램 |
+| `pixelFormat` | 픽셀 포맷 | 프로그램 |
+| `bufferCount` | 쓸 버퍼의 수 | 프로그램 |
+| `colorSpace` | 색 공간 | 프로그램(비워 두면 카메라가) |
+| `stride` | 한 줄의 바이트 수 | validate가 채운다 |
+| `frameSize` | 한 장의 바이트 수 | validate가 채운다 |
+
+- **위의 넷은 청하는 값**: 프로그램이 원하는 것을 적습니다. 카메라가 못 하는 값이면 `validate`가 고칩니다([「validate가 고쳐 주는 것」](#/read/libcamera/cf-validate))
+- **아래의 둘은 받는 값**: 프로그램이 적지 않습니다. `validate`가 끝난 뒤에 읽어서, 프레임을 읽을 때 씁니다([「평면과 stride」](#/read/libcamera/bf-planes))
+
+## 고를 수 있는 것을 보고 정하기
+
+```cpp pkg=libcamera nocheck
+#include <iostream>
+#include <memory>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+int main()
+{
+    logSetTarget(LoggingTargetNone);
+    auto cm = std::make_unique<CameraManager>();
+    if (cm->start())
+        return 1;
+    if (cm->cameras().empty()) {
+        std::cerr << "카메라가 없다\n";
+        cm->stop();
+        return 1;
+    }
+    {
+        std::shared_ptr<Camera> camera = cm->cameras()[0];
+        if (camera->acquire())
+            return 1;
+        std::unique_ptr<CameraConfiguration> config =
+            camera->generateConfiguration({StreamRole::VideoRecording});
+        if (!config)
+            return 1;
+        StreamConfiguration &sc = config->at(0);
+
+        /* 이 스트림이 낼 수 있는 픽셀 포맷과 크기의 범위 */
+        for (const PixelFormat &pf : sc.formats().pixelformats())
+            std::cout << pf.toString() << ": "
+                      << sc.formats().range(pf).toString() << "\n";
+
+        sc.size = Size(1280, 720);              /* 원하는 값으로 고친다 */
+        sc.pixelFormat = formats::YUV420;
+        sc.bufferCount = 4;
+        if (config->validate() == CameraConfiguration::Invalid)
+            return 1;
+        std::cout << "정해진 것: " << sc.toString() << ", 한 줄 " << sc.stride
+                  << "바이트, 한 장 " << sc.frameSize << "바이트\n";
+        camera->release();
+    }
+    cm->stop();
+    return 0;
+}
+```
+
+- **formats()가 목록을 준다**: `pixelformats()`가 포맷들을, `range(포맷)`이 그 포맷의 가장 작은 크기와 큰 크기를, `sizes(포맷)`이 정해진 크기들을 줍니다. 목록에 없는 것을 청하면 고쳐집니다
+- **목록은 길잡이다**: 이 목록은 다른 스트림과의 관계까지 따진 것이 아닙니다. 스트림을 둘 쓸 때는 목록에 있는 조합도 안 될 수 있어, 끝내는 `validate`가 정합니다
+- **참조로 받아 고친다**: `at(0)`을 `StreamConfiguration &`로 받아야 구성 안의 것이 고쳐집니다. 값으로 받으면 사본만 고칩니다
+
+## 픽셀 포맷
+
+`formats::` 이름공간에 포맷의 이름이 있습니다. 메모리에 놓이는 꼴은 V4L2의 같은 포맷과 같습니다.
+
+| libcamera | V4L2에서 본 이름 | 꼴 |
+| --- | --- | --- |
+| `formats::YUV420` | YU12 | Y, Cb, Cr 세 평면 |
+| `formats::NV12` | NV12 | Y 평면과 CbCr이 섞인 평면 |
+| `formats::YUYV` | YUYV | 한 평면에 Y와 색차가 섞임 |
+| `formats::RGB888` | BGR3 | 픽셀당 3바이트 |
+| `formats::MJPEG` | MJPG | 프레임마다 JPEG |
+
+- **RGB888의 바이트 순서**: 이름과 달리 메모리에는 파랑, 초록, 빨강의 순서로 놓입니다. OpenCV의 BGR 행렬과 같은 순서라 그대로 넘길 수 있습니다([「OpenCV로 넘기기」](#/read/libcamera/ot-opencv))
+- **YUV가 기본이다**: 라즈베리파이의 카메라 명령들도 기본으로 YUV420을 씁니다. 화면이나 인코더에 넘길 것이면 굳이 RGB로 받지 않습니다
+- **포맷의 꼴은 V4L2 책에**: 평면이 어떻게 놓이는지는 「V4L2」의 [「NV12와 YUV420」](#/read/v4l2/px-nv12)과 [「YUYV」](#/read/v4l2/px-yuyv)에서 봅니다
+
+## 버퍼 수
+
+- **핸들러가 내준 값에서 시작한다**: 처음 구성의 `bufferCount`는 핸들러가 그 역할에 알맞다고 본 수입니다. 너무 줄이면 프레임을 놓치기 쉽습니다
+- **늘리면 덜 놓친다**: 프로그램이 프레임을 오래 쥐고 있다면 늘립니다. 메모리는 한 장의 크기에 버퍼 수를 곱한 만큼 듭니다([「FrameBufferAllocator」](#/read/libcamera/bf-allocator))
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 컴파일하고 돌렸습니다. 카메라가 없는 곳이라 "카메라가 없다"에서 끝났습니다. 필드와 함수의 뜻은 libcamera의 StreamConfiguration, StreamFormats 문서를, 포맷 이름의 짝은 libcamera의 formats 문서와 V4L2의 FourCC를 맞춰 적었습니다. {/* 확인 필요: 파이 카메라에서 돌린 화면(포맷 목록과 범위, 1280x720 YUV420의 stride와 frameSize)을 붙일 것. RGB888이 메모리에서 BGR 순서인 것도 실제 프레임으로 볼 것 */}
+</Note>
+
+## 정리
+
+- 스트림의 크기, 픽셀 포맷, 버퍼 수는 `StreamConfiguration`의 필드를 직접 고쳐서 청한다
+- 고를 수 있는 포맷과 크기는 `formats()`가 알려 주고, 마지막 판정은 `validate`가 한다
+- `stride`와 `frameSize`는 `validate` 뒤에 채워지는 값이라 그때 읽는다
+
+## 참고 문서
+
+- [libcamera: StreamConfiguration](https://docs.libcamera.org/master/public-api/structlibcamera_1_1StreamConfiguration.html)
+- [libcamera: StreamFormats 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1StreamFormats.html)
+- [libcamera: PixelFormat 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1PixelFormat.html)

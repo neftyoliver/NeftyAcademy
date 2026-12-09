@@ -1,0 +1,138 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'sysfs PWM의 권한: gpio 그룹으로 열어 주는 udev 규칙, export 직후의 틈과 기다리기';
+export const terms = [];
+
+sysfs의 파일은 본디 root의 것입니다. 라즈베리파이 OS는 udev 규칙으로 PWM의 파일을 `gpio` 그룹에 열어 주어서 `sudo` 없이 쓰게 해 둡니다. 다만 그 규칙은 채널을 내놓은 뒤에 따라와서 돌기 때문에, 내놓자마자 적으면 아직 권한이 없을 수 있습니다. 이 쪽은 권한이 어디서 오는지와 그 틈을 넘기는 법을 봅니다.
+
+## 권한을 주는 규칙
+
+```text
+SUBSYSTEM=="pwm", ACTION!="remove", \
+  PROGRAM="/bin/sh -c 'chgrp -R gpio /sys%p && chmod -R g=u /sys%p'"
+```
+
+```sh
+ls -l /sys/class/pwm/pwmchip0/      # 그룹이 gpio이고 그룹의 권한이 주인과 같은지
+groups                              # 내가 gpio에 들어 있는지
+echo 0 | sudo tee /sys/class/pwm/pwmchip0/export   # 권한이 없는 시스템에서 쓰는 꼴
+```
+
+- **라즈베리파이 OS의 규칙이다**: PWM 칩에 일이 생길 때마다 그 디렉터리 아래를 통째로 `gpio` 그룹으로 바꾸고, 그룹에게 주인과 같은 권한을 줍니다
+- **export가 그 "일"이다**: 채널을 내놓으면 커널이 칩에 변화가 있다고 알리고, 규칙이 다시 돌아 새로 생긴 `pwm0` 아래의 파일까지 바꿉니다
+- **첫 사용자는 `gpio`에 들어 있다**: 다른 사용자는 `sudo usermod -aG gpio 이름` 뒤에 다시 로그인합니다(「시리얼 통신」의 [「권한과 dialout 그룹」](#/read/termios/tr-permission))
+- **`sudo echo`는 듣지 않는다**: `>`는 셸이 열기 때문입니다. root로 적어야 할 때에는 `sudo tee`를 씁니다
+- **이 규칙이 없는 시스템에서는 root만 쓴다**: 다른 배포판이라면 같은 규칙을 `/etc/udev/rules.d/` 아래에 적어 넣습니다(「시리얼 통신」의 [「장치 이름 고정하기」](#/read/termios/tr-names))
+
+## 내놓은 직후의 틈
+
+```c
+// export한 직후에는 파일이 아직 안 열릴 수 있다. 열릴 때까지 기다린다
+#define _XOPEN_SOURCE 700
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static void nap(int ms) {
+    nanosleep(&(struct timespec){.tv_sec = ms / 1000,
+                                 .tv_nsec = ms % 1000 * 1000000L}, nullptr);
+}
+
+// path가 쓰기로 열릴 때까지 limit_ms 동안 기다린다. 해 본 횟수를 *tries에 적는다
+bool wait_writable(const char* path, int limit_ms, int* tries) {
+    for (int waited = 0;; waited += 20) {
+        ++*tries;
+        const int fd = open(path, O_WRONLY);
+        if (fd >= 0) {
+            close(fd);
+            return true;
+        }
+        // 권한이 아직 없거나 파일이 아직 없는 동안에만 기다린다
+        if ((errno != EACCES && errno != ENOENT) || waited >= limit_ms)
+            return false;
+        nap(20);
+    }
+}
+
+static void report(const char* what, bool ok, int tries) {
+    printf("%-22s%s, tries %s\n", what, ok ? "opened" : "gave up",
+           tries == 1 ? "1" : "more");
+}
+
+static void touch(const char* path) {
+    const int fd = open(path, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0)
+        close(fd);
+}
+
+int main(void) {
+    char dir[64], path[96];
+    snprintf(dir, sizeof dir, "/tmp/fake-pwmperm-%ld", (long)getpid());
+    snprintf(path, sizeof path, "%s/period", dir);
+    if (mkdir(dir, 0700) != 0)
+        return 1;
+
+    touch(path);
+    int tries = 0;
+    bool ok = wait_writable(path, 1000, &tries);
+    report("already there:", ok, tries);
+
+    // udev가 0.2초 뒤에 일을 마치는 것을 흉내 낸다
+    unlink(path);
+    const pid_t udev = fork();
+    if (udev == 0) {
+        nap(200);
+        touch(path);
+        _exit(0);
+    }
+    tries = 0;
+    ok = wait_writable(path, 1000, &tries);
+    report("ready a moment later:", ok, tries);
+    waitpid(udev, nullptr, 0);
+
+    unlink(path);
+    tries = 0;
+    ok = wait_writable(path, 100, &tries);
+    report("never ready:", ok, tries);
+    rmdir(dir);
+}
+```
+
+```text
+already there:        opened, tries 1
+ready a moment later: opened, tries more
+never ready:          gave up, tries more
+```
+
+- **규칙은 뒤따라온다**: `export`에 적는 것은 바로 끝나지만, udev가 알림을 받아 규칙을 돌리는 데에는 시간이 걸립니다. 그 사이에 `period`를 열면 `EACCES`입니다
+- **될 때까지 열어 본다**: `wait_writable`은 권한이 없거나 파일이 없는 동안에만 20ms씩 쉬며 다시 엽니다. 다른 오류는 기다려도 풀리지 않으니 바로 돌려줍니다
+- **보기는 늦게 생기는 파일로 흉내 냈다**: 둘째 줄은 0.2초 뒤에 파일을 만드는 프로세스를 띄워 두고 기다린 것입니다. 진짜로는 파일은 바로 있고 권한이 늦게 옵니다. root는 권한에 막히지 않아서 그 경우를 그대로 돌려 볼 수 없었습니다
+- **끝없이 기다리지 않는다**: 셋째 줄처럼 한도를 둡니다. 한도를 넘기면 규칙이 없거나 그룹에 들어 있지 않은 것입니다
+- **export 뒤에 한 번만 부른다**: `pwm_open`이 경로를 돌려준 다음, `period`가 열릴 때까지 기다리고 나서 값을 적습니다([「C에서 다루기」](#/read/pwm/sy-c))
+
+## root로 돌리지 않는다
+
+- **그룹으로 푼다**: 권한 오류를 `sudo`로 덮으면 프로그램 전체가 root로 돕니다. PWM만 필요한 프로그램에 그만한 권한을 줄 까닭이 없습니다
+- **서비스에는 그룹을 적는다**: systemd 유닛의 `User=`에 `gpio` 그룹에 든 사용자를 적거나 `SupplementaryGroups=gpio`를 더합니다
+- **부팅할 때 켜 둘 값은 장치 트리가 낫다**: 켜지자마자 팬이나 LED를 움직여야 한다면 사용자 공간의 프로그램보다 커널의 드라이버에 맡깁니다([「커널의 LED 클래스와 pwm-leds」](#/read/pwm/led-class), [「커널의 열 관리에 맡기기」](#/read/pwm/fn-thermal))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 흉내 낸 디렉터리로 돌렸고 결과가 같았습니다. 진짜 sysfs와 udev에서 본 것이 아니고, 권한이 늦게 오는 것을 파일이 늦게 생기는 것으로 바꿔 흉내 냈습니다. 규칙은 raspberrypi-sys-mods 북웜 가지의 99-com.rules에서 옮겼고, 그 파일의 주석이 "PWM export는 새 장치의 add가 아니라 pwmchip의 change로 온다"고 적고 있습니다. 커널이 export 때 변화를 알린다는 것은 라즈베리파이 커널 rpi-6.12.y의 drivers/pwm/core.c에서, 첫 사용자의 그룹은 pi-gen 북웜 가지의 stage2에서 읽었습니다.
+{/* 확인 필요: 라즈베리파이에서 export 직후 권한이 맞춰지기까지 실제로 얼마나 걸리는지, 그 사이에 EACCES가 나는지, ls -l의 출력은 보지 못했다. 트릭시의 99-com.rules가 북웜의 것과 같은지도 확인이 필요하다 */}
+</Note>
+
+## 정리
+
+- 라즈베리파이 OS는 udev 규칙으로 `/sys/class/pwm` 아래를 `gpio` 그룹에 열어 주고, 첫 사용자는 그 그룹에 들어 있다
+- 규칙은 export 뒤에 따라와서 돌므로, 내놓은 직후에는 파일이 열릴 때까지 한도를 두고 기다린다
+- 권한 오류는 `sudo`가 아니라 그룹으로 푼다
+
+## 참고 문서
+
+- [raspberrypi-sys-mods: 99-com.rules(pwm의 그룹과 권한을 바꾸는 규칙)](https://github.com/RPi-Distro/raspberrypi-sys-mods/blob/bookworm/etc.armhf/udev/rules.d/99-com.rules)
+- [라즈베리파이 커널 rpi-6.12.y: drivers/pwm/core.c(pwm_export_child의 uevent)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/pwm/core.c)
+- [pi-gen bookworm: stage2/01-sys-tweaks/01-run.sh(첫 사용자를 넣는 그룹들)](https://github.com/RPi-Distro/pi-gen/blob/bookworm/stage2/01-sys-tweaks/01-run.sh)

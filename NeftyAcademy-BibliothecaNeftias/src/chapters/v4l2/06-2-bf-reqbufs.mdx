@@ -1,0 +1,103 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'REQBUFS로 버퍼를 청하고, QUERYBUF의 offset으로 mmap하고, munmap 뒤 count 0으로 돌려주기';
+export const terms = ['VIDIOC_QUERYBUF', 'VIDIOC_REQBUFS', 'VIDEO_MAX_FRAME'];
+
+mmap 방식에서는 드라이버가 버퍼를 만들고 프로그램이 그것을 자기 메모리에 매핑합니다. 청하고, 하나씩 묻고, 매핑하고, 다 쓰면 풀고 돌려주는 순서입니다.
+
+## 청하고, 묻고, 매핑하기
+
+```c nocheck
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <linux/videodev2.h>
+
+static int xioctl(int fd, unsigned long req, void *arg)
+{
+    int r;
+    do
+        r = ioctl(fd, req, arg);
+    while (r == -1 && errno == EINTR);
+    return r;
+}
+
+int main(int argc, char **argv)
+{
+    const char *dev = argc > 1 ? argv[1] : "/dev/video0";
+    int fd = open(dev, O_RDWR);
+    if (fd < 0) {
+        perror(dev);
+        return 1;
+    }
+    /* 포맷은 이미 정해져 있다고 친다(VIDIOC_S_FMT를 먼저) */
+    struct v4l2_requestbuffers req = {
+        .count = 4,
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        .memory = V4L2_MEMORY_MMAP,
+    };
+    if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
+        perror("VIDIOC_REQBUFS");               /* EINVAL이면 mmap을 못 한다 */
+        return 1;
+    }
+    printf("청한 4개, 받은 %u개\n", req.count);
+
+    void *start[VIDEO_MAX_FRAME];
+    size_t len[VIDEO_MAX_FRAME];
+    unsigned n = req.count < VIDEO_MAX_FRAME ? req.count : VIDEO_MAX_FRAME;
+    for (unsigned i = 0; i < n; i++) {
+        struct v4l2_buffer b = {
+            .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            .memory = V4L2_MEMORY_MMAP,
+            .index = i,
+        };
+        if (xioctl(fd, VIDIOC_QUERYBUF, &b) < 0) {
+            perror("VIDIOC_QUERYBUF");
+            return 1;
+        }
+        len[i] = b.length;
+        start[i] = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                        b.m.offset);
+        if (start[i] == MAP_FAILED) {
+            perror("mmap");
+            return 1;
+        }
+        printf("버퍼 %u: offset 0x%x, %u바이트\n", i, b.m.offset, b.length);
+    }
+
+    /* 다 쓰면: 매핑을 먼저 풀고, count 0으로 돌려준다 */
+    for (unsigned i = 0; i < n; i++)
+        munmap(start[i], len[i]);
+    req.count = 0;
+    if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0)
+        perror("VIDIOC_REQBUFS(0)");
+    close(fd);
+    return 0;
+}
+```
+
+- **받은 수를 쓴다**: 드라이버는 청한 것보다 많이 주거나 적게 줄 수 있습니다. 돌려받은 `count`만큼 다룹니다. 한 장치가 가질 수 있는 버퍼의 수는 보통 `VIDEO_MAX_FRAME`(32)까지입니다. 요즘 커널에서는 드라이버가 이 끝을 더 올릴 수 있습니다
+- **offset은 열쇠**: QUERYBUF가 준 `m.offset`은 메모리 주소가 아니라 mmap에 넘기는 열쇠입니다. 같은 fd로 mmap해야 그 버퍼가 보입니다
+- **MAP_SHARED와 읽기·쓰기**: 드라이버의 버퍼를 함께 써야 하므로 MAP_SHARED로 매핑합니다. 장치를 O_RDWR로 연 까닭입니다
+- **length와 bytesused**: length는 버퍼의 크기이고, 한 장이 실제로 차지한 바이트는 DQBUF 때 bytesused로 옵니다
+- **돌려줄 때는 풀고 나서**: count 0으로 REQBUFS하면 버퍼를 놓습니다. 매핑이 남아 있으면 EBUSY로 실패하는 드라이버가 있으니 munmap을 먼저 합니다
+- **버퍼를 몇 개로**: 적으면 메모리를 아끼지만 프로그램이 조금만 늦어도 프레임을 놓칩니다. 많으면 지연이 늘 수 있습니다. 3~4개에서 시작합니다([「지연 재기」](#/read/v4l2/pf-latency))
+
+<Note>
+맥에는 V4L2가 없어 이 코드는 우분투 24.04의 GCC 14와 `<linux/videodev2.h>`(linux-libc-dev 6.8)로 컴파일만 했습니다. 카메라가 붙은 장치에서 돌려 보아야 합니다. REQBUFS, QUERYBUF와 매핑의 약속은 커널 문서의 Streaming I/O(메모리 매핑)를 따랐습니다.
+</Note>
+
+## 정리
+
+- REQBUFS로 버퍼를 청하고, 돌려받은 수만큼 QUERYBUF로 물어 offset으로 mmap한다
+- 매핑은 MAP_SHARED, 장치는 O_RDWR로 열고, 한 장의 실제 크기는 bytesused로 안다
+- 다 쓰면 munmap을 먼저 하고 count 0의 REQBUFS로 버퍼를 돌려준다
+
+## 참고 문서
+
+- [V4L2: Streaming I/O (Memory Mapping)](https://docs.kernel.org/userspace-api/media/v4l/mmap.html)
+- [V4L2: ioctl VIDIOC_REQBUFS](https://docs.kernel.org/userspace-api/media/v4l/vidioc-reqbufs.html)

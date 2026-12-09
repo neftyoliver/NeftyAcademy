@@ -1,0 +1,106 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '패키지로 cJSON을 설치해 쓰는 법: 패키지에 든 것, pkg-config, 헤더의 판과 도는 라이브러리의 판';
+export const terms = [];
+
+배포판에 cJSON 패키지가 있으면 설치해 쓰는 쪽이 간단합니다. 헤더와 공유 라이브러리가 정해진 자리에 놓이고, 어떤 플래그로 지어야 하는지를 `pkg-config`가 알려 줍니다. 고친 판은 배포판이 올려 줍니다. 이 책의 보기는 모두 이렇게 설치한 cJSON으로 지어 돌렸습니다.
+
+```sh
+sudo apt install libcjson-dev
+cc -std=c17 -Wall -Wextra stversion.c \
+    $(pkg-config --cflags --libs libcjson) -o stversion
+```
+
+```c nocheck pkg=libcjson
+// Compare the header this was compiled with and the library it runs with.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <string.h>
+
+#if CJSON_VERSION_MAJOR != 1 || CJSON_VERSION_MINOR < 7
+#error "this program needs cJSON 1.7"
+#endif
+
+int main(void)
+{
+    char built[32];
+    snprintf(built, sizeof built, "%d.%d.%d", CJSON_VERSION_MAJOR,
+             CJSON_VERSION_MINOR, CJSON_VERSION_PATCH);
+    const char *running = cJSON_Version();
+
+    printf("compiled with the header of %s\n", built);
+    printf("running with the library  %s\n", running);
+    if (strcmp(built, running) != 0)
+        printf("the two differ\n");
+    return 0;
+}
+```
+
+```text
+compiled with the header of 1.7.17
+running with the library  1.7.17
+```
+
+설치된 것은 이렇게 확인합니다.
+
+```text
+$ pkg-config --modversion libcjson
+1.7.17
+$ pkg-config --cflags --libs libcjson
+-I/usr/include/cjson -lcjson
+$ pkg-config --cflags --libs libcjson_utils
+-I/usr/include/cjson -lcjson_utils -lcjson
+$ ldd ./stversion | grep cjson
+    libcjson.so.1 => /lib/x86_64-linux-gnu/libcjson.so.1
+```
+
+## 패키지에 든 것
+
+| 파일 | 쓰임 |
+|---|---|
+| `/usr/include/cjson/cJSON.h` | 헤더 |
+| `libcjson.so.1.7.17` | 공유 라이브러리(35 kB) |
+| `pkgconfig/libcjson.pc` | `pkg-config`가 읽는 설명 |
+| `cmake/cJSON/` | CMake가 읽는 설명 |
+
+- **패키지가 둘이다**: `libcjson1`에 공유 라이브러리가, `libcjson-dev`에 헤더와 설명 파일들이 들었습니다. 짓는 기계에는 둘 다, 돌리기만 하는 보드에는 `libcjson1`만 있으면 됩니다
+- **헤더는 `cjson` 폴더 아래에 있다**: `#include <cjson/cJSON.h>`로 부릅니다. `pkg-config`가 `-I/usr/include/cjson`을 주므로 `<cJSON.h>`로도 지어지지만, 그 플래그 없이 `-lcjson`만 주면 헤더를 찾지 못합니다. 앞의 꼴로 씁니다
+- **`-lcjson`으로 잇는다**: 빼면 링커가 `undefined reference to 'cJSON_Parse'`라고 합니다
+- **cJSON_Utils도 함께 들었다**: `libcjson_utils`라는 이름으로 따로 묻습니다. `-lcjson_utils -lcjson`이 나옵니다([「JSON Pointer」](#/read/cjson/ut-pointer))
+- **정적 라이브러리는 들어 있지 않다**: `.a` 파일이 없습니다. 실행 파일 하나에 다 넣으려면 소스를 넣습니다([「소스 두 파일 넣기」](#/read/cjson/st-add))
+- **CMake에서는 `find_package`로 찾는다**: [「CMake」](#/read/cjson/st-cmake)에서 다룹니다
+
+## 판
+
+- **헤더의 판과 라이브러리의 판은 따로다**: `CJSON_VERSION_MAJOR` 같은 매크로는 지을 때 본 헤더의 판이고, `cJSON_Version()`은 돌 때 이어진 라이브러리의 판입니다. 보기가 둘을 견줍니다
+- **라이브러리만 새 판이 될 수 있다**: 실행 파일은 `libcjson.so.1`이라는 이름으로 라이브러리를 찾습니다. 배포판이 1.7 안의 새 판으로 바꿔도 이름이 같아 다시 짓지 않고 돕니다. 그때 두 판이 달라집니다
+- **너무 낮은 판은 지을 때 막는다**: 보기의 `#if`와 `#error`입니다
+- **우분투 24.04의 패키지는 1.7.17이다**: `pkg-config --modversion libcjson`으로 봅니다
+- **맥에서는 Homebrew에 `cjson`이 있다**: `brew install cjson`입니다. 확인한 날의 판은 1.7.19였습니다
+
+## 소스를 넣는 것과 견주면
+
+| | 소스 넣기 | 패키지 |
+|---|---|---|
+| 판 | 내가 고른 판에 머문다 | 배포판이 올린다 |
+| 보드에 둘 것 | 없다 | `libcjson1` |
+| 고친 판 받기 | 내가 바꾼다 | 배포판이 준다 |
+| 짓는 때 매크로 | 내가 정한다 | 배포판이 정했다 |
+
+패키지의 cJSON은 로캘을 따르도록 지어져 있습니다. 독일어 로캘에서 `21.5`를 바르게 읽고 적었습니다.
+
+<Note>
+우분투 24.04에서 `libcjson-dev` 1.7.17-1이 이미 깔린 채로 확인했습니다. `apt install`은 돌리지 않았습니다. 패키지에 든 파일은 `dpkg -L`로, 판과 플래그는 `pkg-config`로 보았습니다. 보기는 GCC 14와 clang 18로 지어 돌렸고, 출력의 `ldd` 줄에서는 끝에 붙는 주소를 지웠습니다. Homebrew의 것은 포뮬러 쪽에서 읽었고 맥에 설치해 보지 않았습니다. 데비안과 라즈베리파이 OS의 패키지 이름과 판은 확인하지 못했습니다. 데비안의 패키지 사이트가 자동 접근을 받지 않았습니다.
+{/* 확인 필요: 라즈베리파이 OS 에서 libcjson-dev 의 판을 볼 것(apt policy libcjson-dev). 맥에서 brew install cjson 뒤에 보기를 지어 볼 것. 우분투 패키지 1.7.17-1 에 1.7.18 의 보안 수정이 들어 있는지도 확인하지 않았다 */}
+</Note>
+
+## 정리
+
+- `libcjson-dev`를 설치하고 `pkg-config --cflags --libs libcjson`이 주는 플래그로 짓는다
+- 헤더는 `<cjson/cJSON.h>`로 부르고 `-lcjson`으로 잇는다
+- 헤더의 매크로는 지을 때의 판, `cJSON_Version()`은 돌 때의 판이다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Building, Including cJSON)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [Homebrew Formulae: cjson](https://formulae.brew.sh/formula/cjson)

@@ -1,0 +1,104 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '명령줄 curl로 받기, 헤더와 상태 보기, -v로 오가는 것 보기, --fail로 실패 알아차리기, 자주 쓰는 옵션';
+export const terms = [];
+
+curl은 URL로 데이터를 주고받는 명령줄 도구이고, 그 속에 든 라이브러리가 libcurl입니다. 프로그램에서 libcurl을 쓰기 전에 같은 일을 명령줄에서 먼저 해 보면, 무엇이 오가는지 눈으로 볼 수 있습니다. 이 쪽의 화면은 맥에서 파이썬의 간단한 웹 서버(`python3 -m http.server 8765`)를 띄워 놓고 돌린 것입니다. 3장부터의 예제가 쓰는 시험 서버는 [「헤더 읽기」](#/read/libcurl/rc-headers)에 대본이 통째로 실려 있습니다.
+
+## 받기
+
+```sh
+$ curl http://127.0.0.1:8765/hello.txt
+안녕, libcurl
+```
+
+- **URL 하나면 GET 요청이다**: 받은 몸통을 그대로 표준 출력에 씁니다. 파일로 받으려면 `-o 이름`을, 서버의 파일 이름 그대로 받으려면 `-O`를 붙입니다
+- **진행 막대는 `-s`로 끈다**: 출력을 파일이나 관으로 돌리면 curl이 진행 막대를 표준 오류에 그립니다. `-s`로 끄고, 그래도 오류 글은 보고 싶으면 `-sS`를 씁니다
+
+## 헤더와 상태 보기
+
+```sh
+$ curl -sI http://127.0.0.1:8765/hello.txt
+HTTP/1.0 200 OK
+Server: SimpleHTTP Python/3.15.2
+Date: Sun, 29 Nov 2026 00:00:41 GMT
+Content-type: text/plain
+Content-Length: 16
+Last-Modified: Sun, 29 Nov 2026 00:00:40 GMT
+
+$ curl -s -o /dev/null \
+    -w '%{http_code} %{size_download} %{content_type}\n' \
+    http://127.0.0.1:8765/hello.txt
+200 16 text/plain
+```
+
+- **`-I`는 헤더만 묻는다**: HEAD 요청을 보내 응답의 첫 줄(상태)과 헤더만 받습니다. 몸통까지 받으면서 헤더도 보려면 `-i`를 씁니다
+- **`-w`는 끝난 뒤의 정보를 찍는다**: 상태 코드, 받은 바이트 수, 내용의 종류처럼 libcurl이 전송 뒤에 알려 주는 값들입니다. 프로그램에서는 `curl_easy_getinfo`가 같은 일을 합니다([「getinfo」](#/read/libcurl/ez-getinfo))
+- **"안녕, libcurl"은 16바이트다**: 한글 두 자가 UTF-8로 3바이트씩이고, 쉼표, 빈칸, 영문 일곱 자, 줄바꿈이 1바이트씩입니다
+
+## 무엇이 오가는지 보기
+
+```sh
+$ curl -sv -o /dev/null http://127.0.0.1:8765/hello.txt
+*   Trying 127.0.0.1:8765...
+* Connected to 127.0.0.1 (127.0.0.1) port 8765
+> GET /hello.txt HTTP/1.1
+> Host: 127.0.0.1:8765
+> User-Agent: curl/8.7.1
+> Accept: */*
+>
+* Request completely sent off
+* HTTP 1.0, assume close after body
+< HTTP/1.0 200 OK
+< Server: SimpleHTTP Python/3.15.2
+< Content-type: text/plain
+< Content-Length: 16
+<
+{ [16 bytes data]
+* Closing connection
+```
+
+- **`>`는 보낸 것, `<`는 받은 것, `*`는 curl의 설명이다**: 요청 첫 줄과 curl이 스스로 넣은 헤더(Host, User-Agent, Accept)가 보입니다
+- **서버가 HTTP/1.0으로 답했다**: curl은 1.1로 물었지만 파이썬의 서버가 1.0으로 답해서, 몸통을 받은 뒤 연결을 닫습니다. 연결을 다시 쓰는 이야기는 뒤에서 합니다([「keep-alive」](#/read/libcurl/ru-keepalive))
+- **프로그램에서도 같은 것을 본다**: `CURLOPT_VERBOSE`를 1로 두면 libcurl이 이 줄들을 표준 오류에 씁니다
+
+## 실패를 알아차리기
+
+```sh
+$ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8765/nothing.txt
+404
+$ curl -sS --fail http://127.0.0.1:8765/nothing.txt; echo "끝난 값 $?"
+curl: (22) The requested URL returned error: 404
+끝난 값 22
+```
+
+- **404도 curl에게는 성공이다**: 서버가 답을 주었으므로 전송은 끝까지 갔고, curl은 0으로 끝납니다. 상태 코드를 따로 봐야 합니다
+- **`--fail`이면 400 이상을 실패로 친다**: 끝난 값 22가 libcurl의 `CURLE_HTTP_RETURNED_ERROR`입니다. 셸 대본에서 실패를 알아차릴 때 씁니다([「오류」](#/read/libcurl/ez-errors))
+
+## 자주 쓰는 옵션
+
+| 옵션 | 하는 일 |
+| --- | --- |
+| `-o 파일`, `-O` | 받은 것을 파일로, 서버의 이름 그대로 |
+| `-L` | 리다이렉트를 따라간다 |
+| `-d 'a=1'` | 몸통을 실어 POST로 보낸다 |
+| `-H 'X-Key: 값'` | 헤더를 더한다 |
+| `-s`, `-S` | 진행 막대를 끈다, 그래도 오류는 보인다 |
+| `-w '%{http_code}'` | 끝난 뒤의 정보를 찍는다 |
+| `--fail` | 400 이상이면 실패로 끝낸다 |
+| `--max-time 10` | 전체에 시간제한을 둔다 |
+| `--libcurl a.c` | 같은 일을 하는 C 코드를 써 준다 |
+
+<Note>
+화면은 맥의 curl 8.7.1과 파이썬 3.15의 http.server로 돌린 것입니다. 날짜, Server 헤더, curl의 판은 돌리는 곳마다 다르고, 라즈베리파이 OS의 curl은 판이 달라 `-v`의 설명 줄이 조금 다를 수 있습니다. `-v` 화면의 Date와 Last-Modified 줄은 화면에 맞게 뺐습니다. 옵션의 뜻은 curl의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- curl은 URL 하나로 GET을 보내고 몸통을 표준 출력에 쓴다. `-o`, `-s`로 받는 곳과 진행 막대를 다룬다
+- `-I`, `-w`, `-v`로 헤더, 끝난 뒤의 정보, 오가는 것 전부를 본다. 프로그램에서는 getinfo와 VERBOSE가 같은 일을 한다
+- 404도 전송으로는 성공이다. 상태 코드를 따로 보거나 `--fail`로 실패로 친다
+
+## 참고 문서
+
+- [curl 설명서(옵션의 뜻, 끝난 값)](https://curl.se/docs/manpage.html)

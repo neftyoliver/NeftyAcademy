@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '객체에서 이름으로 찾는 함수들: 대소문자를 가리는 것과 안 가리는 것, 없을 때의 NULL, 찾기의 값';
+export const terms = [];
+
+읽은 나무에서 값을 꺼내는 첫 걸음은 객체에서 이름으로 찾는 것입니다. 함수는 `cJSON_GetObjectItemCaseSensitive` 하나만 쓰면 됩니다. 이름이 긴 이 함수를 쓰고 짧은 `cJSON_GetObjectItem`을 쓰지 않는 데에는 까닭이 있습니다.
+
+```c nocheck pkg=libcjson
+// Find members of an object by name, and see what the lookups do not check.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+
+static void show(const char *what, const cJSON *item)
+{
+    printf("%-34s ", what);
+    if (item == NULL)
+        printf("not there\n");
+    else if (cJSON_IsNumber(item))
+        printf("%g\n", item->valuedouble);
+    else if (cJSON_IsString(item))
+        printf("\"%s\"\n", item->valuestring);
+    else
+        printf("(something else)\n");
+}
+
+int main(void)
+{
+    cJSON *root = cJSON_Parse("{\"device\": \"node7\", \"temp\": 21.5,"
+                              " \"Temp\": 99, \"tags\": [\"a\"]}");
+    if (root == NULL)
+        return 1;
+
+    show("device", cJSON_GetObjectItemCaseSensitive(root, "device"));
+    show("missing", cJSON_GetObjectItemCaseSensitive(root, "missing"));
+    show("temp, case sensitive", cJSON_GetObjectItemCaseSensitive(root, "temp"));
+    show("Temp, case sensitive", cJSON_GetObjectItemCaseSensitive(root, "Temp"));
+    show("TEMP, case sensitive", cJSON_GetObjectItemCaseSensitive(root, "TEMP"));
+    show("TEMP, cJSON_GetObjectItem", cJSON_GetObjectItem(root, "TEMP"));
+    printf("%-34s %s\n", "cJSON_HasObjectItem(\"TEMP\")",
+           cJSON_HasObjectItem(root, "TEMP") ? "yes" : "no");
+
+    // Looking inside something that is not an object is allowed: not there.
+    const cJSON *device = cJSON_GetObjectItemCaseSensitive(root, "device");
+    show("a member of a string", cJSON_GetObjectItemCaseSensitive(device, "x"));
+    show("a member of NULL", cJSON_GetObjectItemCaseSensitive(NULL, "x"));
+
+    // Every member in the order of the text.
+    printf("names:");
+    const cJSON *member = NULL;
+    cJSON_ArrayForEach(member, root)
+        printf(" %s", member->string);
+    printf("\n");
+
+    cJSON_Delete(root);
+    return 0;
+}
+```
+
+```text
+device                             "node7"
+missing                            not there
+temp, case sensitive               21.5
+Temp, case sensitive               99
+TEMP, case sensitive               not there
+TEMP, cJSON_GetObjectItem          21.5
+cJSON_HasObjectItem("TEMP")        yes
+a member of a string               not there
+a member of NULL                   not there
+names: device temp Temp tags
+```
+
+## 찾는 함수
+
+| 함수 | 대소문자 | 돌려주는 것 |
+|---|---|---|
+| `cJSON_GetObjectItemCaseSensitive` | 가린다 | 값의 포인터나 `NULL` |
+| `cJSON_GetObjectItem` | 안 가린다 | 값의 포인터나 `NULL` |
+| `cJSON_HasObjectItem` | 안 가린다 | 있으면 1 |
+
+- **`CaseSensitive`가 붙은 것을 쓴다**: JSON의 이름은 대소문자를 가립니다. `temp`와 `Temp`는 다른 이름입니다. 짧은 함수는 `TEMP`를 찾으라는데 `temp`를 돌려주었습니다. README는 cJSON이 처음 만들어질 때 규격을 따르지 않았다고 적고, 바른 동작을 원하면 긴 함수를 쓰라고 합니다
+- **`cJSON_HasObjectItem`도 가리지 않는다**: 안에서 짧은 함수를 부릅니다. 있는지만 볼 때에도 긴 함수가 `NULL`을 돌려주는지로 봅니다
+- **없으면 `NULL`이다**: 오류가 아닙니다. 돌려받은 포인터를 쓰기 전에 확인합니다([「타입 확인」](#/read/cjson/ac-check))
+- **돌려받은 것은 나무의 한 부분이다**: 복사본이 아닙니다. 지우지 않고, 뿌리를 지운 뒤에는 쓰지 않습니다([「지우기」](#/read/cjson/ps-delete))
+- **타입은 보지 않는다**: 이름이 맞으면 무엇이든 돌려줍니다. 수인지 문자열인지는 다음에 묻습니다
+
+## 아무 데서나 찾아도 된다
+
+- **객체가 아닌 것에서 찾으면 `NULL`이다**: 문자열 값 안에서 찾아도, `NULL`에서 찾아도 `NULL`이 나옵니다. 죽지 않습니다
+- **그래서 이어서 찾을 수 있다**: 앞에서 못 찾아 `NULL`이 나와도 그것을 다음 찾기에 그대로 넘기면 됩니다. 확인은 마지막에 한 번 합니다([「깊은 값」](#/read/cjson/ac-nested))
+- **이름에 `NULL`을 주어도 `NULL`이다**
+
+## 찾기의 값
+
+- **처음부터 하나씩 견준다**: 객체는 줄입니다([「나무 구조」](#/read/cjson/ps-tree)). 찾는 이름이 뒤에 있을수록 오래 걸립니다
+- **보통은 문제가 되지 않는다**: 이름이 열 몇 개인 메시지에서는 잴 수도 없는 시간입니다
+- **이름이 아주 많으면 한 번에 돈다**: 이름 만 개짜리 객체에서 만 번을 찾는 데 0.17초가 걸렸습니다. 그런 객체는 `cJSON_ArrayForEach`로 한 번 돌면서 `string`을 봅니다. 보기의 끝이 그렇게 이름을 모두 찍습니다
+- **같은 이름이 둘이면 앞의 것이 나온다**: 뒤의 것은 돌면서만 만납니다([「숫자, 유니코드, 중복 키」](#/read/cjson/js-pitfalls))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. `cJSON_HasObjectItem`이 대소문자를 가리지 않는 것과 객체가 아닌 것에서 찾았을 때는 소스(cJSON.c)에서 읽고 돌려 확인했습니다. 만 개짜리 객체의 시간은 클라우드의 가상 머신(vCPU 2개)에서 `-O2`로 한 번 잰 것이고, 기계마다 다릅니다.
+{/* 확인 필요: 찾기 시간은 한 번 잰 값이다. 라즈베리파이에서는 재지 않았다 */}
+</Note>
+
+## 정리
+
+- 이름으로 찾을 때에는 `cJSON_GetObjectItemCaseSensitive`를 쓴다. 짧은 이름의 함수들은 대소문자를 가리지 않는다
+- 없으면 `NULL`이 나오고, 객체가 아닌 것이나 `NULL`에서 찾아도 `NULL`이 나온다
+- 찾기는 줄을 처음부터 따라간다. 이름이 아주 많은 객체는 한 번 돌면서 본다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Objects, Case Sensitivity)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)

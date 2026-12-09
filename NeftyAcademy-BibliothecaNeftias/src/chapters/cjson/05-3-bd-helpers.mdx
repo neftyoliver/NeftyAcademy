@@ -1,0 +1,145 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '만들기와 더하기를 한 번에 하는 cJSON_Add...ToObject, 할당이 실패해도 새지 않는지 보는 법';
+export const terms = [];
+
+객체에 값을 더하는 일은 만들고, 더하고, 실패하면 지우는 세 걸음입니다. cJSON에는 이 셋을 한 번에 하는 함수가 타입마다 있습니다. 이름이 `cJSON_Add`로 시작해 `ToObject`로 끝납니다. 객체를 짓는 코드는 거의 이것만으로 짭니다.
+
+```c nocheck pkg=libcjson
+// Build the same tree with the helpers that make and add in one call.
+// Then make every allocation fail in turn, to see that nothing leaks.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int allocated, freed, fail_at; // fail_at 0 means never fail
+
+static void *test_malloc(size_t size)
+{
+    if (fail_at != 0 && allocated + 1 == fail_at) {
+        fail_at = -1; // fail once, then work again
+        return NULL;
+    }
+    allocated++;
+    return malloc(size);
+}
+
+static void test_free(void *p)
+{
+    freed += p != NULL;
+    free(p);
+}
+
+static cJSON *make_reading(const char *device, double temp, int ok)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (cJSON_AddStringToObject(root, "id", device) == NULL)
+        goto fail;
+    if (cJSON_AddNumberToObject(root, "temp", temp) == NULL)
+        goto fail;
+    if (cJSON_AddBoolToObject(root, "ok", ok) == NULL)
+        goto fail;
+    if (cJSON_AddNullToObject(root, "err") == NULL)
+        goto fail;
+    cJSON *place = cJSON_AddObjectToObject(root, "place"); // the new object
+    if (cJSON_AddStringToObject(place, "room", "lab") == NULL)
+        goto fail;
+    cJSON *tags = cJSON_AddArrayToObject(root, "tags"); // the new array
+    cJSON *tag = cJSON_CreateString("a"); // arrays have no such helper
+    if (!cJSON_AddItemToArray(tags, tag)) {
+        cJSON_Delete(tag); // not taken, so still ours
+        goto fail;
+    }
+    return root;
+
+fail:
+    cJSON_Delete(root); // whatever was added so far goes with it
+    return NULL;
+}
+
+int main(void)
+{
+    cJSON_Hooks hooks = {test_malloc, test_free};
+    cJSON_InitHooks(&hooks);
+
+    cJSON *reading = make_reading("node7", 21.5, 1);
+    char *text = cJSON_PrintUnformatted(reading);
+    printf("%s\n", text != NULL ? text : "(failed)");
+    cJSON_free(text);
+    cJSON_Delete(reading);
+    int blocks = allocated; // includes the printing
+    printf("%d blocks allocated, %d freed\n", allocated, freed);
+
+    int tried = 0, refused = 0, leaked = 0;
+    for (int n = 1; n < blocks; n++) {
+        allocated = freed = 0;
+        fail_at = n;
+        cJSON *r = make_reading("node7", 21.5, 1);
+        int reached = fail_at == -1; // did the build get to allocation n?
+        tried += reached;
+        refused += reached && r == NULL;
+        cJSON_Delete(r);
+        leaked += allocated - freed;
+        if (!reached)
+            break;
+    }
+    printf("failed each of %d allocations in turn: %d builds refused,"
+           " %d blocks leaked\n", tried, refused, leaked);
+    return 0;
+}
+```
+
+```text
+{"id":"node7","temp":21.5,"ok":true,"err":null,"place":{"room":"lab"},"tags":["a"]}
+21 blocks allocated, 21 freed
+failed each of 19 allocations in turn: 19 builds refused, 0 blocks leaked
+```
+
+## 함수들
+
+| 함수 | 더하는 것 |
+|---|---|
+| `cJSON_AddStringToObject(o, name, s)` | 문자열 |
+| `cJSON_AddNumberToObject(o, name, d)` | 수 |
+| `cJSON_AddBoolToObject(o, name, b)` | 참이나 거짓 |
+| `cJSON_AddNullToObject(o, name)` | `null` |
+| `cJSON_AddObjectToObject(o, name)` | 빈 객체 |
+| `cJSON_AddArrayToObject(o, name)` | 빈 배열 |
+
+`cJSON_AddTrueToObject`, `cJSON_AddFalseToObject`, `cJSON_AddRawToObject`도 있습니다.
+
+- **더한 값의 포인터를 돌려준다**: 실패하면 `NULL`입니다. 1.7.0부터 그렇고, 그 앞에서는 돌려주는 값이 없는 매크로였습니다
+- **실패하면 스스로 치운다**: 만든 값을 더하지 못했을 때 그 값을 지우고 `NULL`을 돌려줍니다. 내가 지울 것이 남지 않습니다
+- **빈 객체와 빈 배열은 돌려받은 포인터로 채운다**: 보기의 `place`와 `tags`입니다. 이미 뿌리의 것이므로 따로 지우지 않습니다
+- **`NULL`인 그릇에 더하면 `NULL`이 나온다**: `place`를 만들지 못했으면 그 안에 더하는 다음 줄이 `NULL`을 돌려주어 실패로 이어집니다. 그릇을 받은 줄에서 따로 확인하지 않아도 됩니다
+- **돌려주는 값을 꼭 본다**: 보지 않으면 메모리가 모자랄 때 항목이 빠진 JSON이 나갑니다. 틀린 글보다 찾기 어렵습니다
+
+## 배열에는 없다
+
+- **배열에 더하는 도우미는 없다**: 만들어서 `cJSON_AddItemToArray`로 더하고, 실패하면 직접 지웁니다. 보기의 `tag`입니다([「더하기」](#/read/cjson/bd-add))
+- **한 줄에 겹쳐 쓰면 샌다**: 이 보기의 처음 판은 `cJSON_AddItemToArray(tags, cJSON_CreateString("a"))`였습니다. `tags`를 만들지 못한 경우에 문자열이 샜고, 주소 검사기가 잡았습니다
+
+## 새지 않는지 확인하기
+
+- **할당을 하나씩 실패시켜 본다**: 보기는 cJSON의 할당 함수를 바꿔([「할당자 바꾸기」](#/read/cjson/ow-hooks)) 몇 번째 할당을 실패하게 합니다. 첫째부터 마지막까지 차례로 실패시키면서 짓는 함수를 부릅니다
+- **볼 것은 둘이다**: 짓는 함수가 `NULL`을 돌려주었는가, 잡은 수와 푼 수가 같은가. 열아홉 군데 모두에서 그랬습니다
+- **실패하는 길은 평소에 돌지 않는다**: 메모리가 넉넉한 기계에서는 한 번도 지나가지 않는 코드입니다. 이렇게 일부러 지나가 보지 않으면 틀려 있어도 모릅니다
+- **끝을 한 군데로 모은다**: 실패하면 `fail:`로 가서 뿌리를 지웁니다. 더해진 것은 뿌리와 함께 지워지므로 어디까지 지었는지 기억할 필요가 없습니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 도우미가 실패했을 때 스스로 지우는 것은 소스(cJSON.c)에서 읽고, 할당을 차례로 실패시켜 새는 것이 없음을 확인했습니다. 처음 판의 누수는 실제로 겪은 것입니다. 도우미가 1.7.0에서 함수가 되었다는 것은 CHANGELOG에서 읽었습니다.
+{/* 확인 필요: 할당 횟수(짓는 데 19번)는 1.7.17 에서 센 값이다. 판이 바뀌면 달라질 수 있다 */}
+</Note>
+
+## 정리
+
+- 객체에 더할 때에는 `cJSON_AddNumberToObject` 같은 도우미를 쓰고, 돌려준 값이 `NULL`인지 본다
+- 도우미는 실패하면 스스로 치운다. 배열에는 도우미가 없어 직접 지운다
+- 할당을 하나씩 실패시켜 보면 실패하는 길이 새는지 알 수 있다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Objects)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)
+- [cJSON: CHANGELOG](https://github.com/DaveGamble/cJSON/blob/master/CHANGELOG.md)

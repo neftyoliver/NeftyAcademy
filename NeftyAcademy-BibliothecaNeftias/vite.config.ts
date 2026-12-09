@@ -20,11 +20,11 @@ export default defineConfig({
     // 수학 책(src/chapters/m-…, mh-…)의 .mdx 에 $…$ 로 적은 수식을 MathML 로 바꾼다. MDX 가 읽기 전에 해야 해서 맨 앞에 둔다.
     // 바꾸는 일은 tex2mml.mjs 가 하고, 결과물에는 MathML 만 남는다. 다른 책의 본문에 있는 $ 는 건드리지 않는다.
     mdxMath({ include: /\/src\/chapters\/mh?-[^/]+\/[^/]+\.mdx$/ }),
-    // .mdx → React 컴포넌트. remark-gfm은 표·취소선 같은 깃허브식 마크다운을 켠다.
+    // .mdx → React 컴포넌트. remark-gfm은 표·취소선 같은 깃허브식 마크다운을 켠다. 취소선은 물결표 둘(~~)일 때만(singleTilde: false): "16~235, 16~240" 같은 범위가 지워지지 않게.
     // remarkTermLinks는 코드에 나온 용어를 그 용어를 설명하는 쪽으로 가는 링크로 만든다(term-index.mjs).
     // remarkChapterLinks는 본문의 챕터 링크(와 용어 링크)를 모아 지도의 줄과 「같이 보기」에 쓸 수 있게 내보낸다.
     // rehypeTableCells는 표에서 글이 긴 칸에 표시를 해 두어, 좁은 화면에서 그 칸이 한 낱말 폭으로 찌그러지지 않게 한다.
-    { enforce: 'pre', ...mdx({ remarkPlugins: [remarkGfm, [remarkTermLinks, { index: terms }], remarkChapterLinks], rehypePlugins: [rehypeTableCells] }) },
+    { enforce: 'pre', ...mdx({ remarkPlugins: [[remarkGfm, { singleTilde: false }], [remarkTermLinks, { index: terms }], remarkChapterLinks], rehypePlugins: [rehypeTableCells] }) },
     react({ include: /\.(mdx|tsx?)$/ }),
     // 결과물을 dist/index.html 한 파일로(JS·CSS를 안에 넣는다). 메일로 보내거나 USB로 옮겨도 그대로 열린다.
     viteSingleFile(),

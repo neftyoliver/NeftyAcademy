@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'YUYV를 RGB24로 바꾸는 정수 셈, 0~255로 자르기, 반올림으로 생기는 1의 차이, PPM으로 저장하기';
+export const terms = [];
+
+화면에 띄우거나 이미지 라이브러리에 넘기려면 YUV를 RGB로 바꿔야 할 때가 많습니다. 식은 [「YUV라는 것」](#/read/v4l2/px-yuv)의 것을 거꾸로 푼 것이고, 빠르게 하려고 정수로 셈합니다.
+
+## 정수 셈
+
+BT.601 제한 범위의 Y′, Cb, Cr에서 시작합니다.
+
+- **먼저 가운데로 옮긴다**: `C = Y′ − 16`, `D = Cb − 128`, `E = Cr − 128`
+- **곱하고 나눈다**: `R = (298C + 409E + 128) / 256`, `G = (298C − 100D − 208E + 128) / 256`, `B = (298C + 516D + 128) / 256`. 256을 곱해 둔 계수라서 마지막에 256으로 나누고, 128을 더해 반올림합니다
+- **0~255로 자른다**: 제한 범위 밖의 값이나 반올림 때문에 범위를 넘을 수 있습니다
+- **BT.709라면 계수가 다르다**: 같은 식에 BT.709 계수를 넣어야 합니다. 식을 섞으면 색이 조금 틀어집니다
+
+## YUYV 한 장을 RGB로
+
+[「YUYV」](#/read/v4l2/px-yuyv)의 4×2 프레임을 RGB로 바꾸고, 어디서나 열리는 PPM 파일로 저장합니다.
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+static uint8_t clamp(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
+}
+
+/* BT.601 제한 범위. 음수도 정의대로 나누려고 >> 대신 / 를 쓴다 */
+static void ycbcr_to_rgb(int y, int cb, int cr, uint8_t *rgb)
+{
+    int c = y - 16, d = cb - 128, e = cr - 128;
+    rgb[0] = clamp((298 * c + 409 * e + 128) / 256);
+    rgb[1] = clamp((298 * c - 100 * d - 208 * e + 128) / 256);
+    rgb[2] = clamp((298 * c + 516 * d + 128) / 256);
+}
+
+/* YUYV 한 장을 RGB24로. stride는 YUYV 한 줄의 바이트 수 */
+static void yuyv_to_rgb24(const uint8_t *src, int stride, int w, int h,
+                          uint8_t *dst)
+{
+    for (int y = 0; y < h; y++) {
+        const uint8_t *p = src + y * stride;
+        for (int x = 0; x < w; x += 2, p += 4) {
+            ycbcr_to_rgb(p[0], p[1], p[3], dst);
+            ycbcr_to_rgb(p[2], p[1], p[3], dst + 3);
+            dst += 6;
+        }
+    }
+}
+
+int main(void)
+{
+    enum { W = 4, H = 2, STRIDE = 12 };
+    const uint8_t yuyv[H * STRIDE] = {
+        81, 90, 81, 240,    41, 240, 41, 110,   0, 0, 0, 0,
+        235, 128, 16, 128,  145, 54, 145, 34,   0, 0, 0, 0,
+    };
+    uint8_t rgb[W * H * 3];
+    yuyv_to_rgb24(yuyv, STRIDE, W, H, rgb);
+    for (int i = 0; i < W * H; i++)
+        printf("(%d,%d) RGB = %3d %3d %3d\n", i % W, i / W,
+               rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+
+    FILE *f = fopen("out.ppm", "wb");
+    if (!f)
+        return 1;
+    fprintf(f, "P6\n%d %d\n255\n", W, H);       /* PPM 머리 */
+    fwrite(rgb, 1, sizeof rgb, f);
+    long size = ftell(f);
+    fclose(f);
+    printf("out.ppm: %ld바이트\n", size);
+    return 0;
+}
+```
+
+```text
+(0,0) RGB = 255   0   0
+(1,0) RGB = 255   0   0
+(2,0) RGB =   0   0 255
+(3,0) RGB =   0   0 255
+(0,1) RGB = 255 255 255
+(1,1) RGB =   0   0   0
+(2,1) RGB =   0 255   1
+(3,1) RGB =   0 255   1
+out.ppm: 35바이트
+```
+
+- **빨강, 파랑, 하양, 검정은 그대로 돌아왔다**: 넘친 값은 255로, 모자란 값은 0으로 잘렸습니다
+- **초록은 B가 1**: 145, 54, 34로 바꿀 때와 되돌릴 때 두 번 반올림해서 1이 남았습니다. 눈으로는 구별되지 않는 차이입니다
+- **PPM은 머리 11바이트와 RGB 24바이트**: 머리 뒤에 RGB를 그대로 붙이는 가장 단순한 이미지 파일이라, 시험할 때 저장해 보기 좋습니다([「한 장 저장하기」](#/read/v4l2/st-save))
+
+## 빠르게 하려면
+
+- **이미 있는 것을 쓴다**: libyuv, libswscale(FFmpeg), OpenCV의 `cvtColor`가 이 일을 SIMD로 빠르게 합니다
+- **NEON**: 라즈베리파이에서 직접 짠다면 NEON으로 여러 픽셀을 한 번에 셈할 수 있습니다
+- **바꾸지 않는 것이 가장 빠르다**: 화면이나 인코더가 YUV를 바로 받으면 바꾸지 말고 넘깁니다([「버퍼 내보내기」](#/read/v4l2/dm-export))
+
+<Note>
+출력은 맥의 Apple clang과 우분투 24.04의 GCC 14로 돌린 것으로 둘이 같습니다. 정수 계수는 BT.601 제한 범위의 널리 쓰이는 근사(256배)입니다.
+</Note>
+
+## 정리
+
+- YUV에서 RGB로는 16과 128을 빼고, 256배 한 계수로 곱해 더한 뒤 256으로 나누고 0~255로 자른다
+- 바꾸고 되돌리면 반올림 때문에 1쯤 차이가 날 수 있다
+- 많이 바꿔야 하면 libyuv나 OpenCV 같은 SIMD 구현을 쓰고, 될 수 있으면 바꾸지 않고 넘긴다
+
+## 참고 문서
+
+- [V4L2: Colorspaces 상세](https://docs.kernel.org/userspace-api/media/v4l/colorspaces-details.html)
+- [Netpbm: PPM 포맷](https://netpbm.sourceforge.net/doc/ppm.html)

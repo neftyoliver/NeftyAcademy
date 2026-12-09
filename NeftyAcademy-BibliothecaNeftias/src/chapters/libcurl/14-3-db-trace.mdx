@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '오가는 바이트를 16진으로 찍기, CRLF와 Content-Length 확인하기, curl_global_trace';
+export const terms = ['curl_global_trace'];
+
+헤더가 한 바이트 틀렸거나 줄 끝이 CRLF가 아니라서 서버가 요청을 거절할 때는, 글로 찍은 VERBOSE로는 잘 보이지 않습니다. 오가는 바이트를 16진으로 찍어 보면 보이지 않던 글자까지 드러납니다. 명령줄 curl의 `--trace`와 같은 일을 디버그 콜백으로 합니다.
+
+## 16진으로 보기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+/* 오가는 바이트를 16바이트씩 16진과 글자로 찍는다 */
+static void dump(const char *what, const unsigned char *p, size_t size)
+{
+    printf("%s, %zu바이트\n", what, size);
+    for (size_t i = 0; i < size; i += 16) {
+        printf("%04zx: ", i);
+        for (size_t j = 0; j < 16; j++)
+            if (i + j < size)
+                printf("%02x ", p[i + j]);
+            else
+                printf("   ");
+        for (size_t j = 0; j < 16 && i + j < size; j++)
+            putchar(p[i + j] >= 0x20 && p[i + j] < 0x7f ? p[i + j] : '.');
+        putchar('\n');
+    }
+}
+
+static int on_debug(CURL *h, curl_infotype type, char *data, size_t size,
+                    void *clientp)
+{
+    (void)h, (void)clientp;
+    const unsigned char *p = (const unsigned char *)data;
+    switch (type) {
+    case CURLINFO_HEADER_OUT: dump("=> 보낸 헤더", p, size); break;
+    case CURLINFO_DATA_OUT:   dump("=> 보낸 몸통", p, size); break;
+    case CURLINFO_DATA_IN:    dump("<= 받은 몸통", p, size); break;
+    default:                  break;    /* 받은 헤더와 글은 이번엔 뺀다 */
+    }
+    return 0;
+}
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/echo");
+    curl_easy_setopt(h, CURLOPT_POSTFIELDS, "t=21.5");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    curl_easy_setopt(h, CURLOPT_DEBUGFUNCTION, on_debug);
+    curl_easy_setopt(h, CURLOPT_VERBOSE, 1L);
+    curl_easy_perform(h);
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+=> 보낸 헤더, 126바이트
+0000: 50 4f 53 54 20 2f 65 63 68 6f 20 48 54 54 50 2f POST /echo HTTP/
+0010: 31 2e 31 0d 0a 48 6f 73 74 3a 20 31 32 37 2e 30 1.1..Host: 127.0
+0020: 2e 30 2e 31 3a 38 37 36 35 0d 0a 41 63 63 65 70 .0.1:8765..Accep
+0030: 74 3a 20 2a 2f 2a 0d 0a 43 6f 6e 74 65 6e 74 2d t: */*..Content-
+0040: 4c 65 6e 67 74 68 3a 20 36 0d 0a 43 6f 6e 74 65 Length: 6..Conte
+0050: 6e 74 2d 54 79 70 65 3a 20 61 70 70 6c 69 63 61 nt-Type: applica
+0060: 74 69 6f 6e 2f 78 2d 77 77 77 2d 66 6f 72 6d 2d tion/x-www-form-
+0070: 75 72 6c 65 6e 63 6f 64 65 64 0d 0a 0d 0a       urlencoded....
+=> 보낸 몸통, 6바이트
+0000: 74 3d 32 31 2e 35                               t=21.5
+<= 받은 몸통, 66바이트
+0000: 50 4f 53 54 20 2f 65 63 68 6f 0a 43 6f 6e 74 65 POST /echo.Conte
+0010: 6e 74 2d 54 79 70 65 3a 20 61 70 70 6c 69 63 61 nt-Type: applica
+0020: 74 69 6f 6e 2f 78 2d 77 77 77 2d 66 6f 72 6d 2d tion/x-www-form-
+0030: 75 72 6c 65 6e 63 6f 64 65 64 0a 0a 74 3d 32 31 urlencoded..t=21
+0040: 2e 35                                           .5
+```
+
+- **HTTP의 줄 끝은 `0d 0a`다**: 보낸 헤더의 줄마다 CR(0d)과 LF(0a)가 붙고, 헤더의 끝은 `0d 0a 0d 0a`입니다. 시험 서버의 몸통은 LF(0a)만 썼습니다
+- **Content-Length와 몸통이 맞는지 본다**: 보낸 헤더의 `Content-Length: 6`과 보낸 몸통 6바이트가 맞습니다. 서버가 몸통을 기다리며 멈출 때 가장 먼저 볼 곳입니다
+- **보낸 헤더는 한 덩어리, 몸통은 따로 온다**: 요청 첫 줄과 헤더가 126바이트 한 덩어리로, 몸통이 그다음에 왔습니다
+- **TLS라면 SSL_DATA는 암호문이다**: HTTPS에서 SSL_DATA_IN과 SSL_DATA_OUT은 암호화된 바이트입니다. 사람이 읽을 것은 HEADER와 DATA 쪽입니다
+
+## 부분마다 자세히
+
+- **curl_global_trace로 더 깊이 본다**: 8.3.0부터 `curl_global_trace("tcp,ssl")`처럼 부분의 이름을 주면, VERBOSE를 켠 전송에서 그 부분의 자세한 기록이 더해집니다. `"all"`은 모두입니다
+- **이름은 판마다 바뀔 수 있다**: 부분의 이름은 공개 API가 아니어서, 모르는 이름은 조용히 무시됩니다
+- **명령줄로 먼저 재현해 본다**: 같은 요청을 `curl --trace-ascii -`로 보내 보면, 프로그램의 문제인지 서버의 문제인지 빨리 가를 수 있습니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 보낸 헤더의 차례와 바이트 수는 libcurl의 판과 옵션에 따라 달라질 수 있습니다. 디버그 콜백의 종류는 libcurl 8.7.1의 설명서(CURLOPT_DEBUGFUNCTION)를, curl_global_trace는 같은 판의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- 디버그 콜백에서 바이트를 16진과 글자로 찍으면 CRLF처럼 보이지 않던 것이 드러난다
+- 보낸 헤더의 Content-Length와 보낸 몸통의 길이가 맞는지부터 본다. HTTPS의 SSL_DATA는 암호문이다
+- 더 깊이 볼 때는 curl_global_trace(8.3.0부터)로 부분을 고른다
+
+## 참고 문서
+
+- [CURLOPT_DEBUGFUNCTION](https://curl.se/libcurl/c/CURLOPT_DEBUGFUNCTION.html)
+- [curl_global_trace](https://curl.se/libcurl/c/curl_global_trace.html)

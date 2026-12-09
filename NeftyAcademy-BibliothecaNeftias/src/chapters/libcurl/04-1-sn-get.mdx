@@ -1,0 +1,87 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'GET은 기본값, 쿼리 값의 퍼센트 인코딩, curl_easy_escape와 URL API로 쿼리 짓기, 다시 GET으로';
+export const terms = ['CURLU_APPENDQUERY', 'CURLU_URLENCODE', 'curl_easy_escape', 'CURLOPT_CURLU', 'curl_free', 'CURLOPT_HTTPGET'];
+
+옵션을 아무것도 바꾸지 않은 핸들은 GET을 보냅니다. 서버에 값을 넘기는 가장 쉬운 길은 URL의 `?` 뒤에 붙는 쿼리입니다. 쿼리에 그대로 쓸 수 있는 글자는 정해져 있어서, 한글이나 빈칸, `&` 같은 것은 퍼센트 인코딩해서 넣습니다. 이 장의 예제는 [「헤더 읽기」](#/read/libcurl/rc-headers)의 시험 서버를 씁니다. `/echo`는 받은 요청의 메서드와 경로, Content-Type, 몸통을 그대로 돌려줍니다.
+
+## 쿼리 짓기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+
+    /* 1. 값을 하나씩 바꿔 넣는다 */
+    char *city = curl_easy_escape(h, "대전 유성구", 0);
+    if (!city)
+        return 1;
+    char url[256];
+    snprintf(url, sizeof url, "http://127.0.0.1:8765/echo?city=%s&n=3", city);
+    curl_free(city);
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_perform(h);
+
+    /* 2. URL API로 쿼리를 하나씩 붙인다 */
+    CURLU *u = curl_url();
+    if (!u)
+        return 1;
+    unsigned int add = CURLU_APPENDQUERY | CURLU_URLENCODE;
+    curl_url_set(u, CURLUPART_URL, "http://127.0.0.1:8765/echo", 0);
+    curl_url_set(u, CURLUPART_QUERY, "q=라즈베리 파이", add);
+    curl_url_set(u, CURLUPART_QUERY, "tag=a&b", add);
+    curl_easy_setopt(h, CURLOPT_CURLU, u);
+    curl_easy_perform(h);
+
+    curl_easy_cleanup(h);
+    curl_url_cleanup(u);                    /* 핸들이 다 쓴 뒤에 푼다 */
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+GET /echo?city=%EB%8C%80%EC%A0%84%20%EC%9C%A0%EC%84%B1%EA%B5%AC&n=3
+Content-Type: -
+
+GET /echo?q=%eb%9d%bc%ec%a6%88%eb%b2%a0%eb%a6%ac+%ed%8c%8c%ec%9d%b4&tag=a%26b
+Content-Type: -
+```
+
+- **curl_easy_escape는 값 하나를 바꾼다**: 영문자, 숫자, `-._~`가 아닌 바이트를 모두 `%NN`으로 바꿉니다. 한글은 UTF-8의 세 바이트가 하나씩 바뀌어 한 글자가 아홉 글자가 됩니다. 돌려받은 문자열은 `curl_free`로 풉니다
+- **글자의 인코딩은 내 몫이다**: libcurl은 바이트만 봅니다. 서버가 UTF-8을 기대하면 UTF-8로 된 문자열을 넘깁니다
+- **URL API는 붙이면서 바꾼다**: `CURLU_APPENDQUERY`는 앞의 쿼리 뒤에 `&`를 넣어 붙이고, `CURLU_URLENCODE`와 함께 쓰면 첫 `=` 뒤의 값을 바꿉니다. 빈칸은 `+`가, 값 속의 `&`는 `%26`이 되었습니다
+- **16진 글자의 대소문자는 달라도 같다**: 이 판들에서 escape는 대문자(`%EB`)를, URL API는 소문자(`%eb`)를 썼습니다. 가리키는 바이트는 같습니다
+- **CURLOPT_CURLU로 URL 객체를 건다**: 7.63.0부터 URL 문자열 대신 객체를 넘길 수 있습니다. libcurl은 객체를 읽기만 하고 베끼지 않으므로, 핸들을 다 쓴 뒤에 `curl_url_cleanup`으로 풉니다
+
+## 빈칸은 %20인가, +인가
+
+- **쿼리에서는 `+`도 빈칸으로 읽는다**: HTML 폼이 쓰는 관례입니다. 경로에서는 `+`가 그냥 `+`입니다
+- **어디서나 안전한 쪽은 `%20`이다**: curl_easy_escape는 빈칸을 늘 `%20`으로 바꿉니다. 받는 서버가 `+`를 빈칸으로 읽는지 모르겠으면 이쪽을 씁니다
+
+## 다시 GET으로
+
+- **같은 핸들로 POST를 한 뒤에는 GET을 다시 고른다**: `CURLOPT_HTTPGET`을 1로 겁니다. 0을 거는 것은 아무 일도 하지 않습니다([「POST」](#/read/libcurl/sn-post))
+- **URL을 쪼개고 고치는 일은 URL API의 몫이다**: 스킴, 호스트, 경로, 쿼리를 따로 읽고 바꿀 수 있습니다([「URL API」](#/read/libcurl/url))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 결과가 나왔습니다. 인코딩하는 글자의 범위와 CURLU_APPENDQUERY의 동작은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- 아무것도 바꾸지 않은 핸들은 GET을 보낸다. 쿼리의 값은 퍼센트 인코딩해서 넣는다
+- 값 하나는 `curl_easy_escape`로 바꾸고 `curl_free`로 푼다. URL API의 `CURLU_APPENDQUERY | CURLU_URLENCODE`는 쿼리를 붙이면서 바꾼다
+- 다른 메서드를 쓴 핸들로 다시 GET을 하려면 `CURLOPT_HTTPGET`을 1로 건다
+
+## 참고 문서
+
+- [curl_easy_escape](https://curl.se/libcurl/c/curl_easy_escape.html)
+- [curl_url_set(CURLU_APPENDQUERY, CURLU_URLENCODE)](https://curl.se/libcurl/c/curl_url_set.html)
+- [CURLOPT_CURLU](https://curl.se/libcurl/c/CURLOPT_CURLU.html)

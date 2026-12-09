@@ -1,0 +1,154 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '리눅스 6.17의 /dev/pwmchipN: 파형을 한 번에 적는 ioctl, 맞춤 규칙, libpwm, 라즈베리파이는 아직';
+export const terms = [];
+
+sysfs의 PWM은 파일 하나에 값 하나라서 두 값을 한꺼번에 바꾸지 못하고, 실제로 어떤 파형이 나오는지 물어볼 길도 없습니다. 리눅스 6.17에 이 둘을 고친 새 인터페이스가 들어왔습니다. 칩마다 `/dev/pwmchipN`이라는 문자 장치가 생기고, `ioctl` 한 번에 파형을 통째로 넘깁니다. 다만 드라이버가 새 방식으로 고쳐진 칩에만 생기고, 라즈베리파이의 PWM은 아직 아닙니다. 이 쪽은 무엇이 달라지는지를 봐 둡니다.
+
+## sysfs와 견주기
+
+| | sysfs | 문자 장치 |
+|---|---|---|
+| 들어온 때 | 3.11 | 6.17 |
+| 바꾸는 단위 | 파일마다 값 하나 | 주기, 켜진 시간, 시작 자리를 한 번에 |
+| 채널을 잡는 것 | export. 프로그램이 끝나도 남는다 | 연 파일. 닫으면 풀린다 |
+| 실제로 나올 값 | 알 길이 없다 | 물어볼 수 있다 |
+
+- **중간 상태가 없다**: 주기와 켜진 시간을 한 구조체로 넘기므로 적는 순서를 따질 일이 없습니다([「period와 duty_cycle」](#/read/pwm/sy-period))
+- **채널이 열린 파일에 묶인다**: 프로그램이 죽으면 커널이 파일을 닫고 채널을 놓습니다. sysfs처럼 신호가 주인 없이 남지 않습니다
+- **새 방식의 드라이버에만 생긴다**: 커널은 드라이버가 파형을 적는 새 콜백을 갖고 있을 때에만 문자 장치를 만듭니다. 6.18까지 BCM2835의 PWM 드라이버는 옛 방식입니다
+- **라즈베리파이 OS의 커널은 6.12다**: 인터페이스 자체가 없습니다. 지금 라즈베리파이에서는 sysfs가 길입니다
+- **PCA9685의 드라이버는 6.18에서 새 방식이 됐다**: 그 뒤의 커널에서 이 칩을 달면 문자 장치로 다룰 수 있습니다([「PCA9685」](#/read/pwm/ex-pca9685))
+
+## 파형을 한 번에 적기
+
+```c nocheck frag
+#include <fcntl.h>
+#include <linux/ioctl.h>
+#include <linux/types.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+// 커널 6.17의 include/uapi/linux/pwm.h에서 옮긴 것. 그 헤더가 있으면 대신 포함한다
+struct pwmchip_waveform {
+    __u32 hwpwm;                // 칩 안의 채널 번호
+    __u32 __pad;                // 0이어야 한다
+    __u64 period_length_ns;     // 주기. 0이면 끈다는 뜻이다
+    __u64 duty_length_ns;       // 켜진 시간
+    __u64 duty_offset_ns;       // 주기의 처음에서 켜지는 변까지의 거리
+};
+#define PWM_IOCTL_REQUEST      _IO(0x75, 1)
+#define PWM_IOCTL_ROUNDWF      _IOWR(0x75, 3, struct pwmchip_waveform)
+#define PWM_IOCTL_SETEXACTWF   _IOW(0x75, 6, struct pwmchip_waveform)
+
+// 채널을 잡고 파형을 한 번에 적는다. 실제로 나오는 값이 *wf에 남는다
+// 돌려준 파일 기술자를 닫으면 채널이 풀리므로 쓰는 동안 열어 둔다
+int pwmchip_set(const char* device, unsigned channel, struct pwmchip_waveform* wf) {
+    const int fd = open(device, O_RDWR);
+    if (fd < 0)
+        return -1;
+    wf->hwpwm = channel;
+    wf->__pad = 0;
+    if (ioctl(fd, PWM_IOCTL_REQUEST, channel) < 0 ||
+        ioctl(fd, PWM_IOCTL_ROUNDWF, wf) < 0 ||         // 낼 수 있는 값으로 받는다
+        ioctl(fd, PWM_IOCTL_SETEXACTWF, wf) < 0) {      // 그 값 그대로 적는다
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+```
+
+- **채널을 먼저 잡는다**: `PWM_IOCTL_REQUEST`에 채널 번호를 넘깁니다. 다른 것이 쓰고 있으면 실패합니다
+- **`ROUNDWF`는 묻기만 한다**: 청한 파형을 하드웨어가 낼 수 있는 값으로 고쳐 구조체에 돌려줍니다. 신호는 바뀌지 않습니다
+- **`SETEXACTWF`는 그대로 안 되면 실패한다**: 방금 고쳐 받은 값을 넘기므로 성공합니다. 한 번에 "가까운 값으로 적어라"고 하려면 `PWM_IOCTL_SETROUNDEDWF`를 씁니다
+- **주기 0은 끈다는 뜻이다**: enable 파일이 따로 없습니다
+- **`duty_offset_ns`로 시작 자리를 민다**: 켜지는 변이 주기의 처음에서 얼마나 뒤에 오는지입니다. 극성 대신 이 값으로 뒤집힌 파형도 적을 수 있습니다
+- **조각은 리눅스에서 컴파일만 했다**: 구조체와 `ioctl` 번호는 커널의 헤더에서 옮겨 적었습니다. 돌려 볼 장치가 없었습니다
+
+## 넘지 않게 맞추는 규칙
+
+```c
+// 새 인터페이스의 맞춤 규칙(넘지 않는 가장 큰 값)을 20ns 눈금에 적용해 본다
+#include <stdint.h>
+#include <stdio.h>
+
+enum { TICK_NS = 20, MIN_TICKS = 2 };
+
+typedef struct {
+    uint64_t period_ns, duty_ns;
+} Waveform;
+
+// 문자 장치의 규칙: 주기는 청한 값을 넘지 않는 가장 큰 눈금이고,
+// 그런 것이 없으면 가장 짧은 주기다. 켜진 시간도 그 주기 안에서 같은 식으로 고른다
+static Waveform round_down(Waveform want) {
+    uint64_t period = want.period_ns / TICK_NS;
+    if (period < MIN_TICKS)
+        period = MIN_TICKS;
+    uint64_t duty = want.duty_ns / TICK_NS;
+    if (duty > period)
+        duty = period;
+    return (Waveform){period * TICK_NS, duty * TICK_NS};
+}
+
+// 지금의 BCM2835 드라이버가 sysfs의 값을 받는 식: 가까운 눈금
+static Waveform round_nearest(Waveform want) {
+    return (Waveform){(want.period_ns + TICK_NS / 2) / TICK_NS * TICK_NS,
+                      (want.duty_ns + TICK_NS / 2) / TICK_NS * TICK_NS};
+}
+
+static void show(const char* what, Waveform want) {
+    const Waveform down = round_down(want), near = round_nearest(want);
+    printf("%-16s %7llu/%-8llu down %7llu/%-8llu nearest %7llu/%llu\n", what,
+           (unsigned long long)want.duty_ns, (unsigned long long)want.period_ns,
+           (unsigned long long)down.duty_ns, (unsigned long long)down.period_ns,
+           (unsigned long long)near.duty_ns, (unsigned long long)near.period_ns);
+}
+
+int main(void) {
+    show("440 Hz, half", (Waveform){2272727, 1136363});
+    show("44.1 kHz, half", (Waveform){22676, 11338});
+    show("1 kHz, 33 ns on", (Waveform){1000000, 33});
+    show("servo 1.5 ms", (Waveform){20000000, 1500000});
+    show("30 ns period", (Waveform){30, 15});
+}
+```
+
+```text
+440 Hz, half     1136363/2272727  down 1136360/2272720  nearest 1136360/2272720
+44.1 kHz, half     11338/22676    down   11320/22660    nearest   11340/22680
+1 kHz, 33 ns on       33/1000000  down      20/1000000  nearest      40/1000000
+servo 1.5 ms     1500000/20000000 down 1500000/20000000 nearest 1500000/20000000
+30 ns period          15/30       down       0/40       nearest      20/40
+```
+
+- **새 인터페이스는 아래로 맞춘다**: 주기는 청한 값을 넘지 않는 가장 큰 값, 켜진 시간도 그 안에서 넘지 않는 가장 큰 값입니다. `down`이 그 규칙을 20ns 눈금에 적용한 것입니다
+- **옛 드라이버는 제각각이다**: `nearest`는 BCM2835의 드라이버가 하는 식인 가까운 쪽입니다. 드라이버마다 달랐던 것을 하나로 정한 것이 새 규칙입니다
+- **너무 짧으면 가장 짧은 주기가 된다**: 마지막 줄입니다. 이때에만 값이 커집니다. `ioctl`은 그것을 따로 알리지 않으므로 돌려받은 값을 청한 값과 견줘 봅니다
+- **44.1kHz에서 두 식이 갈린다**: 청한 22,676ns에 아래로는 22,660, 가까이로는 22,680입니다. 정확한 값이 필요하면 `ROUNDWF`로 물어보고 정합니다
+- **셈으로 본 것이다**: 눈금이 20ns이고 두 칸보다 짧은 주기가 없는 하드웨어를 가정했습니다
+
+## libpwm
+
+- **두 인터페이스를 덮는 C 라이브러리다**: PWM 서브시스템의 관리자가 만들고 있습니다. 문자 장치가 있으면 그것을 쓰고, 없으면 sysfs로 내려갑니다. 그래서 라즈베리파이에서도 돕니다
+- **파형으로 말한다**: `struct pwm_waveform`에 주기, 켜진 시간, 시작 자리를 담아 `pwm_set_waveform`에 넘기고, `pwm_get_waveform`으로 읽습니다. 딱 그 값이 아니면 실패하는 `pwm_set_waveform_exact`도 있습니다
+- **명령줄 도구가 딸려 있다**: `pwmset`, `pwmround`, `pwmtestperf`입니다
+- **아직 1.0의 후보판이다**: 인터페이스가 바뀔 수 있습니다. 이 책의 보기는 sysfs를 바로 씁니다([「C에서 다루기」](#/read/pwm/sy-c))
+
+<Note>
+둘째 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 맞춤 규칙을 셈한 것입니다. 첫 조각은 리눅스에서 컴파일만 했습니다. 문자 장치가 있는 시스템에서 돌려 본 것이 없습니다. 구조체와 `ioctl`은 리눅스 커널 6.17의 include/uapi/linux/pwm.h에서, 드라이버에 새 콜백이 있을 때에만 장치를 만든다는 것, 채널을 잡고 놓는 것, 파일을 닫을 때 채널을 놓는 것, 맞춤 규칙의 설명은 같은 판의 drivers/pwm/core.c에서 읽었습니다. 6.12에 이 헤더가 없다는 것과, 6.17과 6.18의 pwm-bcm2835.c에 새 콜백이 없고 pwm-pca9685.c에는 6.18부터 있다는 것은 그 파일들을 받아 확인했습니다. libpwm의 함수 이름과 sysfs로 내려가는 것은 검색 결과에 실린 소스의 발췌와 커널 커밋의 설명으로만 보았고, 도구의 이름은 저장소의 커밋 목록에서 보았습니다.
+{/* 확인 필요: 문자 장치를 실제로 열어 ioctl을 불러 보지 못했다. libpwm은 소스를 직접 읽지 못해 채널을 얻는 함수의 이름과 쓰는 법을 적지 않았다. 라즈베리파이 커널의 pwm-rp1.c가 뒤의 판에서 새 방식으로 바뀌었는지도 보지 못했다 */}
+</Note>
+
+## 정리
+
+- 리눅스 6.17부터 새 방식의 드라이버를 가진 칩에는 `/dev/pwmchipN`이 생기고, `ioctl` 한 번에 주기와 켜진 시간을 함께 적는다
+- 채널은 열린 파일에 묶여 닫으면 풀리고, 실제로 나올 값을 물어볼 수 있으며, 값은 넘지 않는 쪽으로 맞춰진다
+- 라즈베리파이의 PWM 드라이버와 라즈베리파이 OS의 커널은 아직 이 인터페이스를 내놓지 않아 sysfs를 쓴다
+
+## 참고 문서
+
+- [리눅스 커널 6.17: include/uapi/linux/pwm.h](https://github.com/torvalds/linux/blob/v6.17/include/uapi/linux/pwm.h)
+- [리눅스 커널 6.17: drivers/pwm/core.c(pwm_cdev_ioctl, pwm_set_waveform_might_sleep의 설명)](https://github.com/torvalds/linux/blob/v6.17/drivers/pwm/core.c)
+- [리눅스 커널 6.18: drivers/pwm/pwm-pca9685.c](https://github.com/torvalds/linux/blob/v6.18/drivers/pwm/pwm-pca9685.c)
+- [libpwm 저장소(kernel.googlesource.com의 거울)](https://kernel.googlesource.com/pub/scm/linux/kernel/git/ukleinek/libpwm/)

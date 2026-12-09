@@ -1,0 +1,114 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '여러 단 아래의 값에 닿는 법: NULL이 지나가는 찾기를 잇기, 길을 따라가는 도우미, 배열 거치기';
+export const terms = [];
+
+값이 객체 안의 객체 안에 있을 때가 있습니다. 한 단씩 찾아 내려가면 됩니다. 단마다 `NULL`인지 확인해야 할 것 같지만 그럴 필요가 없습니다. cJSON의 찾는 함수는 `NULL`에서 찾으면 `NULL`을 돌려주므로, 확인은 맨 끝에서 한 번만 합니다.
+
+```c nocheck pkg=libcjson
+// Reach a value several levels down without checking at every step.
+#include <cjson/cJSON.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+// Follow member names down from root. The list of names ends with NULL.
+// The attribute makes GCC and clang warn when the final NULL is left out.
+[[gnu::sentinel]] static const cJSON *get_path(const cJSON *root, ...)
+{
+    va_list names;
+    va_start(names, root);
+    const cJSON *item = root;
+    for (const char *name = va_arg(names, const char *);
+         item != NULL && name != NULL; name = va_arg(names, const char *))
+        item = cJSON_GetObjectItemCaseSensitive(item, name);
+    va_end(names);
+    return item;
+}
+
+int main(void)
+{
+    cJSON *root = cJSON_Parse(
+        "{\"device\": {\"name\": \"node7\","
+        "             \"place\": {\"room\": \"lab\", \"floor\": 2}},"
+        " \"sensors\": [{\"kind\": \"temp\", \"unit\": \"C\"},"
+        "             {\"kind\": \"hum\"}]}");
+    if (root == NULL)
+        return 1;
+
+    // Step by step. A missing step gives NULL, and NULL passes through.
+    const cJSON *device = cJSON_GetObjectItemCaseSensitive(root, "device");
+    const cJSON *place = cJSON_GetObjectItemCaseSensitive(device, "place");
+    const cJSON *room = cJSON_GetObjectItemCaseSensitive(place, "room");
+    if (cJSON_IsString(room))
+        printf("room: %s\n", room->valuestring);
+
+    // The same with the helper, and two paths that break in the middle.
+    const cJSON *floor = get_path(root, "device", "place", "floor", NULL);
+    const cJSON *city = get_path(root, "device", "address", "city", NULL);
+    const cJSON *deep = get_path(root, "device", "name", "first", NULL);
+    printf("floor: %s\n", cJSON_IsNumber(floor) ? "a number" : "not there");
+    printf("city:  %s\n", city != NULL ? "there" : "not there");
+    printf("deep:  %s\n", deep != NULL ? "there" : "not there");
+
+    // Through an array: an index, then a name.
+    const cJSON *sensors = cJSON_GetObjectItemCaseSensitive(root, "sensors");
+    for (int i = 0; i < 3; i++) {
+        const cJSON *unit = cJSON_GetObjectItemCaseSensitive(
+            cJSON_GetArrayItem(sensors, i), "unit");
+        printf("sensors[%d].unit: %s\n", i,
+               cJSON_IsString(unit) ? unit->valuestring : "not there");
+    }
+
+    cJSON_Delete(root);
+    return 0;
+}
+```
+
+```text
+room: lab
+floor: a number
+city:  not there
+deep:  not there
+sensors[0].unit: C
+sensors[1].unit: not there
+sensors[2].unit: not there
+```
+
+## 이어서 찾기
+
+- **`NULL`이 그대로 지나간다**: `device`가 없으면 `place`도 `NULL`, `room`도 `NULL`이 됩니다. 가운데에서 죽지 않습니다([「객체에서 찾기」](#/read/cjson/ac-object))
+- **끝에서 타입을 묻는다**: `cJSON_IsString(room)` 한 번이 가운데 어디가 없었든 다 걸러 냅니다([「타입 확인」](#/read/cjson/ac-check))
+- **가운데가 객체가 아니어도 `NULL`이다**: 보기의 `deep`은 문자열인 `name` 안에서 찾습니다. 없다고 나옵니다
+- **어디서 끊겼는지는 알 수 없다**: 끝의 `NULL`만으로는 `device`가 없었는지 `room`이 없었는지 모릅니다. 사람에게 알려 줄 오류라면 단마다 확인하고 이름을 적습니다([「필수 항목」](#/read/cjson/vl-required))
+
+## 길을 따라가는 도우미
+
+- **이름들을 차례로 받는 함수 하나로 줄인다**: 보기의 `get_path`입니다. 이름을 여럿 받고 끝을 `NULL`로 표시합니다. 가운데에서 `NULL`이 나오면 멈춥니다
+- **끝의 `NULL`을 빠뜨리지 않는다**: 빠뜨리면 그 뒤의 쓰레기를 이름으로 읽습니다. 인자의 수가 정해지지 않은 함수라 보통은 컴파일러가 잡아 주지 않습니다. 보기처럼 `[[gnu::sentinel]]`을 붙이면 GCC와 clang이 빠진 곳에서 경고합니다
+- **cJSON_Utils에 같은 일을 하는 것이 있다**: `/device/place/room` 꼴의 글로 길을 적는 JSON Pointer입니다. 라이브러리를 하나 더 이어야 합니다([「JSON Pointer」](#/read/cjson/ut-pointer))
+
+## 배열을 거쳐
+
+- **번호 다음에 이름을 찾는다**: `cJSON_GetArrayItem`도 범위 밖에서 `NULL`을 돌려주므로 똑같이 이어집니다. 보기의 `sensors[2]`는 없는 자리이고, 죽지 않고 없다고 나옵니다
+- **모든 값을 볼 때에는 돌면서 찾는다**: 번호로 하나씩 꺼내는 것은 느립니다([「배열 돌기」](#/read/cjson/ac-array))
+
+## 깊게 두지 않기
+
+- **내가 정하는 형식이면 얕게 둔다**: 단이 깊을수록 읽는 코드가 길어지고 확인할 곳이 늘어납니다. 보드가 보내는 메시지는 한두 단이면 넉넉합니다
+- **읽은 것은 구조체로 옮겨 두고 쓴다**: 쓸 때마다 나무에서 찾지 않습니다. 찾고 확인하는 코드가 한 군데에 모입니다([「구조체로」](#/read/cjson/mp-to-struct))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 찾는 함수와 `cJSON_GetArrayItem`이 `NULL`과 범위 밖에서 `NULL`을 돌려주는 것은 소스(cJSON.c)에서 읽고 돌려 확인했습니다. `[[gnu::sentinel]]`은 GCC와 clang의 확장입니다. 끝의 `NULL`을 뺀 호출에 두 컴파일러가 경고하는 것을 따로 지어 확인했습니다. 빠뜨린 채로 돌려 보지는 않았습니다.
+{/* 확인 필요: [[gnu::sentinel]] 을 맥의 clang 과 다른 컴파일러(MSVC 등)가 어떻게 받는지는 확인하지 않았다 */}
+</Note>
+
+## 정리
+
+- 찾는 함수는 `NULL`에서 찾으면 `NULL`을 돌려준다. 이어서 찾고 끝에서 한 번 확인한다
+- 이름들을 차례로 받는 도우미로 줄일 수 있다. 끝을 `NULL`로 표시한다
+- 내가 정하는 형식은 얕게 두고, 읽은 값은 구조체로 옮겨 쓴다
+
+## 참고 문서
+
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)

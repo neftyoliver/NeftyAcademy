@@ -1,0 +1,204 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '만료 셋: 메시지 만료, 세션 만료, 유언 미루기. 프로퍼티로 주는 법과 3.1.1과 달라지는 곳';
+export const terms = [];
+
+MQTT 3.1.1에서는 브로커에 쌓인 메시지와 세션이 언제 없어지는지를 클라이언트가 정할 수 없었습니다. MQTT 5는 초 단위의 프로퍼티 셋을 두었습니다. 메시지가 언제까지 쓸모 있는지, 세션을 끊긴 뒤 얼마나 남길지, 유언을 얼마나 미룰지입니다.
+
+```c nocheck pkg=libmosquitto
+#define _POSIX_C_SOURCE 200809L
+#include <mosquitto.h>
+#include <mqtt_protocol.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#define FILTER "demo/expiry/#"
+
+struct visitor {
+    bool subscribe;
+    int session_present;    /* -1: 아직 CONNACK 이 오지 않았다 */
+    int received;
+};
+
+static void on_connect(struct mosquitto *mosq, void *obj, int reason, int flags,
+                       const mosquitto_property *properties)
+{
+    struct visitor *visitor = obj;
+
+    (void)properties;
+    if (reason == 0) {
+        visitor->session_present = flags & 1;
+        if (visitor->subscribe) {
+            mosquitto_subscribe(mosq, NULL, FILTER, 1);
+        }
+    }
+}
+
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message,
+                       const mosquitto_property *properties)
+{
+    uint32_t left = 0;
+    bool has_expiry = mosquitto_property_read_int32(
+        properties, MQTT_PROP_MESSAGE_EXPIRY_INTERVAL, &left, false) != NULL;
+
+    (void)mosq;
+    ((struct visitor *)obj)->received++;
+    printf("    got \"%.*s\"", message->payloadlen,
+           (const char *)message->payload);
+    if (has_expiry) {       /* 브로커가 남은 시간으로 고쳐서 준다 */
+        printf(", %s", left >= 30 ? "30 s or more left"
+                       : left >= 5 ? "less than 30 s left" : "a moment left");
+    }
+    printf("%s\n", message->retain ? ", retained" : "");
+}
+
+static void pump(struct mosquitto *mosq, double seconds)
+{
+    struct timespec start, now;
+
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do {
+        mosquitto_loop(mosq, 10, 1);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while ((double)(now.tv_sec - start.tv_sec)
+             + (double)(now.tv_nsec - start.tv_nsec) / 1e9 < seconds);
+}
+
+/* session_expiry 초 동안 세션을 남겨 달라고 하며 붙었다가 끊는다 */
+static void visit(struct visitor *visitor, const char *id, bool subscribe,
+                  uint32_t session_expiry)
+{
+    struct mosquitto *mosq = mosquitto_new(id, false, visitor);
+    mosquitto_property *properties = NULL;
+
+    *visitor = (struct visitor){.subscribe = subscribe, .session_present = -1};
+    mosquitto_int_option(mosq, MOSQ_OPT_PROTOCOL_VERSION, MQTT_PROTOCOL_V5);
+    mosquitto_connect_v5_callback_set(mosq, on_connect);
+    mosquitto_message_v5_callback_set(mosq, on_message);
+    mosquitto_property_add_int32(&properties, MQTT_PROP_SESSION_EXPIRY_INTERVAL,
+                                 session_expiry);
+    mosquitto_connect_bind_v5(mosq, "localhost", 1883, 60, NULL, properties);
+    mosquitto_property_free_all(&properties);
+    pump(mosq, 0.3);
+    mosquitto_disconnect(mosq);
+    mosquitto_destroy(mosq);
+}
+
+static struct mosquitto *sender;
+
+/* expiry 가 0 이면 만료 프로퍼티를 붙이지 않는다 */
+static void send(const char *topic, const char *text, uint32_t expiry,
+                 bool retain)
+{
+    mosquitto_property *properties = NULL;
+
+    if (expiry > 0) {
+        mosquitto_property_add_int32(&properties,
+                                     MQTT_PROP_MESSAGE_EXPIRY_INTERVAL, expiry);
+    }
+    mosquitto_publish_v5(sender, NULL, topic, (int)strlen(text), text, 1, retain,
+                         properties);
+    mosquitto_property_free_all(&properties);
+    pump(sender, 0.1);
+}
+
+int main(void)
+{
+    struct visitor visitor;
+
+    mosquitto_lib_init();
+    sender = mosquitto_new("v5-expiry-sender", true, NULL);
+    mosquitto_int_option(sender, MOSQ_OPT_PROTOCOL_VERSION, MQTT_PROTOCOL_V5);
+    mosquitto_connect(sender, "localhost", 1883, 60);
+    pump(sender, 0.1);
+
+    printf("1. messages that pile up for a subscriber who is away 2 s:\n");
+    visit(&visitor, "v5-expiry-a", true, 300);
+    send("demo/expiry/a", "expires in 1 s", 1, false);
+    send("demo/expiry/a", "expires in 30 s", 30, false);
+    send("demo/expiry/a", "never expires", 0, false);
+    pump(sender, 2.0);
+    visit(&visitor, "v5-expiry-a", false, 0);
+
+    printf("2. a retained message that expires in 2 s:\n");
+    send("demo/expiry/r", "retained for 2 s", 2, true);
+    printf("  a subscriber right away:\n");
+    visit(&visitor, "v5-expiry-b", true, 0);
+    pump(sender, 3.0);
+    printf("  a subscriber 3 s later:\n");
+    visit(&visitor, "v5-expiry-c", true, 0);
+    printf("    got %d message(s)\n", visitor.received);
+
+    printf("3. coming back 3 s after leaving, the session was kept for:\n");
+    visit(&visitor, "v5-expiry-d", true, 1);
+    pump(sender, 3.0);
+    visit(&visitor, "v5-expiry-d", false, 0);
+    printf("  1 s: session present %d\n", visitor.session_present);
+    visit(&visitor, "v5-expiry-e", true, 30);
+    pump(sender, 3.0);
+    visit(&visitor, "v5-expiry-e", false, 0);
+    printf("  30 s: session present %d\n", visitor.session_present);
+
+    mosquitto_disconnect(sender);
+    mosquitto_destroy(sender);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+1. messages that pile up for a subscriber who is away 2 s:
+    got "expires in 30 s", less than 30 s left
+    got "never expires"
+2. a retained message that expires in 2 s:
+  a subscriber right away:
+    got "retained for 2 s", a moment left, retained
+  a subscriber 3 s later:
+    got 0 message(s)
+3. coming back 3 s after leaving, the session was kept for:
+  1 s: session present 0
+  30 s: session present 1
+```
+
+## 메시지 만료
+
+- **발행할 때 `message-expiry-interval`을 초로 붙인다**: `mosquitto_property_add_int32`에 `MQTT_PROP_MESSAGE_EXPIRY_INTERVAL`입니다. 붙이지 않으면 만료되지 않습니다
+- **받을 쪽에 주기 전에 시간이 다 되면 브로커가 버린다**: 1번에서 1초짜리는 오지 않았습니다. 꺼져 있던 쪽이 한참 뒤에 묵은 명령을 받는 일을 막습니다([「명령과 응답」](#/read/mosquitto/ds-command))
+- **받는 쪽에는 남은 시간이 온다**: 30초짜리가 30보다 작은 값으로 왔습니다. 브로커가 기다린 만큼을 빼서 줍니다
+- **보관된 메시지에도 듣는다**: 2번입니다. 시간이 지나면 보관된 것이 없어집니다. 한동안만 뜻이 있는 상태에 씁니다
+- **이미 받은 쪽에는 상관없다**: 붙어 있는 쪽은 곧바로 받습니다. 받는 쪽이 나이를 스스로 따지려면 내용에 시각을 넣습니다([「시각 넣기」](#/read/mosquitto/pl-time))
+
+## 세션 만료
+
+- **연결할 때 `session-expiry-interval`을 붙인다**: `mosquitto_connect_bind_v5`에 프로퍼티 목록을 줍니다. 끊긴 뒤에 세션을 몇 초 남길지입니다. 3번에서 1초는 없어졌고 30초는 남았습니다
+- **붙이지 않으면 끊기는 순간 세션이 없어진다**: 3.1.1과 다른 곳입니다. `mosquitto_new`의 둘째 인자를 `false`로 주고 규약만 5로 바꿔 보았더니 세션이 남지 않았습니다. 3.1.1에서는 같은 코드로 남았습니다([「clean session」](#/read/mosquitto/rc-clean))
+- **`mosquitto_new`의 둘째 인자는 5에서 "새로 시작"이라는 뜻이다**: 붙을 때 옛 세션을 버릴지만 정합니다. 얼마나 남길지는 이 프로퍼티가 정합니다
+- **끝없이 남기려면 가장 큰 값을 준다**: 규격은 0xFFFFFFFF를 만료 없음으로 정했습니다. 쓰지 않는 기기의 세션이 브로커에 쌓이므로 날 수로 정하는 쪽이 낫습니다
+
+## 유언 미루기
+
+유언에 `will-delay-interval`을 붙이면 브로커가 유언을 그만큼 미룹니다. 그 안에 같은 ID로 다시 붙으면 유언은 나가지 않습니다. `mosquitto_sub`으로 3초를 주고 돌려 보았습니다.
+
+- **죽이고 그대로 두니 3초쯤 뒤에 유언이 나갔다**: 미룬 시간이 지난 뒤입니다
+- **죽이고 1초 뒤에 같은 ID로 다시 붙으니 나가지 않았다**: 잠깐 끊겼다 붙는 기기의 `offline`이 깜빡이는 것을 없앱니다([「온라인 표시」](#/read/mosquitto/ds-status))
+- **유언의 프로퍼티는 `mosquitto_will_set_v5`에 준다**: 연결의 프로퍼티와 따로입니다([「프로퍼티」](#/read/mosquitto/v5-props))
+- **세션 만료와 함께 정한다**: 규격은 미룬 시간이 다 되거나 세션이 끝나거나 둘 가운데 먼저 오는 때에 유언을 내라고 적습니다. 미루려면 세션을 그보다 길게 남깁니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 여러 번 돌렸고 찍힌 것이 같았습니다. 도는 데 12초쯤 걸립니다. 처음에는 보관 메시지의 만료를 1초로 두었는데 "곧바로 붙은 쪽"이 받지 못할 때가 있어 2초로 늘렸습니다. 브로커가 초 단위로 세기 때문으로 보입니다. 세 프로퍼티의 뜻과 기본값은 MQTT 5 규격의 3.1.2.11.2, 3.1.3.2.2, 3.3.2.3.3에서 읽었습니다. 유언 미루기는 `mosquitto_sub -V 5 -c -x 30 --will-topic ... -D will will-delay-interval 3`을 `kill -KILL`로 죽여 가며 본 것입니다. 세션을 남기지 않고(`-c`와 `-x` 없이) 같은 일을 해도 Mosquitto 2.0.18은 유언을 4초쯤 뒤에 냈습니다. 규격대로라면 세션이 끝난 그때 나가야 할 것으로 읽히는데, 까닭은 살펴보지 못했습니다.
+{/* 확인 필요: 세션을 남기지 않았을 때 유언이 미뤄진 까닭을 브로커 소스에서 볼 것. 브로커의 persistent_client_expiration 과 session-expiry-interval 이 함께 있을 때 어느 쪽이 듣는지 볼 것 */}
+</Note>
+
+## 정리
+
+- 메시지 만료는 발행할 때, 세션 만료는 연결할 때, 유언 미루기는 유언에 프로퍼티로 붙인다
+- MQTT 5에서는 `session-expiry-interval`을 주지 않으면 세션이 남지 않는다
+- 유언을 미루면 잠깐 끊겼다 붙는 기기의 표시가 깜빡이지 않는다
+
+## 참고 문서
+
+- [OASIS: MQTT Version 5.0(3.1.2.11.2, 3.1.3.2.2, 3.3.2.3.3)](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+- [Mosquitto 2.0.18: include/mosquitto.h(mosquitto_connect_bind_v5, mosquitto_will_set_v5)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Debian Manpages: mosquitto_sub(1)(-x, -D)](https://manpages.debian.org/trixie/mosquitto-clients/mosquitto_sub.1.en.html)

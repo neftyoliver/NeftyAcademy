@@ -1,0 +1,122 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '토픽과 와일드카드: 빗금으로 나눈 층, 한 층을 받는 +와 나머지를 다 받는 #, 맞춰 보는 함수';
+export const terms = [];
+
+토픽은 메시지에 붙는 이름표입니다. `home/kitchen/temperature`처럼 빗금으로 층을 나눠 적습니다. 발행할 때에는 이름을 정확히 적고, 구독할 때에는 여러 이름을 한꺼번에 받는 무늬를 적을 수 있습니다. 무늬에 쓰는 글자는 둘뿐입니다.
+
+## 맞춰 보는 함수
+
+```c
+// 토픽 필터가 토픽 이름과 맞는지 가린다. 규격의 보기들로 시험한다
+#include <stdio.h>
+#include <string.h>
+
+// filter: 구독할 때 적는 것(+와 #을 쓸 수 있다), topic: 발행할 때 적는 것
+int topic_matches(const char* filter, const char* topic) {
+    if (topic[0] == '$' && filter[0] != '$')
+        return 0;                           // $로 시작하는 토픽은 따로 청해야 한다
+    while (*filter) {
+        if (*filter == '#')
+            return 1;                       // 남은 층을 모두 받는다
+        if (*filter == '+') {
+            while (*topic && *topic != '/')
+                ++topic;                    // 한 층을 통째로 건너뛴다
+            ++filter;
+        } else if (*filter == *topic) {
+            ++filter;
+            ++topic;
+        } else {
+            // "sport/#"은 "sport"도 받는다
+            return *topic == '\0' && strcmp(filter, "/#") == 0;
+        }
+    }
+    return *topic == '\0';
+}
+
+int main(void) {
+    const struct {
+        const char* filter;
+        const char* topic;
+    } t[] = {{"sport/tennis/player1/#", "sport/tennis/player1"},
+             {"sport/tennis/player1/#", "sport/tennis/player1/score/wimbledon"},
+             {"sport/#", "sport"},
+             {"sport/tennis/+", "sport/tennis/player1"},
+             {"sport/tennis/+", "sport/tennis/player1/ranking"},
+             {"sport/+", "sport"},
+             {"sport/+", "sport/"},
+             {"+/+", "/finance"},
+             {"/+", "/finance"},
+             {"+", "/finance"},
+             {"#", "$SYS/broker/uptime"},
+             {"$SYS/#", "$SYS/broker/uptime"},
+             {"+/monitor/Clients", "$SYS/monitor/Clients"},
+             {"Room/Temp", "room/temp"}};
+    for (int i = 0; i < (int)(sizeof t / sizeof t[0]); ++i)
+        printf("%-24s %-38s %s\n", t[i].filter, t[i].topic,
+               topic_matches(t[i].filter, t[i].topic) ? "match" : "-");
+}
+```
+
+```text
+sport/tennis/player1/#   sport/tennis/player1                   match
+sport/tennis/player1/#   sport/tennis/player1/score/wimbledon   match
+sport/#                  sport                                  match
+sport/tennis/+           sport/tennis/player1                   match
+sport/tennis/+           sport/tennis/player1/ranking           -
+sport/+                  sport                                  -
+sport/+                  sport/                                 match
++/+                      /finance                               match
+/+                       /finance                               match
++                        /finance                               -
+#                        $SYS/broker/uptime                     -
+$SYS/#                   $SYS/broker/uptime                     match
++/monitor/Clients        $SYS/monitor/Clients                   -
+Room/Temp                room/temp                              -
+```
+
+- **`#`은 그 자리부터 아래를 모두 받는다**: `sport/tennis/player1/#`은 그 아래의 몇 층이든 받습니다. 맨 끝에만 올 수 있습니다
+- **`#`은 바로 위의 층도 받는다**: `sport/#`은 `sport`도 받습니다. 그 층 자체와 그 아래 전부입니다
+- **`+`는 딱 한 층을 받는다**: `sport/tennis/+`는 `sport/tennis/player1`을 받지만 한 층 더 내려간 `.../ranking`은 받지 않습니다
+- **`+`는 빈 층도 한 층으로 친다**: `sport/+`는 `sport/`를 받고 `sport`는 받지 않습니다. 빗금 뒤에 아무것도 없어도 층은 있는 것입니다
+- **맨 앞의 빗금은 층을 하나 만든다**: `/finance`는 빈 층과 `finance`의 두 층입니다. 그래서 `+/+`에는 맞고 `+`에는 맞지 않습니다
+- **`$`로 시작하는 토픽은 따로다**: `#`이나 `+`로 시작하는 무늬는 `$SYS/...`를 받지 않습니다. `$SYS/#`처럼 적어야 받습니다([「브로커」](#/read/mosquitto/mq-broker))
+- **대문자와 소문자를 가린다**: `Room/Temp`와 `room/temp`는 다른 토픽입니다
+
+## 규칙
+
+| 글자 | 뜻 | 쓸 수 있는 자리 |
+|---|---|---|
+| `/` | 층을 나눈다 | 어디든 |
+| `+` | 한 층의 무엇이든 | 층 하나를 통째로 차지해야 한다 |
+| `#` | 그 층과 아래 전부 | 맨 끝, 층 하나를 통째로 |
+
+- **무늬는 구독할 때만 쓴다**: 발행하는 토픽에는 `+`와 `#`을 쓸 수 없습니다
+- **층의 일부로는 쓸 수 없다**: `sport+`나 `sport/tennis#`은 틀린 무늬입니다. `sport/tennis/#/ranking`처럼 `#`이 가운데에 오는 것도 틀립니다
+- **`+`는 여러 번 쓸 수 있다**: `+/tennis/#`, `sport/+/player1`은 맞는 무늬입니다
+- **한 글자 이상이어야 한다**: 빈 토픽은 없습니다. 빗금 하나(`/`)는 맞는 토픽입니다
+- **길이는 65,535바이트까지**: UTF-8로 적고, 빈칸이 들어가도 됩니다. 0번 글자는 넣을 수 없습니다
+- **브로커는 글자를 바꾸지 않고 견준다**: 비슷해 보이는 글자를 같은 것으로 쳐 주지 않습니다
+
+## 틀리기 쉬운 곳
+
+- **맨 앞에 빗금을 붙이지 않는다**: `/home/kitchen`은 빈 층이 하나 끼어 `home/kitchen`과 다른 토픽이 됩니다. 구독하는 쪽이 한쪽만 적으면 영영 오지 않습니다
+- **`#`을 프로그램에서 구독하지 않는다**: 무엇이 다니는지 볼 때에는 좋지만, 프로그램이 모든 메시지를 받게 하면 토픽이 늘 때마다 엉뚱한 것이 들어옵니다
+- **`+`와 `#`을 섞어 범위를 좁힌다**: `home/+/temperature`는 모든 방의 온도만 받습니다. 방 이름을 가운데 층에 둔 덕분입니다. 층을 어떤 차례로 놓느냐가 구독을 쉽게도 어렵게도 합니다([「이름 규칙」](#/read/mosquitto/ds-naming))
+- **빈칸과 한글은 되지만 피한다**: 규격은 허락하지만, 셸에서 따옴표를 빠뜨리거나 다른 도구에서 깨지기 쉽습니다. 소문자와 숫자와 밑줄로 적는 편이 탈이 없습니다
+- **받은 토픽으로 다시 가를 일이 생긴다**: 무늬로 구독하면 여러 토픽이 한 콜백으로 들어옵니다. 어느 것인지는 받은 메시지의 토픽으로 가립니다([「토픽 맞춰 보기」](#/read/mosquitto/sb-match))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 시험한 짝들은 MQTT 3.1.1 규격의 4.7절에 실린 보기들이고, 규격이 적은 결과와 모두 같게 나왔습니다. 같은 함수를 libmosquitto 2.0.18의 `mosquitto_topic_matches_sub`와 무늬 20개, 토픽 18개의 모든 짝(360개)에서 견주어 결과가 다른 짝이 없는 것도 우분투에서 확인했습니다. 이 함수는 무늬가 맞는 꼴인지는 따지지 않습니다. 규칙들(쓸 수 있는 자리, 대소문자, 길이, 맨 앞의 빗금, 글자를 바꾸지 않는다는 것)은 같은 규격의 4.7.1절에서 4.7.3절에서 읽었습니다. "틀리기 쉬운 곳"의 권고는 규격이 아니라 제가 적은 것입니다.
+{/* 확인 필요: 틀린 무늬(sport+ 따위)로 구독했을 때 Mosquitto 가 어떻게 답하는지는 뒤의 장에서 실제로 해 보고 적을 것 */}
+</Note>
+
+## 정리
+
+- 토픽은 빗금으로 층을 나눈다. `+`는 한 층을, `#`은 그 층과 아래 전부를 받는다
+- 무늬는 구독에만 쓰고, 층 하나를 통째로 차지해야 한다. `#`은 맨 끝에만 온다
+- 맨 앞의 빗금과 대소문자가 다른 토픽을 만든다. `$`로 시작하는 토픽은 따로 청한다
+
+## 참고 문서
+
+- [OASIS: MQTT Version 3.1.1(4.7절: Topic Names and Topic Filters)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)

@@ -1,0 +1,135 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'URL을 부분으로 쪼개고 고치는 URL API, 상대 URL 풀기, 스킴이 없을 때의 세 가지, 오류 번호';
+export const terms = ['curl_url_set', 'curl_url_get', 'CURLU_DEFAULT_SCHEME', 'CURLU_GUESS_SCHEME', 'CURLUPART_URL', 'curl_url_strerror'];
+
+URL을 문자열로 이어 붙이고 잘라 쓰다 보면 `/`가 두 번 들어가거나, 포트가 빠지거나, 상대 경로를 잘못 푸는 일이 생깁니다. libcurl의 URL API는 libcurl이 전송할 때 쓰는 것과 같은 해석기로 URL을 부분마다 나눠 줍니다(7.62.0부터). 망을 쓰지 않으니 서버 없이 돕니다.
+
+## 쪼개고, 풀고, 고치기
+
+```c pkg=libcurl
+#include <stdio.h>
+#include <curl/curl.h>
+
+static void show(CURLU *u, CURLUPart part, const char *name)
+{
+    char *s = NULL;
+    CURLUcode rc = curl_url_get(u, part, &s, 0);
+    printf("  %-9s %s\n", name, rc == CURLUE_OK ? s : curl_url_strerror(rc));
+    curl_free(s);
+}
+
+static void show_url(CURLU *u, const char *what)
+{
+    char *s = NULL;
+    curl_url_get(u, CURLUPART_URL, &s, 0);
+    printf("%s\n  %s\n", what, s);
+    curl_free(s);
+}
+
+/* 새 객체에 text를 넣어 본다 */
+static void try_new(const char *text, unsigned int flags, const char *what)
+{
+    CURLU *v = curl_url();
+    if (!v)
+        return;
+    CURLUcode rc = curl_url_set(v, CURLUPART_URL, text, flags);
+    if (rc == CURLUE_OK)
+        show_url(v, what);
+    else
+        printf("%s\n  %d %s\n", what, (int)rc, curl_url_strerror(rc));
+    curl_url_cleanup(v);
+}
+
+int main(void)
+{
+    CURLU *u = curl_url();
+    if (!u)
+        return 1;
+
+    /* 1. 쪼개기 */
+    curl_url_set(u, CURLUPART_URL,
+                 "https://nefty:pw@sensor.example:8443/api/v1/data?id=7#top", 0);
+    printf("쪼개기\n");
+    show(u, CURLUPART_SCHEME, "scheme");
+    show(u, CURLUPART_USER, "user");
+    show(u, CURLUPART_PASSWORD, "password");
+    show(u, CURLUPART_HOST, "host");
+    show(u, CURLUPART_PORT, "port");
+    show(u, CURLUPART_PATH, "path");
+    show(u, CURLUPART_QUERY, "query");
+    show(u, CURLUPART_FRAGMENT, "fragment");
+
+    /* 2. URL을 가진 객체에 스킴 없는 URL을 넣으면 상대 URL로 푼다 */
+    curl_url_set(u, CURLUPART_URL, "../v2/status?full=1", 0);
+    show_url(u, "상대 URL 풀기");
+
+    /* 3. 부분만 바꾸거나 지운다 */
+    curl_url_set(u, CURLUPART_HOST, "127.0.0.1", 0);
+    curl_url_set(u, CURLUPART_PORT, "8765", 0);
+    curl_url_set(u, CURLUPART_USER, NULL, 0);
+    curl_url_set(u, CURLUPART_PASSWORD, NULL, 0);
+    show_url(u, "호스트와 포트를 바꾸고 이름과 암호를 지운 뒤");
+    curl_url_cleanup(u);
+
+    /* 4. 빈 객체에서는 스킴이 있어야 한다 */
+    try_new("example.com/x", 0, "스킴 없이");
+    try_new("example.com/x", CURLU_DEFAULT_SCHEME, "CURLU_DEFAULT_SCHEME");
+    try_new("ftp.example.com/x", CURLU_GUESS_SCHEME, "CURLU_GUESS_SCHEME");
+    try_new("http://exa mple.com/", 0, "빈칸이 든 호스트");
+    return 0;
+}
+```
+
+```text
+쪼개기
+  scheme    https
+  user      nefty
+  password  pw
+  host      sensor.example
+  port      8443
+  path      /api/v1/data
+  query     id=7
+  fragment  top
+상대 URL 풀기
+  https://nefty:pw@sensor.example:8443/api/v2/status?full=1
+호스트와 포트를 바꾸고 이름과 암호를 지운 뒤
+  https://127.0.0.1:8765/api/v2/status?full=1
+스킴 없이
+  27 Bad scheme
+CURLU_DEFAULT_SCHEME
+  https://example.com/x
+CURLU_GUESS_SCHEME
+  ftp://ftp.example.com/x
+빈칸이 든 호스트
+  3 Malformed input to a URL function
+```
+
+- **꺼낸 문자열은 curl_free로 푼다**: `curl_url_get`이 돌려준 문자열은 새로 잡은 메모리입니다. 넣을 때(`curl_url_set`)는 libcurl이 베끼니 내 문자열을 바로 버려도 됩니다
+- **상대 URL은 지금 URL을 바탕으로 푼다**: URL이 든 객체에 `../v2/status?full=1`을 넣으니 `/api/v1/` 한 칸 위의 `/api/v2/status`가 되었습니다. 리다이렉트의 Location이나 웹 페이지 안의 링크를 풀 때 씁니다
+- **부분을 NULL로 넣으면 지운다**: 이름과 암호를 지운 URL을 기록에 남기면 비밀이 새지 않습니다
+- **빈 객체에는 스킴이 있어야 한다**: 스킴이 없으면 27(`CURLUE_BAD_SCHEME`)입니다. `CURLU_DEFAULT_SCHEME`은 https를 붙이고, `CURLU_GUESS_SCHEME`은 `ftp.`처럼 호스트의 앞머리를 보고 짐작하며 짐작이 안 되면 http를 붙입니다
+- **오류는 CURLUcode로 온다**: easy의 CURLcode와는 다른 번호이고, 설명은 `curl_url_strerror`로 얻습니다
+
+## 쓸 때 기억할 것
+
+- **이미 URL이 든 객체에는 조심해서 넣는다**: 스킴 없는 문자열은 오류가 아니라 상대 URL로 풀립니다. 사용자가 적은 주소를 받는 곳이라면 새 객체에 넣습니다
+- **libcurl이 모르는 스킴은 받지 않는다**: 기본으로 이 libcurl이 지원하는 프로토콜의 스킴만 받습니다. 다른 스킴도 쪼개기만 하려면 `CURLU_NON_SUPPORT_SCHEME`을 줍니다
+- **값은 URL 인코딩된 꼴로 넣는다**: 부분에 넣는 값은 URL에 들어갈 모양 그대로여야 합니다. 날것의 값을 넣을 때는 `CURLU_URLENCODE`를 줍니다([「GET과 쿼리」](#/read/libcurl/sn-get))
+- **전송에는 CURLOPT_CURLU로 건다**: 다 고친 객체를 그대로 핸들에 넘길 수 있습니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1에서 돌린 것입니다. 상대 URL, NULL로 지우기, 스킴을 짐작하는 규칙, 모르는 스킴을 받지 않는 것은 libcurl 8.7.1의 설명서(curl_url_set)를 따랐습니다. 예제의 주소와 이름, 암호는 지어낸 것입니다.
+</Note>
+
+## 정리
+
+- URL API는 `curl_url_set`과 `curl_url_get`으로 URL을 부분마다 넣고 꺼낸다. 꺼낸 문자열은 curl_free로 푼다
+- URL이 든 객체에 스킴 없는 문자열을 넣으면 상대 URL로 풀리고, 빈 객체에서는 27이다. DEFAULT_SCHEME과 GUESS_SCHEME이 스킴을 붙인다
+- 부분을 NULL로 넣으면 지운다. 다 고친 객체는 CURLOPT_CURLU로 전송에 건다
+
+## 참고 문서
+
+- [curl_url_set](https://curl.se/libcurl/c/curl_url_set.html)
+- [curl_url_get](https://curl.se/libcurl/c/curl_url_get.html)
+- [libcurl URL API 안내(libcurl-url)](https://curl.se/libcurl/c/libcurl-url.html)

@@ -1,0 +1,137 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '단조 시계와 벽시계: 간격은 단조 시계로, 날짜는 벽시계로, 벽시계가 고쳐질 때의 일, 둘을 잇는 차이';
+export const terms = [];
+
+리눅스에는 시계가 여럿 있습니다. 날짜와 시각을 알려 주는 벽시계는 사람이나 네트워크가 고칠 수 있고, 고쳐지는 순간 앞으로도 뒤로도 뜁니다. 켠 뒤로 흐른 시간만 세는 단조 시계는 뛰지 않습니다. 잰 값에 어느 시계의 시각을 붙이느냐에 따라 간격의 셈이 맞기도 하고 틀리기도 합니다.
+
+## 벽시계가 고쳐지면
+
+```c
+// 벽시계가 도중에 고쳐졌을 때: 벽시계로 잰 간격과 단조 시계로 잰 간격
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+
+// 초와 나노초를 나노초 하나로
+int64_t ns_from_timespec(struct timespec t) {
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+// 벽시계의 나노초를 "2026-12-05T09:30:00.250Z" 꼴로 적는다
+void format_utc(int64_t wall_ns, char* text, size_t size) {
+    const time_t seconds = (time_t)(wall_ns / 1000000000);
+    struct tm parts;
+    gmtime_r(&seconds, &parts);
+    const size_t length = strftime(text, size, "%Y-%m-%dT%H:%M:%S", &parts);
+    snprintf(text + length, size - length, ".%03dZ",
+             (int)(wall_ns % 1000000000 / 1000000));
+}
+
+int main(void) {
+    // 꾸민 두 시계. 켠 지 60초, 벽시계는 2026-12-05 09:30:00 UTC
+    int64_t mono = 60 * (int64_t)1000000000;
+    int64_t wall = 1796463000 * (int64_t)1000000000;
+    const int64_t offset = wall - mono;     // 켤 때 한 번 구해 둔 차이
+    char text[40];
+
+    const int64_t mono_a = mono, wall_a = wall;
+    mono += 250000000;                      // 0.25초가 흐른다
+    wall += 250000000;
+    wall -= 3 * (int64_t)1000000000;        // 그 사이에 누가 시각을 3초 뒤로 맞췄다
+    const int64_t mono_b = mono, wall_b = wall;
+
+    printf("interval by the wall clock:      %+.3f s\n",
+           (double)(wall_b - wall_a) / 1e9);
+    printf("interval by the monotonic clock: %+.3f s\n",
+           (double)(mono_b - mono_a) / 1e9);
+    format_utc(wall_a, text, sizeof text);
+    printf("first sample:   %s\n", text);
+    format_utc(mono_b + offset, text, sizeof text);
+    printf("second, monotonic + offset: %s\n", text);
+    format_utc(wall_b, text, sizeof text);
+    printf("second, wall clock as read: %s\n", text);
+    printf("timespec {5, 999999999} = %lld ns\n",
+           (long long)ns_from_timespec((struct timespec){5, 999999999}));
+}
+```
+
+```text
+interval by the wall clock:      -2.750 s
+interval by the monotonic clock: +0.250 s
+first sample:   2026-12-05T09:30:00.000Z
+second, monotonic + offset: 2026-12-05T09:30:00.250Z
+second, wall clock as read: 2026-12-05T09:29:57.250Z
+timespec {5, 999999999} = 5999999999 ns
+```
+
+- **두 값 사이에 0.25초가 흘렀다**: 그 사이에 누가 벽시계를 3초 뒤로 맞춘 것으로 꾸몄습니다
+- **벽시계로 재면 -2.75초다**: 둘째 값이 첫째 값보다 먼저 잰 것으로 나옵니다. 이 간격으로 빠르기를 셈하면 부호까지 뒤집힙니다
+- **단조 시계로 재면 +0.25초다**: 벽시계가 무슨 일을 겪든 상관없습니다
+- **날짜는 차이값을 더해 만든다**: 켤 때 "벽시계 빼기 단조 시계"를 구해 두고, 적을 때 단조 시계의 시각에 더합니다. 둘째 값이 09:30:00.250으로 적혀 첫째 값과 차례가 맞습니다
+- **벽시계를 그때그때 읽어 적으면 09:29:57.250이다**: 기록에서 시간이 거꾸로 갑니다
+
+## 리눅스의 시계들
+
+| 시계 | 재는 것 | 뛰는가 | 잠든 동안 |
+|---|---|---|---|
+| `CLOCK_REALTIME` | 1970년부터의 벽시계 | 고치면 뛴다 | |
+| `CLOCK_MONOTONIC` | 어느 때부터 흐른 시간 | 뛰지 않는다 | 세지 않는다 |
+| `CLOCK_BOOTTIME` | 위와 같되 잠든 시간까지 | 뛰지 않는다 | 센다 |
+| `CLOCK_MONOTONIC_RAW` | 맞춰지지 않은 하드웨어의 시간 | 뛰지 않는다 | 세지 않는다 |
+
+- **단조 시계의 0은 정해져 있지 않다**: 리눅스에서는 켠 때부터입니다. 값 자체에는 뜻이 없고 차이에만 뜻이 있습니다. 다시 켜면 처음부터입니다
+- **단조 시계도 빠르기는 맞춰진다**: 네트워크로 시각을 맞추는 프로그램이 시계의 빠르기를 조금씩 고칩니다. 뛰지는 않습니다. 그것마저 싫으면 `CLOCK_MONOTONIC_RAW`입니다
+- **잠든 시간을 셀지 고른다**: 보드가 잠들었다 깨는 장치에서 "마지막으로 잰 지 얼마나 됐나"를 알려면 `CLOCK_BOOTTIME`입니다
+- **벽시계는 윤초를 세지 않는다**: 1970년부터의 초라고 하지만 윤초는 빠져 있습니다. 윤초까지 센 시계가 따로 있고(`CLOCK_TAI`), 지금은 벽시계보다 37초 앞서 있습니다
+
+## 프로그램에서 읽기
+
+```c frag
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <time.h>
+
+// 단조 시계를 나노초 하나로 읽는다. 간격을 잴 때 쓴다
+int64_t monotonic_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+// 벽시계에서 단조 시계를 뺀 차이. 켤 때, 그리고 가끔 다시 구한다
+int64_t wall_offset_ns(void) {
+    struct timespec wall, mono;
+    clock_gettime(CLOCK_REALTIME, &wall);
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    return ((int64_t)wall.tv_sec - mono.tv_sec) * 1000000000 +
+           (wall.tv_nsec - mono.tv_nsec);
+}
+```
+
+- **`clock_gettime`은 초와 나노초를 따로 준다**: 받자마자 나노초 하나로 합쳐 둡니다. 나노초 칸은 0에서 999,999,999까지입니다
+- **차이값은 가끔 다시 구한다**: 벽시계가 고쳐지면 차이값이 달라집니다. 달라졌다는 것을 기록에 한 줄 남기고 새 값으로 바꿉니다. 그 줄이 있어야 나중에 앞뒤의 날짜를 맞춰 볼 수 있습니다
+- **두 시계를 읽는 사이에도 시간이 흐른다**: `wall_offset_ns`의 두 줄 사이는 대개 1µs도 안 되지만, 그 사이에 프로그램이 밀려나면 차이값이 그만큼 틀립니다. 여러 번 구해 가장 작은 쪽을 쓰는 길이 있습니다
+
+## 적을 때
+
+- **간격을 셈하는 값은 단조 시계로 든다**: 프로그램 안의 시각은 모두 단조 시계입니다
+- **사람과 다른 기기에 넘길 때 벽시계로 바꾼다**: 파일과 통신에는 날짜가 있어야 합니다. 세계 표준시로, 2026-12-05T09:30:00.250Z 같은 꼴로 적습니다. 지역의 시각은 보여 줄 때 바꿉니다([「값, 단위, 시각, 품질을 함께 적기」](#/read/sbc-measure/log-format))
+- **켠 직후의 벽시계를 믿지 않는다**: 꺼져 있는 동안 가는 시계가 없는 보드는 네트워크에서 시각을 받기 전까지 틀린 날짜를 냅니다. 그때 적은 값에는 표시를 붙이거나, 단조 시계의 시각을 함께 적어 나중에 고칩니다(「libgpiod」의 [「타임스탬프와 시계 고르기」](#/read/libgpiod/ed-timestamp))
+- **다시 켜면 단조 시계가 0부터다**: 켠 횟수나 켠 때의 벽시계를 함께 적어 두어야 어제의 단조 시각과 오늘의 것을 가를 수 있습니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 64비트 ARM의 리눅스(에뮬레이터)에서도 같은 출력을 봤습니다. 위의 보기는 두 시계를 수로 꾸민 것이고 진짜 시계를 읽지 않습니다. 벽시계를 실제로 뒤로 돌려 본 것이 아닙니다. 아래의 두 함수는 컴파일만 했습니다. 시계마다의 성질(고칠 수 있는가, 뛰는가, 빠르기가 맞춰지는가, 잠든 시간을 세는가, 윤초, 37초)과 나노초 칸의 범위는 리눅스 매뉴얼의 clock_gettime(2)에서 읽었습니다. 맥에는 `CLOCK_BOOTTIME`이 없습니다. 1µs도 안 된다는 것과 여러 번 구해 가장 작은 쪽을 쓴다는 것은 확인 없이 적은 말입니다.
+{/* 확인 필요: 라즈베리파이에서 두 시계를 잇달아 읽는 데 걸리는 시간을 재 볼 것. 시각을 맞추는 서비스가 벽시계를 고치는 순간에 차이값이 실제로 어떻게 바뀌는지도 기록해 볼 것 */}
+</Note>
+
+## 정리
+
+- 간격은 단조 시계로 재고, 날짜는 적을 때 차이값을 더해 만든다
+- 벽시계는 고쳐지면 뛴다. 벽시계의 시각 둘을 빼서 간격을 구하지 않는다
+- 차이값이 바뀐 것과 다시 켠 것을 기록에 남겨야 나중에 시각을 이을 수 있다
+
+## 참고 문서
+
+- [리눅스 매뉴얼: clock_gettime(2)](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)

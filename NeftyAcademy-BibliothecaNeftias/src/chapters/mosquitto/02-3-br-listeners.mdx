@@ -1,0 +1,158 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '리스너로 포트와 주소 정하기, 연결 수 묶기, 리스너마다 다른 인증, 접두어 붙이기, 유닉스 소켓';
+export const terms = [];
+
+리스너는 브로커가 연결을 기다리는 문입니다. 포트 하나와 주소 하나로 정합니다. 문을 여럿 둘 수 있고, 문마다 받는 조건을 다르게 할 수 있습니다. 안쪽 문과 바깥쪽 문을 나누는 것이 가장 흔한 쓰임입니다.
+
+## 주소로 가르기
+
+```text
+allow_anonymous true
+
+# 이 컴퓨터 안에서만
+listener 18850 127.0.0.1
+socket_domain ipv4
+
+# 랜에서도. 한 번에 하나만
+listener 18851
+socket_domain ipv4
+max_connections 1
+```
+
+```sh
+ss -ltn
+mosquitto_pub -h 127.0.0.1 -p 18850 -i a -t demo/x -m 1
+mosquitto_pub -h 192.0.2.2 -p 18850 -i b -t demo/x -m 1
+mosquitto_pub -h 192.0.2.2 -p 18851 -i c -t demo/x -m 1
+```
+
+```text
+LISTEN 0      100          0.0.0.0:18851      0.0.0.0:*
+LISTEN 0      100        127.0.0.1:18850      0.0.0.0:*
+Error: Connection refused
+```
+
+- **`listener 포트 주소`는 그 주소로 온 연결만 받는다**: 18850은 `127.0.0.1`에만 열렸습니다. 같은 컴퓨터의 랜 주소 192.0.2.2로 건 둘째 명령은 거절되었습니다
+- **주소를 빼면 모든 주소에서 받는다**: `ss`의 `0.0.0.0:18851`이 그것입니다. 셋째 명령은 들어갔습니다
+- **`listener`의 아래에 적은 줄은 그 리스너의 것이다**: `socket_domain`과 `max_connections`는 바로 위의 리스너에 붙습니다. 다음 `listener`가 나오면 거기부터는 새 리스너의 것입니다
+- **`socket_domain ipv4`는 IPv4로만 연다**: 적지 않으면 IPv4와 IPv6를 모두 열어 봅니다. IPv6가 꺼진 컴퓨터에서는 경고가 한 줄 나옵니다([「설치와 실행」](#/read/mosquitto/br-install))
+- **1883과 8883이 MQTT의 포트다**: 1883은 암호화하지 않은 것, 8883은 TLS를 쓰는 것으로 등록되어 있습니다. 여기서는 돌고 있는 브로커와 겹치지 않게 다른 번호를 썼습니다([「서버 인증서 확인」](#/read/mosquitto/ts-server))
+
+## 연결 수 묶기
+
+```sh
+mosquitto_sub -h 192.0.2.2 -p 18851 -i hold -t 'demo/#' &
+mosquitto_pub -h 192.0.2.2 -p 18851 -i d -t demo/x -m 1
+```
+
+```text
+Error: The connection was lost.
+```
+
+```text
+New client connected from 192.0.2.2:38828 as hold (p2, c1, k60).
+Client connection from 192.0.2.2 denied: max_connections exceeded.
+```
+
+- **`max_connections 1`이라 둘째는 들어오지 못했다**: `hold`가 붙어 있는 동안 `d`가 걸었습니다. 브로커는 연결을 받자마자 닫았고, 클라이언트 쪽에는 연결을 잃었다고만 나옵니다
+- **이유는 브로커의 로그에 있다**: 클라이언트는 왜 끊겼는지 모릅니다
+- **기본값은 제한 없음이다**: 값을 `-1`로 주어도 같습니다. 작은 보드에서 바깥쪽 문에 걸어 두면 한꺼번에 몰려와도 버팁니다
+
+## 리스너마다 다른 인증
+
+```text
+per_listener_settings true
+
+# 이 컴퓨터 안의 프로그램: 이름 없이
+listener 18852 127.0.0.1
+socket_domain ipv4
+allow_anonymous true
+
+# 랜의 기기: 이름과 암호로
+listener 18853
+socket_domain ipv4
+allow_anonymous false
+password_file /home/claude/na/mq/ch2/pw
+```
+
+```sh
+mosquitto_pub -p 18852 -i a -t demo/x -m 1
+mosquitto_pub -h 192.0.2.2 -p 18853 -i b -t demo/x -m 1
+mosquitto_pub -h 192.0.2.2 -p 18853 -i c -u node7 -P kettle-black -t demo/x -m 1
+```
+
+```text
+Connection error: Connection Refused: not authorised.
+Error: The connection was refused.
+```
+
+- **`per_listener_settings true`가 있어야 인증이 리스너마다 따로 논다**: 없으면 `allow_anonymous`, `password_file`, `acl_file`은 어디에 적든 브로커 전체의 것입니다
+- **안쪽 문은 이름 없이, 바깥쪽 문은 암호로**: 첫 명령과 셋째 명령은 들어갔고, 이름 없이 바깥쪽 문을 두드린 둘째만 거절되었습니다. 한 보드 안의 프로그램끼리는 편하게 쓰고, 랜에서 오는 것은 가립니다([「사용자와 암호」](#/read/mosquitto/br-auth))
+- **두 문은 같은 브로커다**: 한쪽으로 발행한 것이 다른 쪽으로 구독한 클라이언트에게 갑니다
+
+## 접두어 붙이기
+
+```text
+listener 18854 127.0.0.1
+socket_domain ipv4
+allow_anonymous true
+
+listener 18855 127.0.0.1
+socket_domain ipv4
+mount_point shed/
+```
+
+```sh
+mosquitto_sub -p 18854 -t '#' -v &
+mosquitto_sub -p 18855 -t '#' -v &
+mosquitto_pub -p 18855 -t temp -m 21.5
+mosquitto_pub -p 18854 -t house/temp -m 19.0
+mosquitto_pub -p 18854 -t shed/door -m open
+```
+
+```text
+shed/temp 21.5
+house/temp 19.0
+shed/door open
+```
+
+```text
+temp 21.5
+door open
+```
+
+- **`mount_point`는 그 문으로 들어온 클라이언트의 토픽 앞에 글자를 붙인다**: 18855로 `temp`에 발행한 것이 브로커 안에서는 `shed/temp`입니다. 위의 화면이 18854로 구독한 쪽입니다
+- **나갈 때에는 떼어 준다**: 아래의 화면이 18855로 구독한 쪽입니다. `shed/` 아래의 것만, 접두어가 없는 꼴로 받았습니다. `house/temp`는 보이지 않습니다
+- **클라이언트를 고치지 않고 가를 수 있다**: 같은 펌웨어를 쓰는 기기 무리를 문 하나씩에 붙이면 토픽이 섞이지 않습니다. 토픽을 처음부터 잘 짜는 것이 먼저입니다([「이름 규칙」](#/read/mosquitto/ds-naming))
+
+## 그 밖의 문
+
+```text
+listener 0 /tmp/mq-ch2.sock
+```
+
+```sh
+mosquitto_pub --unix /tmp/mq-ch2.sock -i c -t demo/x -m unix
+```
+
+- **포트를 0으로 주고 경로를 적으면 유닉스 소켓이 된다**: 네트워크를 거치지 않으니 같은 컴퓨터의 프로그램만 쓸 수 있습니다. 위의 명령은 들어갔습니다
+- **소켓 파일의 권한이 문지기다**: 만들어진 파일은 `mosquitto` 사용자와 그룹만 쓸 수 있었습니다(`srwxrwx---`). 내 프로그램이 다른 사용자로 돈다면 `mosquitto` 그룹에 넣어야 합니다
+- **`protocol websockets`를 적으면 그 문은 WebSocket으로 받는다**: 브라우저에서 붙을 때 씁니다([「WebSocket 위에서」](#/read/mosquitto/ts-ws))
+- **리스너는 다시 읽기로 바뀌지 않는다**: 더하거나 빼거나 고쳤으면 브로커를 다시 띄웁니다([「설정 파일」](#/read/mosquitto/br-conf))
+
+<Note>
+설정과 명령은 우분투 24.04의 Mosquitto 2.0.18에서 실제로 돌렸고, 화면은 그때 나온 것입니다. 192.0.2.2는 제가 쓴 컨테이너의 주소이고, 암호 파일의 경로도 그곳의 것입니다. 다른 컴퓨터에서 걸어 본 것이 아니라, 같은 컴퓨터에서 랜 주소로 건 것입니다. 로그는 앞의 시각을 빼고 두 줄만 골랐고, `ss`의 화면도 이 브로커의 두 줄만 골랐습니다. 접두어의 보기에서 `allow_anonymous`를 한 번만 적은 것은 이 설정이 브로커 전체의 것이기 때문입니다. `listener`와 그 아래에 붙는 설정들의 뜻은 mosquitto.conf(5) 매뉴얼(2.0.21)에서 읽었습니다. 1883과 8883이 등록된 포트라는 것은 MQTT 3.1.1 규격의 4.2절에서 읽었습니다. 유닉스 소켓은 root로 걸어 보았으므로, 다른 사용자가 거절되는 것은 파일의 권한으로 짐작한 것입니다.
+{/* 확인 필요: 다른 기기에서 랜을 건너 붙어 볼 것(방화벽이 있으면 포트를 열어야 한다). 유닉스 소켓에 mosquitto 그룹이 아닌 사용자가 붙으려 할 때의 오류를 볼 것. bind_interface 는 써 보지 않았다 */}
+</Note>
+
+## 정리
+
+- `listener 포트 주소`로 문을 연다. 주소를 빼면 모든 주소에서 받는다
+- `listener`의 아래에 적은 설정은 그 리스너의 것이다. 인증까지 따로 하려면 `per_listener_settings true`를 둔다
+- 안쪽 문은 `127.0.0.1`이나 유닉스 소켓으로, 바깥쪽 문은 암호와 함께 연다
+
+## 참고 문서
+
+- [Debian Manpages: mosquitto.conf(5)(2.0.21)](https://manpages.debian.org/trixie/mosquitto/mosquitto.conf.5.en.html)
+- [OASIS: MQTT Version 3.1.1(4.2절: 네트워크 연결)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)

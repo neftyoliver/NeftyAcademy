@@ -1,0 +1,129 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'cJSON이 수를 몇 자리로 찍는지, 자릿수를 내가 정하는 세 길: 먼저 반올림, 정수로 바꾸기, Raw';
+export const terms = [];
+
+센서에서 21.3도를 읽어 JSON으로 보냈는데 받는 쪽에 `21.299999237060547`이 찍힙니다. 틀린 값은 아니지만 길고, 사람이 보기에 이상합니다. cJSON에는 자릿수를 정하는 옵션이 없습니다. 어떻게 찍는지를 알고, 넣기 전에 값을 다듬습니다.
+
+```c nocheck pkg=libcjson
+// How many digits cJSON prints, and three ways to decide that yourself.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <string.h>
+
+static void printed(const char *what, double d)
+{
+    cJSON *v = cJSON_CreateNumber(d);
+    char *text = cJSON_PrintUnformatted(v);
+    printf("%-16s %s\n", what, text != NULL ? text : "(failed)");
+    cJSON_free(text);
+    cJSON_Delete(v);
+}
+
+// Round to two decimals without the math library.
+static double round2(double x)
+{
+    return (double)(long long)(x * 100 + (x < 0 ? -0.5 : 0.5)) / 100;
+}
+
+static void show(const char *what, cJSON *object)
+{
+    char *text = cJSON_PrintUnformatted(object);
+    printf("%-16s %s (%zu bytes)\n", what, text != NULL ? text : "(failed)",
+           text != NULL ? strlen(text) : 0);
+    cJSON_free(text);
+    cJSON_Delete(object);
+}
+
+int main(void)
+{
+    float sensor = 21.3f; // what a driver hands over
+    printed("21.3", 21.3);
+    printed("(double)21.3f", (double)sensor);
+    printed("0.1 + 0.2", 0.1 + 0.2);
+    printed("1.0 / 3", 1.0 / 3);
+    printed("100.0", 100.0);
+    printed("0.000001", 0.000001);
+    printed("1e21", 1e21);
+
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "temp", (double)sensor);
+    show("as it is", o);
+
+    o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "temp", round2((double)sensor));
+    show("rounded first", o);
+
+    o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "temp_c100", (int)(sensor * 100 + 0.5f));
+    show("scaled integer", o);
+
+    char fixed[16];
+    snprintf(fixed, sizeof fixed, "%.2f", (double)sensor);
+    o = cJSON_CreateObject();
+    cJSON_AddRawToObject(o, "temp", fixed);
+    show("fixed with Raw", o);
+    return 0;
+}
+```
+
+```text
+21.3             21.3
+(double)21.3f    21.299999237060547
+0.1 + 0.2        0.3
+1.0 / 3          0.33333333333333331
+100.0            100
+0.000001         1e-06
+1e21             1e+21
+as it is         {"temp":21.299999237060547} (27 bytes)
+rounded first    {"temp":21.3} (13 bytes)
+scaled integer   {"temp_c100":2130} (18 bytes)
+fixed with Raw   {"temp":21.30} (14 bytes)
+```
+
+## cJSON이 찍는 법
+
+- **정수이면 정수로 찍는다**: 값이 `int`에 들어가는 정수와 같으면 소수점 없이 적습니다. `100.0`이 `100`입니다
+- **아니면 15자리로 적어 본다**: 그것을 다시 읽은 값이 원래 값과 거의 같으면 그대로 씁니다. `21.3`이 `21.3`으로 나오는 까닭입니다
+- **거의 같지 않으면 17자리로 적는다**: `1.0 / 3`이 `0.33333333333333331`입니다. 17자리면 `double`을 빠짐없이 적을 수 있습니다
+- **"거의"에는 폭이 있다**: `0.1 + 0.2`는 `0.30000000000000004`인데 `0.3`으로 찍혔습니다. 다시 읽으면 원래와 끝자리가 다른 `double`입니다. 보통은 반가운 일이지만, 비트까지 같아야 하는 곳에서는 문제입니다
+- **지수 꼴이 나올 수 있다**: 아주 작거나 큰 수는 `1e-06`, `1e+21`처럼 나옵니다. 바른 JSON입니다. 받는 쪽이 지수 꼴을 읽는지 확인합니다
+- **소수점은 늘 점이다**: 패키지의 cJSON은 로캘이 쉼표를 쓰더라도 점으로 바꿔 찍습니다([「소스 두 파일 넣기」](#/read/cjson/st-add))
+
+## float에서 온 값
+
+`21.3f`는 `float`에 딱 맞게 담기지 않아 21.299999237...이 들어갑니다. `float`로는 7자리쯤만 믿을 수 있는데, `double`로 넓히면 그 어림이 17자리까지 그대로 보입니다. cJSON은 받은 `double`을 충실히 찍었을 뿐입니다. 드라이버나 계산이 `float`를 돌려주는 곳에서 흔히 만납니다.
+
+## 자릿수를 정하는 세 길
+
+| 길 | 찍힌 것 | 받는 쪽의 타입 |
+|---|---|---|
+| 먼저 반올림한다 | `21.3` | 수 |
+| 정수로 바꾼다 | `2130` | 수(백분의 일 단위) |
+| Raw로 넣는다 | `21.30` | 수 |
+
+- **먼저 반올림한다**: 보기의 `round2`가 소수 둘째 자리로 맞춥니다. 반올림한 값은 15자리로 적었을 때 되돌아오므로 짧게 찍힙니다. 가장 손이 덜 갑니다. 끝의 0은 붙지 않습니다
+- **정수로 바꿔 보낸다**: 백분의 일 도 단위로 `2130`을 보냅니다. 어림이 끼어들 틈이 없고 받는 쪽에서 견주기도 쉽습니다. 단위를 이름에 적습니다. 「MQTT」의 [「CBOR과 Protobuf」](#/read/mosquitto/pl-binary)에서 값을 열 배 한 정수로 보냈습니다
+- **Raw로 넣는다**: `snprintf`의 `%.2f`로 직접 적고 `cJSON_AddRawToObject`로 넣습니다. `21.30`처럼 자릿수가 고정됩니다. 다만 내가 적은 글이 바른 JSON인지 cJSON은 보지 않습니다([「Create 함수들」](#/read/cjson/bd-create))
+- **Raw는 로캘을 탄다**: 프로그램이 `setlocale`로 소수점이 쉼표인 로캘을 골랐다면 `snprintf`가 `21,30`을 적고, 그것이 그대로 나가 JSON이 깨집니다. NaN이면 `nan`이 나갑니다. 앞의 두 길에는 이 걱정이 없습니다
+
+## 받는 쪽
+
+- **글로 견주지 않는다**: `21.3`과 `21.30`과 `2.13e1`은 같은 수입니다
+- **자릿수에 뜻을 싣지 않는다**: 끝의 0으로 정밀도를 나타내려 해도 받는 쪽이 수로 읽으면 사라집니다. 필요하면 정밀도를 따로 항목으로 보냅니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 지어 돌렸습니다. 찍는 법은 소스(cJSON.c)에서 읽었습니다. "거의 같다"는 두 값의 차이가 큰 쪽 값에 `DBL_EPSILON`을 곱한 것 이하라는 뜻입니다. 독일어 로캘에서 패키지의 cJSON이 점으로 찍는 것은 돌려 보았습니다. Raw에 쉼표나 `nan`이 들어가는 것은 돌려 보지 않았고, `snprintf`의 동작을 바탕으로 적었습니다. `snprintf`가 독일어 로캘에서 `21,5`를 적는 것은 「MQTT」의 [「JSON」](#/read/mosquitto/pl-json)을 쓸 때 돌려 본 것입니다.
+{/* 확인 필요: Raw 에 로캘의 쉼표가 들어가 JSON 이 깨지는 것을 이 책의 보기로 돌려 보일 것. 지금은 말로만 적었다 */}
+</Note>
+
+## 정리
+
+- cJSON은 15자리로 적어 보고, 되돌아오지 않으면 17자리로 적는다. 자릿수를 정하는 옵션은 없다
+- `float`에서 온 값은 `double`로 넓히면 어림이 17자리로 드러난다
+- 넣기 전에 반올림하거나, 정수로 바꿔 보내거나, 직접 적어 Raw로 넣는다. Raw는 로캘과 NaN을 내가 책임진다
+
+## 참고 문서
+
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)
+- [cJSON 1.7.17: README(Floating Point Numbers)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)

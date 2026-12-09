@@ -1,0 +1,181 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'I2C EEPROM 읽고 쓰기: 두 바이트 번지, 쪽 단위 쓰기, 쓴 뒤의 기다림, 닳는 횟수';
+export const terms = [];
+
+이 장은 자주 만나는 I2C 장치 여섯 가지를 한 쪽씩 봅니다. 첫째는 EEPROM입니다. 전원이 꺼져도 내용이 남는 작은 기억 장치이고, 설정이나 일련번호, 보정값 같은 것을 담아 둡니다. 보기로는 32킬로바이트짜리 24LC256을 씁니다. 이름에 24가 붙은 다른 회사의 칩도 쓰는 법이 거의 같습니다.
+
+## 주소와 번지
+
+- **장치의 주소는 0x50부터 0x57**: 위 네 비트가 1010으로 정해져 있고, 아래 세 비트는 칩의 A2, A1, A0 핀을 어디에 이었느냐로 정해집니다. 한 버스에 여덟 개까지 답니다
+- **기억 장소의 번지는 두 바이트**: 주소 바이트 다음에 번지의 윗바이트, 아랫바이트를 차례로 보냅니다. 레지스터 번호가 두 바이트인 장치인 셈입니다([「레지스터 읽기 패턴」](#/read/i2c-dev/rg-read))
+- **작은 칩은 한 바이트다**: 2킬로비트(256바이트)짜리 24C02 같은 칩은 번지가 한 바이트입니다. 두 바이트 번지로 잘못 다루면 둘째 바이트가 데이터로 적혀 내용이 망가집니다. 칩의 크기를 먼저 확인합니다
+- **0x50대가 모두 EEPROM은 아니다**: 다른 장치도 이 주소를 씁니다. 주소만 보고 쓰지 않습니다([「함부로 훑으면 안 되는 이유」](#/read/i2c-dev/tl-caution))
+
+## 읽기
+
+- **번지를 쓰고 이어서 읽는다**: 번지 두 바이트를 쓰는 메시지와 읽는 메시지를 한 전송으로 묶습니다
+- **이어서 읽으면 번지가 넘어간다**: 원하는 만큼 이어 읽을 수 있고, 끝 번지(0x7FFF)를 지나면 0으로 돌아갑니다
+- **읽기에는 기다림이 없다**: 읽기는 닳지도 않습니다
+
+## 쓰기는 쪽 단위다
+
+```c
+// 24LC256 꼴의 EEPROM: 쓰기가 쪽 경계를 넘으면 생기는 일과, 넘지 않게 나누는 법
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { PAGE = 64, SIZE = 32768 };
+
+// 장치 흉내: 한 번의 쓰기는 시작한 쪽 안에서만 돈다
+// 쪽의 끝을 넘으면 그 쪽의 처음으로 간다
+static uint8_t memory[SIZE];
+static void device_write(unsigned where, const char* data, size_t len) {
+    unsigned page_start = where / PAGE * PAGE;
+    for (size_t i = 0; i < len; ++i)
+        memory[page_start + (where - page_start + i) % PAGE] = (uint8_t)data[i];
+}
+
+// 쓰기를 쪽 경계에서 끊어 여러 번으로 나눈다
+static void write_split(unsigned where, const char* data, size_t len) {
+    while (len > 0) {
+        size_t room = PAGE - where % PAGE;    // 이 쪽에 남은 자리
+        size_t n = len < room ? len : room;
+        printf("  0x%04X부터 %zu바이트\n", where, n);
+        device_write(where, data, n);
+        where += (unsigned)n;
+        data += n;
+        len -= n;
+    }
+}
+
+static void show(unsigned from, unsigned count) {
+    printf("  0x%04X:", from);
+    for (unsigned i = 0; i < count; ++i)
+        printf(" %c", memory[from + i] ? memory[from + i] : '.');
+    printf("\n");
+}
+static void show_all(void) {
+    show(0x0000, 8);    // 첫 쪽의 처음
+    show(0x003C, 4);    // 첫 쪽의 끝
+    show(0x0040, 8);    // 둘째 쪽의 처음
+}
+
+int main(void) {
+    printf("0x003C에 열 바이트를 한 번에 쓰면\n");
+    device_write(0x003C, "ABCDEFGHIJ", 10);
+    show_all();
+
+    memset(memory, 0, sizeof memory);
+    printf("쪽 경계에서 나눠 쓰면\n");
+    write_split(0x003C, "ABCDEFGHIJ", 10);
+    show_all();
+}
+```
+
+```text
+0x003C에 열 바이트를 한 번에 쓰면
+  0x0000: E F G H I J . .
+  0x003C: A B C D
+  0x0040: . . . . . . . .
+쪽 경계에서 나눠 쓰면
+  0x003C부터 4바이트
+  0x0040부터 6바이트
+  0x0000: . . . . . . . .
+  0x003C: A B C D
+  0x0040: E F G H I J . .
+```
+
+- **한 번의 쓰기는 한 쪽 안에서 끝난다**: 이 칩의 한 쪽은 64바이트이고, 쪽은 64의 배수인 번지에서 시작합니다. 한 전송으로 64바이트까지 쓸 수 있지만, 쪽의 끝을 넘으면 다음 쪽으로 가지 않고 그 쪽의 처음으로 돌아가 덮어씁니다
+- **첫 출력이 그 사고다**: 0x003C부터 열 바이트를 쓰니 넷만 제자리에 들어가고, 나머지 여섯이 0x0000부터 적혔습니다. 오류는 나지 않습니다
+- **경계에서 끊는다**: 이 쪽에 남은 자리만큼만 쓰고, 나머지는 다음 쪽의 처음부터 다시 씁니다
+- **쪽의 크기는 칩마다 다르다**: 8바이트, 16바이트, 32바이트인 칩도 있습니다. 데이터시트에서 봅니다
+
+## 쓴 뒤에는 기다린다
+
+```c nocheck frag
+// 24LC256을 읽고 쓴다. 번지는 두 바이트이고 윗바이트가 먼저다
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+
+int eeprom_read(int fd, int address, uint16_t where, uint8_t* buf, uint16_t len) {
+    uint8_t at[2] = {(uint8_t)(where >> 8), (uint8_t)where};
+    struct i2c_msg msgs[2] = {
+        {.addr = (uint16_t)address, .flags = 0, .len = 2, .buf = at},
+        {.addr = (uint16_t)address, .flags = I2C_M_RD, .len = len, .buf = buf},
+    };
+    struct i2c_rdwr_ioctl_data xfer = {.msgs = msgs, .nmsgs = 2};
+    return ioctl(fd, I2C_RDWR, &xfer) < 0 ? -1 : 0;
+}
+
+// 한 쪽 안에 드는 만큼만 쓴다. 쪽을 넘지 않게 나누는 것은 부르는 쪽의 일이다
+int eeprom_write_page(int fd, int address, uint16_t where, const uint8_t* data,
+                      size_t len) {
+    uint8_t out[2 + 64] = {(uint8_t)(where >> 8), (uint8_t)where};
+    if (len > 64) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(out + 2, data, len);
+    struct i2c_msg msg = {.addr = (uint16_t)address, .flags = 0, .buf = out};
+    msg.len = (uint16_t)(2 + len);
+    struct i2c_rdwr_ioctl_data xfer = {.msgs = &msg, .nmsgs = 1};
+    if (ioctl(fd, I2C_RDWR, &xfer) < 0)
+        return -1;
+
+    // 적는 동안 장치는 주소에 대답하지 않는다. 대답할 때까지 번지만 보내 본다
+    msg.len = 2;
+    for (int tries = 0; tries < 25; ++tries) {
+        struct timespec ms = {.tv_nsec = 1000000};
+        clock_nanosleep(CLOCK_MONOTONIC, 0, &ms, nullptr);
+        if (ioctl(fd, I2C_RDWR, &xfer) >= 0)
+            return 0;
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+```
+
+- **정지 조건에서 적기 시작한다**: 전송이 끝나면 칩이 받은 바이트를 실제로 적기 시작하고, 길어야 5ms가 걸립니다. 그동안은 주소에 대답하지 않습니다
+- **대답할 때까지 물어본다**: 그래서 다음 쪽을 쓰기 전에, 대답이 올 때까지 짧은 전송을 보내 봅니다. 위의 코드는 번지 두 바이트만 보냅니다. 데이터가 없으니 적히는 것은 없습니다
+- **끝없이 묻지는 않는다**: 25번(25ms쯤) 물어도 대답이 없으면 그만둡니다. 커널의 EEPROM 드라이버도 25ms를 한도로 잡습니다
+- **쓴 것을 다시 읽어 견준다**: 쓰기가 조용히 실패하는 길이 여럿이므로, 중요한 값은 읽어서 확인합니다
+
+## 닳는다
+
+- **지우고 쓰는 횟수에 끝이 있다**: 이 칩은 백만 번을 보장합니다. 많아 보이지만 1초에 한 번 쓰면 열이틀이면 다 씁니다
+- **바뀔 때만 쓴다**: 쓰기 전에 읽어서 같으면 쓰지 않습니다. 자주 바뀌는 값은 EEPROM에 둘 것이 아닙니다
+- **두면 오래간다**: 적어 둔 내용은 200년 넘게 남는다고 적혀 있습니다
+
+## 쓰기 막는 핀
+
+- **WP 핀**: 전원 쪽에 이으면 칩 전체에 쓰기가 막히고, GND에 이으면 풀립니다. 읽기는 그대로 됩니다
+- **막혀 있어도 대답은 한다**: 쓰기 전송에 칩은 평소처럼 ACK를 내지만 적지 않습니다. 전송이 성공했는데 내용이 그대로라면 이 핀을 봅니다
+
+## 커널에 맡기기
+
+- **at24 드라이버**: 커널에 이 계열의 드라이버가 있습니다. 칩의 이름과 주소를 알려 주면 `eeprom`이라는 파일이 생기고, 그 파일을 읽고 쓰면 쪽 나누기와 기다림을 드라이버가 합니다([「new_device로 붙여 보기」](#/read/i2c-dev/kd-new-device))
+- **이름이 크기를 정한다**: `24c256`, `24c32`처럼 크기가 든 이름을 줍니다. 틀린 이름을 주면 번지의 바이트 수가 어긋나 내용을 망가뜨릴 수 있다고 드라이버의 소스가 경고합니다
+- **보드에 이미 있는 EEPROM**: 확장 보드의 정보를 담은 것처럼 남이 쓰는 EEPROM이 있습니다. 내 것이 아니면 쓰지 않습니다([「켜기와 버스 번호」](#/read/i2c-dev/pi-enable))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 장치를 배열로 흉내 낸 것입니다. 둘째 코드는 조각이라 컴파일만 했습니다. 주소의 꼴, 두 바이트 번지, 64바이트 쪽과 경계에서 돌아가는 것, 5ms와 그동안 대답하지 않는다는 것, WP 핀이 높을 때 ACK는 하되 적지 않는다는 것, 백만 번과 200년은 Microchip의 24AA256/24LC256/24FC256 데이터시트(DS21203P)에서 확인했습니다. 드라이버의 이름들, 25ms 한도, 틀린 설정이 데이터를 잃게 한다는 경고는 커널 6.12의 at24.c에서, `eeprom` 파일은 같은 판의 nvmem 소스에서 보았습니다. 대답을 기다릴 때 번지 두 바이트만 보내는 것은 데이터시트의 "주소 바이트를 다시 보내 본다"를 `I2C_RDWR`로 할 수 있게 제가 바꾼 것입니다. {/* 확인 필요: 24LC256(또는 24C32가 달린 RTC 모듈)에서 eeprom_write_page로 쓴 뒤 eeprom_read로 같은 값이 읽히는지, 쓰기 직후의 전송이 실제로 몇 번 실패하는지 볼 것. 번지만 보내는 전송이 내용을 건드리지 않는지도 */}
+</Note>
+
+## 정리
+
+- 24 계열 EEPROM은 0x50~0x57에 있고, 큰 칩은 번지가 두 바이트(윗바이트 먼저)다
+- 쓰기는 쪽 경계를 넘지 않게 나눠 보내고, 쓸 때마다 칩이 다시 대답할 때까지(길어야 5ms) 기다린다
+- 쓰는 횟수에 끝이 있으므로 바뀔 때만 쓰고, 쓴 것은 다시 읽어 확인한다
+
+## 참고 문서
+
+- [Microchip: 24AA256/24LC256/24FC256 데이터시트 DS21203P(주소, 쪽 쓰기, 쓰는 시간, 대답 기다리기, WP)](https://ece-classes.usc.edu/ee459/library/datasheets/24LC256.pdf)
+- [리눅스 커널 6.12: drivers/misc/eeprom/at24.c(칩의 이름, 쓰기 한도 25ms, 설정을 틀렸을 때의 경고)](https://github.com/torvalds/linux/blob/v6.12/drivers/misc/eeprom/at24.c)

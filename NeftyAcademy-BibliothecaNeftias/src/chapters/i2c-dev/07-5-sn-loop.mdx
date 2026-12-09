@@ -1,0 +1,302 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '센서를 주기적으로 재는 프로그램: 한 번의 측정, 주기 지키기, 실패했을 때, 전체 코드';
+export const terms = [];
+
+앞의 네 쪽에서 만든 것을 하나로 이어, 1초마다 한 번씩 재어 값을 찍는 프로그램을 만듭니다. 새로 볼 것은 주기를 지키는 법과, 재다가 실패했을 때 하는 일입니다.
+
+## 한 번의 측정
+
+- **시키고 기다린다**: `ctrl_meas`에 forced의 값(0x25)을 쓰고 10ms를 쉽니다. 모두 1번씩 재면 길어야 9.3ms입니다([「설정 레지스터」](#/read/i2c-dev/sn-config))
+- **끝났는지 보고 읽는다**: `status`(0xF3)의 3번 비트 `measuring`이 0이면 0xF7부터 여덟 바이트를 한 전송으로 읽어 계산합니다([「보상식 계산」](#/read/i2c-dev/sn-compensate))
+
+## 주기 지키기
+
+```c nocheck norun
+// 주기를 지키는 두 방법: 일한 뒤 주기만큼 쉬기, 다음 시각까지 쉬기
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <time.h>
+
+enum { PERIOD_MS = 100, WORK_MS = 30, ROUNDS = 5 };
+
+static struct timespec now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t;
+}
+static long ms_between(struct timespec a, struct timespec b) {
+    return (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+}
+static void add_ms(struct timespec* t, long ms) {
+    t->tv_nsec += ms * 1000000;
+    t->tv_sec += t->tv_nsec / 1000000000;
+    t->tv_nsec %= 1000000000;
+}
+// 지금부터 ms만큼 쉰다
+static void sleep_ms(long ms) {
+    struct timespec t = {.tv_sec = ms / 1000, .tv_nsec = ms % 1000 * 1000000};
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &t, nullptr);
+}
+
+int main(void) {
+    printf("일한 뒤 주기만큼:");
+    struct timespec start = now();
+    for (int i = 0; i < ROUNDS; ++i) {
+        printf(" %ld", ms_between(start, now()));
+        sleep_ms(WORK_MS);      // 재는 일을 흉내 낸다
+        sleep_ms(PERIOD_MS);    // 그 뒤에 주기만큼 쉰다
+    }
+
+    printf("\n다음 시각까지:   ");
+    start = now();
+    struct timespec next = start;
+    for (int i = 0; i < ROUNDS; ++i) {
+        printf(" %ld", ms_between(start, now()));
+        sleep_ms(WORK_MS);
+        add_ms(&next, PERIOD_MS);    // 다음에 깨어날 시각을 정해 두고
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+    }
+    printf("\n");
+}
+```
+
+```text
+일한 뒤 주기만큼: 0 130 260 391 521
+다음 시각까지:    0 101 201 301 401
+```
+
+- **일한 뒤 주기만큼 쉬면 밀린다**: 일하는 데 걸린 30ms가 바퀴마다 더해져 100ms 주기가 130ms가 됩니다. 1초 주기에서 10ms씩만 밀려도 한 시간이면 36초입니다
+- **깨어날 시각을 정해 둔다**: 그 시각에 주기를 더해 가며 `TIMER_ABSTIME`으로 "언제까지" 쉽니다. 일하는 시간이 달라져도 깨어나는 때는 같고, 1ms쯤의 늦음은 쌓이지 않습니다
+- **시계는 `CLOCK_MONOTONIC`**: 날짜와 시각을 고쳐도 뛰지 않는 시계입니다
+- **주기를 넘겼다면**: 정한 시각이 이미 지났으면 쉬지 않고 바로 돌아와, 밀린 만큼을 잇달아 따라잡습니다
+
+## 전체 프로그램
+
+```c nocheck norun
+// BME280으로 온도, 기압, 습도를 1초마다 한 번씩 잰다
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { ADDRESS = 0x76, PERIOD_S = 1 };
+enum {
+    REG_CALIB_A = 0x88,    // 온도와 기압의 계수, 끝에 H1
+    REG_ID = 0xD0,
+    REG_RESET = 0xE0,
+    REG_CALIB_B = 0xE1,    // 습도의 나머지 계수
+    REG_CTRL_HUM = 0xF2,
+    REG_STATUS = 0xF3,
+    REG_CTRL_MEAS = 0xF4,
+    REG_CONFIG = 0xF5,
+    REG_DATA = 0xF7,
+};
+
+struct calib {
+    uint16_t t1;
+    int16_t t2, t3;
+    uint16_t p1;
+    int16_t p2, p3, p4, p5, p6, p7, p8, p9;
+    uint8_t h1;
+    int16_t h2;
+    uint8_t h3;
+    int16_t h4, h5;
+    int8_t h6;
+};
+
+static int reg_read(int fd, uint8_t reg, uint8_t* buf, size_t len) {
+    struct i2c_msg msgs[2] = {
+        {.addr = ADDRESS, .flags = 0, .len = 1, .buf = &reg},
+        {.addr = ADDRESS, .flags = I2C_M_RD, .len = (uint16_t)len, .buf = buf},
+    };
+    struct i2c_rdwr_ioctl_data xfer = {.msgs = msgs, .nmsgs = 2};
+    return ioctl(fd, I2C_RDWR, &xfer) < 0 ? -1 : 0;
+}
+
+static int reg_write(int fd, uint8_t reg, uint8_t value) {
+    uint8_t out[2] = {reg, value};
+    struct i2c_msg msg = {.addr = ADDRESS, .flags = 0, .len = 2, .buf = out};
+    struct i2c_rdwr_ioctl_data xfer = {.msgs = &msg, .nmsgs = 1};
+    return ioctl(fd, I2C_RDWR, &xfer) < 0 ? -1 : 0;
+}
+
+static void sleep_ms(long ms) {
+    struct timespec t = {.tv_sec = ms / 1000, .tv_nsec = ms % 1000 * 1000000};
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &t, nullptr);
+}
+
+// status의 mask 비트가 0이 될 때까지 기다린다. 끝내 안 되면 -1
+static int wait_clear(int fd, uint8_t mask) {
+    for (int tries = 0; tries < 20; ++tries) {
+        uint8_t status;
+        if (reg_read(fd, REG_STATUS, &status, 1) < 0)
+            return -1;
+        if ((status & mask) == 0)
+            return 0;
+        sleep_ms(2);
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+static uint16_t u16(const uint8_t* b) { return (uint16_t)(b[0] | b[1] << 8); }
+static int16_t s16(const uint8_t* b) { return (int16_t)u16(b); }
+
+// 칩을 확인하고, 처음 상태로 돌리고, 계수를 읽고, 설정을 쓴다
+static int setup(int fd, struct calib* c) {
+    uint8_t id;
+    if (reg_read(fd, REG_ID, &id, 1) < 0)
+        return -1;
+    if (id != 0x60) {
+        fprintf(stderr, "BME280이 아니다(ID 0x%02X)\n", id);
+        errno = ENODEV;
+        return -1;
+    }
+    if (reg_write(fd, REG_RESET, 0xB6) < 0)
+        return -1;
+    sleep_ms(3);    // 다시 켜지는 데 2ms까지 걸린다
+    if (wait_clear(fd, 0x01) < 0)    // 계수를 옮겨 싣는 동안은 기다린다
+        return -1;
+
+    uint8_t a[26], b[7];
+    if (reg_read(fd, REG_CALIB_A, a, sizeof a) < 0 ||
+        reg_read(fd, REG_CALIB_B, b, sizeof b) < 0)
+        return -1;
+    *c = (struct calib){
+        .t1 = u16(a + 0),  .t2 = s16(a + 2),  .t3 = s16(a + 4),
+        .p1 = u16(a + 6),  .p2 = s16(a + 8),  .p3 = s16(a + 10),
+        .p4 = s16(a + 12), .p5 = s16(a + 14), .p6 = s16(a + 16),
+        .p7 = s16(a + 18), .p8 = s16(a + 20), .p9 = s16(a + 22),
+        .h1 = a[25],       .h2 = s16(b + 0),  .h3 = b[2],
+        .h4 = (int16_t)((int8_t)b[3] * 16 | (b[4] & 0x0F)),
+        .h5 = (int16_t)((int8_t)b[5] * 16 | (b[4] >> 4)),
+        .h6 = (int8_t)b[6],
+    };
+
+    // 거르개 없음. 습도 1번은 다음에 ctrl_meas를 쓸 때부터 적용된다
+    if (reg_write(fd, REG_CONFIG, 0x00) < 0)
+        return -1;
+    return reg_write(fd, REG_CTRL_HUM, 0x01);
+}
+
+struct reading {
+    double celsius, hpa, percent;
+};
+
+// 한 번 재게 시키고, 끝나기를 기다려, 값을 읽어 보상한다
+static int measure(int fd, const struct calib* c, struct reading* out) {
+    if (reg_write(fd, REG_CTRL_MEAS, 0x25) < 0)    // 온도 1번, 기압 1번, 한 번 재기
+        return -1;
+    sleep_ms(10);    // 이 설정에서 가장 길어야 9.3ms
+    if (wait_clear(fd, 0x08) < 0)
+        return -1;
+
+    uint8_t d[8];
+    if (reg_read(fd, REG_DATA, d, sizeof d) < 0)    // 여덟 바이트를 한 전송으로
+        return -1;
+    int32_t raw_p = (int32_t)d[0] << 12 | d[1] << 4 | d[2] >> 4;
+    int32_t raw_t = (int32_t)d[3] << 12 | d[4] << 4 | d[5] >> 4;
+    int32_t raw_h = (int32_t)d[6] << 8 | d[7];
+
+    double a = (raw_t / 16384.0 - c->t1 / 1024.0) * c->t2;
+    double b = raw_t / 131072.0 - c->t1 / 8192.0;
+    int32_t t_fine = (int32_t)(a + b * b * c->t3);
+    out->celsius = t_fine / 5120.0;
+
+    a = t_fine / 2.0 - 64000.0;
+    b = a * a * c->p6 / 32768.0 + a * c->p5 * 2.0;
+    b = b / 4.0 + c->p4 * 65536.0;
+    a = (c->p3 * a * a / 524288.0 + c->p2 * a) / 524288.0;
+    a = (1.0 + a / 32768.0) * c->p1;
+    if (a == 0.0) {
+        errno = ERANGE;    // 0으로 나누게 되는 계수다
+        return -1;
+    }
+    double p = (1048576.0 - raw_p - b / 4096.0) * 6250.0 / a;
+    a = c->p9 * p * p / 2147483648.0;
+    b = p * c->p8 / 32768.0;
+    out->hpa = (p + (a + b + c->p7) / 16.0) / 100.0;
+
+    double x = t_fine - 76800.0;
+    double offset = c->h4 * 64.0 + c->h5 / 16384.0 * x;
+    double curve = 1.0 + c->h6 / 67108864.0 * x * (1.0 + c->h3 / 67108864.0 * x);
+    double h = (raw_h - offset) * (c->h2 / 65536.0 * curve);
+    h *= 1.0 - c->h1 * h / 524288.0;
+    out->percent = h > 100.0 ? 100.0 : h < 0.0 ? 0.0 : h;
+    return 0;
+}
+
+int main(void) {
+    int fd = open("/dev/i2c-1", O_RDWR);
+    if (fd < 0) {
+        perror("/dev/i2c-1");
+        return 1;
+    }
+    struct calib c;
+    if (setup(fd, &c) < 0) {
+        perror("setup");
+        return 1;
+    }
+
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    int failures = 0;
+    for (;;) {
+        struct reading r;
+        if (measure(fd, &c, &r) == 0) {
+            failures = 0;
+            printf("%.2f C  %.2f hPa  %.1f %%\n", r.celsius, r.hpa, r.percent);
+            fflush(stdout);
+        } else {
+            perror("measure");
+            // 세 번 잇달아 안 되면 센서가 꺼졌다 켜졌을 수 있다
+            // 그때는 처음부터 다시 맞춘다
+            if (++failures >= 3 && setup(fd, &c) == 0)
+                failures = 0;
+        }
+        next.tv_sec += PERIOD_S;
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+    }
+}
+```
+
+- **`setup`**: ID 확인, 리셋, 계수 읽기, `config`와 `ctrl_hum` 쓰기입니다([「칩 ID 확인」](#/read/i2c-dev/sn-id), [「보정 계수 읽기」](#/read/i2c-dev/sn-calib))
+- **`wait_clear`**: 리셋 뒤에는 `im_update`(0x01)를, 측정 뒤에는 `measuring`(0x08)을 기다립니다
+- **주소와 버스 번호는 맨 위에**: 모듈이 0x77이거나 버스가 다르면 거기를 고칩니다([「켜기와 버스 번호」](#/read/i2c-dev/pi-enable))
+- **끝내는 법**: Ctrl+C입니다. 칩은 한 번 재면 스스로 잠들므로, 프로그램이 죽어도 칩이 계속 돌지는 않습니다
+
+## 실패했을 때
+
+- **한 번의 실패는 건너뛴다**: 그 바퀴는 값을 찍지 않고 다음 주기에 다시 잽니다. 앞의 값이나 0을 대신 찍으면 받는 쪽이 잰 값과 가릴 수 없습니다([「오류 값 읽기」](#/read/i2c-dev/ap-errors))
+- **잇달아 실패하면 처음부터**: 센서의 전원이 끊겼다 돌아오면 설정이 처음 값으로 돌아갑니다. 세 번 잇달아 실패하면 `setup`을 다시 부릅니다
+- **전송은 되는데 설정만 날아간 경우**: 이때는 `ctrl_hum`이 0이라 습도의 날 값이 0x8000으로 읽힙니다. 위의 코드는 이것까지 살피지는 않습니다
+
+## 다르게 하는 길
+
+- **더 자주 재야 하면 normal 모드**: 설정을 한 번 써 두고 여덟 바이트를 읽기만 합니다. 칩보다 자주 읽으면 같은 값이 거듭 읽힙니다
+- **커널의 드라이버에 맡길 수도 있다**: `config.txt`에 `dtoverlay=i2c-sensor,bme280`을 적으면 드라이버가 이 칩을 맡습니다([「사용자 공간 대신 드라이버에 맡기기」](#/read/i2c-dev/kd-bind))
+- **드라이버와 함께 돌리지 않는다**: `I2C_RDWR`은 드라이버가 쓰는 주소라도 막아 주지 않습니다. `i2cdetect`에 `UU`로 보이는 주소라면 이 프로그램을 돌리지 않습니다([「Device or resource busy」](#/read/i2c-dev/kd-busy))
+
+<Note>
+주기의 보기는 우분투 24.04의 GCC 14로 돌린 그때의 출력이고, 돌릴 때마다 1ms쯤 다릅니다. 전체 프로그램은 GCC 14와 clang으로 컴파일만 했고, I2C가 없는 곳이라 `/dev/i2c-1`을 여는 데서 끝났습니다. `status`의 두 비트와 재는 시간, forced 뒤에 잠든다는 것은 BME280 데이터시트 1.6판에서, `TIMER_ABSTIME`의 동작은 clock_nanosleep 설명서에서, 오버레이는 펌웨어의 README에서, `I2C_RDWR`이 주소를 살피지 않는다는 것은 커널 6.12의 i2c-dev.c에서 확인했습니다. 세 번이라는 수는 제가 정했고, 전원이 끊겼다 돌아온 칩의 동작은 "켜진 직후에는 잠든 상태"라는 데서 미루어 적었습니다. {/* 확인 필요: BME280 모듈에 붙여 값이 1초마다 나오는지, 센서의 전원선을 뺐다 꽂으면 perror 세 번 뒤에 다시 값이 나오는지 볼 것. 라즈베리파이 OS의 GCC가 -std=c23과 nullptr를 받는지도 */}
+</Note>
+
+## 정리
+
+- 한 번의 측정은 forced를 쓰고, 기다리고, `measuring`이 0인 것을 보고, 여덟 바이트를 읽어 계산하는 것이다
+- 주기는 다음에 깨어날 시각을 정해 두고 그때까지 쉬어서 지킨다. 일한 뒤 주기만큼 쉬면 밀린다
+- 실패한 바퀴는 건너뛰고, 잇달아 실패하면 칩을 처음부터 다시 맞춘다
+
+## 참고 문서
+
+- [Bosch Sensortec: BME280 데이터시트 1.6판(forced 모드의 흐름, status, 재는 시간)](https://cdn.sparkfun.com/assets/5/3/0/f/7/BME280_Datasheet.pdf)
+- [clock_nanosleep(2) 설명서, man-pages 6.19(TIMER_ABSTIME, 쓸 수 있는 시계)](https://man7.org/linux/man-pages/man2/clock_nanosleep.2.html)
+- [Raspberry Pi 펌웨어: 오버레이 README(i2c-sensor의 bme280)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)
+- [리눅스 커널 6.12: drivers/i2c/i2c-dev.c(주소 검사는 I2C_SLAVE에만 있다)](https://github.com/torvalds/linux/blob/v6.12/drivers/i2c/i2c-dev.c)

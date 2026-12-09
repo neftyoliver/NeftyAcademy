@@ -1,0 +1,162 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '깊이 겹친 글은 스택을 쓴다: 한 단에 드는 스택, cJSON의 1000단 한계, 읽기 전에 깊이를 재어 끊기';
+export const terms = [];
+
+배열 안의 배열 안의 배열. 깊이 겹친 글을 읽을 때 cJSON은 한 단 내려갈 때마다 함수가 저 자신을 다시 부릅니다. 그때마다 스택을 씁니다. `[[[[...`를 수만 번 겹친 글은 몇십 킬로바이트밖에 안 되지만 스택을 다 써서 프로그램을 죽일 수 있습니다. cJSON은 깊이에 한계를 두어 이것을 막습니다.
+
+```c nocheck pkg=libcjson
+// Deep nesting costs stack, not heap. Measure it, and refuse deep texts
+// before parsing them.
+#include <cjson/cJSON.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uintptr_t lowest; // the lowest stack address seen inside a hook
+
+// Where the stack is now. A builtin of GCC and clang; the address of a
+// local variable would not do, because sanitizers move locals elsewhere.
+static uintptr_t stack_now(void)
+{
+    return (uintptr_t)__builtin_frame_address(0);
+}
+
+static void note_stack(void)
+{
+    if (lowest == 0 || stack_now() < lowest)
+        lowest = stack_now();
+}
+
+static void *watching_malloc(size_t size)
+{
+    note_stack();
+    return malloc(size);
+}
+
+static void watching_free(void *p)
+{
+    note_stack();
+    free(p);
+}
+
+// The deepest nesting of [ and { in a text, without parsing it.
+static int max_depth(const char *text, size_t len)
+{
+    int depth = 0, deepest = 0;
+    bool in_string = false;
+    for (size_t i = 0; i < len; i++) {
+        char c = text[i];
+        if (in_string) {
+            if (c == '\\')
+                i++;
+            else if (c == '"')
+                in_string = false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > deepest)
+                deepest = depth;
+        } else if (c == ']' || c == '}') {
+            depth--;
+        }
+    }
+    return deepest;
+}
+
+// Stack used between here and the deepest hook call, while a text of
+// that many nested arrays is parsed or its tree is deleted.
+static size_t stack_used(int levels, cJSON **tree, bool deleting)
+{
+    static char text[2100];
+    uintptr_t base = stack_now();
+    memset(text, '[', (size_t)levels);
+    memset(text + levels, ']', (size_t)levels);
+    text[2 * levels] = '\0';
+    lowest = 0;
+    if (deleting)
+        cJSON_Delete(*tree);
+    else
+        *tree = cJSON_Parse(text);
+    return lowest != 0 ? base - lowest : 0;
+}
+
+int main(void)
+{
+    cJSON_Hooks hooks = {watching_malloc, watching_free};
+    cJSON_InitHooks(&hooks);
+
+    cJSON *shallow = NULL, *deep = NULL, *too_deep = NULL;
+    size_t p100 = stack_used(100, &shallow, false);
+    size_t p1000 = stack_used(1000, &deep, false);
+    stack_used(1001, &too_deep, false);
+    printf("1000 levels: %s, 1001 levels: %s\n", deep ? "parsed" : "refused",
+           too_deep ? "parsed" : "refused");
+    printf("parsing: %zu bytes of stack for each level\n", (p1000 - p100) / 900);
+    size_t d100 = stack_used(100, &shallow, true);
+    size_t d1000 = stack_used(1000, &deep, true);
+    printf("deleting: %zu bytes of stack for each level\n", (d1000 - d100) / 900);
+
+    const char *texts[] = {
+        "{\"a\": {\"b\": [1, {\"c\": 2}]}}",
+        "{\"s\": \"[[[[ not nesting ]]]]\"}",
+        "[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]",
+    };
+    for (int i = 0; i < 3; i++) {
+        int depth = max_depth(texts[i], strlen(texts[i]));
+        printf("depth %2d: %s\n", depth, depth > 16 ? "refused before parsing"
+                                                    : "allowed");
+    }
+    return 0;
+}
+```
+
+```text
+1000 levels: parsed, 1001 levels: refused
+parsing: 192 bytes of stack for each level
+deleting: 32 bytes of stack for each level
+depth  4: allowed
+depth  1: allowed
+depth 17: refused before parsing
+```
+
+보기는 cJSON의 할당 함수가 불릴 때마다 스택이 어디까지 내려왔는지를 적어 둡니다. 100단짜리와 1000단짜리 글에서 잰 것의 차이를 900으로 나누면 한 단의 값이 나옵니다.
+
+## 잰 것
+
+- **읽을 때 한 단에 192바이트다**: 이 기계의 패키지로 잰 값입니다. 1000단이면 192킬로바이트입니다
+- **지울 때 한 단에 32바이트다**: `cJSON_Delete`도 아래로 내려갈 때 저 자신을 부릅니다. 읽을 때보다 훨씬 적습니다
+- **찍기와 베끼기도 깊이만큼 내려간다**: 재지는 않았습니다
+- **힙은 조금 쓴다**: 1000단짜리 글의 나무는 64킬로바이트입니다. 깊이의 문제는 스택에 있습니다
+
+## 한계
+
+- **1000단까지 받는다**: `CJSON_NESTING_LIMIT`입니다. 1001단에서 거절했습니다. README는 스택이 넘치는 것을 막으려는 것이라고 적습니다
+- **리눅스의 주 스레드에는 넉넉하다**: 스택이 보통 8메가바이트입니다. 192킬로바이트는 그 안입니다
+- **작은 스택에서는 1000도 깊다**: 스레드를 만들 때 스택을 작게 잡았거나, 스레드의 기본 스택이 작은 C 라이브러리를 쓰는 시스템이 그렇습니다. 메시지를 다루는 스레드의 스택이 64킬로바이트라면 300단쯤에서 넘칩니다
+- **한계를 낮추려면 cJSON을 직접 지어야 한다**: `-DCJSON_NESTING_LIMIT=32`를 주고 `cJSON.c`를 짓습니다. 패키지의 라이브러리는 1000으로 굳어 있습니다([「소스 두 파일 넣기」](#/read/cjson/st-add))
+
+## 읽기 전에 재기
+
+- **패키지를 쓰면서 한계를 낮추는 길**: 보기의 `max_depth`입니다. 글을 한 번 훑으며 여는 괄호에서 하나 올리고 닫는 괄호에서 하나 내립니다. 가장 높이 올라간 값이 깊이입니다
+- **문자열 안의 괄호는 세지 않는다**: 둘째 글이 깊이 1로 나왔습니다. 따옴표를 만나면 닫는 따옴표까지 건너뛰고, 역빗금 뒤의 글자는 넘어갑니다
+- **내 형식에 맞는 한계를 둔다**: 보드가 주고받는 메시지는 서너 단이면 됩니다. 보기는 16을 넘으면 읽지 않습니다. 바른 글인지는 보지 않습니다. 그것은 읽을 때 cJSON이 봅니다
+- **손으로 지은 나무에는 한계가 없다**: 한계는 읽을 때만 듣습니다. 프로그램이 값을 겹겹이 더해 만든 나무는 얼마든지 깊어질 수 있고, 그것을 찍거나 지우면 그만큼 내려갑니다. 받은 값으로 나무를 지을 때에는 깊이를 스스로 끊습니다
+
+<Note>
+보기는 우분투 24.04(x86-64)에서 GCC 14와 clang 18, 패키지의 cJSON 1.7.17로 지어 돌렸습니다. 주소 검사기를 켠 것과 끈 것, 두 컴파일러에서 같은 수가 나왔습니다. 스택의 자리는 GCC와 clang의 `__builtin_frame_address`로 얻었습니다. 지역 변수의 주소로 재려던 처음 판은 주소 검사기가 지역 변수를 다른 곳에 두는 바람에 0이 나왔습니다. 객체를 겹친 글도 따로 재 보았고 한 단에 192바이트로 같았습니다. 한 단의 값은 cJSON을 지은 컴파일러와 옵션에 따라 달라집니다. ARM 보드에서는 재지 않았습니다. 64킬로바이트 스택에서 300단쯤이라는 것은 이 수로 나눈 것입니다.
+{/* 확인 필요: 라즈베리파이(64비트, 32비트)의 패키지에서 한 단에 드는 스택을 재 볼 것. 작은 스택의 스레드에서 깊은 글을 읽어 실제로 넘치는지는 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- 깊이 겹친 글은 읽을 때 한 단마다 스택을 쓴다. 이 기계에서 한 단에 192바이트였다
+- cJSON은 1000단에서 끊는다. 작은 스택의 스레드에서는 그것도 깊다
+- 읽기 전에 괄호를 세어 깊이를 재고, 내 형식에 맞는 한계에서 끊는다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Deep Nesting Of Arrays And Objects)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)

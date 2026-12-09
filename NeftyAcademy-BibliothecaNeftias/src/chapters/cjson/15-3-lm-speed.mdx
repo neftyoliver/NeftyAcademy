@@ -1,0 +1,150 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '읽기와 찍기가 얼마나 빠른지 재어 보기: 작은 메시지, 큰 배열, 느린 곳이 어디인지, 빠르게 하는 길';
+export const terms = [];
+
+cJSON은 빠른 파서가 아닙니다. 단순한 파서입니다. 그래도 보드가 주고받는 작은 메시지에는 넘치게 빠릅니다. 얼마나 빠른지, 어디가 느린지를 재어 두면 속도를 걱정해야 할 때와 아닐 때를 가릴 수 있습니다. 아래 프로그램을 최적화를 켜고 지어 돌렸습니다.
+
+```c nocheck frag pkg=libcjson
+// Time the common operations. Build with -O2 and without sanitizers.
+#define _POSIX_C_SOURCE 200809L
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static void report(const char *what, double seconds, int rounds, size_t bytes)
+{
+    printf("%-34s %8.0f per second", what, rounds / seconds);
+    if (bytes > 0)
+        printf(", %5.1f MB/s", (double)bytes * rounds / seconds / 1e6);
+    printf("\n");
+}
+
+int main(void)
+{
+    const char *reading = "{\"device\": \"node7\", \"temp\": 21.5, \"seq\": 12}";
+    enum { ROUNDS = 200000 };
+    char buf[128];
+    volatile double sink = 0;
+
+    double start = now();
+    for (int i = 0; i < ROUNDS; i++) {
+        cJSON *root = cJSON_Parse(reading);
+        sink += cJSON_GetObjectItemCaseSensitive(root, "temp")->valuedouble;
+        cJSON_Delete(root);
+    }
+    report("parse a reading, read, delete", now() - start, ROUNDS, 0);
+
+    start = now();
+    for (int i = 0; i < ROUNDS; i++) {
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "device", "node7");
+        cJSON_AddNumberToObject(root, "temp", 21.5 + i % 10);
+        cJSON_AddNumberToObject(root, "seq", i);
+        char *text = cJSON_PrintUnformatted(root);
+        sink += text[0];
+        cJSON_free(text);
+        cJSON_Delete(root);
+    }
+    report("build, print, free, delete", now() - start, ROUNDS, 0);
+
+    cJSON *root = cJSON_Parse(reading);
+    cJSON *temp = cJSON_GetObjectItemCaseSensitive(root, "temp");
+    cJSON *seq = cJSON_GetObjectItemCaseSensitive(root, "seq");
+    start = now();
+    for (int i = 0; i < ROUNDS; i++) {
+        cJSON_SetNumberValue(temp, 21.5 + i % 10);
+        cJSON_SetNumberValue(seq, i);
+        cJSON_PrintPreallocated(root, buf, sizeof buf, false);
+        sink += buf[0];
+    }
+    report("set two numbers, print to buffer", now() - start, ROUNDS, 0);
+    cJSON_Delete(root);
+
+    // A large text: 100000 numbers, about 0.8 MB.
+    size_t size = 900000, used = 0;
+    char *big = malloc(size);
+    if (big == NULL)
+        return 1;
+    big[used++] = '[';
+    for (int i = 0; i < 100000; i++)
+        used += (size_t)sprintf(big + used, "%s%d.25", i > 0 ? "," : "", i);
+    strcpy(big + used, "]");
+    used++;
+    enum { BIG_ROUNDS = 20 };
+    start = now();
+    for (int i = 0; i < BIG_ROUNDS; i++)
+        cJSON_Delete(cJSON_Parse(big));
+    report("parse and delete 100000 numbers", now() - start, BIG_ROUNDS, used);
+    root = cJSON_Parse(big);
+    start = now();
+    for (int i = 0; i < BIG_ROUNDS; i++)
+        cJSON_free(cJSON_PrintUnformatted(root));
+    report("print 100000 numbers", now() - start, BIG_ROUNDS, used);
+    cJSON_Delete(root);
+    free(big);
+    return sink > 0 ? 0 : 1;
+}
+```
+
+한 번 돌린 결과입니다. 돌릴 때마다 조금씩 달라집니다.
+
+```text
+parse a reading, read, delete       3325940 per second
+build, print, free, delete          1600764 per second
+set two numbers, print to buffer    2460754 per second
+parse and delete 100000 numbers          94 per second,  83.7 MB/s
+print 100000 numbers                     29 per second,  25.8 MB/s
+```
+
+## 작은 메시지
+
+- **읽기는 1초에 삼백만 번쯤이다**: 44바이트짜리 측정값을 읽고, 값 하나를 꺼내고, 지우는 데까지입니다. 한 번에 0.3마이크로초입니다
+- **짓고 찍기는 그 절반쯤이다**: 객체를 짓고, 찍고, 풀고, 지우는 한 바퀴입니다
+- **나무를 두고 값만 바꿔 내 버퍼에 찍으면 더 빠르다**: 할당이 없어서입니다([「미리 잡은 버퍼에」](#/read/cjson/pr-buffer))
+- **보드에서는 느리겠지만 걱정할 일은 아니다**: 열 배 느려도 1초에 수십만 번입니다. 1초에 몇 번 보내는 측정값에서 JSON은 시간을 잡아먹는 곳이 아닙니다. 네트워크와 센서가 훨씬 느립니다
+
+## 큰 글
+
+- **읽기는 1초에 80메가바이트쯤이다**: 십만 개짜리 배열입니다. 값마다 `malloc`을 한 번씩 부르는 것이 시간의 큰 몫입니다
+- **찍기는 그 3분의 1이다**: 실수를 찍는 것이 느립니다. 15자리로 적어 보고, 다시 읽어 견주고, 안 맞으면 17자리로 다시 적습니다([「자릿수」](#/read/cjson/nm-precision))
+- **빠른 파서와는 차이가 크다**: 1초에 기가바이트를 읽는다고 내세우는 라이브러리들이 있습니다. 메가바이트 단위의 글을 자주 다룬다면 그쪽을 봅니다([「yyjson」](#/read/cjson/al-yyjson))
+
+## 느려지는 곳
+
+- **긴 배열을 번호로 돌기**: 값의 수의 제곱으로 느려집니다. 가장 흔한 함정입니다([「배열 돌기」](#/read/cjson/ac-array))
+- **항목이 많은 객체에서 이름으로 여러 번 찾기**: 찾을 때마다 처음부터 견줍니다([「객체에서 찾기」](#/read/cjson/ac-object))
+- **`cJSON_GetArraySize`를 되풀이의 조건에 넣기**: 돌 때마다 끝까지 셉니다
+- **큰 나무를 자주 베끼기**: 값마다 다시 잡습니다([「복제」](#/read/cjson/md-duplicate))
+
+## 빠르게 하려면
+
+- **먼저 잰다**: 느린 곳이 JSON인지부터 봅니다. 대개는 아닙니다
+- **할당을 줄인다**: 나무와 버퍼를 다시 쓰고, 풀에서 잡습니다([「할당자 바꾸기」](#/read/cjson/ow-hooks))
+- **글을 줄인다**: 이름을 짧게 하고, 필요 없는 항목을 빼고, 공백 없이 찍습니다
+- **그래도 모자라면 형식을 바꾼다**: 이진 형식은 읽을 것이 적습니다([「고르는 기준」](#/read/cjson/bn-choose))
+
+<Note>
+클라우드의 가상 머신(Xeon 2.1 GHz, vCPU 2개, 우분투 24.04)에서 GCC 14의 `-O2`로 짓고 패키지의 cJSON 1.7.17에 이어 돌렸습니다. 세 번 돌렸을 때 작은 메시지 읽기는 1초에 280만에서 350만 번 사이, 큰 글 읽기는 82에서 88 MB/s 사이였습니다. 표의 수는 그 가운데 한 번입니다. 프로그램은 이 책의 검사에서 지어지는 것까지만 확인하고 돌리지는 않습니다. 시간이 돌릴 때마다 달라서입니다. 라즈베리파이에서는 재지 않았습니다. 다른 라이브러리의 속도는 그쪽이 내세우는 말을 옮긴 것이고 재지 않았습니다.
+{/* 확인 필요: 라즈베리파이 4 와 5 에서 이 프로그램을 돌려 수를 넣을 것. "보드에서 열 배 느려도" 는 어림이다 */}
+</Note>
+
+## 정리
+
+- 작은 메시지는 1초에 백만 번 넘게 읽고 찍는다. 보드의 측정값에서는 속도를 걱정할 일이 없다
+- 큰 글에서는 값마다 하는 할당과 실수를 찍는 일이 느리다
+- 긴 배열을 번호로 돌거나 조건에서 개수를 세는 것이 가장 흔한 느린 곳이다
+
+## 참고 문서
+
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)
+- [cJSON 1.7.17: README(Arrays)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)

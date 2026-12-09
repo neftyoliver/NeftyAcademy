@@ -1,0 +1,170 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'mosquitto_publish의 인자 일곱, 글과 수와 바이트를 내용으로 싣기, 돌려준 0의 뜻, 토픽의 제약';
+export const terms = [];
+
+발행은 함수 하나입니다. `mosquitto_publish`에 토픽과 내용, QoS, 보관 여부를 줍니다. 내용은 바이트 덩어리입니다. 글자열이든 구조체든 라이브러리는 길이만큼의 바이트로만 봅니다. 무엇을 어떤 꼴로 실을지는 주고받는 쪽의 약속입니다.
+
+## 네 가지를 실어 보기
+
+```c nocheck pkg=libmosquitto
+#include <ctype.h>
+#include <mosquitto.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+struct app {
+    int subscribed;
+    int received;
+};
+
+static void on_subscribe(struct mosquitto *mosq, void *obj, int mid,
+                         int qos_count, const int *granted_qos)
+{
+    struct app *app = obj;
+
+    (void)mosq;
+    (void)mid;
+    (void)qos_count;
+    (void)granted_qos;
+    app->subscribed = 1;
+}
+
+/* 받은 것을 바이트로 찍고, 모두 찍을 수 있는 글자이면 글로도 찍는다 */
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message)
+{
+    struct app *app = obj;
+    const unsigned char *bytes = message->payload;
+    int printable = message->payloadlen > 0;
+
+    (void)mosq;
+    printf("%-16s %d bytes:", message->topic, message->payloadlen);
+    for (int i = 0; i < message->payloadlen; i++) {
+        printf(" %02x", bytes[i]);
+        printable = printable && isprint(bytes[i]);
+    }
+    if (printable) {
+        printf("  \"%.*s\"", message->payloadlen, (const char *)bytes);
+    }
+    printf("\n");
+    app->received++;
+}
+
+static void spin_until(struct mosquitto *mosq, const int *counter, int want)
+{
+    for (int i = 0; i < 100 && *counter < want; i++) {
+        mosquitto_loop(mosq, 50, 1);
+    }
+}
+
+int main(void)
+{
+    struct app app = {.subscribed = 0, .received = 0};
+
+    mosquitto_lib_init();
+    struct mosquitto *mosq = mosquitto_new("pb-publish", true, &app);
+    mosquitto_subscribe_callback_set(mosq, on_subscribe);
+    mosquitto_message_callback_set(mosq, on_message);
+    if (mosquitto_connect(mosq, "localhost", 1883, 60) != MOSQ_ERR_SUCCESS) {
+        fprintf(stderr, "cannot connect\n");
+        return 1;
+    }
+    mosquitto_subscribe(mosq, NULL, "demo/pub/#", 0);
+    spin_until(mosq, &app.subscribed, 1);
+
+    /* 글자열: 길이는 strlen 으로 센다. 끝의 0 은 보내지 않는다 */
+    const char *text = "21.5";
+    int rc = mosquitto_publish(mosq, NULL, "demo/pub/text", (int)strlen(text),
+                               text, 0, false);
+    printf("publish text:   %s\n", mosquitto_strerror(rc));
+
+    /* 수: 글로 바꿔서 보낸다. snprintf 가 돌려준 길이를 그대로 쓴다 */
+    char buffer[32];
+    int length = snprintf(buffer, sizeof buffer, "%.2f", 21.4567);
+    rc = mosquitto_publish(mosq, NULL, "demo/pub/number", length, buffer, 0,
+                           false);
+    printf("publish number: %s\n", mosquitto_strerror(rc));
+    memset(buffer, 'X', sizeof buffer);     /* 보낸 뒤에 버퍼를 덮어써 본다 */
+
+    /* 바이트: 가운데에 0 이 있어도 길이만큼 간다 */
+    const uint8_t raw[] = {0x01, 0x00, 0xff, 0x7f};
+    rc = mosquitto_publish(mosq, NULL, "demo/pub/raw", (int)sizeof raw, raw, 0,
+                           false);
+    printf("publish raw:    %s\n", mosquitto_strerror(rc));
+
+    /* 빈 내용 */
+    rc = mosquitto_publish(mosq, NULL, "demo/pub/empty", 0, NULL, 0, false);
+    printf("publish empty:  %s\n", mosquitto_strerror(rc));
+
+    spin_until(mosq, &app.received, 4);
+    mosquitto_disconnect(mosq);
+    mosquitto_destroy(mosq);
+    mosquitto_lib_cleanup();
+    return app.received == 4 ? 0 : 1;
+}
+```
+
+```text
+publish text:   No error.
+publish number: No error.
+publish raw:    No error.
+publish empty:  No error.
+demo/pub/text    4 bytes: 32 31 2e 35  "21.5"
+demo/pub/number  5 bytes: 32 31 2e 34 36  "21.46"
+demo/pub/raw     4 bytes: 01 00 ff 7f
+demo/pub/empty   0 bytes:
+```
+
+- **인자는 일곱이다**: 클라이언트, 메시지 ID를 받을 곳, 토픽, 내용의 길이, 내용, QoS, 보관 여부의 차례입니다
+- **내용은 길이와 포인터로 준다**: 끝의 0을 찾지 않습니다. 글자열은 `strlen`으로 센 길이를 주고, 끝의 0은 보내지 않습니다. 받은 쪽에 4바이트가 간 것이 보입니다
+- **수는 글로 바꿔 싣는 것이 무난하다**: `snprintf`가 돌려준 길이를 그대로 씁니다. 받는 쪽이 어떤 언어로 짜였든 읽을 수 있고, `mosquitto_sub`로 눈으로 볼 수 있습니다([「JSON」](#/read/mosquitto/pl-json))
+- **바이트도 그대로 간다**: 가운데에 0이 있어도 길이만큼 갑니다. 구조체를 통째로 싣는 것은 바이트 순서와 채움 때문에 받는 쪽과 어긋나기 쉽습니다([「CBOR과 Protobuf」](#/read/mosquitto/pl-binary))
+- **빈 내용도 된다**: 길이 0에 `NULL`을 줍니다. 보관 메시지를 지울 때 씁니다([「보관」](#/read/mosquitto/pb-retain))
+- **내용은 함수가 베껴 간다**: 보기는 발행한 바로 뒤에 버퍼를 `X`로 덮었는데 `21.46`이 갔습니다. 함수가 돌아오면 버퍼를 다시 써도 됩니다
+- **받는 쪽의 차례는 보낸 차례와 같았다**: 한 연결에서 QoS 0으로 보낸 넷이 그대로 왔습니다
+
+## 돌려준 0
+
+- **0은 보낼 것으로 받아 두었다는 뜻이다**: 브로커가 받았다는 뜻이 아닙니다. 발행한 네 줄이 받은 네 줄보다 모두 먼저 찍혔습니다
+- **정말 나가는 것은 루프가 한다**: 소켓에 바로 쓸 수 있으면 그 자리에서 쓰기도 하지만, 못 쓴 것과 QoS 1, 2의 절차는 루프를 돌려야 나아갑니다. 발행만 하고 루프를 돌리지 않는 프로그램은 메시지를 잃습니다([「메시지 ID와 완료 콜백」](#/read/mosquitto/pb-mid))
+- **붙어 있지 않으면 QoS 0은 4를 돌려준다**: `MOSQ_ERR_NO_CONN`입니다([「오류 값」](#/read/mosquitto/cl-errors))
+- **여러 스레드에서 불러도 된다**: 측정하는 스레드가 값을 발행하고, 루프는 다른 스레드가 돌리는 꼴이 흔합니다([「스레드 안전성」](#/read/mosquitto/lp-threads))
+
+## 토픽
+
+| 토픽 | 발행 |
+|---|---|
+| `sensors/node7/temp` | 된다 |
+| `sensors/+/temp`, `sensors/#` | 안 된다. 와일드카드는 구독에만 쓴다 |
+| 빈 글자열 | 안 된다 |
+| UTF-8이 아닌 바이트 | 안 된다 |
+
+- **발행하는 토픽은 하나로 정해진 이름이어야 한다**: 와일드카드가 들어 있으면 `MOSQ_ERR_INVAL`입니다. 브로커에 가기 전에 라이브러리가 막습니다
+- **`mosquitto_pub_topic_check`로 미리 볼 수 있다**: 사용자가 준 글로 토픽을 지을 때 씁니다. 발행해도 되는 토픽이면 0을 돌려줍니다
+- **토픽은 0으로 끝나는 글자열이다**: 내용과 달리 길이를 따로 주지 않습니다
+- **`$SYS` 아래에는 발행하지 못한다**: 브로커의 것입니다. `$SYS/test`에 발행해 보니 Mosquitto가 조용히 버렸습니다. 3.1.1에서는 PUBACK까지 정상으로 왔고, MQTT 5에서는 이유 코드 135(권한 없음)가 왔습니다([「토픽과 와일드카드」](#/read/mosquitto/mq-topics))
+
+## 크기
+
+- **내용 하나는 268,435,455바이트까지다**: MQTT가 정한 끝입니다. 넘기면 `MOSQ_ERR_PAYLOAD_SIZE`입니다
+- **그렇다고 크게 보내지 않는다**: 메시지 하나는 통째로 메모리에 올라가고, 통째로 브로커를 거쳐, 구독자마다 통째로 갑니다. 센서 값은 수십 바이트입니다. 사진 같은 큰 것은 다른 길로 보내고, MQTT로는 어디에 있는지만 알립니다
+- **브로커가 더 낮게 묶어 두기도 한다**: Mosquitto의 `message_size_limit`이 그것입니다([「브로커의 한계」](#/read/mosquitto/sc-limits))
+
+<Note>
+보기는 우분투 24.04(x86-64)에서 GCC 14와 clang 18로 지어, 같은 컴퓨터의 Mosquitto 2.0.18 브로커에 대고 돌렸습니다. 보기는 제가 발행한 것을 제가 구독해서 찍습니다. 인자의 뜻과 돌려주는 값은 헤더(mosquitto.h)의 주석에서 읽었습니다. 내용을 베껴 간다는 것은 소스(lib/actions.c)에서 QoS 1, 2의 경우를 읽었고, QoS 0은 보기에서 버퍼를 덮어써 본 것입니다. 받는 차례가 보낸 차례와 같다는 것은 이 보기에서 본 것이고, 규격이 한 연결의 같은 QoS 안에서 차례를 지키라고 한 것(4.6절)과 맞습니다. 표의 넷 가운데 빈 글자열은 소스에서 읽었고, 나머지는 [「오류 값」](#/read/mosquitto/cl-errors)의 보기에서 돌려 보았습니다. `$SYS/test`에 발행한 것은 `mosquitto_pub -d`로 본 것입니다. `$other/test`처럼 `$SYS`가 아닌 것은 구독자에게 갔습니다.
+{/* 확인 필요: 수 MB 짜리 메시지를 라즈베리파이에서 보냈을 때의 메모리와 시간은 재 보지 않았다. 다른 브로커가 $ 로 시작하는 토픽의 발행을 어떻게 다루는지는 모른다 */}
+</Note>
+
+## 정리
+
+- `mosquitto_publish(클라이언트, mid, 토픽, 길이, 내용, QoS, 보관)`으로 발행한다. 내용은 길이만큼의 바이트다
+- 돌려준 0은 받아 두었다는 뜻이다. 루프를 돌려야 나간다
+- 발행하는 토픽에는 와일드카드를 쓸 수 없다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mosquitto.h(mosquitto_publish)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Mosquitto 2.0.18: lib/actions.c](https://github.com/eclipse/mosquitto/blob/v2.0.18/lib/actions.c)
+- [OASIS: MQTT Version 3.1.1(3.3절: PUBLISH, 4.6절: 메시지의 차례)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)

@@ -1,0 +1,202 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '공유 구독: $share/무리/필터로 여럿이 일을 나눠 받기, 나뉘는 모습, 일꾼이 없을 때와 보관 메시지';
+export const terms = [];
+
+보통의 구독은 모두가 다 받습니다. 같은 필터를 구독한 셋이 있으면 메시지 하나가 셋에게 갑니다. 공유 구독은 무리 가운데 하나에게만 줍니다. 일을 여러 프로그램이 나눠 처리하게 할 때 씁니다. 필터의 앞에 `$share/무리 이름/`을 붙이면 됩니다.
+
+```text
+$share/crew/jobs/+
+```
+
+- **`$share` 다음이 무리의 이름이고, 그 뒤가 진짜 필터다**: 같은 이름으로 구독한 클라이언트들이 한 무리입니다
+- **발행하는 쪽은 아무것도 바꾸지 않는다**: `jobs/3`에 발행할 뿐입니다. 나누는 것은 브로커입니다
+- **보통의 구독과 함께 있을 수 있다**: `jobs/+`를 그냥 구독한 쪽은 전부 받습니다
+
+## 나뉘는 모습
+
+일꾼 a와 b가 `$share/crew/jobs/+`를, 기록하는 쪽이 `jobs/+`를 구독합니다. 일 열둘을 차례로 내면서 일꾼을 바꿔 봅니다. 6번 앞에서 b가, 9번 앞에서 a가 떠나고, 11번은 보관으로 낸 뒤에 새 일꾼 c가 들어옵니다.
+
+```c nocheck pkg=libmosquitto
+#include <mosquitto.h>
+#include <mqtt_protocol.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define JOBS 12
+
+struct member {
+    const char *filter;     /* 붙으면 구독할 필터 */
+    int subscribed;
+    char got[JOBS + 1];     /* 받은 일 번호의 자리에 x */
+};
+
+static void on_connect(struct mosquitto *mosq, void *obj, int reason, int flags,
+                       const mosquitto_property *properties)
+{
+    struct member *member = obj;
+
+    (void)flags;
+    (void)properties;
+    if (reason == 0 && member->filter != NULL) {
+        mosquitto_subscribe(mosq, NULL, member->filter, 1);
+    }
+}
+
+static void on_subscribe(struct mosquitto *mosq, void *obj, int mid, int count,
+                         const int *granted,
+                         const mosquitto_property *properties)
+{
+    (void)mosq;
+    (void)mid;
+    (void)count;
+    (void)granted;
+    (void)properties;
+    ((struct member *)obj)->subscribed++;
+}
+
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message,
+                       const mosquitto_property *properties)
+{
+    struct member *member = obj;
+    int number = atoi(strrchr(message->topic, '/') + 1);
+
+    (void)mosq;
+    (void)properties;
+    if (number >= 0 && number < JOBS) {
+        member->got[number] = message->retain ? 'r' : 'x';
+    }
+}
+
+static struct mosquitto *open_member(const char *id, struct member *member,
+                                     const char *filter)
+{
+    struct mosquitto *mosq = mosquitto_new(id, true, member);
+
+    *member = (struct member){.filter = filter};
+    memset(member->got, '.', JOBS);
+    mosquitto_int_option(mosq, MOSQ_OPT_PROTOCOL_VERSION, MQTT_PROTOCOL_V5);
+    mosquitto_connect_v5_callback_set(mosq, on_connect);
+    mosquitto_subscribe_v5_callback_set(mosq, on_subscribe);
+    mosquitto_message_v5_callback_set(mosq, on_message);
+    mosquitto_connect(mosq, "localhost", 1883, 60);
+    return mosq;
+}
+
+static struct mosquitto *clients[5];
+static struct member members[5];
+
+static void pump(int rounds)
+{
+    for (int i = 0; i < rounds; i++) {
+        for (int c = 0; c < 5; c++) {
+            if (clients[c] != NULL) {
+                mosquitto_loop(clients[c], 5, 1);
+            }
+        }
+    }
+}
+
+static void publish_jobs(int first, int last, bool retain)
+{
+    for (int number = first; number <= last; number++) {
+        char topic[32];
+
+        snprintf(topic, sizeof topic, "jobs/%d", number);
+        mosquitto_publish_v5(clients[3], NULL, topic, 4, "work", 1, retain,
+                             NULL);
+    }
+    pump(30);
+}
+
+static void show(const char *name, const struct member *member)
+{
+    printf("%-10s", name);
+    for (int number = 0; number < JOBS; number++) {
+        printf(number < 10 ? " %c" : "  %c", member->got[number]);
+    }
+    printf("\n");
+}
+
+int main(void)
+{
+    mosquitto_lib_init();
+    clients[0] = open_member("v5-shared-a", &members[0], "$share/crew/jobs/+");
+    clients[1] = open_member("v5-shared-b", &members[1], "$share/crew/jobs/+");
+    clients[2] = open_member("v5-shared-log", &members[2], "jobs/+");
+    clients[3] = open_member("v5-shared-boss", &members[3], NULL);
+    while (members[0].subscribed + members[1].subscribed
+           + members[2].subscribed < 3) {
+        pump(1);
+    }
+
+    publish_jobs(0, 5, false);                  /* 일꾼이 둘일 때 */
+    mosquitto_disconnect(clients[1]);           /* b 가 떠난다 */
+    pump(10);
+    publish_jobs(6, 8, false);                  /* 일꾼이 하나일 때 */
+    mosquitto_disconnect(clients[0]);           /* a 도 떠난다 */
+    pump(10);
+    publish_jobs(9, 10, false);                 /* 일꾼이 없을 때 */
+    publish_jobs(11, 11, true);                 /* 보관으로 하나 */
+
+    /* 새 일꾼 c 가 같은 무리로 들어온다 */
+    clients[4] = open_member("v5-shared-c", &members[4], "$share/crew/jobs/+");
+    pump(30);
+
+    printf("job        0 1 2 3 4 5 6 7 8 9 10 11\n");
+    show("worker a", &members[0]);
+    show("worker b", &members[1]);
+    show("worker c", &members[4]);
+    show("logger", &members[2]);
+
+    mosquitto_publish_v5(clients[3], NULL, "jobs/11", 0, NULL, 1, true, NULL);
+    pump(10);
+    for (int c = 0; c < 5; c++) {
+        mosquitto_disconnect(clients[c]);
+        mosquitto_destroy(clients[c]);
+    }
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+job        0 1 2 3 4 5 6 7 8 9 10 11
+worker a   x . x . x . x x x .  .  .
+worker b   . x . x . x . . . .  .  .
+worker c   . . . . . . . . . .  .  .
+logger     x x x x x x x x x x  x  x
+```
+
+- **둘이 있을 때에는 번갈아 받았다**: 0번부터 5번까지입니다. 하나가 두 번 받는 일은 없었습니다
+- **하나가 떠나면 남은 쪽이 다 받는다**: 6번부터 8번까지입니다. 구독하는 쪽의 코드는 달라진 것이 없습니다
+- **일꾼이 없을 때의 일은 사라진다**: 9번과 10번입니다. 뒤에 들어온 c도 받지 못했습니다. 일꾼이 세션을 남기지 않았기 때문입니다
+- **보관된 메시지는 공유 구독으로 오지 않는다**: 11번입니다. 규격이 그렇게 정했습니다. 기록하는 쪽에는 왔습니다
+- **구독하는 법은 같다**: `mosquitto_subscribe`에 `$share/...`로 시작하는 필터를 줄 뿐입니다
+
+## 쓸 때
+
+- **일을 나눌 때 쓴다**: 들어오는 측정값을 DB에 넣는 프로그램을 둘 띄우면, 하나가 죽어도 다른 하나가 받습니다
+- **차례는 무리 전체로는 지켜지지 않는다**: 0번을 받은 a가 느리면 1번을 받은 b가 먼저 끝냅니다. 차례가 중요한 일에는 맞지 않습니다
+- **상태를 받는 데에는 쓰지 않는다**: 보관된 것이 오지 않고, 절반만 보게 됩니다
+- **무리의 이름이 다르면 다른 무리다**: `$share/db/jobs/+`와 `$share/alarm/jobs/+`는 저마다 한 벌씩 받습니다
+- **받는 토픽에는 `$share`가 없다**: 메시지의 토픽은 `jobs/3`입니다. 받은 토픽을 필터와 맞춰 볼 때 앞머리를 떼고 맞춥니다([「토픽 맞춰 보기」](#/read/mosquitto/sb-match))
+- **브로커가 지원해야 한다**: 브로커는 CONNACK의 프로퍼티로 지원하지 않는다고 알릴 수 있습니다([「프로퍼티」](#/read/mosquitto/v5-props))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 여러 번 돌렸고 찍힌 것이 같았습니다. 번갈아 주는 것은 이 브로커가 그렇게 한 것이고, 규격은 나누는 방법을 정하지 않습니다. `$share/무리/필터`의 꼴과 보관된 메시지가 오지 않는다는 것은 MQTT 5 규격의 4.8.2에서 읽었습니다. 같은 필터를 `mosquitto_sub`(3.1.1) 둘로 구독해 보니 Mosquitto 2.0.18은 3.1.1 클라이언트에게도 번갈아 나눠 주었습니다. 일꾼이 세션을 남겼을 때 없는 동안의 일이 쌓이는지는 돌려 보지 않았습니다.
+{/* 확인 필요: 세션을 남긴 일꾼이 없는 동안의 일을 나중에 받는지, QoS 1 로 받다 죽은 일꾼의 일이 다른 일꾼에게 다시 가는지 돌려 볼 것 */}
+</Note>
+
+## 정리
+
+- `$share/무리/필터`를 구독한 클라이언트들 가운데 하나만 메시지를 받는다
+- 이 브로커는 번갈아 주었고, 일꾼이 없을 때의 일은 사라졌고, 보관된 메시지는 오지 않았다
+- 일을 나눌 때 쓴다. 차례가 중요하거나 상태를 받는 데에는 맞지 않는다
+
+## 참고 문서
+
+- [OASIS: MQTT Version 5.0(4.8.2 Shared Subscriptions)](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+- [Mosquitto 2.0.18: include/mqtt_protocol.h(MQTT_PROP_SHARED_SUB_AVAILABLE)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mqtt_protocol.h)

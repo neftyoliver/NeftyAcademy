@@ -1,0 +1,114 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'WRITEDATA에 FILE을 걸면 fwrite로 쓴다, .part에 받고 이름 바꾸기, 실패하면 지우기, 닫기의 실패';
+export const terms = ['~CURLOPT_WRITEDATA'];
+
+받은 것을 파일로 남길 때는 쓰기 콜백을 만들 필요도 없습니다. `CURLOPT_WRITEDATA`에 연 `FILE *`을 걸면 libcurl의 기본 쓰기 함수가 그 파일에 `fwrite`합니다. 남은 일은 끊겼을 때 반쯤 찬 파일을 남기지 않는 것입니다.
+
+## 받기
+
+```c pkg=libcurl
+#define _POSIX_C_SOURCE 200809L /* getcwd */
+#include <stdio.h>
+#include <unistd.h>
+#include <curl/curl.h>
+
+/* url을 path로 받는다. 다 받기 전에는 path.part에 쓰고, 끝나면 이름을 바꾼다 */
+static CURLcode download(CURL *h, const char *url, const char *path)
+{
+    char part[256];
+    snprintf(part, sizeof part, "%s.part", path);
+    FILE *out = fopen(part, "wb");
+    if (!out)
+        return CURLE_WRITE_ERROR;
+
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    /* 쓰기 콜백이 없으니 기본 함수가 이 FILE에 fwrite한다 */
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, out);
+    CURLcode rc = curl_easy_perform(h);
+    /* 곧 닫을 FILE을 핸들에 남기지 않는다 */
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, stdout);
+
+    if (fclose(out) != 0 && rc == CURLE_OK)
+        rc = CURLE_WRITE_ERROR;
+    if (rc == CURLE_OK && rename(part, path) != 0)
+        rc = CURLE_WRITE_ERROR;
+    if (rc != CURLE_OK)
+        remove(part);                       /* 반쯤 받은 것은 남기지 않는다 */
+    return rc;
+}
+
+int main(void)
+{
+    FILE *f = fopen("hello.txt", "w");
+    if (!f)
+        return 1;
+    fputs("안녕, libcurl\n", f);
+    fclose(f);
+    char cwd[512], url[600], missing[600];
+    if (!getcwd(cwd, sizeof cwd))
+        return 1;
+    snprintf(url, sizeof url, "file://%s/hello.txt", cwd);
+    snprintf(missing, sizeof missing, "file://%s/nothing.txt", cwd);
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+
+    CURLcode rc = download(h, url, "copy.txt");
+    printf("copy.txt: %d %s\n", (int)rc, curl_easy_strerror(rc));
+    char line[64];
+    FILE *in = fopen("copy.txt", "r");
+    if (in && fgets(line, sizeof line, in))
+        printf("내용 %s", line);
+    if (in)
+        fclose(in);
+
+    rc = download(h, missing, "lost.txt");
+    printf("lost.txt: %d %s\n", (int)rc, curl_easy_strerror(rc));
+    printf("lost.txt.part가 남았나: %s\n",
+           access("lost.txt.part", F_OK) == 0 ? "예" : "아니오");
+    printf("lost.txt가 생겼나: %s\n",
+           access("lost.txt", F_OK) == 0 ? "예" : "아니오");
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+copy.txt: 0 No error
+내용 안녕, libcurl
+lost.txt: 37 Couldn't read a file:// file
+lost.txt.part가 남았나: 아니오
+lost.txt가 생겼나: 아니오
+```
+
+- **WRITEDATA에 `FILE *`을 걸면 끝이다**: 쓰기 콜백을 걸지 않았으므로 libcurl의 기본 함수가 그 파일에 씁니다. 이진 파일도 있으니 `"wb"`로 엽니다
+- **다 받기 전에는 다른 이름에 쓴다**: 받는 도중에 끊기면 반쯤 찬 파일이 남습니다. `.part`에 받고 성공했을 때만 `rename`으로 바꾸면, 같은 파일 시스템 안의 rename은 한 번에 일어나므로 다른 프로그램이 반쯤 찬 파일을 볼 일이 없습니다
+- **실패하면 조각 파일을 지운다**: 없는 파일을 받으려던 둘째 전송은 37로 실패했고, `lost.txt.part`도 `lost.txt`도 남지 않았습니다
+- **닫기도 실패할 수 있다**: 디스크가 차면 버퍼에 남은 것을 내려 쓰는 `fclose`에서 오류가 납니다. 그래서 `fclose`의 결과도 봅니다
+- **닫은 FILE을 핸들에 남기지 않는다**: 같은 핸들로 다음 전송을 하면 libcurl이 그 FILE에 쓰려 합니다. 예제는 받은 뒤 `stdout`으로 되돌려 둡니다
+
+## 더 생각할 것
+
+- **이어 받기**: 큰 파일이 끊겼을 때 처음부터 다시 받지 않고, 받은 데까지 건너뛰고 받을 수 있습니다([「이어 받기」](#/read/libcurl/rb-resume))
+- **윈도의 DLL로 쓸 때**: libcurl 설명서는 libcurl을 윈도 DLL로 쓰면서 WRITEDATA를 걸 때는 쓰기 콜백도 직접 걸라고 경고합니다. 프로그램과 DLL이 서로 다른 C 런타임의 FILE을 쓸 수 있기 때문입니다
+- **SD 카드의 수명**: 라즈베리파이에서 자주 받아 덮어쓰는 파일이라면 tmpfs(`/run`, `/dev/shm`)에 받는 것도 생각합니다. 전원이 꺼지면 사라지니 남겨야 할 것만 카드에 씁니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1에서 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 결과가 나왔습니다. 기본 쓰기 함수와 윈도 DLL의 경고는 libcurl 8.7.1의 설명서(CURLOPT_WRITEDATA)를 따랐습니다. rename이 한 번에 일어난다는 것은 같은 파일 시스템 안의 POSIX rename의 약속입니다.
+</Note>
+
+## 정리
+
+- `CURLOPT_WRITEDATA`에 `"wb"`로 연 `FILE *`을 걸면 기본 쓰기 함수가 그 파일에 쓴다
+- 다 받기 전에는 `.part` 같은 다른 이름에 쓰고, 성공하면 rename, 실패하면 지운다
+- `fclose`의 실패도 전송의 실패로 친다. 닫은 FILE은 핸들에 남기지 않는다
+
+## 참고 문서
+
+- [CURLOPT_WRITEDATA](https://curl.se/libcurl/c/CURLOPT_WRITEDATA.html)
+- [libcurl 예제: url2file.c](https://curl.se/libcurl/c/url2file.html)

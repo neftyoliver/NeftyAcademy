@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '내 이벤트 루프가 libcurl의 소켓을 지켜보는 multi_socket, 소켓 콜백과 타이머 콜백, poll 루프';
+export const terms = ['curl_multi_socket_action', 'CURLMOPT_SOCKETFUNCTION', 'CURLMOPT_TIMERFUNCTION', 'CURL_SOCKET_TIMEOUT', 'curl_multi_setopt'];
+
+GUI 프로그램이나 서버처럼 이미 자기 이벤트 루프를 가진 프로그램에서는 libcurl의 고리를 따로 돌리기 어렵습니다. 이럴 때는 거꾸로 libcurl이 "이 소켓을 이렇게 지켜봐 달라", "몇 ms 뒤에 불러 달라"고 알려 주고, 내 루프가 그 일을 맡습니다. 이것이 `curl_multi_socket_action`을 쓰는 방식이고, 소켓이 수천 개여도 잘 버팁니다. 예제는 `poll()`로 루프를 직접 만듭니다.
+
+## poll로 만든 루프
+
+```c pkg=libcurl httpd
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <curl/curl.h>
+
+#define MAXFD 16
+
+/* 내 이벤트 루프가 지켜볼 소켓과 다음 시간제한 */
+struct loop {
+    struct pollfd fds[MAXFD];
+    int nfds;
+    long timeout_ms;                        /* -1이면 걸린 타이머가 없다 */
+};
+
+/* libcurl이 "이 소켓을 이렇게 지켜봐 달라", "이제 그만 봐도 된다"고 알린다 */
+static int on_socket(CURL *e, curl_socket_t s, int what, void *clientp,
+                     void *socketp)
+{
+    struct loop *L = clientp;
+    (void)e, (void)socketp;
+    int i = 0;
+    while (i < L->nfds && L->fds[i].fd != s)
+        i++;
+    if (what == CURL_POLL_REMOVE) {
+        if (i < L->nfds)
+            L->fds[i] = L->fds[--L->nfds];
+        return 0;
+    }
+    if (i == L->nfds) {
+        if (L->nfds == MAXFD)
+            return -1;
+        L->nfds++;
+    }
+    L->fds[i].fd = s;
+    L->fds[i].events = (short)((what & CURL_POLL_IN ? POLLIN : 0) |
+                               (what & CURL_POLL_OUT ? POLLOUT : 0));
+    return 0;
+}
+
+/* libcurl이 "몇 ms 뒤에 다시 불러 달라"고 알린다 */
+static int on_timer(CURLM *m, long timeout_ms, void *clientp)
+{
+    struct loop *L = clientp;
+    (void)m;
+    L->timeout_ms = timeout_ms;
+    return 0;
+}
+
+static size_t count(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr;
+    *(curl_off_t *)userdata += (curl_off_t)(size * nmemb);
+    return size * nmemb;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURLM *m = curl_multi_init();
+    if (!m)
+        return 1;
+    struct loop L = {.nfds = 0, .timeout_ms = -1};
+    curl_multi_setopt(m, CURLMOPT_SOCKETFUNCTION, on_socket);
+    curl_multi_setopt(m, CURLMOPT_SOCKETDATA, &L);
+    curl_multi_setopt(m, CURLMOPT_TIMERFUNCTION, on_timer);
+    curl_multi_setopt(m, CURLMOPT_TIMERDATA, &L);
+
+    const char *paths[] = {"/hello.txt", "/big?n=50000", "/slow?s=0.2"};
+    CURL *h[3];
+    curl_off_t got[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        char url[64];
+        snprintf(url, sizeof url, "http://127.0.0.1:8765%s", paths[i]);
+        h[i] = curl_easy_init();
+        if (!h[i])
+            return 1;
+        curl_easy_setopt(h[i], CURLOPT_URL, url);
+        curl_easy_setopt(h[i], CURLOPT_WRITEFUNCTION, count);
+        curl_easy_setopt(h[i], CURLOPT_WRITEDATA, &got[i]);
+        curl_multi_add_handle(m, h[i]);    /* 여기서 타이머 콜백이 불린다 */
+    }
+
+    int running = 1;
+    while (running) {
+        struct pollfd fds[MAXFD];           /* 콜백이 바꿀 수 있어 베낀다 */
+        int n = L.nfds;
+        memcpy(fds, L.fds, sizeof fds[0] * (size_t)n);
+        int ready = poll(fds, (nfds_t)n, (int)L.timeout_ms);
+        if (ready <= 0) {                   /* 시간이 됐다 */
+            curl_multi_socket_action(m, CURL_SOCKET_TIMEOUT, 0, &running);
+            continue;
+        }
+        for (int i = 0; i < n; i++) {
+            if (!fds[i].revents)
+                continue;
+            int ev = (fds[i].revents & POLLIN ? CURL_CSELECT_IN : 0) |
+                     (fds[i].revents & POLLOUT ? CURL_CSELECT_OUT : 0) |
+                     (fds[i].revents & (POLLERR | POLLHUP) ? CURL_CSELECT_ERR : 0);
+            curl_multi_socket_action(m, fds[i].fd, ev, &running);
+        }
+    }
+
+    CURLcode result[3] = {CURLE_OK, CURLE_OK, CURLE_OK};
+    CURLMsg *msg;
+    int left;
+    while ((msg = curl_multi_info_read(m, &left)))      /* 끝나는 차례는 다르다 */
+        for (int i = 0; i < 3; i++)
+            if (msg->msg == CURLMSG_DONE && msg->easy_handle == h[i])
+                result[i] = msg->data.result;
+
+    for (int i = 0; i < 3; i++) {
+        printf("%-13s 결과 %d, %" CURL_FORMAT_CURL_OFF_T "바이트\n",
+               paths[i], (int)result[i], got[i]);
+        curl_multi_remove_handle(m, h[i]);
+        curl_easy_cleanup(h[i]);
+    }
+    curl_multi_cleanup(m);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+/hello.txt    결과 0, 16바이트
+/big?n=50000  결과 0, 50000바이트
+/slow?s=0.2   결과 0, 5바이트
+```
+
+- **소켓 콜백이 지켜볼 목록을 알려 준다**: `CURL_POLL_IN`, `CURL_POLL_OUT`, `CURL_POLL_INOUT`이면 그렇게 지켜보고, `CURL_POLL_REMOVE`면 목록에서 뺍니다. 예제는 그 목록을 `struct pollfd` 배열로 쥐고 있습니다
+- **타이머 콜백이 다음 시간제한을 알려 준다**: -1은 타이머를 지우라는 뜻이고, 0은 바로 불러 달라는 뜻입니다. 시간이 되면 `CURL_SOCKET_TIMEOUT`으로 socket_action을 부릅니다. 핸들을 넣는 순간 이 콜백이 먼저 불려 시작을 엽니다. 0이 와도 콜백 안에서 바로 libcurl을 부르지 않고, 루프로 돌아가서 부릅니다
+- **일이 생긴 소켓만 libcurl에 알린다**: poll이 준비됐다고 한 소켓마다 무엇이 준비됐는지(`CURL_CSELECT_IN`, `_OUT`, `_ERR`)를 실어 socket_action을 부릅니다. libcurl은 그 소켓의 전송만 진행합니다
+- **콜백이 목록을 바꿀 수 있다**: socket_action 안에서 소켓 콜백이 불려 목록이 바뀌므로, 루프는 목록을 베껴서 돕니다
+
+## 왜 이 방식인가
+
+- **지켜볼 소켓이 많아도 가볍다**: perform과 poll의 고리는 부를 때마다 모든 전송을 훑습니다. socket_action은 일이 생긴 소켓의 전송만 다루므로 전송이 많을수록 차이가 납니다
+- **어느 루프에나 붙는다**: libuv, GLib, Qt처럼 소켓과 타이머를 지켜보는 기능만 있으면 됩니다. 리눅스라면 epoll과 timerfd로 같은 일을 합니다([「epoll에 물리기」](#/read/libcurl/ml-epoll))
+- **소켓마다 내 데이터를 붙일 수 있다**: `curl_multi_assign`으로 소켓에 포인터를 붙이면 소켓 콜백의 socketp로 돌아옵니다. 루프 쪽의 감시 객체를 찾을 때 씁니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 소켓 콜백과 타이머 콜백의 약속은 libcurl 8.7.1의 설명서(CURLMOPT_SOCKETFUNCTION, CURLMOPT_TIMERFUNCTION, curl_multi_socket_action)를 따랐습니다. 예제는 보기 쉽게 소켓을 16개까지만 받습니다.
+</Note>
+
+## 정리
+
+- multi_socket 방식에서는 libcurl이 소켓 콜백으로 지켜볼 소켓을, 타이머 콜백으로 다음 시간제한을 알려 준다
+- 내 루프는 소켓에 일이 생기면 그 소켓으로, 시간이 되면 `CURL_SOCKET_TIMEOUT`으로 `curl_multi_socket_action`을 부른다
+- 전송이 많거나 이미 이벤트 루프가 있는 프로그램에 맞는다
+
+## 참고 문서
+
+- [curl_multi_socket_action](https://curl.se/libcurl/c/curl_multi_socket_action.html)
+- [CURLMOPT_SOCKETFUNCTION](https://curl.se/libcurl/c/CURLMOPT_SOCKETFUNCTION.html)
+- [CURLMOPT_TIMERFUNCTION](https://curl.se/libcurl/c/CURLMOPT_TIMERFUNCTION.html)

@@ -1,0 +1,68 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '서버도 기기를 확인하는 mTLS, SSLCERT와 SSLKEY, 인증서 없이는 악수에서 35, 기기마다 다른 키 지키기';
+export const terms = ['CURLOPT_SSLCERT', 'CURLOPT_SSLKEY', 'CURLOPT_SSLCERTTYPE'];
+
+보통의 HTTPS에서는 기기가 서버를 확인할 뿐, 서버는 기기를 모릅니다. 서버가 기기도 확인해야 할 때는 기기도 인증서를 냅니다. 양쪽이 서로 확인한다고 해서 mTLS(상호 TLS)라고 부르고, IoT 서비스가 기기를 가려낼 때 흔히 씁니다. 예제는 [「인증서 확인」](#/read/libcurl/tl-verify)에서 만든 `client.pem`과 `client.key`, 그리고 클라이언트 인증서를 요구하는 8767을 씁니다.
+
+## 인증서 내기
+
+```c pkg=libcurl httpsd
+#include <stdio.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "https://127.0.0.1:8767/hello.txt");
+    curl_easy_setopt(h, CURLOPT_CAINFO, "ca.pem");
+
+    CURLcode rc = curl_easy_perform(h);
+    printf("인증서 없이: %d %s\n", (int)rc, curl_easy_strerror(rc));
+
+    curl_easy_setopt(h, CURLOPT_SSLCERT, "client.pem");     /* 내 인증서 */
+    curl_easy_setopt(h, CURLOPT_SSLKEY, "client.key");      /* 그 개인 키 */
+    rc = curl_easy_perform(h);
+    printf("인증서를 내고: %d %s\n", (int)rc, curl_easy_strerror(rc));
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+인증서 없이: 35 SSL connect error
+안녕, libcurl
+인증서를 내고: 0 No error
+```
+
+- **인증서가 없으면 악수에서 끊긴다**: HTTP 요청을 보내기도 전에 TLS 악수가 실패해 35(`CURLE_SSL_CONNECT_ERROR`)가 돌아옵니다. 401 같은 상태 코드가 오는 것이 아닙니다
+- **SSLCERT와 SSLKEY를 짝으로 건다**: 인증서는 공개해도 되는 쪽이고, 키는 이 기기만 가져야 하는 쪽입니다. 두 파일이 짝이 맞지 않으면 역시 악수가 실패합니다
+- **키에 암호가 걸려 있으면 KEYPASSWD**: `CURLOPT_KEYPASSWD`로 암호를 줍니다. 인증서와 키를 한 파일에 담은 PKCS#12라면 `CURLOPT_SSLCERTTYPE`을 `"P12"`로 겁니다
+- **오류 글은 TLS 라이브러리의 것이다**: 오류 버퍼에는 맥에서는 LibreSSL의, 우분투에서는 OpenSSL 3의 서로 다른 글이 찍혔습니다. 프로그램은 번호 35로 가립니다
+
+## 기기의 키 지키기
+
+- **기기마다 다른 키를 쓴다**: 모든 기기가 같은 키를 나눠 가지면, 한 대만 털려도 모든 기기를 흉내 낼 수 있게 됩니다. 기기마다 키를 만들고, 털린 기기의 인증서만 서버에서 거둡니다
+- **파일 권한을 좁힌다**: 키 파일은 그 프로그램만 읽게 `chmod 600`으로 둡니다. SD 카드를 뽑아 가면 읽을 수 있다는 것은 남으니, 더 지켜야 한다면 TPM이나 보안 칩에 키를 두는 길을 찾습니다
+- **인증서에도 만료가 있다**: 예제의 인증서는 825일짜리입니다. 만료 전에 새 인증서를 받아 바꿀 길을 펌웨어에 둡니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1(LibreSSL 3.3.6)과 TLS 시험 서버로 돌린 것이고, 우분투 24.04의 libcurl 8.5.0(OpenSSL 3.0)에서도 35와 성공이 같았습니다. 시험 서버의 8767은 맥의 LibreSSL에 맞춰 TLS 1.2로 묶여 있습니다. 옵션의 뜻은 libcurl 8.7.1의 설명서(CURLOPT_SSLCERT, CURLOPT_SSLKEY, CURLOPT_KEYPASSWD, CURLOPT_SSLCERTTYPE)를 따랐습니다.
+</Note>
+
+## 정리
+
+- mTLS에서는 기기도 인증서를 낸다. `CURLOPT_SSLCERT`와 `CURLOPT_SSLKEY`를 짝으로 건다
+- 인증서가 없거나 틀리면 HTTP까지 가지 못하고 악수에서 35로 끝난다
+- 키는 기기마다 따로 만들고 권한을 좁히며, 인증서를 바꿀 길을 남겨 둔다
+
+## 참고 문서
+
+- [CURLOPT_SSLCERT](https://curl.se/libcurl/c/CURLOPT_SSLCERT.html)
+- [CURLOPT_SSLKEY](https://curl.se/libcurl/c/CURLOPT_SSLKEY.html)
+- [CURLOPT_SSLCERTTYPE](https://curl.se/libcurl/c/CURLOPT_SSLCERTTYPE.html)

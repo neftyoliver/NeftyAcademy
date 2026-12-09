@@ -1,0 +1,139 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '첫 캡처 프로그램, requestCompleted는 libcamera의 스레드에서 불린다, 주 스레드로 넘기기';
+export const terms = ['~Request', 'requestCompleted'];
+
+카메라에게 "이 버퍼에 한 장 담아 줘"라고 하는 것이 요청(Request)입니다. 요청이 끝나면 카메라가 `requestCompleted` 시그널을 냅니다. 이 시그널을 받아 프레임을 쓰고, 요청을 다시 넣는 것이 libcamera 캡처의 고리입니다.
+
+## 첫 캡처 프로그램
+
+카메라를 얻고, 640×480 YUV420으로 구성하고, 버퍼마다 요청을 만들어 넣은 뒤, 서른 장의 순번과 시각, 노출을 찍습니다.
+
+```cpp pkg=libcamera nocheck
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+using namespace std::chrono_literals;
+
+static std::mutex mtx;
+static std::condition_variable cv;
+static std::deque<Request *> done;
+
+/* libcamera의 스레드에서 불린다. 무거운 일은 하지 않고 주 스레드로 넘긴다 */
+static void requestComplete(Request *request)
+{
+    if (request->status() == Request::RequestCancelled)
+        return;                                 /* stop할 때 취소된 요청 */
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        done.push_back(request);
+    }
+    cv.notify_one();
+}
+
+int main()
+{
+    auto cm = std::make_unique<CameraManager>();
+    if (cm->start() || cm->cameras().empty()) {
+        std::cerr << "카메라가 없다\n";
+        return 1;
+    }
+    std::shared_ptr<Camera> camera = cm->cameras()[0];
+    if (camera->acquire()) {                    /* 다른 프로그램이 쓰는 중 */
+        std::cerr << "카메라를 얻을 수 없다\n";
+        return 1;
+    }
+
+    /* 구성: 화면용 스트림 하나를 청하고, validate가 고친 값을 쓴다 */
+    std::unique_ptr<CameraConfiguration> config =
+        camera->generateConfiguration({StreamRole::Viewfinder});
+    StreamConfiguration &sc = config->at(0);
+    sc.size = {640, 480};
+    sc.pixelFormat = formats::YUV420;
+    if (config->validate() == CameraConfiguration::Invalid) {
+        std::cerr << "구성이 안 된다\n";
+        return 1;
+    }
+    std::cout << "구성: " << sc.toString() << "\n";
+    if (camera->configure(config.get()) < 0)
+        return 1;
+
+    /* 버퍼를 만들고, 버퍼마다 요청 하나 */
+    FrameBufferAllocator allocator(camera);
+    Stream *stream = sc.stream();
+    if (allocator.allocate(stream) < 0)
+        return 1;
+    std::vector<std::unique_ptr<Request>> requests;
+    for (const std::unique_ptr<FrameBuffer> &buffer : allocator.buffers(stream)) {
+        std::unique_ptr<Request> request = camera->createRequest();
+        if (!request || request->addBuffer(stream, buffer.get()) < 0)
+            return 1;
+        requests.push_back(std::move(request));
+    }
+
+    camera->requestCompleted.connect(requestComplete);
+    if (camera->start())
+        return 1;
+    for (std::unique_ptr<Request> &request : requests)
+        camera->queueRequest(request.get());
+
+    for (int n = 0; n < 30; n++) {
+        std::unique_lock<std::mutex> lock(mtx);
+        if (!cv.wait_for(lock, 2s, [] { return !done.empty(); })) {
+            std::cerr << "2초 동안 프레임이 없다\n";
+            break;
+        }
+        Request *request = done.front();
+        done.pop_front();
+        lock.unlock();
+
+        const FrameMetadata &md = request->buffers().begin()->second->metadata();
+        std::cout << "프레임 " << md.sequence << ": " << md.planes()[0].bytesused
+                  << "바이트(첫 평면), 시각 " << md.timestamp << "ns";
+        if (auto exposure = request->metadata().get(controls::ExposureTime))
+            std::cout << ", 노출 " << *exposure << "us";
+        std::cout << "\n";
+
+        request->reuse(Request::ReuseBuffers);  /* 같은 버퍼로 다시 넣는다 */
+        camera->queueRequest(request);
+    }
+
+    /* 정리는 만든 것의 거꾸로 */
+    camera->stop();
+    camera->requestCompleted.disconnect();
+    requests.clear();
+    allocator.free(stream);
+    camera->release();
+    camera.reset();
+    cm->stop();
+    return 0;
+}
+```
+
+- **시그널은 다른 스레드에서**: `requestComplete`는 libcamera 안의 스레드에서 불립니다. 여기서 오래 걸리는 일을 하면 다음 프레임이 늦어지니, 요청을 줄에 넣고 주 스레드를 깨우기만 합니다([「콜백이 불리는 스레드」](#/read/libcamera/rq-thread))
+- **취소된 요청은 건너뛴다**: stop을 부르면 아직 끝나지 않은 요청이 취소 상태로 돌아옵니다. 이것은 프레임이 아니니 쓰지 않습니다
+- **validate가 고친다**: 청한 크기와 포맷을 카메라가 할 수 있는 값으로 고칠 수 있습니다. 고쳐졌으면 `Adjusted`를 돌려주고, 고친 값은 `sc`에 들어 있습니다([「validate가 고쳐 주는 것」](#/read/libcamera/cf-validate))
+- **다시 넣기**: 다 쓴 요청은 `reuse(Request::ReuseBuffers)`로 비우고 같은 버퍼째 다시 넣습니다. 요청을 새로 만들 필요가 없습니다([「다시 넣기」](#/read/libcamera/rq-reuse))
+- **메타데이터**: 버퍼의 메타데이터에는 순번과 시각, 요청의 메타데이터에는 그 프레임의 노출과 게인 같은 컨트롤 값이 있습니다([「메타데이터 읽기」](#/read/libcamera/ct-metadata))
+- **픽셀을 읽으려면**: 버퍼는 dmabuf라서 mmap해야 내용이 보입니다([「dmabuf를 매핑해 읽기」](#/read/libcamera/bf-mmap))
+
+<Note>
+맥에는 libcamera가 없어 이 코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14(ASan, UBSan)로 컴파일만 했습니다. 카메라가 붙은 라즈베리파이에서 돌려 보아야 하며, 라즈베리파이 OS의 libcamera는 판이 달라 API가 조금 다를 수 있습니다. 순서는 libcamera의 Application writer's guide와 simple-cam을 따랐습니다.
+</Note>
+
+## 정리
+
+- 구성, 버퍼 만들기, 버퍼마다 요청 만들기, start, 요청 넣기가 캡처의 준비다
+- requestCompleted는 libcamera의 스레드에서 불리니, 요청을 주 스레드로 넘겨 처리한다
+- 다 쓴 요청은 reuse로 비워 다시 넣고, 정리는 stop부터 만든 것의 거꾸로 한다
+
+## 참고 문서
+
+- [libcamera: Application writer's guide](https://docs.libcamera.org/master/guides/application-developer.html)
+- [simple-cam](https://git.libcamera.org/libcamera/simple-cam.git/)

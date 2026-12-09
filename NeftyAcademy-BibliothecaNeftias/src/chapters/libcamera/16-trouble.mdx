@@ -1,0 +1,90 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '카메라가 안 될 때 보는 순서: 안 잡힌다, 못 연다, 프레임이 안 온다, 그림이 이상하다';
+export const terms = [];
+
+카메라 프로그램의 문제는 몇 가지 꼴로 되풀이됩니다. 증상마다 먼저 볼 곳이 정해져 있습니다. 이 쪽은 책의 다른 쪽들을 증상으로 찾아가는 길잡이입니다.
+
+## 카메라가 안 잡힌다
+
+`rpicam-hello --list-cameras`에 아무것도 없을 때입니다.
+
+- **케이블**: 끝까지 반듯하게 들어갔는지, 접점의 방향이 맞는지, 화면 단자(DSI)가 아니라 카메라 단자(CSI)인지 봅니다. 전원을 끄고 다시 꽂습니다([「CSI-2 케이블과 단자」](#/read/libcamera/hw-csi))
+- **카메라 쪽 단자도**: 모듈 쪽 끝과, 센서가 기판에 꽂히는 작은 단자가 빠지지 않았는지 봅니다
+- **설정**: 공식 모듈이 아니면 오버레이를 적어야 합니다([「오버레이로 센서 지정」](#/read/libcamera/hw-overlay))
+- **소프트웨어**: 새 모듈은 최신 소프트웨어가 있어야 잡힙니다. 갱신합니다
+- **전원**: 카메라는 200~250mA쯤을 더 씁니다. 다른 전원 어댑터로 바꿔 봅니다
+- **따지는 순서**: [「인식 확인」](#/read/libcamera/hw-detect)에 아래에서 위로 올라가는 표가 있습니다
+
+## 잡히는데 못 연다
+
+| 증상 | 까닭 | 볼 곳 |
+| --- | --- | --- |
+| `acquire`가 `-EBUSY` | 다른 프로세스가 쥐고 있다 | [「카메라 얻기」](#/read/libcamera/fs-acquire) |
+| 함수들이 `-EACCES` | 상태의 순서를 건너뛰었다 | [「카메라 얻기」](#/read/libcamera/fs-acquire) |
+| `configure`가 `-EINVAL` | `validate`하지 않았거나 Invalid였다 | [「validate가 고쳐 주는 것」](#/read/libcamera/cf-validate) |
+| 끝낼 때 죽는다 | 카메라의 `shared_ptr`를 쥔 채 매니저를 멈췄다 | [「CameraManager」](#/read/libcamera/fs-manager) |
+
+- **누가 쥐고 있나**: 앞서 띄운 내 프로그램이 죽지 않고 남아 있는 일이 가장 흔합니다. `ps`로 찾아 끝냅니다. 데스크톱의 카메라 프로그램이나 화상 회의 프로그램일 수도 있습니다
+
+## 프레임이 안 온다
+
+- **요청을 넣었나**: libcamera는 넣은 요청만큼만 프레임을 줍니다. `start`만 하고 `queueRequest`를 안 했으면 아무것도 오지 않습니다([「Request 만들기」](#/read/libcamera/rq-create))
+- **다시 넣고 있나**: 처음 넣은 요청 네 개가 돌아온 뒤 멈춘다면, 끝난 요청을 다시 넣지 않은 것입니다([「다시 넣기」](#/read/libcamera/rq-reuse))
+- **시그널을 이었나**: `requestCompleted`를 `start`보다 먼저 잇습니다([「requestCompleted 시그널」](#/read/libcamera/rq-signal))
+- **주 스레드가 막혀 있나**: 끝난 요청을 넘겨받을 루프가 다른 일로 막혀 있으면 줄에만 쌓입니다([「이벤트 루프와 잇기」](#/read/libcamera/rq-loop))
+
+## 그림이 이상하다
+
+| 증상 | 까닭 | 볼 곳 |
+| --- | --- | --- |
+| 비스듬히 밀린다 | 줄의 길이를 너비로 셈했다 | [「평면과 stride」](#/read/libcamera/bf-planes) |
+| 빨강과 파랑이 바뀌었다 | RGB888의 바이트 순서 | [「크기와 픽셀 포맷」](#/read/libcamera/cf-stream) |
+| 온통 초록이나 보라 | YUV를 RGB로 읽었거나, 평면의 자리를 틀렸다 | [「평면과 stride」](#/read/libcamera/bf-planes) |
+| 화각이 갑자기 좁아졌다 | 다른 센서 모드가 골라졌다 | [「센서 모드」](#/read/libcamera/cf-sensor-mode) |
+| 색이 누렇거나 붉다 | 화이트 밸런스, NoIR 모듈의 튜닝 | [「화이트 밸런스」](#/read/libcamera/ct-awb) |
+| 가로 줄무늬가 흐른다 | 조명의 깜박임과 노출 시간 | [「노출과 게인」](#/read/libcamera/ct-exposure) |
+| 처음 몇 장이 어둡다 | 자동 노출이 아직 자리를 못 잡았다 | [「노출과 게인」](#/read/libcamera/ct-exposure) |
+
+- **rpicam-hello와 견준다**: 같은 카메라를 `rpicam-hello`로 띄웠을 때 그림이 멀쩡하면 내 프로그램이 읽는 쪽의 문제이고, 거기서도 이상하면 카메라나 튜닝의 문제입니다([「rpicam-hello」](#/read/libcamera/ap-hello))
+- **미리 보기가 찢어진다**: 데스크톱 환경에서 미리 보기 창이 가로로 어긋나 보이는 것은 알려진 문제이고 프로그램의 탓이 아닙니다
+
+## 느리거나 프레임이 빠진다
+
+- **순번을 본다**: 버퍼의 순번이 건너뛰면 프로그램이 요청을 늦게 돌려준 것입니다([「메타데이터 읽기」](#/read/libcamera/ct-metadata))
+- **콜백에서 일하고 있나**: `requestCompleted`의 함수 안에서 변환이나 저장을 하면 카메라 전체가 밀립니다([「콜백이 불리는 스레드」](#/read/libcamera/rq-thread))
+- **프레임마다 매핑하고 있나**: `mmap`은 처음에 한 번만 합니다([「dmabuf를 매핑해 읽기」](#/read/libcamera/bf-mmap))
+- **어두워서 느린 것일 수도**: 프레임 길이의 위쪽 끝이 열려 있으면 자동 노출이 프레임 속도를 낮춥니다([「프레임 길이」](#/read/libcamera/ct-fps))
+- **버퍼 수를 늘려 본다**: 처리 시간이 가끔 튀는 것이면 버퍼 몇 개가 받아 줍니다
+
+## 로그를 켠다
+
+```sh
+LIBCAMERA_LOG_LEVELS=*:DEBUG ./my-camera-app 2> camera.log
+LIBCAMERA_LOG_LEVELS=Camera:DEBUG,V4L2:DEBUG ./my-camera-app
+```
+
+- **환경 변수로 켠다**: `LIBCAMERA_LOG_LEVELS`에 `갈래:수준`을 쉼표로 이어 적습니다. `*`는 모든 갈래이고, 수준은 `DEBUG`, `INFO`, `WARN`, `ERROR`입니다
+- **프로그램이 로그를 껐으면 안 나온다**: 이 책의 예제들은 화면을 깨끗이 하려고 `logSetTarget(LoggingTargetNone)`으로 로그를 껐습니다. 문제를 찾을 때는 그 줄을 빼야 합니다([「CameraManager」](#/read/libcamera/fs-manager))
+- **무엇이 보이나**: 골라진 센서 모드, `validate`가 고친 값, 실패한 까닭이 글로 나옵니다. 오류 번호만 보고 헤매기 전에 켜 봅니다
+- **커널 쪽은 dmesg**: 센서와 수신기의 드라이버가 남긴 말은 `sudo dmesg`에 있습니다
+
+## 물어볼 때
+
+- **적어 갈 것**: 보드와 카메라 모듈의 이름, OS의 판, `rpicam-hello --version`의 출력, `rpicam-hello --list-cameras`의 출력, 로그입니다. 이것이 있어야 남이 도울 수 있습니다
+- **어디에**: 라즈베리파이 포럼의 카메라 게시판이 이 스택을 만드는 사람들이 답하는 곳입니다
+
+<Note>
+케이블, CSI와 DSI, 전원(200~250mA), 소프트웨어 갱신, 미리 보기가 찢어지는 것이 알려진 문제라는 것은 Raspberry Pi 문서의 Camera software 쪽의 문제 해결 항목에서 확인했습니다. 오류 번호와 까닭의 짝은 이 책의 앞 쪽들과 libcamera의 문서를 모은 것이고, `LIBCAMERA_LOG_LEVELS`는 libcamera의 문서를 따랐습니다. 갈래 이름 `Camera`와 `V4L2`는 그 문서의 보기에 나온 것입니다. 표의 증상은 실물에서 겪은 것을 적은 것이 아닙니다. {/* 확인 필요: 파이에서 로그를 켜 실제 갈래 이름을 확인하고, 이 표의 증상을 일부러 만들어(다른 프로그램이 쥔 상태, 요청을 다시 넣지 않기, stride 틀리기) 화면과 그림을 붙일 것 */}
+</Note>
+
+## 정리
+
+- 안 잡히면 케이블과 설정을, 못 열면 다른 프로세스와 상태의 순서를, 프레임이 안 오면 요청을 넣고 다시 넣는지를 본다
+- 그림이 이상하면 stride와 픽셀 포맷부터 보고, `rpicam-hello`와 견줘 탓이 어느 쪽인지 가른다
+- `LIBCAMERA_LOG_LEVELS`로 libcamera의 로그를 켜면 골라진 모드와 실패한 까닭이 보인다
+
+## 참고 문서
+
+- [Raspberry Pi 문서: Camera software](https://www.raspberrypi.com/documentation/computers/camera_software.html)
+- [libcamera: Runtime configuration (환경 변수)](https://docs.libcamera.org/master/runtime_configuration.html)

@@ -1,0 +1,93 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'O_NONBLOCK으로 열고 poll로 프레임을 기다리기, POLLIN·POLLERR·POLLPRI의 뜻, 멈춤 신호와 함께 기다리기';
+export const terms = [];
+
+막힘 모드로 연 장치에서 `VIDIOC_DQBUF`는 프레임이 올 때까지 돌아오지 않습니다. 카메라가 멈추거나 케이블이 빠지면 프로그램도 거기서 영영 멈춥니다. 그래서 실제 프로그램은 장치를 `O_NONBLOCK`으로 열고, `poll`로 "꺼낼 프레임이 생겼다"는 소식을 시간제한을 두고 기다립니다.
+
+## poll이 알려 주는 것
+
+| revents | 뜻 |
+| --- | --- |
+| `POLLIN` | 캡처 큐에 꺼낼 버퍼가 있다 |
+| `POLLOUT` | 출력 큐에 꺼낼(다 쓴) 버퍼가 있다 |
+| `POLLPRI` | 꺼낼 이벤트가 있다 |
+| `POLLERR` | 기다릴 수 없는 상태다 |
+
+- **POLLIN이 오면 DQBUF**: 이때의 DQBUF는 기다리지 않고 바로 버퍼를 줍니다. 그래도 `EAGAIN`이 올 수 있다고 보고 짭니다
+- **POLLERR는 순서가 틀렸다는 뜻일 때가 많다**: 스트리밍을 켜지 않았거나, 켜긴 했지만 버퍼를 한 번도 넣지 않은 채 poll을 부르면 `POLLERR`가 옵니다
+- **POLLPRI는 이벤트**: 컨트롤이 바뀌었거나 해상도가 달라졌다는 소식은 프레임과 다른 길로 옵니다([「이벤트」](#/read/v4l2/ct-events))
+- **0은 시간이 다 된 것**: 정한 시간 안에 아무 일도 없으면 poll이 0을 돌려줍니다. 카메라가 멈췄다고 보고 알리거나 다시 엽니다
+
+## 멈춤 신호와 함께 기다리기
+
+poll은 여러 파일 기술자를 한꺼번에 기다립니다. 장치와 함께 "그만하라"는 신호가 오는 길을 같이 넣어 두면, 프레임을 기다리는 중에도 바로 멈출 수 있습니다.
+
+```c nocheck
+#include <errno.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
+
+enum wait_result { FRAME, STOP, TIMEOUT, FAILED };
+
+/* 프레임을 기다린다. stop_fd에 읽을 것이 생기면 STOP을 돌려준다 */
+enum wait_result wait_frame(int video_fd, int stop_fd, int timeout_ms,
+                            struct v4l2_buffer *out)
+{
+    struct pollfd p[2] = {
+        {.fd = video_fd, .events = POLLIN},
+        {.fd = stop_fd, .events = POLLIN},
+    };
+    for (;;) {
+        int r = poll(p, 2, timeout_ms);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;                       /* 시그널에 깼다: 다시 기다린다 */
+            return FAILED;
+        }
+        if (r == 0)
+            return TIMEOUT;
+        if (p[1].revents & POLLIN)
+            return STOP;
+        if (p[0].revents & POLLERR)
+            return FAILED;
+        if (p[0].revents & POLLIN) {
+            out->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            out->memory = V4L2_MEMORY_MMAP;
+            if (ioctl(video_fd, VIDIOC_DQBUF, out) == 0)
+                return FRAME;
+            if (errno != EAGAIN && errno != EINTR)
+                return FAILED;
+        }
+    }
+}
+```
+
+- **stop_fd는 무엇이든**: `eventfd`, 파이프의 읽는 쪽, `signalfd` 어느 것이든 됩니다. 다른 스레드나 시그널 처리기가 거기에 쓰면 poll이 깨어납니다
+- **EINTR은 다시**: 시그널이 poll을 깨우면 -1과 `EINTR`이 옵니다. 실패가 아니니 다시 기다립니다
+- **꺼내는 것까지 한 함수에**: POLLIN을 보고도 DQBUF가 `EAGAIN`을 주면 다시 poll로 돌아갑니다. 부르는 쪽은 `FRAME`일 때만 버퍼를 쓰면 됩니다
+- **시간제한은 프레임 간격의 몇 배로**: 30fps라면 프레임은 33ms마다 옵니다. 첫 프레임은 늦을 수 있으니 1~2초를 줍니다([「STREAMON과 STREAMOFF」](#/read/v4l2/st-on-off))
+
+## 막힘 모드와 견주면
+
+- **막힘 모드가 나쁜 것은 아니다**: 프레임만 받는 짧은 도구라면 막힘 모드의 DQBUF 한 줄이 가장 단순합니다
+- **멈출 길이 없다**: 막힘 모드에서 DQBUF에 들어간 스레드는 프레임이 오거나 시그널이 올 때까지 나오지 못합니다. poll로 기다리면 시간제한과 멈춤 신호를 함께 걸 수 있습니다
+- **다른 일과 섞기**: 소켓, 타이머, 다른 카메라를 한 루프에서 함께 기다리려면 poll이나 epoll이어야 합니다. libcurl의 multi 인터페이스나 GPIO 이벤트도 같은 루프에 넣을 수 있습니다
+- **select도 된다**: 오래된 예제는 `select`를 씁니다. 하는 일은 같습니다
+
+<Note>
+코드는 리눅스(우분투 22.04 aarch64, GCC 11)에서 컴파일만 했고, 장치가 없어 돌려 보지 못했습니다. revents의 뜻과 POLLERR가 오는 경우는 커널 문서의 V4L2 poll()을 따랐습니다. {/* 확인 필요: 웹캠에서 wait_frame을 캡처 루프에 넣어 돌려 볼 것(시간제한, stop_fd로 멈추기, 버퍼를 넣지 않고 poll했을 때의 POLLERR) */}
+</Note>
+
+## 정리
+
+- 장치를 `O_NONBLOCK`으로 열고 poll로 기다리면, 프레임이 오지 않을 때 시간제한으로 빠져나올 수 있다
+- `POLLIN`은 꺼낼 버퍼, `POLLPRI`는 이벤트, `POLLERR`는 스트리밍을 켜지 않았거나 버퍼를 넣은 적이 없다는 뜻이다
+- 멈춤 신호의 파일 기술자를 함께 기다리면 프레임을 기다리는 중에도 바로 멈춘다
+
+## 참고 문서
+
+- [V4L2: poll()](https://docs.kernel.org/userspace-api/media/v4l/func-poll.html)
+- [poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html)
+- [eventfd(2)](https://man7.org/linux/man-pages/man2/eventfd.2.html)

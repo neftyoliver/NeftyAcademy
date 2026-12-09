@@ -1,0 +1,130 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '나무나 그 한 부분을 통째로 베끼는 cJSON_Duplicate와, 두 나무가 같은 값인지 견주는 cJSON_Compare';
+export const terms = [];
+
+한 값은 한 곳에만 달 수 있습니다. 같은 내용이 두 곳에 필요하거나, 원래 것을 남긴 채 고쳐 보고 싶으면 베낍니다. `cJSON_Duplicate`가 값 하나와 그 아래 전부를 새 메모리에 다시 만듭니다. 베낀 것은 원래 것과 아무 사이도 아닙니다.
+
+```c nocheck pkg=libcjson
+// Copy a tree, or a part of one, so that the two can change separately.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+
+static void show(const char *what, const cJSON *root)
+{
+    char *text = cJSON_PrintUnformatted(root);
+    printf("%-13s %s\n", what, text != NULL ? text : "(failed)");
+    cJSON_free(text);
+}
+
+static void compare(const char *a_text, const char *b_text)
+{
+    cJSON *a = cJSON_Parse(a_text);
+    cJSON *b = cJSON_Parse(b_text);
+    printf("%-22s %-22s %s\n", a_text, b_text,
+           cJSON_Compare(a, b, true) ? "equal" : "different");
+    cJSON_Delete(a);
+    cJSON_Delete(b);
+}
+
+int main(void)
+{
+    cJSON *base = cJSON_Parse("{\"device\": \"node7\", \"unit\": \"C\","
+                              " \"limits\": {\"low\": 5, \"high\": 40}}");
+    if (base == NULL)
+        return 1;
+
+    // A deep copy: every item is made again.
+    cJSON *copy = cJSON_Duplicate(base, true);
+    cJSON_AddNumberToObject(copy, "temp", 21.5);
+    cJSON_SetNumberValue(
+        cJSON_GetObjectItemCaseSensitive(
+            cJSON_GetObjectItemCaseSensitive(copy, "limits"), "high"), 35);
+    show("base", base);
+    show("copy, changed", copy);
+
+    // Without recurse only the item itself is copied: an empty object.
+    cJSON *shallow = cJSON_Duplicate(base, false);
+    show("not recursive", shallow);
+
+    // A part of one tree copied into another.
+    cJSON *report = cJSON_CreateObject();
+    cJSON *limits = cJSON_Duplicate(
+        cJSON_GetObjectItemCaseSensitive(base, "limits"), true);
+    if (!cJSON_AddItemToObject(report, "limits", limits))
+        cJSON_Delete(limits);
+    cJSON_Delete(base); // the copies do not depend on it
+    show("report", report);
+
+    cJSON_Delete(copy);
+    cJSON_Delete(shallow);
+    cJSON_Delete(report);
+
+    // cJSON_Compare looks at values, not at text.
+    compare("{\"a\": 1, \"b\": 2}", "{\"b\": 2, \"a\": 1}");
+    compare("[1, 2]", "[2, 1]");
+    compare("[1, 2.0]", "[1.0, 2]");
+    compare("{\"a\": 1}", "{\"A\": 1}");
+    compare("{\"a\": 1}", "{\"a\": 1, \"b\": null}");
+    return 0;
+}
+```
+
+```text
+base          {"device":"node7","unit":"C","limits":{"low":5,"high":40}}
+copy, changed {"device":"node7","unit":"C","limits":{"low":5,"high":35},"temp":21.5}
+not recursive {}
+report        {"limits":{"low":5,"high":40}}
+{"a": 1, "b": 2}       {"b": 2, "a": 1}       equal
+[1, 2]                 [2, 1]                 different
+[1, 2.0]               [1.0, 2]               equal
+{"a": 1}               {"A": 1}               different
+{"a": 1}               {"a": 1, "b": null}    different
+```
+
+## cJSON_Duplicate
+
+- **둘째 인자가 참이면 아래까지 모두 베낀다**: 보기에서 베낀 것에 값을 더하고 한계를 바꿔도 원래 것은 그대로입니다
+- **거짓이면 그 값 하나만 베낀다**: 객체를 그렇게 베끼니 빈 객체 `{}`가 나왔습니다. 수나 문자열 하나를 베낄 때 말고는 참을 줍니다
+- **베낀 것은 내 것이다**: 원래 것과 따로 지웁니다. 순서는 상관없습니다. 보기는 원래 것을 먼저 지우고 베낀 것을 썼습니다
+- **실패하면 `NULL`이다**: 메모리가 모자란 경우입니다. 반쯤 베낀 것은 스스로 지웁니다
+- **지은 만큼 메모리를 쓴다**: 값마다 구조체와 이름과 문자열을 새로 잡습니다. 큰 나무를 자주 베끼면 느립니다
+- **참조로 넣은 값은 진짜 복사가 된다**: 베낀 쪽은 남의 메모리를 가리키지 않습니다([「참조로 넣기」](#/read/cjson/bd-reference))
+- **한 부분만 베낄 수 있다**: 보기의 `limits`입니다. 다른 나무에 더하면 이름은 그때 붙습니다
+
+## 쓰는 곳
+
+- **틀 하나에서 메시지를 찍어 낼 때**: 바뀌지 않는 항목을 담은 나무를 하나 만들어 두고, 보낼 때마다 베껴서 값을 채웁니다. 다만 값만 바뀐다면 베끼지 않고 한 나무를 고쳐 가며 찍는 쪽이 가볍습니다([「미리 잡은 버퍼에」](#/read/cjson/pr-buffer))
+- **고치기 전의 것을 남길 때**: 설정을 바꿔 보고, 확인에 실패하면 버리고 원래 것을 씁니다
+- **다른 스레드에 넘길 때**: 같은 나무를 두 스레드가 만지지 않게 베낀 것을 넘깁니다
+
+## cJSON_Compare
+
+| 견준 것 | 결과 |
+|---|---|
+| 이름의 순서만 다른 객체 | 같다 |
+| 순서가 다른 배열 | 다르다 |
+| `2`와 `2.0` | 같다 |
+| 이름의 대소문자가 다른 객체 | 셋째 인자가 참이면 다르다 |
+
+- **글이 아니라 값을 견준다**: 공백, 수의 꼴, 이름의 순서가 달라도 같다고 합니다. 찍은 글을 `strcmp`로 견주는 것보다 믿을 만합니다
+- **항목이 하나라도 더 있으면 다르다**: `null`인 항목도 항목입니다
+- **`NULL`은 무엇과도 다르다**: 둘 다 `NULL`이어도 0을 돌려줍니다
+- **시험에서 쓸모 있다**: 내가 지은 나무가 기대한 글과 같은 값인지를, 기대한 글을 읽어서 견줍니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 참조가 진짜 복사가 되는 것과 `NULL`을 견줄 때는 소스(cJSON.c)에서 읽고 보기와 따로 돌려 확인했습니다. 참조로 넣은 값이 든 나무를 베끼고 원래 것들을 지운 뒤에도 베낀 것이 바르게 찍혔습니다. `cJSON_Duplicate`는 깊이만큼 저 자신을 다시 부릅니다. 1.7.19의 CHANGELOG에 스택이 바닥나지 않도록 깊이 한계를 넣었다는 줄이 있습니다. 1.7.17에는 그 한계가 없습니다.
+{/* 확인 필요: 1.7.19 의 깊이 한계(CJSON_CIRCULAR_LIMIT)가 어떻게 듣는지는 그 판을 돌려 보지 않아 모른다. CHANGELOG 와 헤더에서 이름만 읽었다 */}
+</Note>
+
+## 정리
+
+- `cJSON_Duplicate(item, true)`는 값과 그 아래 전부를 새로 만든다. 베낀 것은 따로 지운다
+- 둘째 인자가 거짓이면 그 값 하나만 베낀다. 객체는 빈 객체가 된다
+- `cJSON_Compare`는 값을 견준다. 객체는 이름의 순서를 보지 않고, 배열은 순서를 본다
+
+## 참고 문서
+
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)
+- [cJSON: CHANGELOG](https://github.com/DaveGamble/cJSON/blob/master/CHANGELOG.md)

@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'JSON의 타입과 cJSON이 담는 법: 값 하나에 구조체 하나, 타입을 묻는 함수, C의 타입과 어긋나는 곳';
+export const terms = [];
+
+JSON의 값에는 타입이 있습니다. 그 타입은 C의 타입과 딱 맞아떨어지지 않습니다. 수는 정수와 실수를 가리지 않고, 배열에는 종류가 다른 값이 섞이고, `null`이라는 것이 따로 있습니다. cJSON은 어떤 값이든 `cJSON`이라는 구조체 하나로 나타내고, 타입을 그 안에 적어 둡니다.
+
+```c nocheck pkg=libcjson
+#include <cjson/cJSON.h>
+#include <stdio.h>
+
+static const char *type_name(const cJSON *item)
+{
+    return cJSON_IsObject(item) ? "object"
+           : cJSON_IsArray(item) ? "array"
+           : cJSON_IsString(item) ? "string"
+           : cJSON_IsNumber(item) ? "number"
+           : cJSON_IsBool(item) ? "boolean"
+           : cJSON_IsNull(item) ? "null" : "?";
+}
+
+/* 나무를 따라 내려가며 이름, 타입, 값을 찍는다 */
+static void show(const cJSON *item, int depth)
+{
+    printf("%*s%-8s %s", depth * 2, "",
+           item->string != NULL ? item->string : "-", type_name(item));
+    if (cJSON_IsNumber(item)) {
+        printf(", valuedouble %g, valueint %d", item->valuedouble,
+               item->valueint);
+    } else if (cJSON_IsString(item)) {
+        printf(", valuestring \"%s\"", item->valuestring);
+    } else if (cJSON_IsBool(item)) {
+        printf(", %s", cJSON_IsTrue(item) ? "true" : "false");
+    }
+    printf("\n");
+    for (const cJSON *child = item->child; child != NULL; child = child->next) {
+        show(child, depth + 1);
+    }
+}
+
+int main(void)
+{
+    const char *text =
+        "{\"name\": \"node7\", \"temp\": 21.5, \"count\": 3, \"ok\": true,"
+        " \"error\": null, \"tags\": [\"a\", 2, false],"
+        " \"place\": {\"room\": \"lab\"}}";
+    cJSON *root = cJSON_Parse(text);
+
+    if (root == NULL) {
+        return 1;
+    }
+    show(root, 0);
+    cJSON_Delete(root);
+    return 0;
+}
+```
+
+```text
+-        object
+  name     string, valuestring "node7"
+  temp     number, valuedouble 21.5, valueint 21
+  count    number, valuedouble 3, valueint 3
+  ok       boolean, true
+  error    null
+  tags     array
+    -        string, valuestring "a"
+    -        number, valuedouble 2, valueint 2
+    -        boolean, false
+  place    object
+    room     string, valuestring "lab"
+```
+
+## 타입과 묻는 함수
+
+| JSON | 묻는 함수 | 값이 든 곳 |
+|---|---|---|
+| 객체 | `cJSON_IsObject` | `child`부터 `next`를 따라간다 |
+| 배열 | `cJSON_IsArray` | `child`부터 `next`를 따라간다 |
+| 문자열 | `cJSON_IsString` | `valuestring` |
+| 수 | `cJSON_IsNumber` | `valuedouble`, `valueint` |
+| 참과 거짓 | `cJSON_IsBool`, `cJSON_IsTrue`, `cJSON_IsFalse` | 타입이 곧 값이다 |
+| 없음 | `cJSON_IsNull` | 없다 |
+
+- **값 하나가 구조체 하나다**: 객체와 배열은 안에 든 값들을 `child`에서 시작하는 줄로 답니다. 보기의 `show`가 그 줄을 따라 내려갑니다([「나무 구조」](#/read/cjson/ps-tree))
+- **객체 안의 값은 제 이름을 `string`에 들고 있다**: 배열 안의 값과 맨 위의 값은 `string`이 `NULL`입니다
+- **타입은 함수로 묻는다**: `type`을 직접 견주지 않습니다. 거기에는 타입 말고 다른 표시도 섞여 있습니다. 묻는 함수들은 `NULL`을 주어도 거짓을 돌려줍니다([「타입 확인」](#/read/cjson/ac-check))
+- **참과 거짓은 타입이 둘이다**: 값이 따로 없고 타입이 `cJSON_True`이거나 `cJSON_False`입니다. `cJSON_IsBool`이 둘을 함께 묻습니다
+
+## 맞지 않는 곳
+
+- **수는 한 가지뿐이다**: JSON에는 정수와 실수의 구분이 없습니다. cJSON은 `double`로 간직하고, `valueint`에는 그것을 `int`로 바꾼 값을 넣어 둡니다. 21.5의 `valueint`가 21입니다([「모두 double」](#/read/cjson/nm-double))
+- **`null`은 값이 없다는 값이다**: 이름이 아예 없는 것과 다릅니다. 이름이 없으면 찾는 함수가 `NULL` 포인터를 돌려주고, `null`이면 구조체가 있고 `cJSON_IsNull`이 참입니다([「없을 때의 값」](#/read/cjson/ac-default))
+- **배열에는 길이도 종류도 적혀 있지 않다**: 보기의 `tags`에 문자열, 수, 거짓이 섞여 있습니다. C의 배열로 옮기려면 하나씩 타입을 확인합니다([「배열 돌기」](#/read/cjson/ac-array))
+- **문자열 안에 0을 담지 못한다**: C의 문자열이 0에서 끝나기 때문입니다([「숫자, 유니코드, 중복 키」](#/read/cjson/js-pitfalls))
+- **JSON에 없는 타입이 있다**: 날짜, 바이트 묶음, 64비트 정수는 없습니다. 문자열에 넣기로 양쪽이 약속합니다([「큰 정수」](#/read/cjson/nm-int64))
+- **객체는 구조체와 닮았지만 같지 않다**: 이름이 빠져 있을 수도, 모르는 이름이 있을 수도 있습니다([「구조체로」](#/read/cjson/mp-to-struct))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 지어 돌렸습니다. 구조체의 필드와 타입의 값들은 그 판의 헤더(cJSON.h)에서 읽었습니다. `type`에 섞여 있는 다른 표시는 `cJSON_IsReference`와 `cJSON_StringIsConst`입니다. 묻는 함수가 `NULL`에 거짓을 돌려준다는 것은 소스(cJSON.c)에서 읽었습니다.
+{/* 확인 필요: 다른 판의 cJSON 에서 구조체의 필드가 같은지 볼 것(1.7 안에서는 같을 것으로 보이나 확인하지 않았다) */}
+</Note>
+
+## 정리
+
+- cJSON은 값 하나를 `cJSON` 구조체 하나로 나타내고, 타입은 `cJSON_IsNumber` 같은 함수로 묻는다
+- 수는 `double` 하나이고, 참과 거짓은 타입이 둘이고, `null`은 이름이 없는 것과 다르다
+- 날짜, 바이트 묶음, 큰 정수는 JSON에 없어서 문자열로 약속한다
+
+## 참고 문서
+
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: README(Data Structure)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [RFC 8259: The JavaScript Object Notation (JSON) Data Interchange Format](https://www.rfc-editor.org/rfc/rfc8259.txt)

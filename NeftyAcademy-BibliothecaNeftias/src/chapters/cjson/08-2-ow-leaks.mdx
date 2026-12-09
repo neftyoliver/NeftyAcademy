@@ -1,0 +1,203 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '메모리가 새는 네 가지 꼴과 고친 꼴을 나란히 돌려 세어 보기, 그리고 두 번 지우는 쪽의 실수들';
+export const terms = [];
+
+누수는 한 번에 드러나지 않습니다. 메시지 하나에 조각 몇 개씩, 며칠에 걸쳐 쌓이다가 보드가 멈춥니다. 꼴은 몇 가지로 정해져 있습니다. 새는 코드와 고친 코드를 나란히 백 번씩 돌려서 조각이 얼마나 남는지 세어 봅니다.
+
+```c nocheck pkg=libcjson
+// Four ways to leak with cJSON, each next to its fix. The allocator keeps
+// a list of live blocks so that it can count them and clean up afterwards.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct block {
+    struct block *prev, *next;
+} block;
+
+static block live = {&live, &live};
+static int in_use;
+
+static void *listing_malloc(size_t size)
+{
+    block *b = malloc(sizeof(block) + size);
+    if (b == NULL)
+        return NULL;
+    b->prev = &live;
+    b->next = live.next;
+    live.next->prev = b;
+    live.next = b;
+    in_use++;
+    return b + 1;
+}
+
+static void listing_free(void *p)
+{
+    if (p == NULL)
+        return;
+    block *b = (block *)p - 1;
+    b->prev->next = b->next;
+    b->next->prev = b->prev;
+    in_use--;
+    free(b);
+}
+
+static const char *text = "{\"device\": \"node7\", \"temp\": \"hot\"}";
+
+// 1. Leaving early: the check fails and the function returns.
+static int early_leaky(void)
+{
+    cJSON *root = cJSON_Parse(text);
+    if (!cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(root, "temp")))
+        return -1; // root is forgotten here
+    cJSON_Delete(root);
+    return 0;
+}
+
+static int early_fixed(void)
+{
+    int result = -1;
+    cJSON *root = cJSON_Parse(text);
+    if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(root, "temp")))
+        result = 0;
+    cJSON_Delete(root); // one way out, one delete
+    return result;
+}
+
+// 2. Printing without keeping the pointer.
+static int print_leaky(void)
+{
+    cJSON *root = cJSON_Parse(text);
+    int length = snprintf(NULL, 0, "%s", cJSON_PrintUnformatted(root));
+    cJSON_Delete(root);
+    return length;
+}
+
+static int print_fixed(void)
+{
+    cJSON *root = cJSON_Parse(text);
+    char *printed = cJSON_PrintUnformatted(root);
+    int length = printed != NULL ? snprintf(NULL, 0, "%s", printed) : -1;
+    cJSON_free(printed);
+    cJSON_Delete(root);
+    return length;
+}
+
+// 3. Detaching and dropping what came back.
+static int detach_leaky(void)
+{
+    cJSON *root = cJSON_Parse(text);
+    cJSON_DetachItemFromObjectCaseSensitive(root, "temp");
+    cJSON_Delete(root);
+    return 0;
+}
+
+static int detach_fixed(void)
+{
+    cJSON *root = cJSON_Parse(text);
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "temp");
+    cJSON_Delete(root);
+    return 0;
+}
+
+// 4. An add that fails: here the parent is not there.
+static int add_leaky(void)
+{
+    cJSON *missing = NULL;
+    cJSON_AddItemToArray(missing, cJSON_CreateString("a"));
+    return 0;
+}
+
+static int add_fixed(void)
+{
+    cJSON *missing = NULL;
+    cJSON *item = cJSON_CreateString("a");
+    if (!cJSON_AddItemToArray(missing, item))
+        cJSON_Delete(item);
+    return 0;
+}
+
+static void run(const char *what, int (*leaky)(void), int (*fixed)(void))
+{
+    int before = in_use;
+    for (int i = 0; i < 100; i++)
+        leaky();
+    int leaked = in_use - before;
+    before = in_use;
+    for (int i = 0; i < 100; i++)
+        fixed();
+    printf("%-28s %4d blocks in 100 rounds, fixed: %d\n", what, leaked,
+           in_use - before);
+}
+
+int main(void)
+{
+    cJSON_Hooks hooks = {listing_malloc, listing_free};
+    cJSON_InitHooks(&hooks);
+
+    run("leaving early", early_leaky, early_fixed);
+    run("print, pointer not kept", print_leaky, print_fixed);
+    run("detach, result dropped", detach_leaky, detach_fixed);
+    run("add fails, item not deleted", add_leaky, add_fixed);
+
+    printf("%d blocks were never freed\n", in_use);
+    while (live.next != &live) // clean up so that this example ends clean
+        listing_free(live.next + 1);
+    return 0;
+}
+```
+
+```text
+leaving early                 700 blocks in 100 rounds, fixed: 0
+print, pointer not kept       100 blocks in 100 rounds, fixed: 0
+detach, result dropped        300 blocks in 100 rounds, fixed: 0
+add fails, item not deleted   200 blocks in 100 rounds, fixed: 0
+1300 blocks were never freed
+```
+
+## 새는 네 가지
+
+- **일찍 돌아가기**: 읽은 뒤에 값을 확인하다가 틀리면 `return`합니다. 그 길에 `cJSON_Delete`가 없습니다. 틀린 메시지가 올 때에만 새므로 시험에서 안 보입니다. 한 번에 일곱 조각씩 샜습니다. 나가는 길을 하나로 모으고 거기서 지웁니다
+- **찍고 포인터를 받아 두지 않기**: 찍는 함수를 다른 함수의 인자 자리에 넣었습니다. 변수에 받아서 쓰고 `cJSON_free`로 풉니다([「결과 해제」](#/read/cjson/pr-free))
+- **떼어 내고 버리기**: 지우려던 것인데 `Detach`를 불렀습니다. 떼어 낸 값이 돌아왔지만 받지 않았습니다. 지우려면 `Delete`가 붙은 함수를 씁니다([「떼어 내기」](#/read/cjson/md-detach))
+- **더하기가 실패했는데 지우지 않기**: 만들기와 더하기를 한 줄에 겹쳤습니다. 더하지 못한 값이 남습니다. 변수에 받아 두고 실패하면 지웁니다([「더하기」](#/read/cjson/bd-add))
+
+## 두 번 지우는 쪽
+
+이쪽은 새는 것보다 나쁩니다. 그 자리에서 죽거나, 죽지 않고 메모리를 깨뜨린 채 돕니다. 보기에는 넣지 않았고, 따로 하나씩 돌려 주소 검사기가 무엇이라고 하는지 보았습니다.
+
+| 실수 | 검사기의 말 |
+|---|---|
+| 나무 안의 값을 따로 지우고 뿌리도 지운다 | `attempting double-free` |
+| 더한 뒤에 그 값을 또 지운다 | `attempting double-free` |
+| 한 값을 두 그릇에 더한다 | `attempting double-free` |
+| 뿌리를 지운 뒤에 `valuestring`을 읽는다 | `heap-use-after-free` |
+| `cJSON_ArrayForEach` 안에서 지금 값을 빼서 지운다 | `heap-use-after-free` |
+
+- **주인이 아닌 것을 지운 것이다**: 앞의 셋은 모두 그릇이 지울 것을 내가 또 지웠습니다([「누가 지우나」](#/read/cjson/ow-rules))
+- **지운 것을 가리키는 포인터가 남은 것이다**: 뒤의 둘입니다. 갈아 끼운 뒤에 옛 값의 포인터를 쓰는 것도 같습니다
+- **`free`로 지우면 샌다**: 뿌리 구조체만 풀리고 나머지가 남습니다. 백 번 돌리니 조각 900개가 샜습니다. 한 번만 했을 때에는 검사기가 알려 주지 않았습니다. 할당 함수를 바꾼 프로그램이라면 짝이 안 맞는 함수로 푸는 것이기도 합니다
+
+## 찾는 법
+
+- **주소 검사기**: 리눅스에서 `-fsanitize=address`로 짓습니다. 새는 것은 끝날 때 잡은 자리와 함께 알려 주고, 두 번 지우기와 지운 뒤 쓰기는 그 자리에서 멈춥니다. 개발하는 동안에는 늘 켭니다
+- **조각 세기**: 보기처럼 할당 함수를 바꿔 수를 셉니다. 검사기를 쓸 수 없는 보드에서도 됩니다. 일을 한 바퀴 돈 뒤에 수가 돌아오는지 봅니다
+- **틀린 입력으로 돌린다**: 새는 길은 대개 실패하는 길입니다. 바른 메시지만 넣어서는 지나가지 않습니다. 타입이 틀린 것, 항목이 빠진 것, 잘린 것을 넣습니다
+- **할당을 실패시킨다**: 메모리가 모자란 길도 실패하는 길입니다([「AddXToObject」](#/read/cjson/bd-helpers))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 새는 함수들은 정말로 샙니다. 다만 보기의 할당 함수가 잡은 조각을 줄에 꿰어 두었다가 끝에 모두 풀기 때문에 검사기에는 걸리지 않습니다. 그렇게 하지 않으면 검사기가 프로그램을 실패로 끝냅니다. 표의 다섯 가지와 `free`로 지우는 것은 따로 둔 시험 프로그램으로 하나씩 돌린 결과입니다. GCC 14의 주소 검사기가 한 말을 옮겼습니다.
+{/* 확인 필요: 검사기의 말은 GCC 14 에서 본 것이다. clang 이나 다른 판에서는 글귀가 다를 수 있다. 검사기 없이 돌렸을 때 어떻게 되는지는 보지 않았다 */}
+</Note>
+
+## 정리
+
+- 새는 꼴은 일찍 돌아가기, 찍고 받아 두지 않기, 떼어 내고 버리기, 실패한 더하기 뒤에 지우지 않기다
+- 두 번 지우기와 지운 뒤 쓰기는 주인을 잘못 안 실수다. 새는 것보다 위험하다
+- 주소 검사기와 조각 세기로 찾고, 틀린 입력과 실패하는 할당으로 실패하는 길을 지나가 본다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Working with the data structure)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)

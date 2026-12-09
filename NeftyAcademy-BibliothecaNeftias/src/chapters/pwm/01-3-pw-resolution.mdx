@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '클럭의 칸이 정하는 눈금: 주파수를 올리면 듀티의 단계가 줄어든다, 적은 값과 실제로 나오는 값';
+export const terms = [];
+
+나노초로 적는다고 나노초마다 눈금이 있는 것은 아닙니다. PWM 하드웨어는 클럭을 세어서 주기와 켜진 시간을 만들고, 적은 값은 그 클럭의 칸에 맞춰집니다. 주기 안에 칸이 몇 개 들어가느냐가 듀티를 몇 단계로 나눌 수 있느냐입니다. 이 쪽은 그 수를 셈하고, 적은 값과 실제로 나오는 값이 어떻게 달라지는지 봅니다.
+
+## 칸을 세어 보기
+
+```c
+// 클럭 하나로 만들 수 있는 주기와 듀티의 눈금을 셈한다
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static const uint64_t CLOCK_HZ = 50000000;      // PWM 클럭. 한 칸이 20ns다
+
+// 드라이버가 하듯이 나노초를 클럭의 칸 수로 바꾼다(가까운 쪽으로 반올림)
+static uint64_t ticks(uint64_t ns) {
+    return (ns * CLOCK_HZ + 500000000) / 1000000000;
+}
+
+static uint64_t tick_ns(uint64_t count) {
+    return count * 1000000000 / CLOCK_HZ;
+}
+
+int main(void) {
+    printf("frequency  steps in a period  bits  one step of duty\n");
+    const double rates[] = {50, 1000, 25000, 100000, 1000000, 10000000};
+    for (int i = 0; i < 6; ++i) {
+        const uint64_t steps = ticks((uint64_t)(1e9 / rates[i] + 0.5));
+        printf("%8.0f Hz %14llu  %5.1f  %10.4f%%\n", rates[i],
+               (unsigned long long)steps, log2((double)steps),
+               100.0 / (double)steps);
+    }
+
+    printf("asked for            what the hardware can do\n");
+    const struct {
+        const char* what;
+        uint64_t period_ns, duty_ns;
+    } asks[] = {{"440 Hz, half", 2272727, 1136364},
+                {"44.1 kHz, half", 22676, 11338},
+                {"1 kHz, 33 ns on", 1000000, 33},
+                {"servo 1.5 ms", 20000000, 1500000}};
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t period = tick_ns(ticks(asks[i].period_ns));
+        const uint64_t duty = tick_ns(ticks(asks[i].duty_ns));
+        printf("%-16s %8llu/%-8llu -> %8llu/%-8llu ns, %.3f Hz\n", asks[i].what,
+               (unsigned long long)asks[i].duty_ns,
+               (unsigned long long)asks[i].period_ns, (unsigned long long)duty,
+               (unsigned long long)period, 1e9 / (double)period);
+    }
+}
+```
+
+```text
+frequency  steps in a period  bits  one step of duty
+      50 Hz        1000000   19.9      0.0001%
+    1000 Hz          50000   15.6      0.0020%
+   25000 Hz           2000   11.0      0.0500%
+  100000 Hz            500    9.0      0.2000%
+ 1000000 Hz             50    5.6      2.0000%
+10000000 Hz              5    2.3     20.0000%
+asked for            what the hardware can do
+440 Hz, half      1136364/2272727  ->  1136360/2272720  ns, 440.001 Hz
+44.1 kHz, half      11338/22676    ->    11340/22680    ns, 44091.711 Hz
+1 kHz, 33 ns on        33/1000000  ->       40/1000000  ns, 1000.000 Hz
+servo 1.5 ms      1500000/20000000 ->  1500000/20000000 ns, 50.000 Hz
+```
+
+- **클럭이 50MHz면 한 칸이 20ns다**: 라즈베리파이의 PWM은 기본으로 이 클럭을 받습니다. 주기와 켜진 시간은 20ns의 배수로만 나옵니다
+- **주기 안의 칸 수가 단계의 수다**: 1kHz에는 50,000칸이 들어가 듀티를 0.002%씩 움직일 수 있고, 1MHz에는 50칸뿐이라 2%씩입니다
+- **주파수와 분해능은 맞바꾼다**: 주파수를 열 배 올리면 단계가 열 배 줄어듭니다. 클럭이 정해진 이상 둘을 함께 올릴 수는 없습니다
+- **비트로 말하면**: 칸 수의 로그입니다. 25kHz에서 11비트, 100kHz에서 9비트입니다
+
+## 적은 값과 나오는 값
+
+- **가까운 칸으로 반올림된다**: 드라이버는 적힌 나노초에 클럭을 곱해 칸 수로 바꾸고 가까운 쪽으로 맞춥니다. 440Hz를 바라고 적은 2,272,727ns는 2,272,720ns가 됩니다
+- **높은 주파수일수록 어긋남이 크다**: 44.1kHz는 44,091.7Hz가 됩니다. 칸이 적어서 한 칸의 몫이 크기 때문입니다
+- **짧은 폭도 칸에 맞춰진다**: 33ns를 적으면 두 칸인 40ns가 나옵니다. 한 칸보다 훨씬 짧은 값은 0이 됩니다
+- **서보에는 넉넉하다**: 1.5ms는 75,000칸으로 딱 떨어지고, 1ms의 움직임에 50,000칸이 들어갑니다
+- **읽어 보면 적은 값이 그대로 나온다**: 커널이 기억하는 것은 요청한 값입니다. 실제로 나오는 값을 알려 주는 길은 sysfs에 없습니다. 정확한 주파수가 필요하면 재 봅니다([「오실로스코프로 보기」](#/read/pwm/me-scope))
+
+## 양 끝
+
+| 한계 | 값 | 까닭 |
+|---|---|---|
+| 가장 짧은 주기 | 40ns(25MHz) | 드라이버가 두 칸보다 짧은 주기를 받지 않는다 |
+| 가장 긴 주기 | 85.9초쯤 | 칸 수가 32비트다 |
+| 듀티의 가장 작은 걸음 | 20ns | 클럭 한 칸 |
+
+- **표는 50MHz 클럭과 BCM2835 드라이버의 것이다**: 라즈베리파이 4까지의 PWM입니다. 5의 RP1도 클럭이 50MHz라 한 칸은 같습니다([「라즈베리파이 5의 RP1 PWM」](#/read/pwm/hw-pi5))
+- **클럭을 바꾸면 눈금이 바뀐다**: 오버레이의 `clock` 매개변수가 있지만 바뀐 클럭이 실제로 나오는지는 따로 확인해야 합니다([「dtoverlay로 켜기」](#/read/pwm/hw-overlay))
+- **핀이 따라가는지는 다른 문제다**: 수 MHz의 네모파는 핀과 선이 무디게 만듭니다. 쓸 만한 범위는 그보다 훨씬 아래입니다
+- **소프트웨어 PWM의 눈금은 이것과 견줄 수 없다**: 프로그램이 핀을 직접 켜고 끄면 폭이 눈에 띄게 흔들립니다(「libgpiod」의 [「소프트웨어 PWM의 한계」](#/read/libgpiod/tm-softpwm))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 셈만 한 것입니다. 나노초를 칸 수로 바꿀 때 가까운 쪽으로 반올림한다는 것, 두 칸보다 짧은 주기를 받지 않는다는 것, 칸 수가 32비트라는 것은 커널 6.12의 pwm-bcm2835.c에서 읽었습니다. 클럭 50MHz는 라즈베리파이 커널 rpi-6.12.y의 bcm283x.dtsi와 rp1.dtsi에 적힌 값입니다. RP1의 드라이버 pwm-rp1.c는 클럭의 주기를 먼저 나노초로 반올림한 다음 나누는데, 50MHz에서는 20ns로 떨어져 결과가 같습니다. 읽어 보면 요청한 값이 나온다는 것은 커널의 PWM 문서와 core.c에서 읽었습니다.
+{/* 확인 필요: 라즈베리파이에서 PWM 클럭이 실제로 50MHz로 도는지(펌웨어나 오디오가 바꿀 수 있다), 440Hz를 적었을 때 나오는 주파수, 수 MHz에서 핀의 파형은 재 보지 못했다 */}
+</Note>
+
+## 정리
+
+- 주기와 켜진 시간은 PWM 클럭의 칸(50MHz면 20ns)의 배수로만 나온다
+- 주기 안의 칸 수가 듀티의 단계 수라서 주파수를 올리면 분해능이 그만큼 줄어든다
+- 적은 값은 가까운 칸으로 맞춰지고, sysfs로 읽으면 실제 값이 아니라 적은 값이 나온다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: drivers/pwm/pwm-bcm2835.c(bcm2835_pwm_apply의 반올림과 한계)](https://github.com/torvalds/linux/blob/v6.12/drivers/pwm/pwm-bcm2835.c)
+- [라즈베리파이 커널 rpi-6.12.y: drivers/pwm/pwm-rp1.c(rp1_pwm_apply)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/pwm/pwm-rp1.c)
+- [라즈베리파이 커널 rpi-6.12.y: arch/arm/boot/dts/broadcom/bcm283x.dtsi(pwm 노드의 클럭)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/broadcom/bcm283x.dtsi)
+- [리눅스 커널 6.12: Documentation/driver-api/pwm.rst(pwm_get_state가 돌려주는 것)](https://github.com/torvalds/linux/blob/v6.12/Documentation/driver-api/pwm.rst)

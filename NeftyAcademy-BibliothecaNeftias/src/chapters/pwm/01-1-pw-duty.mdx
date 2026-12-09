@@ -1,0 +1,109 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'PWM을 정하는 두 값: 주기와 켜진 시간을 나노초로, 평균 전압, 0%와 100%, 극성';
+export const terms = [];
+
+PWM은 핀을 정해진 박자로 켰다 껐다 하는 신호입니다. 박자 한 번의 길이와 그 가운데 켜져 있는 시간, 이 두 값이 신호의 전부입니다. 이 쪽은 두 값을 리눅스 커널이 받는 단위로 적어 보고, 그 값에서 평균 전압과 파형의 모양이 어떻게 나오는지 봅니다.
+
+## 두 값
+
+```c
+// 주파수와 듀티를 커널이 받는 나노초 값으로 바꾸고, 한 주기의 모양을 그려 본다
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    uint64_t period_ns;     // 한 주기의 길이
+    uint64_t duty_ns;       // 그 가운데 켜져 있는 시간
+} Pwm;
+
+// 주파수(Hz)와 듀티(퍼센트)로 나노초 값을 만든다
+static Pwm pwm_from(double hz, double percent) {
+    const double period = 1e9 / hz;
+    return (Pwm){.period_ns = (uint64_t)(period + 0.5),
+                 .duty_ns = (uint64_t)(period * percent / 100 + 0.5)};
+}
+
+// 주기 둘을 48칸에 그린다. inversed면 켜진 구간이 낮다
+static void draw(Pwm p, bool inversed) {
+    for (int i = 0; i < 48; ++i) {
+        const bool active = (uint64_t)(i % 24) * p.period_ns < p.duty_ns * 24;
+        putchar(active != inversed ? '#' : '_');
+    }
+    putchar('\n');
+}
+
+int main(void) {
+    const double supply = 3.3;
+    const struct {
+        double hz, percent;
+    } cases[] = {{1000, 25}, {1000, 50}, {1000, 75}, {50, 7.5}, {25000, 40}};
+    for (int i = 0; i < 5; ++i) {
+        const Pwm p = pwm_from(cases[i].hz, cases[i].percent);
+        printf("%5.0f Hz %4.1f%%: period %8llu ns, duty %8llu ns, mean %.3f V\n",
+               cases[i].hz, cases[i].percent, (unsigned long long)p.period_ns,
+               (unsigned long long)p.duty_ns,
+               supply * (double)p.duty_ns / (double)p.period_ns);
+        draw(p, false);
+    }
+    printf("the 25%% one with polarity inversed:\n");
+    draw(pwm_from(1000, 25), true);
+}
+```
+
+```text
+ 1000 Hz 25.0%: period  1000000 ns, duty   250000 ns, mean 0.825 V
+######__________________######__________________
+ 1000 Hz 50.0%: period  1000000 ns, duty   500000 ns, mean 1.650 V
+############____________############____________
+ 1000 Hz 75.0%: period  1000000 ns, duty   750000 ns, mean 2.475 V
+##################______##################______
+   50 Hz  7.5%: period 20000000 ns, duty  1500000 ns, mean 0.247 V
+##______________________##______________________
+25000 Hz 40.0%: period    40000 ns, duty    16000 ns, mean 1.320 V
+##########______________##########______________
+the 25% one with polarity inversed:
+______##################______##################
+```
+
+- **주기와 켜진 시간, 둘 다 나노초다**: 리눅스 커널은 `period`와 `duty_cycle`이라는 이름으로 이 둘을 받습니다. 1kHz는 주기 1,000,000ns입니다
+- **주파수는 주기의 역수다**: 사람은 "1kHz에 25%"라고 말하지만 커널에는 "주기 1,000,000, 켜진 시간 250,000"이라고 적습니다. `pwm_from`이 그 번역입니다
+- **비율이 아니라 시간을 적는다**: 주기를 바꾸면 켜진 시간은 그대로 남습니다. 같은 비율을 지키려면 둘을 함께 다시 적어야 합니다
+- **평균 전압은 전원에 비율을 곱한 것이다**: 3.3V의 25%는 0.825V입니다. 느린 것이 이 신호를 받으면 평균만 느낍니다(「오실로스코프 읽기」의 [「PWM과 평균값」](#/read/scope/sh-pwm))
+- **그림은 주기 둘이다**: `#`이 높은 구간입니다. 넷째 줄은 서보에, 다섯째 줄은 팬에 쓰는 값이고 모양은 같은 규칙으로 나옵니다
+
+## 0%와 100%, 그리고 극성
+
+- **켜진 시간이 0이면 줄곧 낮다**: 펄스가 없습니다. 주기와 같으면 줄곧 높습니다. 둘 다 PWM으로 적을 수 있는 값입니다
+- **켜진 시간은 주기를 넘지 못한다**: 켜 둔 채널에 주기보다 긴 값을 적으면 커널이 받지 않습니다. 적는 순서가 문제가 되는 까닭입니다([「period와 duty_cycle」](#/read/pwm/sy-period))
+- **극성을 뒤집으면 켜진 구간이 낮아진다**: 보기의 마지막 줄입니다. 평균은 75%가 됩니다. 낮을 때 켜지는 회로에 맞출 때 씁니다([「enable과 polarity」](#/read/pwm/sy-enable))
+- **끈 채널의 핀은 믿지 않는다**: 커널 문서는 꺼진 PWM의 출력이 어떤 상태일지 기대지 말라고 합니다. 확실히 낮게 두려면 켠 채로 켜진 시간을 0으로 둡니다
+
+## 말 맞추기
+
+| 말 | 뜻 | 단위 |
+|---|---|---|
+| 주기 | 박자 한 번의 길이 | ns |
+| 주파수 | 1초에 들어가는 박자의 수 | Hz |
+| 켜진 시간 | 한 주기 가운데 켜져 있는 길이 | ns |
+| 듀티 | 켜진 시간, 또는 그것을 주기로 나눈 비율 | ns 또는 % |
+| 극성 | 켜진 구간이 높은가 낮은가 | normal, inversed |
+
+- **"듀티"는 두 가지로 쓰인다**: 일상에서는 비율(25%)이고, 커널의 `duty_cycle`은 시간(250,000ns)입니다. 이 책은 헷갈릴 곳에서 "켜진 시간"과 "비율"로 나눠 적습니다
+- **주기가 먼저다**: 쓰임새가 주기를 정하고, 그 안에서 켜진 시간을 움직입니다. 어떤 쓰임새가 어떤 주기를 바라는지는 따로 봅니다([「밝기, 속도, 각도, 소리」](#/read/pwm/pw-uses))([「밝기, 속도, 각도, 소리」](#/read/pwm/pw-uses))
+- **나노초로 적어도 하드웨어의 눈금은 따로 있다**: 적은 값은 클럭의 칸에 맞춰 반올림됩니다([「분해능과 주파수의 맞바꿈」](#/read/pwm/pw-resolution))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 셈하고 그린 것입니다. 핀에서 나온 파형이 아닙니다. `period`와 `duty_cycle`의 단위가 나노초라는 것, 켜진 시간이 주기보다 클 수 없다는 것, 극성의 두 값, 꺼진 PWM의 출력에 기대지 말라는 말은 리눅스 커널 6.12의 PWM 문서에서 읽었습니다.
+{/* 확인 필요: 라즈베리파이의 핀에서 이 값들로 실제 파형이 나오는지, 극성을 뒤집었을 때와 채널을 껐을 때 핀이 어떤 상태가 되는지는 보지 못했다 */}
+</Note>
+
+## 정리
+
+- PWM은 주기와 켜진 시간 두 값으로 정해지고, 리눅스 커널은 둘 다 나노초로 받는다
+- 평균 전압은 전원 전압에 켜진 비율을 곱한 것이다
+- 켜진 시간은 0부터 주기까지이고, 극성을 뒤집으면 켜진 구간이 낮은 쪽이 된다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: Documentation/driver-api/pwm.rst(Using PWMs with the sysfs interface)](https://github.com/torvalds/linux/blob/v6.12/Documentation/driver-api/pwm.rst)

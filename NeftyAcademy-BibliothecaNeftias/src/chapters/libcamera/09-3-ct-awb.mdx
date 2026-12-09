@@ -1,0 +1,72 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '자동 화이트 밸런스와 AwbMode, 빨강과 파랑의 게인을 손으로 고정하는 ColourGains';
+export const terms = ['controls::AwbEnable', 'controls::AwbMode', 'controls::ColourGains', 'controls::ColourTemperature'];
+
+흰 종이는 햇빛 아래에서는 푸르스름한 빛을, 전구 아래에서는 누런 빛을 되쏩니다. 사람의 눈은 알아서 맞추지만 센서는 받은 대로 냅니다. 흰 것이 희게 보이도록 빨강과 파랑에 저마다 다른 수를 곱해 주는 것이 화이트 밸런스이고, 그 수를 프레임을 보고 정하는 것이 자동 화이트 밸런스(AWB)입니다.
+
+## 세 가지 길
+
+```cpp pkg=libcamera nocheck frag
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+/* 1. 자동에 맡긴다(기본) */
+void awb_auto(Request *request)
+{
+    request->controls().set(controls::AwbEnable, true);
+    request->controls().set(controls::AwbMode, controls::AwbAuto);
+}
+
+/* 2. 자동은 켜 둔 채 빛의 종류를 알려 준다 */
+void awb_daylight(Request *request)
+{
+    request->controls().set(controls::AwbEnable, true);
+    request->controls().set(controls::AwbMode, controls::AwbDaylight);
+}
+
+/* 3. 빨강과 파랑의 게인을 손으로 고정한다 */
+void awb_fixed(Request *request, float red, float blue)
+{
+    request->controls().set(controls::AwbEnable, false);
+    request->controls().set(controls::ColourGains,
+                            Span<const float, 2>({red, blue}));
+}
+```
+
+- **AwbMode는 찾는 범위를 좁힌다**: 자동은 "이 장면의 빛이 무슨 색인가"를 어림합니다. `AwbDaylight`, `AwbTungsten`, `AwbFluorescent`, `AwbCloudy`, `AwbIndoor` 같은 모드는 그 어림이 헤맬 범위를 좁혀 줍니다. 한 가지 색이 화면을 가득 채워 자동이 속기 쉬운 장면에서 씁니다
+- **ColourGains는 둘**: 빨강에 곱할 수와 파랑에 곱할 수입니다. 초록은 기준이라 1로 둡니다. 둘 다 `float`이고 `Span`으로 묶어 넘깁니다
+- **손으로 주면 자동은 끈다**: 게인을 고정하려면 `AwbEnable`을 `false`로 함께 넣어 자동이 다시 바꾸지 않게 합니다
+
+## 고정할 값을 얻는 법
+
+- **자동이 고른 값을 읽는다**: 자동을 켜 둔 채 몇 초 돌리면 값이 자리를 잡습니다. 끝난 요청의 메타데이터에서 `controls::ColourGains`를 읽으면 그때 쓰인 빨강과 파랑의 게인이 나옵니다([「메타데이터 읽기」](#/read/libcamera/ct-metadata))
+- **그 값을 그대로 넣는다**: 읽은 두 값을 `awb_fixed`에 넘기면 그 장면의 색이 고정됩니다. 흰 종이나 회색 판을 화면에 채우고 읽으면 더 믿을 만한 값이 나옵니다
+- **색온도도 온다**: 메타데이터의 `controls::ColourTemperature`는 자동이 어림한 빛의 색온도(K)입니다. 지금 빛이 어떤 종류인지 알 수 있습니다
+
+## 왜 고정하나
+
+- **색으로 무언가를 가릴 때**: 빨간 공을 색으로 찾는 프로그램은 화면에 빨간 것이 들어올 때마다 자동이 색을 틀어 버리면 문턱값이 맞지 않게 됩니다. 조명이 일정한 곳에서는 고정합니다
+- **여러 장을 이어 붙일 때**: 장마다 색이 조금씩 다르면 이음매가 보입니다. 타임랩스도 같습니다
+- **카메라 둘의 색을 맞출 때**: 두 카메라가 저마다 자동으로 고르면 같은 물건이 다른 색으로 나옵니다
+
+## 자동이 틀릴 때
+
+- **한 색이 가득하면**: 풀밭이나 붉은 벽만 보이면 자동은 그것을 빛의 색으로 착각할 수 있습니다
+- **빛이 섞이면**: 창가의 햇빛과 방 안의 전구가 함께 있으면 어느 한쪽에만 맞습니다
+- **NoIR 카메라**: 적외선 거르개가 없는 카메라는 색이 본디 다르게 나옵니다. 그에 맞는 튜닝 파일을 씁니다([「NoIR와 렌즈 바꾸기」](#/read/libcamera/tn-noir))
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 컴파일만 했습니다. 컨트롤의 뜻과 모드의 이름은 libcamera의 컨트롤 목록을 따랐습니다. 자동이 자리를 잡는 데 "몇 초"라는 것은 어림입니다. {/* 확인 필요: 파이 카메라에서 자동이 고른 ColourGains와 ColourTemperature를 햇빛·형광등·전구 아래에서 읽어 적고, 그 값을 고정했을 때 색이 유지되는지 볼 것. AwbEnable을 끄지 않고 ColourGains만 넣었을 때의 동작도 */}
+</Note>
+
+## 정리
+
+- 화이트 밸런스는 빨강과 파랑에 곱하는 두 게인이고, 자동(AWB)이 프레임을 보고 정한다
+- `AwbMode`로 빛의 종류를 알려 주거나, `AwbEnable`을 끄고 `ColourGains`로 두 값을 고정한다
+- 고정할 값은 자동을 돌려 자리를 잡게 한 뒤 메타데이터에서 읽어 쓴다
+
+## 참고 문서
+
+- [libcamera: controls 이름공간(컨트롤 목록)](https://docs.libcamera.org/master/public-api/namespacelibcamera_1_1controls.html)

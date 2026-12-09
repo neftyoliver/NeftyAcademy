@@ -1,0 +1,126 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '배열을 도는 법: cJSON_ArrayForEach로 next를 따라가기, 번호로 돌면 느린 까닭, 섞인 타입과 빈 배열';
+export const terms = [];
+
+배열의 값들은 줄로 이어져 있습니다([「나무 구조」](#/read/cjson/ps-tree)). 도는 법은 그 줄을 따라가는 것 하나이고, cJSON이 그 일을 하는 매크로 `cJSON_ArrayForEach`를 줍니다. C의 배열처럼 번호로 도는 것도 되지만 느립니다.
+
+```c nocheck pkg=libcjson
+// Walk arrays: by following next, by index, and an object's members.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+
+int main(void)
+{
+    cJSON *root = cJSON_Parse(
+        "{\"samples\": [21.5, 21.7, \"n/a\", 21.4],"
+        " \"grid\": [[1, 2, 3], [4, 5, 6]],"
+        " \"empty\": [],"
+        " \"limits\": {\"low\": 5, \"high\": 40}}");
+    if (root == NULL)
+        return 1;
+
+    // The way to walk: follow next. Items of the wrong type are skipped.
+    const cJSON *samples = cJSON_GetObjectItemCaseSensitive(root, "samples");
+    const cJSON *item = NULL;
+    double sum = 0;
+    int used = 0, skipped = 0;
+    cJSON_ArrayForEach(item, samples) {
+        if (cJSON_IsNumber(item)) {
+            sum += item->valuedouble;
+            used++;
+        } else {
+            skipped++;
+        }
+    }
+    printf("samples: %d used, %d skipped, mean %.2f\n", used, skipped,
+           used > 0 ? sum / used : 0.0);
+
+    // By index: each cJSON_GetArrayItem starts again from the first item.
+    int size = cJSON_GetArraySize(samples);
+    printf("size %d, item 1 is %g, item 9 is %s, item -1 is %s\n", size,
+           cJSON_GetNumberValue(cJSON_GetArrayItem(samples, 1)),
+           cJSON_GetArrayItem(samples, 9) ? "there" : "not there",
+           cJSON_GetArrayItem(samples, -1) ? "there" : "not there");
+
+    // Arrays inside an array.
+    const cJSON *row = NULL;
+    cJSON_ArrayForEach(row, cJSON_GetObjectItemCaseSensitive(root, "grid")) {
+        printf("row:");
+        cJSON_ArrayForEach(item, row)
+            printf(" %d", item->valueint);
+        printf("\n");
+    }
+
+    // An empty array, something that is not an array, and NULL: no turns.
+    int turns = 0;
+    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(root, "empty"))
+        turns++;
+    cJSON_ArrayForEach(item, cJSON_GetArrayItem(samples, 0))
+        turns++;
+    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(root, "none"))
+        turns++;
+    printf("turns over empty, a number and NULL: %d\n", turns);
+
+    // The members of an object walk the same way; string holds the name.
+    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(root, "limits"))
+        printf("limit %s = %d\n", item->string, item->valueint);
+
+    cJSON_Delete(root);
+    return 0;
+}
+```
+
+```text
+samples: 3 used, 1 skipped, mean 21.53
+size 4, item 1 is 21.7, item 9 is not there, item -1 is not there
+row: 1 2 3
+row: 4 5 6
+turns over empty, a number and NULL: 0
+limit low = 5
+limit high = 40
+```
+
+## cJSON_ArrayForEach
+
+- **`for` 문으로 펼쳐지는 매크로다**: 첫째 인자에 값을 가리킬 포인터를, 둘째에 배열을 줍니다. `child`에서 시작해 `next`를 따라가다가 `NULL`에서 끝납니다
+- **빈 배열에서는 한 번도 돌지 않는다**: 따로 확인하지 않아도 됩니다
+- **배열이 아닌 것과 `NULL`에서도 돌지 않는다**: 죽지 않습니다. 다만 "빈 배열이었다"와 "배열이 아니었다"를 가리지 못하니, 배열이어야 하는 자리라면 `cJSON_IsArray`로 먼저 묻습니다
+- **값마다 타입을 묻는다**: JSON의 배열에는 무엇이든 섞입니다. 보기의 `samples`에는 수 사이에 문자열 `"n/a"`가 끼어 있습니다. 묻지 않고 `valuedouble`을 읽었다면 0이 평균에 섞였을 것입니다([「타입 확인」](#/read/cjson/ac-check))
+- **객체의 값들도 같은 매크로로 돈다**: 이름은 `string`에 있습니다. 보기의 `limits`입니다
+- **도는 중에 배열을 고치지 않는다**: 지금 값을 떼어 내면 `next`가 끊깁니다([「떼어 내기」](#/read/cjson/md-detach))
+
+## 번호로 돌면
+
+| 값의 수 | 줄을 따라 | 번호로 |
+|---|---|---|
+| 1000 | 0.000003초 | 0.003초 |
+| 10000 | 0.00004초 | 0.12초 |
+| 100000 | 0.001초 | 24초 |
+
+- **`cJSON_GetArrayItem(array, i)`는 처음부터 `i`번 따라간다**: 값이 열 배가 되면 시간은 대략 백 배가 됩니다. 표가 그것을 보여 줍니다
+- **`cJSON_GetArraySize`도 끝까지 센다**: `for`의 조건에 넣으면 돌 때마다 다시 셉니다. 값 100000개에서 24초가 73초가 되었습니다
+- **한두 개를 꺼낼 때에는 번호가 낫다**: 첫째 값이나 정해진 자리의 값입니다. 범위 밖이나 음수 번호에는 `NULL`이 나옵니다
+- **번호가 필요하면 세면서 돈다**: `cJSON_ArrayForEach` 안에서 변수 하나를 늘립니다
+
+## 받는 쪽의 한계
+
+- **길이를 믿지 않는다**: 값을 C의 배열에 옮길 때에는 자리가 남았는지 보면서 옮깁니다. 넘치는 것은 버리거나 전체를 거절합니다([「구조체로」](#/read/cjson/mp-to-struct))
+- **줄의 길이에 한계가 없다**: 메시지의 크기에 한계를 두어 막습니다([「믿을 수 없는 입력」](#/read/cjson/vl-untrusted))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 표의 시간은 클라우드의 가상 머신(vCPU 2개)에서 `-O2`로 지은 따로 둔 시험 프로그램으로 한 번 잰 것입니다. 기계마다 다르지만 늘어나는 모양은 같을 것입니다. 번호로 도는 것이 느리다는 것은 README도 적고 있습니다. 도는 중에 값을 떼어 내는 것은 돌려 보지 않았습니다.
+{/* 확인 필요: 표의 시간은 한 번 잰 값이다. 라즈베리파이에서 다시 잴 것 */}
+</Note>
+
+## 정리
+
+- 배열과 객체의 값은 `cJSON_ArrayForEach`로 돈다. 빈 배열, 배열이 아닌 것, `NULL`에서는 돌지 않는다
+- 번호로 돌면 값의 수의 제곱만큼 느려진다. `cJSON_GetArraySize`를 조건에 넣지 않는다
+- 도는 값마다 타입을 묻는다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Arrays)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)

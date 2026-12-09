@@ -1,0 +1,152 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '읽기 한 번의 시간제한과 메시지 전체의 시간제한은 다르다: 마감 시각으로 세기, 값 정하기';
+export const terms = [];
+
+장치는 답을 안 하기도 하고, 하다 말기도 합니다. 그래서 읽는 코드에는 "여기까지만 기다린다"가 있어야 합니다. 시간제한을 거는 자리가 셋 있는데, 서로 다른 것을 막아 줍니다. 가장 흔한 실수는 읽기 한 번에 건 시간제한으로 메시지 전체가 지켜지리라 믿는 것입니다.
+
+## 세 가지 시간제한
+
+| 무엇에 거나 | 막아 주는 것 | 거는 법 |
+|---|---|---|
+| 읽기 한 번 | 아무것도 오지 않는 것 | `VTIME`, 또는 `poll`의 시간제한 |
+| 바이트 사이 | 오다가 끊긴 것 | `VMIN`과 `VTIME`을 함께, 또는 `poll`을 바이트마다 |
+| 메시지 전체 | 찔끔찔끔 와서 끝나지 않는 것 | 마감 시각을 정하고 남은 시간만큼만 기다리기 |
+
+## 읽기마다 걸면 전체가 늘어난다
+
+```c
+// 메시지 하나를 다 받는 데에 시간제한을 둔다: 읽기 한 번이 아니라 전체에 건다
+#define _XOPEN_SOURCE 700
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);     // 시계를 고쳐도 뛰지 않는 시계
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+// want바이트를 받는다. limit_ms 안에 다 못 받으면 그때까지 받은 수를 돌려준다
+static ssize_t read_within(int fd, char* buf, size_t want, int limit_ms) {
+    const double deadline = now() + limit_ms / 1000.0;
+    size_t got = 0;
+    while (got < want) {
+        const double left = deadline - now();
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        if (left <= 0 || poll(&p, 1, (int)(left * 1000) + 1) <= 0)
+            break;                          // 남은 시간만큼만 기다린다
+        const ssize_t n = read(fd, buf + got, want - got);
+        if (n <= 0)
+            return -1;
+        got += (size_t)n;
+    }
+    return (ssize_t)got;
+}
+
+// 건너편: 0.15초마다 한 바이트씩 열 바이트를 흘린다
+static void trickle(int far) {
+    if (fork() != 0)
+        return;
+    for (int i = 0; i < 10; ++i) {
+        const struct timespec gap = {.tv_sec = 0, .tv_nsec = 150000000};
+        nanosleep(&gap, nullptr);
+        if (write(far, "x", 1) != 1)
+            _exit(1);
+    }
+    _exit(0);
+}
+
+int main(void) {
+    const int far = posix_openpt(O_RDWR | O_NOCTTY);
+    if (far < 0 || grantpt(far) < 0 || unlockpt(far) < 0)
+        return 1;
+    const int port = open(ptsname(far), O_RDWR | O_NOCTTY);
+    struct termios t;
+    if (port < 0 || tcgetattr(port, &t) < 0)
+        return 1;
+    t.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR |
+                             ICRNL | IXON);
+    t.c_oflag &= ~(tcflag_t)OPOST;
+    t.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    t.c_cc[VMIN] = 0;                       // 읽기 한 번에 0.3초까지 기다린다
+    t.c_cc[VTIME] = 3;
+    if (tcsetattr(port, TCSANOW, &t) < 0)
+        return 1;
+    char buf[16];
+
+    trickle(far);                           // 읽기마다의 시간제한만 믿을 때
+    size_t got = 0;
+    const double start = now();
+    while (got < 10) {
+        const ssize_t n = read(port, buf + got, 10 - got);
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    const double took = now() - start;
+    printf("VTIME 3 on each read:  got %zu of 10 in %s\n", got,
+           took > 1.3 && took < 1.8 ? "about 1.5 s" : "an unexpected time");
+    wait(nullptr);
+
+    trickle(far);                           // 전체에 0.675초를 줄 때
+    ssize_t n = read_within(port, buf, 10, 675);
+    printf("675 ms for the whole:  got %zd of 10\n", n);
+    wait(nullptr);
+    tcflush(port, TCIFLUSH);
+
+    trickle(far);                           // 전체에 넉넉히 줄 때
+    n = read_within(port, buf, 10, 3000);
+    printf("3000 ms for the whole: got %zd of 10\n", n);
+    wait(nullptr);
+}
+```
+
+```text
+VTIME 3 on each read:  got 10 of 10 in about 1.5 s
+675 ms for the whole:  got 4 of 10
+3000 ms for the whole: got 10 of 10
+```
+
+- **건너편이 0.15초마다 한 바이트씩 흘린다**: 읽기 한 번의 시간제한 0.3초보다 짧은 간격입니다
+- **읽기마다의 시간제한은 한 번도 걸리지 않았다**: 바이트가 올 때마다 시계가 처음부터 다시 돌기 때문입니다. 열 바이트를 받는 데 1.5초가 걸렸습니다. 백 바이트였다면 15초입니다
+- **`read_within`은 전체에 건다**: 시작할 때 마감 시각을 정해 두고, 기다릴 때마다 남은 시간만 `poll`에 줍니다. 0.675초를 주자 네 바이트를 받은 데서 그만두었습니다
+- **받은 수를 돌려준다**: 다 받았는지는 부른 쪽이 바란 수와 견주어 압니다. 모자라게 받은 바이트를 버릴지 두었다가 이어 받을지도 부른 쪽이 정합니다
+- **넉넉히 주면 다 받는다**: 셋째 줄은 같은 함수에 3초를 준 것입니다
+
+## 마감 시각으로 세기
+
+- **남은 시간을 매번 다시 셈한다**: `poll`에 처음의 시간제한을 그대로 주면 읽기마다 건 것과 같아집니다. 마감 시각에서 지금 시각을 뺀 값을 줍니다
+- **`CLOCK_MONOTONIC`을 쓴다**: 벽시계는 시각을 맞출 때 앞뒤로 뜁니다. 네트워크로 시각을 맞추는 보드에서는 켜진 직후에 크게 뛰기도 합니다. 이 시계는 뛰지 않습니다
+- **끊김과 시간 초과를 가른다**: `read`가 0이나 음수를 돌려주면 포트가 끊긴 것이라 -1을 돌려주고, 시간이 다 된 것은 받은 수를 돌려줍니다([「poll로 기다리기」](#/read/termios/rd-poll))
+- **바이트 사이의 틈도 같은 틀로 잰다**: 마감 시각을 바이트를 받을 때마다 조금씩 뒤로 미루면 됩니다. 전체의 마감과 함께 두면 둘 가운데 먼저 닿는 쪽에서 그만둡니다
+
+## 값을 정하기
+
+- **메시지가 선 위에 있는 시간부터 셈한다**: 8N1에서는 한 바이트가 열 비트입니다. 9600에서 100바이트는 0.1초가 넘게 걸립니다. 시간제한이 이보다 짧으면 멀쩡한 메시지가 잘립니다([「보레이트와 오차」](#/read/termios/ua-baud))
+- **장치가 생각하는 시간을 더한다**: 명령을 받고 답을 시작하기까지의 시간은 데이터시트에 있습니다. 플래시에 쓰는 명령처럼 오래 걸리는 것은 명령마다 값을 달리 줍니다
+- **USB 어댑터에서는 더 준다**: 어댑터가 모았다가 넘기는 시간이 얹힙니다([「USB-시리얼 어댑터」](#/read/termios/pi-usb))
+- **너무 길면 프로그램이 굼떠진다**: 답이 없을 때마다 그만큼 멈춥니다. 셈한 값의 두세 배쯤에서 시작해 실제로 재어 가며 줄입니다
+- **시간이 다 된 뒤가 더 중요하다**: 늦게 도착한 답이 다음 물음의 답으로 읽히지 않도록, 다시 묻기 전에 남은 것을 비웁니다([「요청과 응답, 재시도」](#/read/termios/pr-request))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 가짜 터미널로 돌렸고 두 곳의 결과가 같았습니다. 진짜 UART 포트가 아닙니다. 찔끔찔끔 오는 것은 자식 프로세스가 0.15초마다 한 바이트를 쓰는 것으로 만들었습니다. "about 1.5 s"는 잰 시간이 1.3초와 1.8초 사이였다는 뜻이고, 0.675초는 넷째 바이트(0.6초)와 다섯째 바이트(0.75초)의 가운데를 고른 값입니다. `CLOCK_MONOTONIC`이 시각을 고쳐도 뛰지 않는다는 것은 리눅스 설명서의 clock_gettime(2)에서, `poll`의 시간제한은 poll(2)에서 읽었습니다. 값을 정하는 요령은 계산과 경험에서 나온 권고이고 규격이 아닙니다. {/* 확인 필요: 진짜 장치(답이 느린 센서나 AT 모뎀)에서 read_within으로 답을 받으며 필요한 시간제한을 재어 볼 것. USB 어댑터를 거칠 때 얼마가 더 걸리는지, 115200에서 메시지가 선 위에 있는 시간과 실제 도착 시간의 차이도 */}
+</Note>
+
+## 정리
+
+- 읽기 한 번에 건 시간제한은 바이트가 올 때마다 다시 돌므로, 찔끔찔끔 오는 메시지를 끝내지 못한다
+- 메시지 전체의 시간제한은 마감 시각을 정해 두고 남은 시간만큼만 기다리는 것으로 건다
+- 시간제한의 값은 메시지가 선 위에 있는 시간에 장치가 생각하는 시간을 더해 정한다
+
+## 참고 문서
+
+- [리눅스 설명서: poll(2)(시간제한)](https://man7.org/linux/man-pages/man2/poll.2.html)
+- [리눅스 설명서: clock_gettime(2)(CLOCK_MONOTONIC)](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)
+- [리눅스 설명서: termios(3)(VMIN과 VTIME)](https://man7.org/linux/man-pages/man3/termios.3.html)

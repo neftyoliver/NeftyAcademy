@@ -1,0 +1,139 @@
+import { Figure, Note } from 'paragoniahex';
+import { Circuit } from '../../components/Circuit';
+import { Scope } from '../../components/Scope';
+import { msHi, msLo } from './data/lv-mosfet';
+
+export const summary = 'MOSFET 하나와 풀업 둘, 세 가지 상태, 시뮬레이터로 본 오가는 LOW, 풀업 고르기, 못 하는 것';
+export const terms = [];
+
+분배기와 클램프는 신호를 한쪽으로만 보냅니다. 그런데 I2C의 SDA는 같은 선으로 주인이 데이터를 보내기도 하고 장치가 대답하기도 합니다. Philips(지금의 NXP와 Nexperia)는 선마다 N채널 MOSFET 하나와 양쪽의 풀업으로 이 일을 하는 회로를 내놓았고, 응용 노트 AN10441에 실었습니다. 흔히 파는 "양방향 레벨 컨버터" 모듈의 BSS138 네 개가 바로 이 회로입니다.
+
+## 회로
+
+<Figure caption="선 하나의 양방향 시프터. 게이트는 낮은 쪽 전원 3.3V에, 소스는 3.3V 쪽 선에, 드레인은 5V 쪽 선에 잇고, 양쪽에 제 전원으로 가는 풀업을 단다">
+  <Circuit spec="O 0,3 ^3.3V 쪽; W 0,3 2,3; D 1,3; R 1,3 1,1 R1 10kΩ; W 1,1 3,1; O 3,1 ^3.3V; W 3,1 3,2.5; M 4,3 2,3 M1; W 4,3 6,3; D 5,3; R 5,3 5,1 R2 10kΩ; O 5,1 ^5V; O 6,3 ^5V 쪽" label="3.3볼트 쪽 선이 MOSFET M1의 소스에, 5볼트 쪽 선이 드레인에 이어지고, 게이트는 3.3볼트 전원에 이어지며, 두 선에 각각 10킬로옴 풀업 R1과 R2가 제 전원으로 이어진 회로" />
+</Figure>
+
+| 상태 | MOSFET | 결과 |
+| --- | --- | --- |
+| 아무도 끌어내리지 않는다 | 게이트와 소스가 둘 다 3.3V라 꺼짐 | 양쪽이 제 풀업으로 3.3V와 5V |
+| 3.3V 쪽이 끌어내린다 | 소스가 0V가 되어 켜짐 | 5V 쪽도 끌려 LOW |
+| 5V 쪽이 끌어내린다 | 몸체 다이오드가 먼저, 이어서 채널이 켜짐 | 3.3V 쪽도 끌려 LOW |
+
+- **두 HIGH는 따로 산다**: MOSFET이 꺼져 있는 동안 양쪽은 서로를 모릅니다. 3.3V 쪽은 3.3V, 5V 쪽은 5V가 HIGH입니다
+- **LOW는 어느 쪽에서든 건너간다**: 둘째와 셋째 상태가 I2C가 바라는 "누구든 끌어내리면 LOW"를 양쪽에 걸쳐 만듭니다
+- **몸체 다이오드가 셋째 상태를 연다**: 낱개 MOSFET은 소스와 기판이 붙어 있어서, 소스에서 드레인으로 다이오드가 하나 들어 있는 셈입니다. 5V 쪽이 내려가면 이 다이오드가 3.3V 쪽을 0.6V쯤까지 끌어내리고, 그러면 게이트와 소스 사이가 벌어져 채널이 켜집니다
+
+## 시뮬레이터로 본다
+
+양쪽에 50pF의 선이 있고, 10~20µs에는 3.3V 쪽 장치가, 30~40µs에는 5V 쪽 장치가 선을 끌어내립니다. 장치의 오픈 드레인 출력은 20Ω짜리 스위치로 적었습니다.
+
+```spice
+MOSFET 양방향 시프터
+V3 v3 0 3.3
+V5 v5 0 5
+R1 v3 lo 10k
+R2 v5 hi 10k
+C1 lo 0 50p
+C2 hi 0 50p
+M1 hi v3 lo lo BSS
+.model BSS NMOS(VTO=1.3 KP=0.1)
+SA lo 0 ca 0 SWD
+SB hi 0 cb 0 SWD
+VA ca 0 PWL(0 0 10u 0 10.01u 1
++ 20u 1 20.01u 0)
+VB cb 0 PWL(0 0 30u 0 30.01u 1
++ 40u 1 40.01u 0)
+.model SWD SW(VT=0.5 RON=20
++ ROFF=1G)
+.tran 10n 50u
+.meas tran lo_0 FIND v(lo) AT=8u
+.meas tran hi_0 FIND v(hi) AT=8u
+.meas tran lo_a FIND v(lo) AT=18u
+.meas tran hi_a FIND v(hi) AT=18u
+.meas tran lo_b FIND v(lo) AT=38u
+.meas tran hi_b FIND v(hi) AT=38u
+.meas tran tr_a TRIG v(hi) VAL=1.5
++ TD=20u RISE=1 TARG v(hi) VAL=3.5
++ TD=20u RISE=1
+.meas tran tr_b TRIG v(hi) VAL=1.5
++ TD=40u RISE=1 TARG v(hi) VAL=3.5
++ TD=40u RISE=1
+.end
+```
+
+```text
+$ ngspice -b shifter.cir
+lo_0 = 3.29997e+00
+hi_0 = 4.99995e+00
+lo_a = 1.65289e-02
+hi_a = 1.90417e-02
+lo_b = 1.81858e-02
+hi_b = 1.65306e-02
+tr_a = 4.48792e-07 targ= 2.06748e-05 trig= 2.02260e-05
+tr_b = 4.48790e-07 targ= 4.06748e-05 trig= 4.02260e-05
+```
+
+<Figure caption="3.3V 쪽 선(CH1)과 5V 쪽 선(CH2). 10~20µs에는 3.3V 쪽이, 30~40µs에는 5V 쪽이 끌어내린다">
+  <Scope tdiv={5e-6} dt={5e-8} traces={[{ name: 'CH1 3.3V 쪽', data: msLo, vdiv: 2, pos: 1 }, { name: 'CH2 5V 쪽', data: msHi, vdiv: 2, pos: -3.5 }]} />
+</Figure>
+
+- **쉬는 동안 3.30V와 5.00V**: 끝자리가 조금 모자란 것은 꺼진 스위치의 1GΩ으로 새는 몫입니다
+- **어느 쪽이 끌어내려도 양쪽이 20mV 안쪽이다**: 3.3V 쪽이 끌 때 5V 쪽은 19mV이고, 5V 쪽이 끌 때 3.3V 쪽은 18mV입니다. 켜진 MOSFET과 장치의 출력이 가진 저항에 풀업의 전류가 흘러 남는 몫입니다
+- **오르는 변은 풀업이 만든다**: 5V 쪽이 30%에서 70%까지 오르는 데 두 번 다 449ns입니다. 저항 10kΩ과 50pF 하나로 셈한 0.8473RC 424ns보다 조금 깁니다. 오르는 처음 동안은 MOSFET이 켜져 있어서 두 선의 커패시턴스를 함께 채우기 때문입니다
+
+## 풀업 고르기
+
+I2C 규격은 풀업의 아래 한도를 LOW일 때 끌어내리는 전류(0.4V에서 3mA)로, 위 한도를 오르는 시간(100kHz에서 1000ns, 400kHz에서 300ns)과 버스의 커패시턴스로 정합니다.
+
+```python
+VOL, IOL = 0.4, 3e-3     # I2C 규격
+CB = 100e-12             # 버스 용량
+
+def rp_range(vdd, tr):
+    lo = (vdd - VOL) / IOL
+    hi = tr / (0.8473 * CB)
+    return lo / 1e3, hi / 1e3
+
+modes = [("100kHz", 1000e-9),
+         ("400kHz", 300e-9)]
+for vdd in (3.3, 5.0):
+    for name, tr in modes:
+        a, b = rp_range(vdd, tr)
+        print(f"{vdd}V {name}:",
+              f"{a:.2f}kΩ ~ {b:.2f}kΩ")
+```
+
+```text
+3.3V 100kHz: 0.97kΩ ~ 11.80kΩ
+3.3V 400kHz: 0.97kΩ ~ 3.54kΩ
+5.0V 100kHz: 1.53kΩ ~ 11.80kΩ
+5.0V 400kHz: 1.53kΩ ~ 3.54kΩ
+```
+
+- **10kΩ은 100kHz까지다**: 위의 시뮬레이션처럼 449ns가 걸리면 100kHz의 한도 1000ns 안이지만 400kHz의 300ns는 넘습니다. 400kHz로 돌릴 버스는 양쪽 다 3.5kΩ 아래로 낮춥니다
+- **라즈베리파이 쪽은 이미 정해져 있다**: GPIO 2와 3에는 보드에 1.8kΩ 풀업이 달려 있습니다([「3.3V 논리와 전류 한계」](#/read/sbc-start/hdr-voltage)). 3.3V 쪽에 풀업을 더 달 필요가 없고, 5V 쪽에만 답니다. 5V 모듈이 제 풀업을 가진 경우도 많으니 회로도를 봅니다
+- **둘을 겹치면 낮아진다**: 모듈의 풀업과 내가 단 풀업은 나란히 붙습니다. 모듈 몇 개를 한 버스에 걸면 풀업이 겹쳐 아래 한도보다 낮아질 수 있습니다
+
+## 이 회로가 못 하는 것
+
+- **낮은 쪽 전원이 너무 낮으면 켜지지 않는다**: BSS138의 문턱은 0.8~1.5V입니다. 3.3V 쪽이면 넉넉하지만, 1.8V 쪽이면 문턱이 높은 부품에서 겨우 켜집니다. 문턱이 더 낮은 MOSFET을 고르거나 IC를 씁니다([「레벨 시프터 IC」](#/read/analog-digital/lv-ic))
+- **빠른 신호에는 느리다**: 오르는 변을 풀업이 만들므로 수백 kHz가 한계입니다. AN10441도 이 회로를 100kbit/s와 400kbit/s의 I2C용으로만 적었습니다. 푸시풀인 UART를 느리게 쓰는 데는 되지만, 수 MHz의 SPI에는 IC를 씁니다
+- **덤으로 얻는 것**: AN10441은 이 회로가 전원이 꺼진 쪽을 버스에서 떼어 놓고, 낮은 쪽을 높은 쪽의 뾰족한 전압으로부터 지킨다고 적습니다. 3.3V가 꺼지면 게이트도 0V라서 MOSFET이 꺼진 채로 있기 때문입니다
+
+<Note>
+넷리스트와 그림은 ngspice 47로 돌린 결과입니다. MOSFET은 BSS138의 문턱(0.8~1.5V, 대푯값 1.3V)에 맞춘 가장 단순한 모델이고, 켜졌을 때의 저항이 5Ω쯤 되도록 제가 고른 값입니다. 진짜 BSS138의 커패시턴스(입력 50pF쯤)는 넣지 않았습니다. 풀업의 한도를 셈하는 식과 숫자(3mA, 0.4V, 1000ns, 300ns, 0.8473)는 NXP의 I2C 규격에서 옮겼습니다.
+</Note>
+
+## 정리
+
+- 선마다 N채널 MOSFET 하나를 두고 게이트를 낮은 쪽 전원에, 소스를 낮은 쪽 선에, 드레인을 높은 쪽 선에 이으면 LOW가 양쪽으로 건너간다
+- 낮은 쪽이 끌면 채널이, 높은 쪽이 끌면 몸체 다이오드가 먼저 켜진다. HIGH는 양쪽이 제 풀업으로 따로 만든다
+- 오르는 변을 풀업이 만들므로 I2C의 100kHz와 400kHz에 맞는다. 풀업은 3mA와 오르는 시간의 한도 사이에서 고른다
+
+## 참고 문서
+
+- [Nexperia: AN10441 Level shifting techniques in I2C-bus design(회로, 세 가지 상태, 몸체 다이오드, Standard·Fast 모드용이라는 것, 꺼진 쪽을 떼어 놓는 것)](https://www.mouser.com/pdfDocs/AN10441.pdf)
+- [onsemi: BSS138 데이터시트(문턱 전압 0.8~1.5V, 켜졌을 때의 저항)](https://www.onsemi.com/pdf/datasheet/bss138w-d.pdf)
+- [NXP: UM10204 I2C-bus specification and user manual(풀업의 아래 한도와 위 한도를 정하는 식, 오르는 시간의 한도)](https://www.nxp.com/docs/en/user-guide/UM10204.pdf)
+- [SparkFun: Bi-Directional Logic Level Converter Hookup Guide(BSS138로 만든 모듈과 그 회로)](https://learn.sparkfun.com/tutorials/bi-directional-logic-level-converter-hookup-guide)

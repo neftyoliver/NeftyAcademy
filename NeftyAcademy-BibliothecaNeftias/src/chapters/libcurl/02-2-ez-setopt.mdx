@@ -1,0 +1,99 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'setopt가 받는 네 가지 형, long에 붙이는 L, 베껴 가는 문자열, 돌려주는 값 43과 48';
+export const terms = ['~curl_easy_setopt'];
+
+전송의 모든 것은 `curl_easy_setopt`로 정합니다. 한 번에 옵션 하나를 걸고, 거는 순서는 상관없습니다. 건 옵션은 바꾸거나 [「초기화와 정리」](#/read/libcurl/ez-init)의 reset으로 되돌릴 때까지 핸들에 남습니다.
+
+## 값의 형
+
+| 형 | 옵션의 보기 | 넘기는 값 |
+| --- | --- | --- |
+| `long` | `CURLOPT_TIMEOUT`, `CURLOPT_MAXREDIRS` | `10L`, `5L` |
+| 객체 포인터 | `CURLOPT_URL`, `CURLOPT_WRITEDATA` | 문자열, 콜백에 넘길 것 |
+| 함수 포인터 | `CURLOPT_WRITEFUNCTION` | 콜백 함수 |
+| `curl_off_t` | `CURLOPT_MAXFILESIZE_LARGE` | 64비트 정수 |
+
+- **옵션마다 형이 하나로 정해져 있다**: 설명서의 옵션 쪽마다 맨 위에 그 옵션을 거는 꼴이 적혀 있습니다. 보기를 들어 `CURLOPT_TIMEOUT`은 `long timeout`을 받습니다
+- **long에는 `L`을 붙인다**: setopt는 가변 인자 함수라서 컴파일러가 int를 long으로 바꿔 주지 않습니다. int와 long의 크기가 다른 64비트 기기에서는 엉뚱한 값이 넘어갈 수 있습니다
+- **이름이 `_LARGE`로 끝나면 curl_off_t다**: 2GB를 넘는 파일 크기, 이어 받을 위치, 속도 제한처럼 큰 수를 받는 옵션들입니다. 지금 curl_off_t를 받는 옵션은 모두 이름이 `_LARGE`로 끝납니다
+
+## 해 보기
+
+```c pkg=libcurl
+#define _POSIX_C_SOURCE 200809L /* getcwd */
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <curl/curl.h>
+
+static void report(const char *what, CURLcode rc)
+{
+    printf("%s: %d %s\n", what, (int)rc, curl_easy_strerror(rc));
+}
+
+int main(void)
+{
+    FILE *f = fopen("hello.txt", "w");
+    if (!f)
+        return 1;
+    fputs("안녕, libcurl\n", f);
+    fclose(f);
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+
+    /* 문자열은 libcurl이 베껴 간다 */
+    char cwd[512], url[600];
+    if (!getcwd(cwd, sizeof cwd))
+        return 1;
+    snprintf(url, sizeof url, "file://%s/hello.txt", cwd);
+    report("URL", curl_easy_setopt(h, CURLOPT_URL, url));
+    memset(url, 0, sizeof url);             /* 우리 쪽 글자는 지운다 */
+    report("perform", curl_easy_perform(h));
+
+    /* 숫자는 long으로 넘긴다 */
+    report("MAXREDIRS 5L", curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L));
+    report("MAXREDIRS -2L", curl_easy_setopt(h, CURLOPT_MAXREDIRS, -2L));
+    report("TIMEOUT -1L", curl_easy_setopt(h, CURLOPT_TIMEOUT, -1L));
+
+    /* 이 libcurl이 모르는 옵션 */
+    report("옵션 99999", curl_easy_setopt(h, (CURLoption)99999, 1L));
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+URL: 0 No error
+안녕, libcurl
+perform: 0 No error
+MAXREDIRS 5L: 0 No error
+MAXREDIRS -2L: 43 A libcurl function was given a bad argument
+TIMEOUT -1L: 43 A libcurl function was given a bad argument
+옵션 99999: 48 An unknown option was passed in to libcurl
+```
+
+- **문자열은 setopt가 돌아오면 버려도 된다**: libcurl이 7.17.0부터 문자열을 베껴 두므로, 우리 쪽 URL을 지운 뒤에도 전송이 됐습니다. 예외는 `CURLOPT_POSTFIELDS` 하나로, 이것만은 베끼지 않습니다([「POST」](#/read/libcurl/sn-post))
+- **값이 틀리면 43이다**: MAXREDIRS는 끝없이 따라가라는 뜻의 -1까지 받고 -2는 받지 않습니다. 시간제한에 음수를 주어도 `CURLE_BAD_FUNCTION_ARGUMENT`가 돌아옵니다
+- **모르는 옵션이면 48이다**: 라이브러리가 그 옵션보다 오래됐거나 옵션이 없어졌을 때 `CURLE_UNKNOWN_OPTION`이 돌아옵니다. 옵션은 알지만 빌드할 때 그 기능을 뺐다면 `CURLE_NOT_BUILT_IN`(4)이 돌아옵니다
+- **결과를 버리지 않는다**: 대부분의 예제는 setopt의 결과를 보지 않습니다. 판이 다른 기기로 옮길 프로그램이라면 빠지면 안 되는 옵션만이라도 확인합니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1에서 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 결과가 나왔습니다. `(CURLoption)99999`는 모르는 옵션을 흉내 내려고 지어낸 번호입니다. 옵션의 형과 돌려주는 값의 뜻은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- setopt의 값은 long, 객체 포인터, 함수 포인터, curl_off_t 가운데 하나이고 옵션마다 정해져 있다. long에는 `L`을 붙인다
+- 문자열은 libcurl이 베껴 가므로 setopt 뒤에 버려도 된다. POSTFIELDS만 예외다
+- 값이 틀리면 43, 모르는 옵션이면 48, 빌드에서 뺀 기능이면 4가 돌아온다
+
+## 참고 문서
+
+- [curl_easy_setopt(옵션 목록과 돌려주는 값)](https://curl.se/libcurl/c/curl_easy_setopt.html)
+- [CURLOPT_MAXREDIRS](https://curl.se/libcurl/c/CURLOPT_MAXREDIRS.html)

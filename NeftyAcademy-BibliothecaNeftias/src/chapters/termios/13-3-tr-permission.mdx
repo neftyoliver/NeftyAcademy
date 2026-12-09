@@ -1,0 +1,172 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Permission denied로 안 열릴 때: 장치 파일의 그룹과 권한, dialout에 넣기, 프롬프트가 쥔 포트';
+export const terms = [];
+
+포트를 여는 데서 `EACCES`가 나면 장치 파일의 주인과 그룹, 권한 비트를 봅니다. 시리얼 포트는 `dialout`이라는 그룹에 열려 있고, 사용자가 그 그룹에 들어 있으면 `sudo` 없이 열립니다. 이 쪽은 그 권한이 어디서 정해지는지와, 그룹에 들어 있는데도 안 열리는 경우를 봅니다.
+
+## 누가 열 수 있는가
+
+```c
+// 장치 파일의 주인, 그룹, 권한 비트로 누가 열 수 있는지 셈한다
+#include <stdio.h>
+
+enum { ROOT = 0, TTY = 5, DIALOUT = 20, PI = 1000 };
+
+typedef struct {
+    const char* what;
+    const char* owners;     // ls -l이 보여 주는 주인과 그룹
+    int owner, group;
+    unsigned mode;
+} Node;
+
+typedef struct {
+    const char* who;
+    int uid;
+    int groups[3];          // 들어 있는 그룹. -1에서 끝난다
+} Person;
+
+// ls -l이 보여 주는 꼴로 권한을 적는다
+static const char* mode_text(unsigned mode) {
+    static char text[11];
+    text[0] = 'c';
+    for (int i = 0; i < 9; ++i)
+        text[1 + i] = mode & (0400u >> i) ? "rwxrwxrwx"[i] : '-';
+    return text;
+}
+
+// 읽고 쓰려고 열 수 있는가. 주인, 그룹, 나머지의 차례로 보고 맞는 첫 칸만 쓴다
+static bool can_open(Node n, Person p) {
+    if (p.uid == ROOT)
+        return true;
+    unsigned bits = n.mode;                         // 나머지의 칸
+    if (p.uid == n.owner) {
+        bits = n.mode >> 6;
+    } else {
+        for (int i = 0; i < 3 && p.groups[i] >= 0; ++i)
+            if (p.groups[i] == n.group)
+                bits = n.mode >> 3;
+    }
+    return (bits & 6) == 6;
+}
+
+int main(void) {
+    const Node nodes[] = {
+        {"udev's default rule", "root dialout", ROOT, DIALOUT, 0660},
+        {"a login prompt runs", "root tty", ROOT, TTY, 0620},
+        {"no rule matched", "root root", ROOT, ROOT, 0600},
+    };
+    const Person people[] = {
+        {"in dialout", PI, {PI, DIALOUT, -1}},
+        {"not in it", PI, {PI, -1, -1}},
+        {"root", ROOT, {ROOT, -1, -1}},
+    };
+    printf("%-20s %-10s %-12s", "", "", "");
+    for (int p = 0; p < 3; ++p)
+        printf(" %-*s", p < 2 ? 10 : 0, people[p].who);
+    printf("\n");
+    for (int n = 0; n < 3; ++n) {
+        printf("%-20s %s %-12s", nodes[n].what, mode_text(nodes[n].mode),
+               nodes[n].owners);
+        for (int p = 0; p < 3; ++p)
+            printf(" %-*s", p < 2 ? 10 : 0,
+                   can_open(nodes[n], people[p]) ? "opens" : "EACCES");
+        printf("\n");
+    }
+}
+```
+
+```text
+                                             in dialout not in it  root
+udev's default rule  crw-rw---- root dialout opens      EACCES     opens
+a login prompt runs  crw--w---- root tty     EACCES     EACCES     opens
+no rule matched      crw------- root root    EACCES     EACCES     opens
+```
+
+- **`ls -l`이 보여 주는 것을 셈한 것이다**: 맨 앞의 `c`는 글자 단위 장치라는 뜻이고, 뒤의 아홉 글자가 주인, 그룹, 나머지의 읽기·쓰기·실행입니다
+- **맞는 첫 칸만 본다**: 주인이면 주인의 칸, 아니고 그룹에 들어 있으면 그룹의 칸, 둘 다 아니면 나머지의 칸입니다
+- **첫 줄이 보통의 포트다**: udev의 기본 규칙이 `ttyAMA0`, `ttyS0`, `ttyUSB0`, `ttyACM0` 같은 이름의 장치를 `dialout` 그룹에 넣고, 그룹을 정하면 권한은 0660이 됩니다
+- **둘째 줄이 함정이다**: 로그인 프롬프트를 띄우는 agetty는 포트를 열면서 그룹을 `tty`로, 권한을 0620으로 바꿉니다. 콘솔이 켜진 포트는 `dialout`에 들어 있어도 열리지 않습니다. 그룹을 고칠 일이 아니라 콘솔을 끌 일입니다([「시리얼 콘솔 끄기」](#/read/termios/pi-console))
+- **셋째 줄은 규칙이 닿지 않은 장치다**: 커널이 만든 장치 파일은 root만 읽고 쓰는 0600에서 시작합니다. 막 꽂은 어댑터도 udev가 손대기 전의 짧은 동안은 이 상태입니다
+- **그룹의 이름은 `ls -l`이 말해 준다**: 규칙은 배포판이나 관리자가 고칠 수 있습니다. 외운 이름이 아니라 장치 파일에 적힌 그룹을 따릅니다
+
+## 그룹에 넣기
+
+```sh
+ls -l /dev/ttyAMA0                 # 주인, 그룹, 권한
+id                                 # 지금 이 셸이 가진 그룹
+sudo usermod -aG dialout $USER     # 그룹에 넣는다
+id $USER                           # 그룹 목록에는 바로 보인다
+```
+
+- **라즈베리파이 OS의 첫 사용자는 이미 들어 있다**: 이미지를 만들 때 `dialout`, `gpio`, `i2c`, `spi` 같은 그룹에 넣어 둡니다. 나중에 만든 사용자는 들어 있지 않습니다
+- **`-a`를 빼면 안 된다**: `-G`만 주면 적은 그룹만 남기고 나머지에서 빠집니다. `sudo` 그룹에서도 빠집니다
+- **다시 로그인해야 듣는다**: 프로세스의 그룹은 로그인할 때 정해져 자식에게 물려집니다. 이미 떠 있는 셸은 옛 그룹을 그대로 갖고 있습니다
+- **`id`와 `id $USER`가 다르면 아직이다**: 앞의 것은 지금 이 프로세스의 그룹이고, 뒤의 것은 그룹 목록에서 읽은 것입니다. SSH라면 끊고 다시 들어가고, 그래도 다르면 다시 부팅합니다
+- **`newgrp dialout`은 그 셸에서만 듣는다**: 로그아웃하기 어려울 때 새 셸을 그 그룹으로 띄우는 길입니다
+- **`sudo`로 돌리지 않는다**: 권한 오류를 root로 덮으면 프로그램 전체가 root로 돕니다. 모든 사용자에게 여는 0666 규칙도 같은 까닭에서 쓰지 않습니다
+
+## 프로그램이 까닭을 말하게 하기
+
+```c frag
+// open이 EACCES로 실패했을 때 까닭을 찾아 찍는다
+#define _XOPEN_SOURCE 700
+#include <grp.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+void explain_denied(const char* path) {
+    struct stat st;
+    if (stat(path, &st) < 0) {
+        perror(path);
+        return;
+    }
+    const struct group* const owner = getgrgid(st.st_gid);
+    fprintf(stderr, "%s: group %s, mode %03o\n", path,
+            owner != nullptr ? owner->gr_name : "?", (unsigned)st.st_mode & 0777u);
+
+    // 이 프로세스가 그 그룹에 들어 있는가. 로그인할 때 정해진 것을 본다
+    gid_t mine[64];
+    const int count = getgroups(64, mine);
+    bool member = getegid() == st.st_gid;
+    for (int i = 0; i < count; ++i)
+        member = member || mine[i] == st.st_gid;
+
+    if (!member)
+        fprintf(stderr, "  this process is not in that group\n");
+    else if ((st.st_mode & (S_IRGRP | S_IWGRP)) != (S_IRGRP | S_IWGRP))
+        fprintf(stderr, "  the group may not read and write it\n");
+}
+```
+
+- **`EACCES`일 때 부른다**: 장치 파일의 그룹과 권한을 찍고, 이 프로세스가 그 그룹에 들어 있는지를 봅니다. 오류 글만 찍는 것보다 고칠 곳이 바로 보입니다([「open과 O_NOCTTY」](#/read/termios/tm-open))
+- **들어 있는데 권한이 모자라면 둘째 글이 나온다**: 위 보기의 둘째 줄, 프롬프트가 쥔 포트가 이 경우입니다
+- **지금 프로세스의 그룹을 본다**: `getgroups`는 로그인할 때 정해진 것을 줍니다. 그룹 목록을 고친 뒤 다시 로그인하지 않았다면 "들어 있지 않다"로 나옵니다
+
+## 서비스로 돌릴 때
+
+- **유닛의 `User=`가 그룹도 정한다**: systemd는 그 사용자의 그룹을 그룹 목록에서 읽어 줍니다. 사용자가 `dialout`에 들어 있으면 따로 할 일이 없습니다
+- **유닛에서만 주려면 `SupplementaryGroups=dialout`**: 사용자의 그룹은 그대로 두고 이 서비스에만 그룹을 더합니다
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 권한의 규칙을 셈한 것입니다. `explain_denied`는 두 곳에서 컴파일했고, 우분투에서 root dialout 0660, root tty 0620, root root 0600인 파일을 만들어 그룹을 바꿔 가며 돌려 보았습니다. 여는 결과가 첫 보기의 표와 같았습니다. 장치 파일이 아니라 보통 파일로 본 것입니다. `dialout`을 주는 규칙은 systemd v255의 50-udev-default.rules에서, 그룹만 정했을 때의 0660은 같은 판의 udev-node.c에서, 장치 파일이 0600에서 시작한다는 것은 커널 6.12의 devtmpfs.c에서, agetty가 그룹과 권한을 바꾸는 것은 util-linux 2.38.1의 agetty.c에서, 첫 사용자의 그룹은 pi-gen bookworm 가지의 stage2에서, `-a`와 `-G`는 shadow 4.13의 usermod 설명서에서, 유닛의 두 설정은 systemd.exec 설명서에서 읽었습니다.
+{/* 확인 필요: 라즈베리파이에서 ls -l /dev/ttyAMA0과 /dev/ttyUSB0이 실제로 root dialout 0660인지, 콘솔이 켜진 포트가 root tty 0620으로 바뀌어 EACCES가 나는지, 그룹을 고친 뒤 데스크톱 세션에서 로그아웃만으로 듣는지는 보지 못했다 */}
+</Note>
+
+## 정리
+
+- 시리얼 포트는 udev가 `dialout` 그룹에 0660으로 열어 두므로, 사용자를 `usermod -aG dialout`으로 넣고 다시 로그인한다
+- 그룹에 들어 있는데도 안 열리면 로그인 프롬프트가 포트를 `tty` 그룹의 0620으로 바꿔 쥐고 있는 것이다
+- 권한 오류를 `sudo`나 0666으로 덮지 않는다
+
+## 참고 문서
+
+- [systemd v255: rules.d/50-udev-default.rules.in(tty 장치에 dialout을 주는 규칙)](https://github.com/systemd/systemd/blob/v255/rules.d/50-udev-default.rules.in)
+- [systemd v255: src/udev/udev-node.c(그룹만 정했을 때의 0660)](https://github.com/systemd/systemd/blob/v255/src/udev/udev-node.c)
+- [리눅스 커널 6.12: drivers/base/devtmpfs.c(장치 파일의 처음 권한)](https://github.com/torvalds/linux/blob/v6.12/drivers/base/devtmpfs.c)
+- [util-linux 2.38.1: term-utils/agetty.c(open_tty가 그룹과 권한을 바꾸는 곳)](https://github.com/util-linux/util-linux/blob/v2.38.1/term-utils/agetty.c)
+- [pi-gen bookworm: stage2/01-sys-tweaks/01-run.sh(첫 사용자를 넣는 그룹들)](https://github.com/RPi-Distro/pi-gen/blob/bookworm/stage2/01-sys-tweaks/01-run.sh)
+- [shadow 4.13: man/usermod.8.xml(-a와 -G)](https://github.com/shadow-maint/shadow/blob/4.13/man/usermod.8.xml)
+- [systemd v255: man/systemd.exec.xml(User=, SupplementaryGroups=)](https://github.com/systemd/systemd/blob/v255/man/systemd.exec.xml)
+- [리눅스 설명서: credentials(7)(프로세스의 그룹과 물려받기)](https://man7.org/linux/man-pages/man7/credentials.7.html)

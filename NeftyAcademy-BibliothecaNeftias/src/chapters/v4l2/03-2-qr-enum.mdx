@@ -1,0 +1,104 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'ENUM_FMT, ENUM_FRAMESIZES, ENUM_FRAMEINTERVALS로 포맷, 크기, 프레임 속도를 차례로 열거하기';
+export const terms = ['VIDIOC_ENUM_FMT', 'VIDIOC_ENUM_FRAMEINTERVALS', 'VIDIOC_ENUM_FRAMESIZES'];
+
+장치가 무엇을 줄 수 있는지는 열거해서 압니다. 포맷을 하나씩 묻고, 포맷마다 크기를, 크기마다 프레임 간격을 묻습니다. 셋 다 index를 0부터 늘려 가다가 EINVAL이 나면 끝입니다.
+
+## 셋을 겹쳐 묻기
+
+```c nocheck
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <linux/videodev2.h>
+
+static int xioctl(int fd, unsigned long req, void *arg)
+{
+    int r;
+    do
+        r = ioctl(fd, req, arg);
+    while (r == -1 && errno == EINTR);
+    return r;
+}
+
+/* 크기 하나에서 낼 수 있는 프레임 속도들 */
+static void intervals(int fd, __u32 fmt, __u32 w, __u32 h)
+{
+    struct v4l2_frmivalenum iv = {.pixel_format = fmt, .width = w, .height = h};
+    for (iv.index = 0; xioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &iv) == 0;
+         iv.index++) {
+        if (iv.type != V4L2_FRMIVAL_TYPE_DISCRETE) {
+            printf(" (연속 또는 단계)");
+            break;
+        }
+        /* 간격은 numerator/denominator초, 속도는 그 거꾸로 */
+        printf(" %.4gfps", (double)iv.discrete.denominator / iv.discrete.numerator);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *dev = argc > 1 ? argv[1] : "/dev/video0";
+    int fd = open(dev, O_RDWR);
+    if (fd < 0) {
+        perror(dev);
+        return 1;
+    }
+    struct v4l2_fmtdesc desc = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+    for (desc.index = 0; xioctl(fd, VIDIOC_ENUM_FMT, &desc) == 0; desc.index++) {
+        __u32 f = desc.pixelformat;
+        printf("%c%c%c%c %s%s\n", f & 0xff, (f >> 8) & 0xff, (f >> 16) & 0xff,
+               (f >> 24) & 0xff, (const char *)desc.description,
+               (desc.flags & V4L2_FMT_FLAG_COMPRESSED) ? " (압축)" : "");
+
+        struct v4l2_frmsizeenum fs = {.pixel_format = f};
+        for (fs.index = 0; xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs) == 0;
+             fs.index++) {
+            if (fs.type != V4L2_FRMSIZE_TYPE_DISCRETE) {
+                printf("  %ux%u ~ %ux%u (연속 또는 단계)\n", fs.stepwise.min_width,
+                       fs.stepwise.min_height, fs.stepwise.max_width,
+                       fs.stepwise.max_height);
+                break;
+            }
+            printf("  %ux%u:", fs.discrete.width, fs.discrete.height);
+            intervals(fd, f, fs.discrete.width, fs.discrete.height);
+            printf("\n");
+        }
+    }
+    close(fd);
+    return 0;
+}
+```
+
+- **포맷**: `VIDIOC_ENUM_FMT`가 FourCC와 사람이 읽는 설명을 줍니다. `V4L2_FMT_FLAG_COMPRESSED`가 켜진 것은 MJPEG이나 H.264처럼 압축된 포맷입니다([「FourCC」](#/read/v4l2/fm-fourcc))
+- **크기**: `VIDIOC_ENUM_FRAMESIZES`는 세 가지 꼴로 답합니다. 낱낱의 크기(DISCRETE)면 하나씩 늘어놓고, 범위(CONTINUOUS, STEPWISE)면 첫 답 하나에 최소, 최대, 간격이 다 들어 있습니다
+- **프레임 속도**: `VIDIOC_ENUM_FRAMEINTERVALS`는 속도가 아니라 프레임 사이의 간격을 분수로 줍니다. 1/30초면 30fps입니다
+- **열거는 약속일 뿐**: 열거에 나온 조합도 실제로 정해 보면 드라이버가 고칠 수 있습니다. 정한 뒤에는 돌려받은 값을 봅니다([「VIDIOC_S_FMT와 협상」](#/read/v4l2/fm-set))
+
+## 명령으로 보기
+
+같은 일을 v4l2-ctl이 해 줍니다. 프로그램을 짜기 전에 장치가 무엇을 주는지 이것으로 먼저 봅니다([「지원 포맷 훑기」](#/read/v4l2/tl-formats)).
+
+```sh
+v4l2-ctl -d /dev/video0 --list-formats-ext
+```
+
+<Note>
+맥에는 V4L2가 없어 이 코드는 우분투 24.04의 GCC 14와 `<linux/videodev2.h>`(linux-libc-dev 6.8)로 컴파일만 했습니다. 카메라가 붙은 장치에서 돌려 보아야 합니다. 세 ioctl의 꼴은 커널 문서를 따랐습니다.
+</Note>
+
+## 정리
+
+- 포맷, 크기, 프레임 간격은 index를 0부터 늘려 EINVAL이 날 때까지 묻는다
+- 크기와 간격은 낱낱으로 오기도 하고 범위로 오기도 하니 type을 본다
+- 간격은 분수로 오고 속도는 그 거꾸로이며, 열거한 값도 정한 뒤에 다시 확인한다
+
+## 참고 문서
+
+- [V4L2: ioctl VIDIOC_ENUM_FMT](https://docs.kernel.org/userspace-api/media/v4l/vidioc-enum-fmt.html)
+- [V4L2: ioctl VIDIOC_ENUM_FRAMESIZES](https://docs.kernel.org/userspace-api/media/v4l/vidioc-enum-framesizes.html)
+- [V4L2: ioctl VIDIOC_ENUM_FRAMEINTERVALS](https://docs.kernel.org/userspace-api/media/v4l/vidioc-enum-frameintervals.html)

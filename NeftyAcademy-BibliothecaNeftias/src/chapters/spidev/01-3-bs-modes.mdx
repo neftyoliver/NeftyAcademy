@@ -1,0 +1,116 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '클럭의 쉬는 높이(CPOL)와 읽는 변(CPHA)이 만드는 네 모드, 모드가 다르면 생기는 일';
+export const terms = ['CPOL', 'CPHA'];
+
+SPI의 약속은 "클럭에 맞춰 비트를 주고받는다"인데, 여기에 정할 것이 둘 남습니다. 클럭이 쉴 때 높은가 낮은가, 그리고 클럭의 어느 변에서 데이터를 읽는가입니다. 이 둘의 조합이 네 가지 모드이고, 컨트롤러와 장치가 같은 모드를 써야 합니다.
+
+## 두 가지 정할 것
+
+| 모드 | CPOL, CPHA | 클럭이 쉴 때 | 읽는 변 |
+| --- | --- | --- | --- |
+| 0 | 0, 0 | LOW | 오르는 변 |
+| 1 | 0, 1 | LOW | 내리는 변 |
+| 2 | 1, 0 | HIGH | 내리는 변 |
+| 3 | 1, 1 | HIGH | 오르는 변 |
+
+- **CPOL은 쉬는 높이다**: 0이면 클럭이 LOW에서 쉬고, 1이면 HIGH에서 쉽니다
+- **CPHA는 몇째 변에서 읽느냐다**: 0이면 쉬는 높이를 떠나는 첫 변에서, 1이면 돌아오는 둘째 변에서 읽습니다
+- **읽는 변의 반대쪽 변에서 데이터를 바꾼다**: 읽을 때 데이터가 가만히 있어야 하기 때문입니다. CPHA가 0이면 첫 변보다 반 주기 먼저 첫 비트가 나와 있어야 합니다
+- **모드의 번호**: CPOL을 윗자리, CPHA를 아랫자리로 둔 두 비트의 수입니다
+- **0과 3이 가장 흔하다**: 둘 다 오르는 변에서 읽습니다. 그래서 둘을 다 받아 주는 장치가 많습니다
+
+## 모드가 다르면
+
+```c
+// 같은 파형을 네 가지 모드의 약속으로 읽어 본다
+#include <stdint.h>
+#include <stdio.h>
+
+// 클럭 여덟 개는 반 주기 열여섯 개다. 끝에 쉬는 반 주기 하나를 더한다
+enum { HALVES = 17 };
+
+struct wave {
+    int clock[HALVES], data[HALVES];
+};
+
+// 모드 mode로 byte를 내보낼 때의 클럭과 데이터를 반 주기마다 적는다
+static struct wave drive(int mode, uint8_t byte) {
+    int cpol = mode >> 1 & 1, cpha = mode & 1;
+    struct wave w;
+    for (int half = 0; half < HALVES; ++half) {
+        w.clock[half] = (half & 1) ^ cpol;    // 쉬는 높이에서 시작해 뒤집힌다
+        // CPHA가 0이면 첫 변보다 반 주기 먼저, 1이면 첫 변에서 비트를 내놓는다
+        int bit = cpha ? (half + 1) / 2 - 1 : half / 2;
+        w.data[half] = bit >= 0 && bit < 8 ? byte >> (7 - bit) & 1 : 0;
+    }
+    return w;
+}
+
+// 파형을 모드 mode의 약속대로 읽는다. after가 0이면 변 바로 앞의 값을,
+// 1이면 변 바로 뒤의 값을 잡는다
+static uint8_t sample(int mode, const struct wave* w, int after) {
+    int cpol = mode >> 1 & 1, cpha = mode & 1;
+    uint8_t value = 0;
+    for (int half = 1; half < HALVES; ++half) {
+        bool leaving_idle = w->clock[half] != cpol;    // 쉬는 높이를 떠나는 변인가
+        // CPHA가 0이면 떠나는 변에서, 1이면 돌아오는 변에서 읽는다
+        if (leaving_idle == (cpha == 0))
+            value = (uint8_t)(value << 1 | w->data[half - 1 + after]);
+    }
+    return value;
+}
+
+int main(void) {
+    printf("sender  read as mode0  mode1  mode2  mode3\n");
+    for (int sender = 0; sender < 4; ++sender) {
+        struct wave w = drive(sender, 0x9F);
+        printf("mode%d          ", sender);
+        for (int reader = 0; reader < 4; ++reader)
+            printf("  %02X/%02X", sample(reader, &w, 0), sample(reader, &w, 1));
+        printf("\n");
+    }
+}
+```
+
+```text
+sender  read as mode0  mode1  mode2  mode3
+mode0            9F/9F  9F/3E  9F/3E  9F/9F
+mode1            4F/9F  9F/9F  9F/9F  4F/9F
+mode2            9F/3E  9F/9F  9F/9F  9F/3E
+mode3            9F/9F  4F/9F  4F/9F  9F/9F
+```
+
+- **줄이 보낸 쪽, 칸이 읽은 쪽이다**: 보낸 값은 늘 0x9F입니다. 칸마다 값이 둘인데, 앞의 것은 변 바로 앞의 높낮이를 잡았을 때, 뒤의 것은 변 바로 뒤의 높낮이를 잡았을 때입니다
+- **맞는 모드에서는 둘이 같다**: 읽는 변의 앞뒤로 데이터가 가만히 있으니 언제 잡아도 0x9F입니다
+- **틀린 모드에서는 둘이 다르다**: 데이터가 바뀌는 바로 그 변에서 읽게 됩니다. 한쪽은 맞는 0x9F이고, 다른 쪽은 한 비트 밀린 0x3E나 0x4F입니다. 어느 쪽이 잡힐지는 선의 길이와 칩의 사정에 달렸습니다
+- **운이 좋으면 맞는 값이 나온다**: 그래서 틀린 모드로도 책상 위에서는 되다가, 선이 길어지거나 온도가 바뀌면 틀립니다([「모드가 틀렸을 때의 증상」](#/read/spidev/tr-mode))
+- **0과 3, 1과 2는 서로 통한다**: 읽는 변이 같기 때문입니다. 다만 쉬는 높이가 달라서, CS가 내려가는 순간에 가짜 변이 하나 생길 수 있습니다
+
+## 데이터시트에서 모드 찾기
+
+- **"모드 0"이라고 적어 주지 않는 칩이 많다**: 타이밍 그림만 있는 데이터시트가 흔합니다. 커널 문서도 그림에서 CPOL과 CPHA를 읽어 내라고 적습니다
+- **CS가 내려갈 때의 클럭을 본다**: 그 순간 클럭이 LOW면 CPOL은 0, HIGH면 1입니다
+- **데이터가 가만히 있는 변을 찾는다**: 그림에서 데이터의 칸이 바뀌지 않는 채로 지나가는 클럭의 변이 읽는 변입니다. 그 변이 첫 변이면 CPHA는 0입니다
+- **번호보다 그림을 믿는다**: 자료에 따라 모드 2와 3을 바꿔 적은 것이 있습니다(「오실로스코프 읽기」의 [「SPI: 클럭과 데이터」](#/read/scope/bs-spi))
+
+## 그 밖에 맞출 것
+
+- **비트의 순서**: 윗비트가 먼저인 것이 보통입니다
+- **한 낱말의 비트 수**: 대개 여덟 비트씩이지만, 12비트나 16비트를 한 낱말로 치는 장치도 있습니다
+- **CS의 방향**: 대개 LOW에서 골라지지만 HIGH에서 골라지는 칩도 있습니다
+- **이것들도 `spidev`에서 정한다**: 모드와 함께 장치 파일에 써 넣습니다([「모드, 비트 수, 속도 설정」](#/read/spidev/ap-mode))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 파형을 반 주기마다의 높낮이로 적어 놓고, 읽는 쪽이 변의 앞과 뒤 가운데 어느 값을 잡느냐를 둘 다 해 본 것입니다. 실제 칩이 어느 쪽을 잡는지는 칩의 타이밍(데이터가 변 앞뒤로 얼마나 가만히 있어야 하는가)에 달렸고, 보기는 그것을 흉내 내지 않습니다. CPOL과 CPHA의 뜻, CPHA가 0이면 첫 변보다 반 주기 먼저 데이터가 나와 있어야 한다는 것, 모드 번호에서 CPOL이 윗자리라는 것, 0과 3이 가장 흔하다는 것, 데이터시트가 모드를 말로 적지 않을 때 타이밍 그림에서 읽으라는 것은 커널 문서 "Overview of Linux kernel SPI support"에서 확인했습니다. 0x4F라는 값은 「오실로스코프 읽기」의 책에서 따로 셈한 것과 같습니다. {/* 확인 필요: 모드 0의 장치(예: MCP3008)를 모드 1로 읽었을 때 값이 실제로 어떻게 틀어지는지, 속도와 선 길이에 따라 달라지는지 실물로 볼 것 */}
+</Note>
+
+## 정리
+
+- 모드는 클럭의 쉬는 높이(CPOL)와 읽는 변(CPHA)의 조합 넷이고, 0과 3이 가장 흔하다
+- 모드가 틀리면 데이터가 바뀌는 변에서 읽게 되어, 값이 한 비트 밀리거나 운에 따라 맞기도 한다
+- 데이터시트가 모드를 적어 주지 않으면, 타이밍 그림에서 CS가 내려갈 때의 클럭 높이와 데이터가 가만히 있는 변을 본다
+
+## 참고 문서
+
+- [커널 문서: Overview of Linux kernel SPI support(네 가지 클럭 모드)](https://docs.kernel.org/spi/spi-summary.html)

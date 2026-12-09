@@ -1,0 +1,171 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'ADS1115의 I2C 쪽: 16비트 레지스터 넷, 변환이 끝나기를 기다리는 법, 비교기와 ALERT/RDY 핀';
+export const terms = [];
+
+ADS1115는 전압을 16비트 숫자로 바꿔 주는 네 채널짜리 ADC입니다. 무엇을 어떻게 재는지, 범위를 어떻게 고르는지는 「아날로그에서 디지털로」의 [「라즈베리파이에 붙이는 ADC: MCP3008, ADS1115」](#/read/analog-digital/ad-chips)에서 다뤘습니다. 이 쪽은 I2C 쪽에서 봅니다. 레지스터가 어떻게 생겼고, 변환이 끝난 것을 어떻게 알고, 값이 문턱을 넘었을 때 핀으로 알리게 하려면 무엇을 쓰는지입니다.
+
+## 레지스터 넷
+
+| 번호 | 이름 | 처음 값 |
+| --- | --- | --- |
+| 0 | Conversion: 변환 결과 | 0x0000 |
+| 1 | Config: 설정 | 0x8583 |
+| 2 | Lo_thresh: 아래 문턱 | 0x8000 |
+| 3 | Hi_thresh: 위 문턱 | 0x7FFF |
+
+- **모두 16비트이고 윗바이트가 먼저다**: 레지스터 번호 한 바이트 뒤에 두 바이트가 옵니다([「바이트 순서 맞추기」](#/read/i2c-dev/rg-endian))
+- **주소는 0x48부터 0x4B**: ADDR 핀을 GND, VDD, SDA, SCL 가운데 어디에 잇느냐로 정해집니다
+- **켜진 직후에는 재지 않는다**: 처음 상태는 전원을 아끼며 쉬는 상태이고, 시켜야 한 번 잽니다
+
+## 설정 레지스터 풀기
+
+```c
+// ADS1115의 설정 레지스터 16비트를 칸으로 풀고, 비교기의 문턱 값을 짓는다
+#include <stdint.h>
+#include <stdio.h>
+
+static const char* const MUX[8] = {
+    "AIN0-AIN1", "AIN0-AIN3", "AIN1-AIN3", "AIN2-AIN3",
+    "AIN0-GND",  "AIN1-GND",  "AIN2-GND",  "AIN3-GND",
+};
+static const double RANGE[8] = {6.144, 4.096, 2.048, 1.024,
+                                0.512, 0.256, 0.256, 0.256};
+static const int RATE[8] = {8, 16, 32, 64, 128, 250, 475, 860};
+
+static void decode(uint16_t config) {
+    unsigned mux = config >> 12 & 7, pga = config >> 9 & 7;
+    unsigned mode = config >> 8 & 1, rate = config >> 5 & 7, queue = config & 3;
+    printf("0x%04X  %s, +-%.3fV, %s, %dSPS, comparator %s\n", config, MUX[mux],
+           RANGE[pga], mode ? "single-shot" : "continuous", RATE[rate],
+           queue == 3 ? "off" : "on");
+}
+
+// 전압을 그 범위의 눈금 값으로: 범위의 끝이 32768이다
+static int16_t to_code(double volts, double range) {
+    double code = volts / range * 32768.0;
+    return (int16_t)(code > 32767.0 ? 32767.0 : code < -32768.0 ? -32768.0 : code);
+}
+
+int main(void) {
+    decode(0x8583);    // 전원을 켠 직후의 값
+    decode(0xC383);    // AIN0, 4.096V, 한 번
+    decode(0x4280);    // AIN0, 4.096V, 계속, 비교기를 켠 값
+
+    // 4.096V 범위에서 2.5V를 넘으면 알리고, 2.0V 아래로 내려가면 거둔다
+    printf("Hi_thresh 0x%04X, Lo_thresh 0x%04X\n", (uint16_t)to_code(2.5, 4.096),
+           (uint16_t)to_code(2.0, 4.096));
+}
+```
+
+```text
+0x8583  AIN0-AIN1, +-2.048V, single-shot, 128SPS, comparator off
+0xC383  AIN0-GND, +-4.096V, single-shot, 128SPS, comparator off
+0x4280  AIN0-GND, +-4.096V, continuous, 128SPS, comparator on
+Hi_thresh 0x4E20, Lo_thresh 0x3E80
+```
+
+- **처음 값 0x8583**: AIN0과 AIN1의 차이를, ±2.048V 범위로, 한 번씩, 초에 128번의 빠르기로 재는 설정입니다. GND 기준으로 재려면 채널의 칸을 바꿔야 합니다
+- **읽어 온 값을 풀어 본다**: 설정을 쓴 뒤 다시 읽어 이렇게 풀어 보면, 뜻한 대로 들어갔는지 눈으로 확인할 수 있습니다([「비트 필드 고치기」](#/read/i2c-dev/rg-bits))
+- **문턱은 변환 결과와 같은 눈금이다**: ±4.096V 범위에서 2.5V는 20000(0x4E20)입니다. 범위를 바꾸면 같은 전압의 눈금 값이 달라지므로, 문턱도 다시 써야 합니다
+
+## 한 번 재기
+
+```c nocheck frag
+// ADS1115로 한 번 재기와, 문턱을 넘으면 핀으로 알리게 하기
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+
+int reg_read(int fd, int address, uint8_t reg, uint8_t* buf, size_t len);
+int reg_write(int fd, int address, uint8_t reg, const uint8_t* data, size_t len);
+
+enum { ADC = 0x48 };
+enum { REG_CONVERSION, REG_CONFIG, REG_LO_THRESH, REG_HI_THRESH };
+
+// 레지스터 넷이 모두 16비트이고 윗바이트가 먼저다
+static int write16(int fd, uint8_t reg, uint16_t value) {
+    const uint8_t b[2] = {(uint8_t)(value >> 8), (uint8_t)value};
+    return reg_write(fd, ADC, reg, b, 2);
+}
+static int read16(int fd, uint8_t reg, uint16_t* value) {
+    uint8_t b[2];
+    if (reg_read(fd, ADC, reg, b, 2) < 0)
+        return -1;
+    *value = (uint16_t)(b[0] << 8 | b[1]);
+    return 0;
+}
+
+// 채널 하나(0~3)를 GND 기준, 4.096V 범위, 128SPS로 한 번 잰다
+int adc_read_once(int fd, unsigned channel, int16_t* raw) {
+    uint16_t config = 0x8000 | (4 + channel) << 12 | 1 << 9 | 1 << 8 | 4 << 5 | 3;
+    if (write16(fd, REG_CONFIG, config) < 0)
+        return -1;
+    for (int tries = 0; tries < 20; ++tries) {
+        struct timespec ms = {.tv_nsec = 1000000};
+        clock_nanosleep(CLOCK_MONOTONIC, 0, &ms, nullptr);
+        uint16_t now;
+        if (read16(fd, REG_CONFIG, &now) < 0)
+            return -1;
+        if (now & 0x8000) {    // 맨 윗비트가 1로 돌아오면 변환이 끝난 것이다
+            uint16_t code;
+            if (read16(fd, REG_CONVERSION, &code) < 0)
+                return -1;
+            *raw = (int16_t)code;
+            return 0;
+        }
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+// AIN0을 계속 재면서, hi를 넘으면 ALERT 핀을 낮추고 lo 아래로 내려가면 놓게 한다
+int adc_watch(int fd, int16_t lo, int16_t hi) {
+    if (write16(fd, REG_LO_THRESH, (uint16_t)lo) < 0)
+        return -1;
+    if (write16(fd, REG_HI_THRESH, (uint16_t)hi) < 0)
+        return -1;
+    return write16(fd, REG_CONFIG, 0x4280);
+}
+```
+
+- **맨 윗비트가 시작이자 끝의 표시다**: 설정 레지스터의 15번 비트에 1을 쓰면 변환이 시작됩니다. 같은 비트를 읽으면 재는 동안 0, 끝나면 1입니다
+- **끝났는지 물어본다**: 초에 128번이면 한 번에 7.8ms이지만, 이 빠르기가 ±10%까지 다를 수 있다고 데이터시트가 적습니다. 정해진 시간만 기다리려면 넉넉히 잡고, 아니면 위처럼 비트를 물어봅니다
+- **채널을 바꿔 가며 재도 섞이지 않는다**: 한 번 재기에서는 변환 하나가 한 주기 안에 끝나므로, 채널을 바꾼 뒤의 첫 값이 곧 그 채널의 값입니다
+- **계속 재기**: 모드의 칸을 0으로 쓰면 칩이 쉬지 않고 재고, 변환 레지스터에는 가장 최근 값이 들어 있습니다. 칩보다 빨리 읽으면 같은 값이 거듭 읽힙니다
+
+## 문턱을 넘으면 핀으로 알리기
+
+- **비교기가 칩 안에 있다**: 변환 결과가 위 문턱을 넘으면 ALERT/RDY 핀을 낮추고, 아래 문턱 밑으로 내려가야 놓습니다. 두 문턱 사이가 떨림을 막는 틈입니다(「아날로그에서 디지털로」의 [「히스테리시스와 슈미트 트리거」](#/read/analog-digital/dc-hysteresis))
+- **위의 `adc_watch`가 그 설정이다**: 문턱 둘을 쓰고, 설정의 아래 두 비트(비교기)를 11이 아닌 값으로 씁니다. 11이면 비교기가 꺼지고 핀은 아무것도 내지 않습니다
+- **몇 번 넘어야 알릴지**: 아래 두 비트가 00, 01, 10이면 1번, 2번, 4번 잇달아 넘었을 때 알립니다
+- **핀에는 풀업이 필요하다**: 이 핀은 낮추기만 하는 출력입니다. 저항으로 3.3V에 올려 두고 GPIO에 이어, 프로그램은 그 핀이 낮아지기를 기다립니다(「libgpiod」의 [「기다리고 읽기」](#/read/libgpiod/ed-wait))
+- **I2C로 묻지 않아도 된다**: 버스를 계속 훑는 대신 핀 하나를 기다리면 됩니다. 넘었다는 것을 안 뒤에 값을 읽습니다
+
+## 변환이 끝날 때마다 알리기
+
+- **같은 핀의 다른 쓰임**: 위 문턱의 맨 윗비트를 1로(0x8000), 아래 문턱의 맨 윗비트를 0으로(0x0000) 쓰고 비교기를 켜면, 핀이 변환이 끝났다는 신호가 됩니다
+- **계속 재기에서는 짧은 펄스**: 변환이 끝날 때마다 8µs쯤의 펄스가 나옵니다. 프로그램은 이 에지를 기다렸다가 읽습니다. 설정 레지스터를 거듭 묻는 전송이 사라집니다
+- **처음 값으로는 안 된다**: 두 문턱의 처음 값은 맨 윗비트가 반대로 되어 있어, 둘 다 써야 합니다
+
+## 그 밖에
+
+- **입력은 전원 전압을 넘지 않게**: 범위가 ±6.144V여도 입력에 넣을 수 있는 것은 VDD + 0.3V까지입니다
+- **커널에 맡기는 길**: `dtoverlay=ads1115`를 적으면 커널의 드라이버가 맡아 값을 파일로 내놓습니다(「IIO」의 [「MCP3008, MCP3208, ADS1115」](#/read/iio/ad-chips))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 둘째 코드는 조각이라 컴파일만 했습니다. 레지스터 넷과 처음 값, 주소, 설정의 칸과 값들, 맨 윗비트의 뜻, 빠르기의 ±10%, 한 주기 안에 끝난다는 것, 비교기가 넘고 놓는 조건, 핀에 풀업이 필요하다는 것, 변환 끝 신호로 쓰는 법과 8µs, 문턱을 범위에 맞춰 다시 써야 한다는 것, 입력의 한계는 TI의 ADS111x 데이터시트(SBAS444E, 2024년 12월)에서 확인했습니다. 오버레이는 라즈베리파이 펌웨어의 README에서 보았습니다. 0x4280이라는 설정값은 그 표에서 제가 지은 것입니다. {/* 확인 필요: ADS1115 모듈에서 adc_read_once가 AIN0의 전압(예: 3.3V를 반으로 나눈 1.65V)을 내는지, 변환 끝을 묻는 횟수가 8번 안팎인지 볼 것. adc_watch 뒤 입력을 2.5V 위로 올리면 ALERT/RDY 핀이 낮아지는지, 8µs 펄스를 libgpiod의 에지 감지가 놓치지 않는지도 */}
+</Note>
+
+## 정리
+
+- 레지스터 넷이 모두 16비트(윗바이트 먼저)이고, 설정 레지스터의 맨 윗비트가 변환의 시작이자 끝의 표시다
+- 문턱 둘과 비교기 칸을 쓰면, 값이 문턱을 넘었을 때 ALERT/RDY 핀이 낮아진다
+- 문턱의 맨 윗비트를 뒤집어 쓰면 같은 핀이 변환이 끝났다는 신호가 된다
+
+## 참고 문서
+
+- [Texas Instruments: ADS1113/ADS1114/ADS1115 데이터시트 SBAS444E(레지스터, 한 번 재기, 비교기, 변환 끝 신호)](https://www.ti.com/lit/ds/symlink/ads1115.pdf)
+- [Raspberry Pi 펌웨어: 오버레이 README(ads1115)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

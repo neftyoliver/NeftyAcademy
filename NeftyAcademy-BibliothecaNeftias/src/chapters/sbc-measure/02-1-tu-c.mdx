@@ -1,0 +1,121 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'C에서 단위마다 구조체 하나: 섞으면 컴파일 오류, 만드는 함수와 셈하는 함수, 기계어는 그대로';
+export const terms = [];
+
+이름에 단위를 적는 것은 약속입니다. 약속을 어겨도 컴파일은 됩니다. C에서 컴파일러가 막게 하는 길은 하나입니다. 단위마다 구조체를 따로 만드는 것입니다. 안에 든 것이 똑같은 `int32_t`여도 이름이 다른 구조체는 서로 다른 타입입니다.
+
+## 감싸지 않은 쪽과 감싼 쪽
+
+```c
+// 단위마다 구조체를 하나씩 두어, 섞어 쓰면 컴파일러가 막게 한다
+#include <stdint.h>
+#include <stdio.h>
+
+// 감싸지 않은 쪽: 인자의 차례를 바꿔도 컴파일된다
+long current_raw_ma(long mv, long ohms) { return mv / ohms; }
+
+struct millivolts {
+    int32_t value;
+};
+struct milliamps {
+    int32_t value;
+};
+struct ohms {
+    int32_t value;
+};
+struct microwatts {
+    int64_t value;
+};
+
+struct millivolts mv(int32_t value) { return (struct millivolts){value}; }
+struct ohms ohm(int32_t value) { return (struct ohms){value}; }
+
+// mV / ohm = mA
+struct milliamps current(struct millivolts v, struct ohms r) {
+    return (struct milliamps){v.value / r.value};
+}
+
+// mV x mA = uW
+struct microwatts power(struct millivolts v, struct milliamps i) {
+    return (struct microwatts){(int64_t)v.value * i.value};
+}
+
+// 같은 단위끼리만 더한다
+struct millivolts add_mv(struct millivolts a, struct millivolts b) {
+    return (struct millivolts){a.value + b.value};
+}
+
+int main(void) {
+    printf("raw, right order: %ld mA\n", current_raw_ma(3300, 220));
+    printf("raw, swapped:     %ld mA\n", current_raw_ma(220, 3300));
+
+    const struct millivolts supply = mv(3300);
+    const struct milliamps i = current(supply, ohm(220));
+    const struct microwatts p = power(supply, i);
+    printf("typed:            %d mA, %lld uW\n", i.value, (long long)p.value);
+    printf("two cells:        %d mV\n", add_mv(mv(1500), mv(1480)).value);
+    printf("size of the wrapper: %zu, of int32_t: %zu\n", sizeof supply,
+           sizeof(int32_t));
+    // 아래 줄들은 컴파일되지 않는다
+    //   current(ohm(220), supply);
+    //   add_mv(supply, i);
+    //   power(supply, supply);
+}
+```
+
+```text
+raw, right order: 15 mA
+raw, swapped:     0 mA
+typed:            15 mA, 49500 uW
+two cells:        2980 mV
+size of the wrapper: 4, of int32_t: 4
+```
+
+- **감싸지 않으면 차례를 바꿔도 컴파일된다**: 3.3V에 220Ω이면 15mA입니다. 인자를 바꿔 넣으면 0이 나옵니다. 경고도 없습니다
+- **감싸면 타입이 다르다**: `struct millivolts`와 `struct ohms`는 안이 같아도 다른 타입입니다. 자리를 바꾸면 컴파일이 멈춥니다
+- **단위의 셈을 함수에 적어 둔다**: `power`는 mV와 mA를 받아 µW를 냅니다. 천분의 1 둘을 곱하면 백만분의 1이라는 것을 함수 하나가 책임집니다
+- **넘칠 수 있는 곱은 넓은 타입에 담는다**: `power`가 `int64_t`를 내는 까닭입니다([「고정소수점으로 단위 담기」](#/read/sbc-measure/tu-fixed))
+- **크기는 그대로다**: 구조체의 크기가 `int32_t`와 같은 4바이트입니다
+
+## 컴파일러가 하는 말
+
+```text
+error: incompatible type for argument 1 of 'current'
+note: expected 'struct millivolts' but argument is of type 'struct ohms'
+```
+
+- **GCC 14가 `current(ohm(220), supply)`에 낸 말이다**: 파일 이름과 줄 번호는 뺐습니다. 무엇을 바랐고 무엇이 왔는지가 단위의 이름으로 적혀 있습니다
+- **clang은 같은 것을 이렇게 적는다**: `passing 'struct ohms' to parameter of incompatible type 'struct millivolts'`
+- **더하기도 막힌다**: `add_mv(supply, i)`는 둘째 인자가 `struct milliamps`라 같은 꼴의 오류가 납니다
+
+## 쓰는 법
+
+- **만드는 함수를 둔다**: `mv(3300)`처럼 짧은 이름의 함수가 숫자에 단위를 붙이는 자리입니다. 숫자가 단위를 얻는 곳이 이 함수들로 모입니다
+- **`.value`는 가장자리에서만 꺼낸다**: 찍을 때, 레지스터에 쓸 때, 다른 라이브러리에 넘길 때입니다. 가운데에서 `.value`를 꺼내 셈하기 시작하면 감싼 뜻이 없어집니다
+- **단위를 바꾸는 것도 함수다**: `struct volts`와 `struct millivolts`를 다 둔다면 둘 사이를 오가는 함수가 1000을 곱하고 나누는 유일한 자리입니다
+- **헤더에 `static inline`으로 둔다**: 한두 줄짜리 함수들이라 부르는 쪽에 펼쳐지게 합니다
+- **모듈의 문에 쓴다**: 센서를 읽는 함수가 내놓는 값, 설정 함수가 받는 값처럼 여러 파일이 주고받는 자리부터 감쌉니다. 함수 안의 임시 변수까지 다 감쌀 필요는 없습니다
+
+## 치르는 값과 한계
+
+- **기계어는 같다**: 감싼 `current`와 `power`를 감싸지 않은 것과 나란히 `-O2`로 컴파일하면 명령이 같습니다
+- **연산자를 못 쓴다**: C에는 연산자를 새로 정하는 길이 없어 `a + b` 대신 `add_mv(a, b)`입니다. 단위의 짝마다 함수를 손으로 적어야 합니다
+- **셈이 맞는지는 사람이 본다**: mV를 Ω으로 나누면 mA라는 것을 컴파일러는 모릅니다. 함수의 몸통을 틀리게 적으면 그대로 틀립니다
+- **`.value`는 누구나 꺼낼 수 있다**: 막는 것이 아니라 눈에 띄게 하는 것입니다
+- **단위가 많아지면 C++이 낫다**: 곱하고 나눈 결과의 단위까지 컴파일러가 셈하게 하려면 템플릿이 있어야 합니다([「C++에서: 단위 라이브러리」](#/read/sbc-measure/tu-cpp))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 태그가 다른 구조체가 서로 호환되지 않는 타입이라는 규칙은 cppreference의 쪽에서 읽었습니다. 오류의 글은 틀린 줄을 따로 컴파일해 GCC 14와 clang이 실제로 낸 것에서 옮겼습니다. "기계어가 같다"는 것은 감싼 것과 감싸지 않은 `current`, `power`를 GCC 14의 `-O2`로 x86-64와 aarch64에 맞춰 각각 컴파일하고, 나온 어셈블리에서 명령 줄이 같은 것을 확인한 것입니다. 이 두 함수에서 본 것이고, 구조체가 더 크거나 여러 필드를 가지면 달라질 수 있습니다.
+{/* 확인 필요: 라즈베리파이의 GCC(트릭시의 기본 판)에서도 명령이 같은지, clang -O2에서도 같은지는 보지 못했다 */}
+</Note>
+
+## 정리
+
+- 단위마다 구조체를 따로 두면, 섞어 쓴 줄에서 컴파일이 멈춘다
+- 숫자에 단위를 붙이는 자리와 꺼내는 자리를 몇 개의 함수로 모은다
+- 크기와 기계어는 그대로지만, 단위의 셈이 맞는지는 여전히 사람이 적는다
+
+## 참고 문서
+
+- [cppreference: Type(Compatible types: 태그가 다른 구조체는 호환되지 않는다)](https://en.cppreference.com/w/c/language/type)

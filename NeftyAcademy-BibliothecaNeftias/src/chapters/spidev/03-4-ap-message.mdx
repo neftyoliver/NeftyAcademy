@@ -1,0 +1,100 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SPI 전송의 중심 SPI_IOC_MESSAGE: 구조체 하나로 보내면서 받기, 칸들의 뜻, 돌려주는 값';
+export const terms = ['SPI_IOC_MESSAGE', 'spi_ioc_transfer'];
+
+`spidev`로 하는 일의 거의 전부가 이 `ioctl` 하나입니다. 보낼 버퍼와 받을 버퍼와 길이를 구조체에 적어 넘기면, 커널이 CS를 내리고, 그만큼의 바이트를 맞바꾸고, CS를 올립니다. 이 책의 뒤쪽은 모두 여기서 만드는 함수 하나 위에 서 있습니다.
+
+## 네 바이트를 맞바꾸기
+
+```c nocheck norun
+// SPI_IOC_MESSAGE로 네 바이트를 맞바꾼다
+#include <fcntl.h>
+#include <linux/spi/spidev.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+// 한 대화: tx의 len 바이트를 보내면서 같은 수의 바이트를 rx로 받는다
+static int spi_transfer(int fd, const uint8_t* tx, uint8_t* rx, size_t len) {
+    struct spi_ioc_transfer t = {
+        .tx_buf = (uintptr_t)tx,
+        .rx_buf = (uintptr_t)rx,
+        .len = (uint32_t)len,
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0 ? -1 : 0;
+}
+
+int main(void) {
+    int fd = open("/dev/spidev0.0", O_RDWR);
+    if (fd < 0) {
+        perror("/dev/spidev0.0");
+        return 1;
+    }
+    uint8_t mode = SPI_MODE_0;
+    uint32_t speed = 1000000;
+    if (ioctl(fd, SPI_IOC_WR_MODE, &mode) < 0 ||
+        ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0) {
+        perror("SPI 설정");
+        return 1;
+    }
+
+    const uint8_t tx[4] = {0x9F, 0x00, 0x00, 0x00};    // 명령 하나와 빈 바이트 셋
+    uint8_t rx[4] = {0};
+    if (spi_transfer(fd, tx, rx, sizeof tx) < 0) {
+        perror("SPI_IOC_MESSAGE");
+        return 1;
+    }
+    printf("sent     %02X %02X %02X %02X\n", tx[0], tx[1], tx[2], tx[3]);
+    printf("received %02X %02X %02X %02X\n", rx[0], rx[1], rx[2], rx[3]);
+    close(fd);
+}
+```
+
+- **`struct spi_ioc_transfer`가 전송 하나다**: 보낼 버퍼(`tx_buf`), 받을 버퍼(`rx_buf`), 길이(`len`)를 적습니다. 두 버퍼의 길이는 같습니다. 보내는 만큼 받기 때문입니다([「보내면서 동시에 받는다」](#/read/spidev/bs-duplex))
+- **`SPI_IOC_MESSAGE(1)`**: 괄호 안이 전송의 개수입니다. 하나면 구조체 하나의 주소를 넘깁니다
+- **버퍼의 주소는 수로 바꿔 넣는다**: 두 칸은 64비트 정수입니다. 포인터를 `uintptr_t`로 바꿔 넣습니다
+- **나머지 칸은 0으로 둔다**: 구조체를 `{...}`로 채우면 적지 않은 칸은 0이 됩니다. 커널의 헤더도 쓰지 않는 칸까지 0으로 채우라고 적습니다. 쓰레기가 든 채로 넘기면 속도나 지연이 엉뚱하게 잡힙니다
+- **`spi_transfer`가 이 책의 기본 함수다**: 뒤의 쪽들은 이 함수로 장치와 말합니다
+
+## 칸들
+
+| 칸 | 뜻 | 0이면 |
+| --- | --- | --- |
+| `tx_buf` | 보낼 바이트들 | 0이 나간다 |
+| `rx_buf` | 받은 바이트를 담을 곳 | 받은 것을 버린다 |
+| `len` | 바이트의 수 | 아무것도 오가지 않는다 |
+| `speed_hz` | 이 전송만의 속도 | 파일에 정한 속도 |
+
+- **`bits_per_word`**: 이 전송만의 낱말 크기입니다. 0이면 파일에 정한 값입니다([「모드, 비트 수, 속도 설정」](#/read/spidev/ap-mode))
+- **`delay_usecs`, `cs_change`, `word_delay_usecs`**: 전송 뒤에 쉬는 시간, CS를 어떻게 할지, 낱말 사이의 틈입니다. 전송을 여럿 묶을 때 뜻이 생깁니다([「cs_change와 지연」](#/read/spidev/ap-cs-change))
+- **같은 버퍼를 둘 다에 써도 된다**: `tx_buf`와 `rx_buf`에 같은 주소를 넣으면, 보낸 자리에 받은 것이 덮어써집니다. 커널 문서가 그래도 된다고 적습니다
+
+## 받은 것 읽기
+
+- **받은 바이트는 보낸 바이트와 같은 자리에 있다**: 보기는 명령 한 바이트와 빈 바이트 셋을 보냅니다. 장치의 대답은 명령이 나간 뒤에 오므로, `rx[0]`은 뜻이 없고 `rx[1]`부터가 대답입니다([「명령 바이트와 응답」](#/read/spidev/pt-command))
+- **장치가 없으면 뜬 선을 읽는다**: 전송은 성공하고, `rx`에는 그 선이 끌려 있는 쪽에 따라 0x00이나 0xFF만 차 있습니다
+- **MOSI와 MISO를 이으면 보낸 것이 돌아온다**: 장치 없이 이 프로그램을 시험하는 방법입니다([「루프백 시험」](#/read/spidev/tr-loopback))
+
+## 돌려주는 값과 오류
+
+- **성공하면 바이트의 수**: 전송한 길이를 모두 더한 값이 돌아옵니다. 보기는 음수인지만 봅니다
+- **실패하면 -1**: 길이가 한도를 넘으면 `EMSGSIZE`, 버퍼의 주소가 틀렸으면 `EFAULT`입니다
+- **장치의 사정은 오류가 되지 않는다**: 장치가 대답하지 않아도, 모드가 틀려도, 선이 빠져도 `ioctl`은 성공합니다. 커널 문서도 SPI에는 낮은 층의 확인이 없어 없는 장치와 말해도 오류를 보기 어렵다고 적습니다. 받은 값이 그럴듯한지를 프로그램이 봐야 합니다
+- **끝날 때까지 돌아오지 않는다**: 이 `ioctl`은 전송이 끝나야 돌아옵니다. 기다리지 않고 나중에 받는 방식은 없습니다
+
+<Note>
+보기는 리눅스의 헤더가 필요해 우분투 24.04의 GCC 14와 clang으로만 컴파일했고, SPI가 없는 곳이라 파일을 여는 데서 끝났습니다. 장치에 대고 돌려 보지는 못했습니다. 구조체의 칸과 뜻, 보낼 것이 없으면 0이 나간다는 것, 쓰지 않는 칸까지 0으로 채우라는 것은 커널의 `spidev.h`에서, 두 버퍼를 함께 주면 양방향이고 같은 버퍼여도 된다는 것, 기다리지 않는 방식이 없다는 것, 없는 장치와 말해도 오류가 보이지 않는다는 것은 커널 문서 "SPI userspace API"에서 확인했습니다. 성공하면 길이의 합이 돌아오고 한도를 넘으면 `EMSGSIZE`라는 것은 커널 6.12의 spidev.c에서 읽었습니다. 장치가 없을 때 0x00이나 0xFF가 읽힌다는 것은 뜬 선의 성질에서 미루어 적은 것입니다. {/* 확인 필요: 라즈베리파이에서 MOSI와 MISO를 이은 채 이 프로그램이 received 9F 00 00 00 을 찍는지, 아무것도 잇지 않았을 때 무엇이 읽히는지, 플래시 메모리를 달았을 때 0x9F 뒤의 세 바이트가 제조사 번호로 오는지 볼 것 */}
+</Note>
+
+## 정리
+
+- `struct spi_ioc_transfer`에 보낼 버퍼, 받을 버퍼, 길이를 적어 `SPI_IOC_MESSAGE(1)`로 넘기면 한 대화가 된다
+- 받은 바이트는 보낸 바이트와 같은 자리에 오므로, 명령을 보내는 동안 받은 앞쪽은 버린다
+- 장치가 없거나 모드가 틀려도 오류가 나지 않으므로, 받은 값으로 판단한다
+
+## 참고 문서
+
+- [커널 문서: SPI userspace API(양방향 전송)](https://docs.kernel.org/spi/spidev.html)
+- [리눅스 커널 6.12: include/uapi/linux/spi/spidev.h(struct spi_ioc_transfer)](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/spi/spidev.h)

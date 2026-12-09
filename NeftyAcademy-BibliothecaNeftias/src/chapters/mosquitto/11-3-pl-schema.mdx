@@ -1,0 +1,168 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '내용의 꼴을 바꾸며 살아남기: 더하기와 바꾸기의 차이, 판 번호, 옮겨 가는 차례, Protobuf의 번호';
+export const terms = [];
+
+기기는 한번 나가면 프로그램을 바꾸기 어렵고, 보내는 쪽과 받는 쪽이 한날에 함께 바뀌지도 않습니다. 그래서 내용의 꼴은 옛것과 새것이 섞여 도는 동안을 견뎌야 합니다. 규칙은 짧습니다. 더하는 것은 되고, 있던 것의 뜻을 바꾸는 것은 안 됩니다.
+
+## 더하기와 바꾸기
+
+옛 프로그램(1판만 안다)과 새 프로그램(2판까지 안다)에 같은 메시지들을 읽혀 봅니다.
+
+```c nocheck pkg=libcjson
+#include <cjson/cJSON.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+struct climate {
+    double temp;    /* 섭씨. 1판부터 있다 */
+    double rh;      /* 퍼센트. 1판부터 있다 */
+    double batt;    /* 볼트. 2판에서 더했다. 없으면 NAN */
+};
+
+/* understands: 이 프로그램이 아는 가장 높은 판. 1이면 "v" 가 생기기 전에
+   짠 프로그램이라 "v" 를 보지 않는다 */
+static const char *climate_parse(struct climate *climate, const char *text,
+                                 int understands)
+{
+    cJSON *object = cJSON_ParseWithLength(text, strlen(text));
+    const cJSON *version = cJSON_GetObjectItemCaseSensitive(object, "v");
+    const cJSON *temp = cJSON_GetObjectItemCaseSensitive(object, "temp");
+    const cJSON *rh = cJSON_GetObjectItemCaseSensitive(object, "rh");
+    const cJSON *batt = cJSON_GetObjectItemCaseSensitive(object, "batt");
+    const char *problem = NULL;
+
+    if (!cJSON_IsObject(object)) {
+        problem = "not a JSON object";
+    } else if (understands >= 2 && version != NULL
+               && (!cJSON_IsNumber(version)
+                   || version->valuedouble > understands)) {
+        problem = "a version I do not understand";
+    } else if (!cJSON_IsNumber(temp) || !cJSON_IsNumber(rh)) {
+        problem = "temp or rh is missing or not a number";
+    } else if (understands >= 2 && batt != NULL && !cJSON_IsNumber(batt)) {
+        problem = "batt is not a number";
+    } else {
+        climate->temp = temp->valuedouble;
+        climate->rh = rh->valuedouble;
+        climate->batt = understands >= 2 && batt != NULL ? batt->valuedouble
+                                                         : NAN;
+    }
+    cJSON_Delete(object);
+    return problem;
+}
+
+static void try_both(const char *text)
+{
+    static const char *const names[] = {"old", "new"};
+
+    printf("%s\n", text);
+    for (int understands = 1; understands <= 2; understands++) {
+        struct climate climate;
+        const char *problem = climate_parse(&climate, text, understands);
+
+        printf("    %s: ", names[understands - 1]);
+        if (problem != NULL) {
+            printf("refused, %s\n", problem);
+        } else if (isnan(climate.batt)) {
+            printf("temp %.1f rh %.1f\n", climate.temp, climate.rh);
+        } else {
+            printf("temp %.1f rh %.1f batt %.2f\n", climate.temp, climate.rh,
+                   climate.batt);
+        }
+    }
+}
+
+int main(void)
+{
+    /* 1판: "v" 가 없다 */
+    try_both("{\"temp\":21.5,\"rh\":40.2}");
+    /* 2판: batt 를 더했다. 있던 것은 그대로다 */
+    try_both("{\"v\":2,\"temp\":21.5,\"rh\":40.2,\"batt\":3.71}");
+    /* 2판인데 batt 를 재지 못했다 */
+    try_both("{\"v\":2,\"temp\":21.5,\"rh\":40.2}");
+    /* 3판: 이름은 그대로 두고 temp 를 화씨로 바꿨다 */
+    try_both("{\"v\":3,\"temp\":70.7,\"rh\":40.2}");
+    /* 3판: 뜻을 바꾸면서 이름도 바꿨다 */
+    try_both("{\"v\":3,\"temp_f\":70.7,\"rh\":40.2}");
+    return 0;
+}
+```
+
+```text
+{"temp":21.5,"rh":40.2}
+    old: temp 21.5 rh 40.2
+    new: temp 21.5 rh 40.2
+{"v":2,"temp":21.5,"rh":40.2,"batt":3.71}
+    old: temp 21.5 rh 40.2
+    new: temp 21.5 rh 40.2 batt 3.71
+{"v":2,"temp":21.5,"rh":40.2}
+    old: temp 21.5 rh 40.2
+    new: temp 21.5 rh 40.2
+{"v":3,"temp":70.7,"rh":40.2}
+    old: temp 70.7 rh 40.2
+    new: refused, a version I do not understand
+{"v":3,"temp_f":70.7,"rh":40.2}
+    old: refused, temp or rh is missing or not a number
+    new: refused, a version I do not understand
+```
+
+- **값을 더하는 것은 안전하다**: 둘째 메시지입니다. 옛 프로그램은 모르는 `batt`을 지나치고 아는 것만 읽습니다([「JSON」](#/read/mosquitto/pl-json))
+- **더한 값은 없어도 되게 읽는다**: 첫째와 셋째입니다. 새 프로그램이 옛 메시지도, 값을 재지 못한 메시지도 읽습니다
+- **이름을 둔 채 뜻을 바꾸면 조용히 틀린다**: 넷째입니다. 화씨 70.7이 옛 프로그램에서 섭씨 70.7로 읽혔습니다. 오류가 나지 않는 것이 가장 나쁩니다
+- **뜻을 바꾸려면 이름을 바꾼다**: 다섯째입니다. 옛 프로그램이 거절합니다. 시끄럽게 실패하는 쪽이 낫습니다
+- **판 번호를 처음부터 넣는다**: 새 프로그램은 `v`를 보고 모르는 판을 거절합니다. `v`가 생기기 전에 짠 프로그램은 그러지 못합니다
+
+## 판 번호를 두는 곳
+
+- **내용 안에 둔다**: `"v":2`입니다. 메시지마다 스스로 말합니다
+- **토픽에 둔다**: `home/v2/node7/...`입니다. 옛 꼴과 새 꼴을 나란히 발행할 수 있고, 받는 쪽은 아는 것만 구독합니다([「이름 규칙」](#/read/mosquitto/ds-naming))
+- **깨지는 변화에만 올린다**: 값을 더할 때마다 올리면 받는 쪽이 읽을 수 있는 것까지 거절합니다
+
+## 옮겨 가는 차례
+
+- **받는 쪽을 먼저 바꾼다**: 새 꼴을 읽을 줄 알게 한 뒤에 보내는 쪽을 바꿉니다
+- **깨지는 변화는 한동안 둘 다 보낸다**: 옛 꼴을 읽는 쪽이 다 없어진 뒤에 옛 꼴을 끊습니다
+- **보관된 메시지는 옛 꼴로 남아 있다**: 새로 붙은 쪽에 옛 꼴이 먼저 옵니다. 읽을 줄 알거나, 지우고 다시 발행합니다([「보관 메시지」](#/read/mosquitto/mq-retain))
+- **옛 메시지의 표본을 모아 둔다**: 위의 보기처럼 새 프로그램에 읽혀 봅니다
+
+## Protobuf에서는
+
+필드의 번호가 이름 노릇을 합니다. 4번 `batt`을 더한 새 약속으로 만든 메시지를 옛 약속으로 읽고, 옛 메시지를 2번의 뜻을 바꾼 약속으로 읽어 봅니다.
+
+```sh
+protoc --decode=Reading reading.proto < v2.pb
+protoc --decode=Reading reading_reuse.proto < reading.pb
+```
+
+```text
+temp: 21.5
+rh: 40.2
+seq: 41
+4: 0x406d70a4
+temp: 21.5
+batt: 40.2
+seq: 41
+```
+
+- **모르는 번호는 지나친다**: 넷째 줄입니다. 옛 약속으로도 읽힙니다
+- **번호를 다시 쓰지 않는다**: 2번을 `batt`으로 바꾸자 습도가 전압으로 읽혔고 오류는 없었습니다. 없앤 번호는 `reserved 2;`로 막아 둡니다. 그러면 `protoc`가 그 번호를 쓰는 약속을 거절합니다
+- **타입을 바꾸지 않는다**: 3번을 `uint32`에서 `string`으로 바꾸니 값이 모르는 필드로 밀려나 `seq`가 비었습니다. 이것도 오류가 아니었습니다
+- **0과 없음을 가리려면 `optional`을 붙인다**: proto3은 0인 값을 싣지 않습니다. 온도 0도와 재지 못한 것이 같아집니다
+
+<Note>
+C의 보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 지어 돌렸습니다. Protobuf의 것은 `protoc` 3.21.12로 돌렸습니다. `v2.pb`는 `echo 'temp: 21.5 rh: 40.2 seq: 41 batt: 3.71' | protoc --encode=Reading reading_v2.proto`로, `reading.pb`는 앞 쪽의 것입니다. `reserved`와 `optional`, 타입을 바꾼 경우도 같은 식으로 돌려 본 것입니다. 옮겨 가는 차례와 판 번호를 두는 곳은 돌려서 얻은 것이 아니라 제 생각이고, 여러 기기를 실제로 옮겨 본 경험에서 나온 것이 아닙니다.
+{/* 확인 필요: JSON Schema 같은 도구로 내용을 검사하는 길은 다루지 않았다. 실제 기기 여러 대의 꼴을 옮겨 본 적은 없다 */}
+</Note>
+
+## 정리
+
+- 값을 더하는 것은 안전하다. 이름을 둔 채 뜻을 바꾸면 옛 프로그램이 조용히 틀린다
+- 판 번호를 처음부터 넣고, 깨지는 변화에만 올린다. 받는 쪽을 먼저 바꾼다
+- Protobuf에서는 번호를 다시 쓰지 않고 타입을 바꾸지 않는다
+
+## 참고 문서
+
+- [Protocol Buffers: Encoding](https://protobuf.dev/programming-guides/encoding/)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)

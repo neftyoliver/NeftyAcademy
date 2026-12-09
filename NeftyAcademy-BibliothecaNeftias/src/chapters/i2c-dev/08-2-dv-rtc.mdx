@@ -1,0 +1,166 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '전지로 가는 시계 DS3231: BCD로 적힌 시간 레지스터, 멈춘 적이 있는지, 커널에 맡기기';
+export const terms = [];
+
+RTC(real-time clock)는 작은 전지로 가는 시계입니다. 전지를 단 시계가 없는 보드는 전원이 꺼지면 시각을 잃고, 켜진 뒤 네트워크에서 다시 받아 옵니다. 네트워크가 없는 곳에서 시각이 필요하면 RTC를 답니다. 보기는 흔히 쓰는 DS3231이고, 주소는 0x68 하나뿐입니다.
+
+## 레지스터
+
+| 번호 | 내용 | 꼴 |
+| --- | --- | --- |
+| 0x00, 0x01 | 초, 분 | BCD, 00~59 |
+| 0x02 | 시 | BCD. 6번 비트가 1이면 12시간제 |
+| 0x03 | 요일 | 1~7 |
+| 0x04 | 일 | BCD, 01~31 |
+| 0x05 | 월 | BCD, 01~12. 7번 비트는 세기 표시 |
+| 0x06 | 해 | BCD, 00~99 |
+| 0x0F | 상태 | 7번 비트 OSF: 시계가 멈춘 적이 있다 |
+| 0x11, 0x12 | 칩의 온도 | 0.25도 단위 |
+
+- **BCD**: 한 바이트의 위 네 비트에 십의 자리, 아래 네 비트에 일의 자리를 넣는 방식입니다. 0x56이 86이 아니라 56입니다. 16진수로 찍으면 그대로 읽힙니다
+- **요일의 뜻은 쓰는 쪽이 정한다**: 칩은 1부터 7까지를 차례로 넘길 뿐입니다. 커널의 드라이버는 1을 일요일로 씁니다
+- **해는 두 자리다**: 2000을 더해 씁니다. 윤년은 2100년까지 맞게 넘어간다고 적혀 있습니다
+
+## 풀고 짓기
+
+```c
+// DS3231의 시간 레지스터 일곱 바이트를 날짜와 시각으로 풀고, 거꾸로 짓는다
+#include <stdint.h>
+#include <stdio.h>
+
+struct clock_time {
+    int year, month, day;    // 2000~2099, 1~12, 1~31
+    int weekday;             // 1~7. 1을 일요일로 쓰기로 한다
+    int hour, minute, second;
+};
+
+// BCD: 위 네 비트가 십의 자리, 아래 네 비트가 일의 자리
+static int from_bcd(uint8_t b) { return (b >> 4) * 10 + (b & 0x0F); }
+static uint8_t to_bcd(int n) { return (uint8_t)(n / 10 << 4 | n % 10); }
+
+static int decode_hour(uint8_t b) {
+    if ((b & 0x40) == 0)    // 24시간제
+        return from_bcd(b & 0x3F);
+    int hour = from_bcd(b & 0x1F) % 12;    // 12시간제: 12시는 0으로
+    return (b & 0x20) ? hour + 12 : hour;    // 5번 비트가 오후
+}
+
+static struct clock_time decode(const uint8_t r[7]) {
+    return (struct clock_time){
+        .second = from_bcd(r[0] & 0x7F),
+        .minute = from_bcd(r[1] & 0x7F),
+        .hour = decode_hour(r[2]),
+        .weekday = r[3] & 0x07,
+        .day = from_bcd(r[4] & 0x3F),
+        .month = from_bcd(r[5] & 0x1F),    // 7번 비트는 세기 표시라 뗀다
+        .year = 2000 + from_bcd(r[6]),
+    };
+}
+
+// 늘 24시간제로 쓴다
+static void encode(struct clock_time t, uint8_t r[7]) {
+    r[0] = to_bcd(t.second);
+    r[1] = to_bcd(t.minute);
+    r[2] = to_bcd(t.hour);
+    r[3] = (uint8_t)t.weekday;
+    r[4] = to_bcd(t.day);
+    r[5] = to_bcd(t.month);
+    r[6] = to_bcd(t.year - 2000);
+}
+
+static void show(const uint8_t r[7]) {
+    struct clock_time t = decode(r);
+    for (int i = 0; i < 7; ++i)
+        printf("%02X ", r[i]);
+    printf("-> %04d-%02d-%02d (%d) %02d:%02d:%02d\n", t.year, t.month, t.day,
+           t.weekday, t.hour, t.minute, t.second);
+}
+
+int main(void) {
+    const uint8_t read_24h[7] = {0x56, 0x34, 0x12, 0x07, 0x05, 0x12, 0x26};
+    const uint8_t read_12h[7] = {0x00, 0x05, 0x71, 0x07, 0x05, 0x12, 0x26};
+    show(read_24h);
+    show(read_12h);    // 0x71: 12시간제, 오후, 11시
+
+    uint8_t out[7];
+    encode((struct clock_time){2027, 1, 1, 6, 0, 0, 0}, out);
+    show(out);
+}
+```
+
+```text
+56 34 12 07 05 12 26 -> 2026-12-05 (7) 12:34:56
+00 05 71 07 05 12 26 -> 2026-12-05 (7) 23:05:00
+00 00 00 06 01 01 27 -> 2027-01-01 (6) 00:00:00
+```
+
+- **쓰지 않는 비트를 떼고 푼다**: 월의 7번 비트, 시의 6번과 5번 비트처럼 숫자가 아닌 비트가 섞여 있습니다. 떼지 않고 풀면 엉뚱한 수가 됩니다
+- **12시간제도 풀 줄 알아야 한다**: 둘째 줄의 0x71은 12시간제(6번 비트), 오후(5번 비트), 11시입니다. 누가 어떤 방식으로 맞춰 두었는지 모르므로 읽는 쪽은 둘 다 받아들입니다
+- **쓸 때는 24시간제로**: 6번 비트를 0으로 두면 24시간제입니다
+
+## 읽고 맞추기
+
+```c nocheck frag
+#include <stddef.h>
+#include <stdint.h>
+
+int reg_read(int fd, int address, uint8_t reg, uint8_t* buf, size_t len);
+int reg_write(int fd, int address, uint8_t reg, const uint8_t* data, size_t len);
+
+enum { RTC = 0x68 };
+
+// 시간 레지스터 일곱 바이트를 읽는다. 시계가 멈춘 적이 있으면 1, 실패하면 -1
+int rtc_read(int fd, uint8_t regs[7]) {
+    uint8_t status;
+    if (reg_read(fd, RTC, 0x0F, &status, 1) < 0)
+        return -1;
+    if (reg_read(fd, RTC, 0x00, regs, 7) < 0)    // 일곱 바이트를 한 전송으로
+        return -1;
+    return (status & 0x80) ? 1 : 0;    // OSF가 1이면 믿을 수 없는 시각이다
+}
+
+// 시각을 맞추고, 멈춘 적이 있다는 표시를 지운다
+int rtc_write(int fd, const uint8_t regs[7]) {
+    if (reg_write(fd, RTC, 0x00, regs, 7) < 0)    // 초부터 해까지 한 전송으로
+        return -1;
+    uint8_t status;
+    if (reg_read(fd, RTC, 0x0F, &status, 1) < 0)
+        return -1;
+    status &= 0x7F;    // OSF만 0으로
+    return reg_write(fd, RTC, 0x0F, &status, 1);
+}
+```
+
+- **일곱 바이트를 한 전송으로 읽는다**: 이 칩은 전송이 시작될 때 시각을 따로 떠 두고, 그 떠 둔 값을 내줍니다. 한 전송으로 읽으면 초가 넘어가는 순간에 읽어도 서로 어긋나지 않습니다([「여러 바이트와 자동 증가」](#/read/i2c-dev/rg-multi))
+- **멈춘 적이 있는지 먼저 본다**: 상태 레지스터의 OSF 비트는 발진이 멈춘 적이 있으면 1이 되고, 0을 써 줄 때까지 1로 남습니다. 처음 전원을 넣었을 때도 1입니다. 1이면 읽은 시각을 믿지 않습니다
+- **맞춘 뒤에 OSF를 지운다**: 시각을 쓴 다음 이 비트에 0을 써 둡니다. 다음에 1로 읽히면 그 사이에 전지가 떨어졌다는 뜻입니다
+- **맞출 때도 한 전송으로**: 초를 쓰면 칩 안의 초 아래를 세는 부분이 처음부터 다시 셉니다. 나머지 레지스터를 1초 안에 써야 넘어가는 일이 없는데, 일곱 바이트를 한 전송으로 쓰면 저절로 지켜집니다
+
+## 정확도와 전지
+
+- **한 해에 1분쯤**: 0도에서 40도 사이에 ±2ppm입니다. 한 해가 3150만 초쯤이니 63초입니다. 칩이 제 온도를 재어 발진을 바로잡기 때문에 이만큼 맞습니다
+- **온도 레지스터는 덤이다**: 그 온도가 0x11과 0x12에 있습니다. 0.25도 단위이고 정확도는 ±3도라, 방의 온도계로 쓰기에는 거칩니다
+- **전지로도 대답한다**: 주 전원이 없어도 전지가 있으면 시계가 가고, I2C로 읽고 쓸 수도 있습니다
+
+## 커널에 맡기기
+
+- **RTC는 직접 다루지 않는 것이 보통이다**: `config.txt`에 `dtoverlay=i2c-rtc,ds3231`을 적으면 커널의 드라이버가 이 칩을 맡아 시스템의 시계 장치로 내놓습니다. `hwclock` 명령으로 읽고 맞춥니다([「사용자 공간 대신 드라이버에 맡기기」](#/read/i2c-dev/kd-bind))
+- **그러면 0x68은 `UU`가 된다**: 드라이버가 쥔 뒤에는 위의 코드를 돌리지 않습니다([「Device or resource busy」](#/read/i2c-dev/kd-busy))
+- **직접 다룰 일**: 드라이버가 없는 환경이거나, 칩의 동작을 배우려는 때입니다
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 레지스터의 바이트는 손으로 넣은 것입니다. 2026년 12월 5일이 토요일, 2027년 1월 1일이 금요일인 것은 달력으로 확인했습니다. 둘째 코드는 조각이라 컴파일만 했습니다. 주소, 레지스터의 꼴, 요일의 뜻이 쓰는 쪽에 달렸다는 것, OSF, 전송이 시작될 때 시각을 떠 둔다는 것, 초를 쓴 뒤 1초 안에 나머지를 써야 한다는 것, ±2ppm, 온도 레지스터, 전지로도 I2C가 된다는 것, 2100년까지는 Maxim의 DS3231 데이터시트 10판에서 확인했습니다. 커널의 드라이버가 1을 일요일로 쓴다는 것과 이 칩의 이름 `ds3231`은 커널 6.12의 rtc-ds1307.c에서, 오버레이는 라즈베리파이 펌웨어의 README에서 보았습니다. 상태 레지스터를 읽어 OSF만 0으로 고쳐 쓰는 것이 알람 표시 비트를 건드리지 않는지는 데이터시트에서 따로 확인하지 못했습니다. {/* 확인 필요: DS3231 모듈에서 rtc_read가 지금 시각을 내는지, 전지를 뺐다 끼운 뒤 OSF가 1로 읽히는지 볼 것. 상태 레지스터의 알람 표시 비트(A1F, A2F)에 1을 쓰면 그대로 남는지(데이터시트의 0x0F 설명) 확인할 것. 라즈베리파이 5에 든 RTC와의 관계는 다루지 않았음 */}
+</Note>
+
+## 정리
+
+- DS3231은 0x68에 있고, 0x00부터 일곱 바이트에 초, 분, 시, 요일, 일, 월, 해가 BCD로 들어 있다
+- 읽기도 맞추기도 일곱 바이트를 한 전송으로 하고, OSF 비트로 시각을 믿을 수 있는지 가린다
+- 보통은 오버레이로 커널에 맡기고 `hwclock`으로 다룬다
+
+## 참고 문서
+
+- [Maxim Integrated: DS3231 데이터시트 10판(시간 레지스터, 상태 레지스터, 정확도, 전지)](https://www.analog.com/media/en/technical-documentation/data-sheets/DS3231.pdf)
+- [리눅스 커널 6.12: drivers/rtc/rtc-ds1307.c(ds3231, 요일을 1부터 세는 방식)](https://github.com/torvalds/linux/blob/v6.12/drivers/rtc/rtc-ds1307.c)
+- [Raspberry Pi 펌웨어: 오버레이 README(i2c-rtc의 ds3231)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '원본과 그것을 푸는 값을 한 파일에 담는 DNG: 들어가는 태그, libtiff로 쓰는 가장 작은 보기';
+export const terms = ['TIFFSetField', 'TIFFMergeFieldInfo'];
+
+머리 없는 원본 파일은 받은 사람이 크기도, 색 거르개의 순서도, 블랙 레벨도 따로 알아야 풀 수 있습니다. DNG는 원본과 그 값들을 한 파일에 담는 포맷입니다. 어도비가 규격을 공개했고, 사진 현상 프로그램 대부분이 엽니다. 속은 TIFF 파일에 태그를 더 얹은 것입니다.
+
+## 무엇이 들어가나
+
+| 태그 | 뜻 | libcamera에서 얻는 곳 |
+| --- | --- | --- |
+| `CFAPattern` | 2×2 색 거르개의 순서 | 원본 포맷의 이름 |
+| `BlackLevel`, `WhiteLevel` | 바닥값과 가장 큰 값 | `SensorBlackLevels`, 비트 수 |
+| `AsShotNeutral` | 흰 물체가 카메라에 보인 색 | `ColourGains`의 역수 |
+| `ColorMatrix1` | XYZ에서 카메라의 색으로 가는 행렬 | 센서의 튜닝 자료 |
+
+- **원본은 손대지 않고 담는다**: 픽셀은 센서가 낸 값 그대로이고, 색을 만드는 데 필요한 값은 태그로 따로 적습니다. 현상 프로그램이 그것을 읽어 색을 만듭니다
+- **값을 얻는 곳은 앞 쪽에서 봤다**: 포맷의 이름과 메타데이터에서 읽습니다([「베이어 원본 받기」](#/read/libcamera/rw-bayer))
+
+## 가장 작은 DNG 쓰기
+
+```cpp pkg=libtiff-4 nocheck
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <tiffio.h>
+
+int main()
+{
+    /* 2바이트씩으로 푼 베이어 원본이라고 하자: 64x48, RGGB, 10비트 값.
+     * 회색 물체를 찍은 것처럼, 블랙 레벨 64 위에 빨강 200, 초록 400, 파랑 240 */
+    const uint32_t w = 64, h = 48;
+    std::vector<uint16_t> raw(w * h);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            const bool red = y % 2 == 0 && x % 2 == 0;
+            const bool blue = y % 2 == 1 && x % 2 == 1;
+            raw[y * w + x] = 64 + (red ? 200 : blue ? 240 : 400);
+        }
+
+    TIFF *tif = TIFFOpen("frame.dng", "w");
+    if (!tif)
+        return 1;
+
+    /* 이 판의 libtiff는 CFA 태그 둘을 몰라서, 먼저 알려 준다 */
+    static char dim[] = "CFARepeatPatternDim", pattern[] = "CFAPattern";
+    static const TIFFFieldInfo cfa_fields[] = {
+        {TIFFTAG_CFAREPEATPATTERNDIM, 2, 2, TIFF_SHORT, FIELD_CUSTOM, 1, 0, dim},
+        {TIFFTAG_CFAPATTERN, 4, 4, TIFF_BYTE, FIELD_CUSTOM, 1, 0, pattern},
+    };
+    TIFFMergeFieldInfo(tif, cfa_fields, 2);
+
+    /* TIFF로서의 기본 */
+    TIFFSetField(tif, TIFFTAG_SUBFILETYPE, 0);
+    TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, w);
+    TIFFSetField(tif, TIFFTAG_IMAGELENGTH, h);
+    TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 16);
+    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1);
+    TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+    TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+    TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_CFA);
+    TIFFSetField(tif, TIFFTAG_MAKE, "Example");
+    TIFFSetField(tif, TIFFTAG_MODEL, "Example sensor");
+
+    /* 색 거르개의 배열: 0 빨강, 1 초록, 2 파랑 */
+    const uint16_t cfa_dim[2] = {2, 2};
+    const uint8_t cfa_pattern[4] = {0, 1, 1, 2};    /* RGGB */
+    TIFFSetField(tif, TIFFTAG_CFAREPEATPATTERNDIM, cfa_dim);
+    TIFFSetField(tif, TIFFTAG_CFAPATTERN, cfa_pattern);
+
+    /* DNG의 태그 */
+    const uint8_t version[4] = {1, 4, 0, 0}, backward[4] = {1, 1, 0, 0};
+    TIFFSetField(tif, TIFFTAG_DNGVERSION, version);
+    TIFFSetField(tif, TIFFTAG_DNGBACKWARDVERSION, backward);
+    TIFFSetField(tif, TIFFTAG_UNIQUECAMERAMODEL, "Example sensor");
+
+    const uint16_t black_dim[2] = {2, 2};
+    const float black[4] = {64, 64, 64, 64};
+    const uint32_t white = 1023;
+    TIFFSetField(tif, TIFFTAG_BLACKLEVELREPEATDIM, black_dim);
+    TIFFSetField(tif, TIFFTAG_BLACKLEVEL, 4, black);
+    TIFFSetField(tif, TIFFTAG_WHITELEVEL, 1, &white);
+
+    /* XYZ에서 카메라의 색으로 가는 행렬과, 흰색이 카메라에 어떻게 보이는가 */
+    const float color_matrix[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  /* 보기일 뿐 */
+    /* 빨강 게인의 역수, 1, 파랑 게인의 역수 */
+    const float neutral[3] = {0.5f, 1.0f, 0.6f};
+    TIFFSetField(tif, TIFFTAG_COLORMATRIX1, 9, color_matrix);
+    TIFFSetField(tif, TIFFTAG_CALIBRATIONILLUMINANT1, 21);      /* D65 */
+    TIFFSetField(tif, TIFFTAG_ASSHOTNEUTRAL, 3, neutral);
+
+    for (uint32_t y = 0; y < h; y++)
+        if (TIFFWriteScanline(tif, &raw[y * w], y, 0) != 1)
+            return 1;
+    TIFFClose(tif);
+
+    /* 다시 열어 적힌 것을 읽어 본다.
+     * 읽는 쪽도 CFA 태그를 몰라 경고를 찍으므로 꺼 둔다 */
+    TIFFSetWarningHandler(nullptr);
+    tif = TIFFOpen("frame.dng", "r");
+    if (!tif)
+        return 1;
+    uint32_t rw = 0, rh = 0;
+    uint16_t bits = 0, photometric = 0;
+    uint8_t *ver = nullptr;
+    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &rw);
+    TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &rh);
+    TIFFGetField(tif, TIFFTAG_BITSPERSAMPLE, &bits);
+    TIFFGetField(tif, TIFFTAG_PHOTOMETRIC, &photometric);
+    std::printf("%ux%u, %u비트, 광도 해석 %u\n", rw, rh, bits, photometric);
+    if (TIFFGetField(tif, TIFFTAG_DNGVERSION, &ver))
+        std::printf("DNG 판 %u.%u.%u.%u\n", ver[0], ver[1], ver[2], ver[3]);
+    TIFFClose(tif);
+    return 0;
+}
+```
+
+```text
+64x48, 16비트, 광도 해석 32803
+DNG 판 1.4.0.0
+```
+
+- **TIFF 한 장에 태그를 더한 것이다**: 앞쪽은 여느 TIFF와 같습니다. 다른 것은 광도 해석이 `PHOTOMETRIC_CFA`(32803)라는 것, 곧 "픽셀마다 색이 하나뿐인 그림"이라는 표시입니다
+- **CFA 태그 둘은 먼저 알려 준다**: 이 판의 libtiff(4.5.1)는 `CFARepeatPatternDim`과 `CFAPattern`의 번호만 알고 그 꼴을 모릅니다. `TIFFMergeFieldInfo`로 "이 태그는 값이 몇 개이고 형이 무엇"이라고 알려 준 뒤에야 `TIFFSetField`가 받습니다
+- **CFAPattern의 수**: 0이 빨강, 1이 초록, 2가 파랑입니다. `0 1 1 2`가 RGGB이고, BGGR이면 `2 1 1 0`입니다
+- **블랙과 화이트는 담은 값의 눈금으로**: 10비트 값을 담았으니 화이트는 1023이고 블랙은 그 눈금의 64입니다. libcamera의 `SensorBlackLevels`는 16비트 눈금이라 10비트 원본에는 64로 나눠 적습니다
+- **AsShotNeutral은 게인의 역수다**: 빨강 게인이 2.0이면 흰 물체의 빨강이 초록의 절반으로 찍혔다는 뜻이니 0.5를 적습니다. 순서는 빨강, 초록, 파랑입니다
+- **ColorMatrix1은 보기일 뿐이다**: 여기서는 자리만 채웠습니다. 제대로 된 색을 얻으려면 그 센서를 재서 얻은 행렬이 들어가야 합니다
+
+## 현상해서 확인한다
+
+- **색이 없는 물체가 색 없이 나오는가**: 위의 원본은 블랙 레벨 위로 빨강 200, 초록 400, 파랑 240입니다. `AsShotNeutral`의 0.5, 1.0, 0.6과 같은 비율이라, 태그가 제대로 읽혔다면 현상한 그림에는 색이 없어야 합니다
+- **실제로 그랬다**: 만든 `frame.dng`를 ImageMagick으로 PNG로 바꿔 보니 모든 픽셀이 빨강, 초록, 파랑이 같은 한 가지 색이었습니다. 밝기는 현상하는 쪽이 끌어올려 흰색으로 나왔습니다. 블랙 레벨, 배열의 순서, 흰색의 값이 뜻대로 읽힌 것입니다
+- **태그를 하나 틀리게 해 보면**: `CFAPattern`을 BGGR(`2 1 1 0`)로 바꾸거나 블랙 레벨을 0으로 적어 다시 현상하니, 두 경우 모두 붉은 기가 도는 색이 나왔습니다. 자기 원본으로 DNG를 만들 때 이 방법으로 태그를 하나씩 확인합니다
+
+## 진짜 원본을 담을 때
+
+- **2바이트씩으로 풀어 담는다**: 묶은 원본은 먼저 16비트 칸으로 풉니다. 줄 끝의 남는 바이트도 이때 뺍니다(「V4L2」의 [「베이어 원본」](#/read/v4l2/px-bayer))
+- **행렬은 메타데이터에서 셈할 수 있다**: 메타데이터의 색 보정 행렬은 카메라의 색을 sRGB로 옮깁니다. 여기에 sRGB에서 XYZ로 가는 행렬과 화이트 밸런스의 게인을 곱해 뒤집으면 `ColorMatrix1`에 넣을 행렬이 됩니다. rpicam-apps가 DNG를 쓸 때 이렇게 합니다
+- **찍은 정보도 적는다**: 노출 시간, 게인에서 셈한 ISO, 찍은 때를 Exif 태그로 넣으면 현상 프로그램이 보여 줍니다
+- **미리 보기 그림**: 사진 프로그램이 목록에 보여 주는 작은 그림은 DNG 안에 따로 든 것입니다. 없어도 열리지만 목록에서는 빈칸으로 보일 수 있습니다
+
+## 직접 쓰지 않는 길
+
+- **rpicam-still -r**: JPEG과 함께 같은 이름의 DNG를 씁니다. 한 장이 필요한 것이면 이것으로 끝납니다([「rpicam-still」](#/read/libcamera/ap-still))
+- **Picamera2**: 파이썬에서는 원본 스트림을 DNG로 저장하는 함수가 있습니다([「Picamera2」](#/read/libcamera/oh-picamera2))
+- **직접 쓰는 것은**: C++ 프로그램 안에서 원본을 여러 장 받아 골라 저장하거나, 여러 장을 겹친 결과를 원본처럼 남기고 싶을 때입니다. 그때는 rpicam-apps의 DNG 코드를 옆에 두고 봅니다
+
+<Note>
+보기는 우분투 24.04의 libtiff 4.5.1과 GCC 14로 돌렸고, 만든 파일은 ImageMagick 6.9.12로 현상해 봤습니다. 태그를 등록하지 않고 쓰면 libtiff가 "Unknown tag 33421"이라며 받지 않는 것도 거기서 봤습니다. 더 새로운 libtiff가 이 두 태그를 스스로 아는지, 그때 `TIFFMergeFieldInfo`를 불러도 괜찮은지는 확인하지 못했습니다. `ColorMatrix1`을 메타데이터에서 셈하는 방법은 rpicam-apps의 DNG 코드를 읽은 기억에 기대어 적은 것입니다. `rpicam-still -r`이 DNG를 쓴다는 것은 Raspberry Pi 문서의 Camera software 쪽에서 확인했습니다. {/* 확인 필요: 라즈베리파이 OS의 libtiff 판에서 이 보기가 그대로 도는지 볼 것. 파이 카메라의 실제 원본으로 DNG를 만들어 darktable이나 RawTherapee에서 열어 색을 볼 것. rpicam-still -r이 만든 DNG의 태그를 tiffinfo로 찍어 이 쪽의 표와 견주고, ColorMatrix1을 셈하는 식을 rpicam-apps의 소스에서 다시 확인할 것. Picamera2의 DNG 저장 함수 이름도 적을 것 */}
+</Note>
+
+## 정리
+
+- DNG는 TIFF에 태그를 더한 것으로, 원본 픽셀과 함께 색 거르개의 순서, 블랙과 화이트, 흰색의 값, 색 행렬을 담는다
+- libtiff로 쓸 때 CFA 태그 둘은 `TIFFMergeFieldInfo`로 먼저 알려 주고, 블랙과 화이트는 담은 값의 눈금으로 적는다
+- 색이 없는 원본을 담아 현상해 보면 태그가 제대로 읽히는지 확인할 수 있다
+
+## 참고 문서
+
+- [Adobe: Digital Negative (DNG)](https://helpx.adobe.com/camera-raw/digital-negative.html)
+- [LibTIFF 문서](https://libtiff.gitlab.io/libtiff/)
+- [rpicam-apps 저장소](https://github.com/raspberrypi/rpicam-apps)

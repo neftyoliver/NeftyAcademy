@@ -1,0 +1,151 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'double에 다 담기지 않는 큰 정수: cJSON으로 찍을 때 온전한 범위, 그리고 문자열에 담아 주고받는 법';
+export const terms = [];
+
+64비트 정수는 `double`에 다 담기지 않습니다. 나노초 시각, 64비트 번호, 큰 카운터가 그렇습니다. JSON의 수로 보내면 끝자리가 바뀌어 도착합니다. 오류는 나지 않습니다. 번호가 다른 번호가 되어 있을 뿐입니다. 이런 값은 문자열에 담아 보냅니다.
+
+```c nocheck pkg=libcjson
+// Integers too large for a double: what happens, and carrying them as text.
+#include <cjson/cJSON.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void through_cjson(const char *text)
+{
+    cJSON *v = cJSON_Parse(text);
+    char *again = cJSON_PrintUnformatted(v);
+    printf("%-22s -> %s\n", text, again != NULL ? again : "(refused)");
+    cJSON_free(again);
+    cJSON_Delete(v);
+}
+
+// Add a 64-bit integer as a string of digits. NULL on failure.
+static cJSON *add_int64(cJSON *object, const char *name, int64_t value)
+{
+    char digits[24];
+    snprintf(digits, sizeof digits, "%" PRId64, value);
+    return cJSON_AddStringToObject(object, name, digits);
+}
+
+// Read it back: a string holding nothing but an integer that fits.
+static int get_int64(const cJSON *item, int64_t *out)
+{
+    const char *s = cJSON_GetStringValue(item);
+    if (s == NULL || (*s != '-' && (*s < '0' || *s > '9')))
+        return 0;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0')
+        return 0;
+    *out = v;
+    return 1;
+}
+
+int main(void)
+{
+    // As JSON numbers. The first three come back; the rest do not.
+    through_cjson("1765000000000");
+    through_cjson("1765000000123456");
+    through_cjson("4503599627370497");
+    through_cjson("5000000000000001");
+    through_cjson("9007199254740991");
+    through_cjson("9223372036854775807");
+
+    // As strings: every digit survives.
+    cJSON *root = cJSON_CreateObject();
+    add_int64(root, "id", INT64_MAX);
+    add_int64(root, "offset", -9007199254740993);
+    char *text = cJSON_PrintUnformatted(root);
+    printf("%s\n", text != NULL ? text : "(failed)");
+
+    cJSON *back = cJSON_Parse(text);
+    const char *names[] = {"id", "offset", "missing"};
+    for (int i = 0; i < 3; i++) {
+        int64_t v = 0;
+        if (get_int64(cJSON_GetObjectItemCaseSensitive(back, names[i]), &v))
+            printf("%-8s %" PRId64 "\n", names[i], v);
+        else
+            printf("%-8s not an integer in a string\n", names[i]);
+    }
+    cJSON *odd = cJSON_Parse("[\"12x\", \"\", \" 5\", \"99999999999999999999\"]");
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, odd) {
+        int64_t v = 0;
+        printf("\"%s\": %s\n", item->valuestring,
+               get_int64(item, &v) ? "accepted" : "refused");
+    }
+    cJSON_free(text);
+    cJSON_Delete(root);
+    cJSON_Delete(back);
+    cJSON_Delete(odd);
+    return 0;
+}
+```
+
+```text
+1765000000000          -> 1765000000000
+1765000000123456       -> 1765000000123456
+4503599627370497       -> 4503599627370497
+5000000000000001       -> 5e+15
+9007199254740991       -> 9.00719925474099e+15
+9223372036854775807    -> 9.2233720368547758e+18
+{"id":"9223372036854775807","offset":"-9007199254740993"}
+id       9223372036854775807
+offset   -9007199254740993
+missing  not an integer in a string
+"12x": refused
+"": refused
+" 5": refused
+"99999999999999999999": refused
+```
+
+## 어디까지 온전한가
+
+- **`double`은 2의 53제곱까지다**: 9007199254740992입니다. 그 위의 홀수는 담기지 않습니다([「모두 double」](#/read/cjson/nm-double))
+- **cJSON으로 찍으면 2의 52제곱부터 바뀔 수 있다**: 4503599627370496입니다. 보기에서 5000000000000001이 `5e+15`로, 9007199254740991이 `9.00719925474099e+15`로 나왔습니다. 둘 다 `double`에는 온전히 담기는 수입니다
+- **까닭은 찍는 법에 있다**: cJSON은 수를 먼저 15자리로 적어 보고, 그것을 다시 읽은 값이 원래 값과 거의 같으면 그대로 씁니다. 수가 이만큼 크면 1의 차이가 "거의 같다"에 들어갑니다([「자릿수」](#/read/cjson/nm-precision))
+- **15자리까지는 걱정이 없다**: 밀리초 시각은 13자리입니다. 16자리인 마이크로초 시각 1765000000123456도 2의 52제곱보다 작아 그대로 나왔습니다
+- **받는 쪽도 본다**: 내 쪽에서 온전해도 받는 쪽의 언어가 수를 `double`로 읽으면 거기서 바뀝니다. 규격은 2의 53제곱 안쪽이면 통한다고만 적습니다
+
+| 값 | 자릿수 | JSON의 수로 |
+|---|---|---|
+| 밀리초 시각 | 13 | 된다 |
+| 마이크로초 시각 | 16 | 된다(2의 52제곱 미만) |
+| 나노초 시각 | 19 | 안 된다 |
+| 64비트 번호, 비트 묶음 | 최대 20 | 안 된다 |
+
+## 문자열에 담기
+
+- **숫자만 든 문자열로 보낸다**: `"id":"9223372036854775807"`입니다. 문자열은 한 글자도 바뀌지 않습니다. I-JSON(RFC 7493)도 정확해야 하는 수는 문자열로 넣기를 권합니다([「표준 문서」](#/read/cjson/js-spec))
+- **보낼 때**: 보기의 `add_int64`입니다. `PRId64`로 적어 `cJSON_AddStringToObject`에 넘깁니다. 버퍼는 부호와 19자리와 0이 들어가게 잡습니다
+- **받을 때**: 보기의 `get_int64`입니다. 문자열인지 보고, `strtoll`로 바꾸고, 넘쳤는지(`errno`)와 끝까지 숫자였는지(`end`)를 봅니다
+- **`strtoll`은 너그럽다**: 앞의 공백과 `+`를 받고, 숫자가 끝난 뒤의 글은 그냥 남깁니다. 그래서 첫 글자를 따로 보고 끝 포인터가 문자열의 끝인지 봅니다. 보기에서 `"12x"`, `""`, `" 5"`, 스무 자리 수가 모두 거절됐습니다
+- **부호 없는 64비트는 `strtoull`과 `PRIu64`를 쓴다**: `strtoull`은 `-`가 붙은 글도 받아 큰 수로 바꾸므로 첫 글자 확인이 더 중요합니다
+- **형식에 적어 둔다**: 어느 항목이 문자열에 든 정수인지는 약속입니다. 받는 쪽이 수를 기다리면 타입이 다르다고 거절합니다([「타입 확인」](#/read/cjson/ac-check))
+
+## 다른 길
+
+- **작은 단위를 피한다**: 나노초가 꼭 필요하지 않으면 밀리초로 보냅니다
+- **둘로 나눈다**: 초와 나노초를 따로 보냅니다. 각각 `double`에 넉넉히 들어갑니다. 「MQTT」의 [「시각 넣기」](#/read/mosquitto/pl-time)에서 시각을 다뤘습니다
+- **비트 묶음은 16진 문자열로 보낸다**: 사람이 읽기에도 낫습니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 2의 52제곱이라는 경계는 소스(cJSON.c)의 찍는 부분을 읽고, 그 둘레의 정수 열네 개를 따로 돌려 본 것입니다. 4503599627370497까지는 그대로 나왔고 4503599627370499는 `4.5035996273705e+15`가 되었습니다. 경계 위의 모든 정수가 바뀌는 것은 아닙니다. 문서에는 없는 내용입니다.
+{/* 확인 필요: 찍을 때 2^52 위의 정수가 바뀌는 것은 1.7.17 에서 본 것이다. 새 판(1.7.19)에서도 같은지 볼 것. strtoull 이 음수 글을 받는다는 것은 C 표준의 동작으로 적었고 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- cJSON으로 찍을 때 정수가 늘 온전한 범위는 2의 52제곱 미만이다. 15자리까지는 걱정이 없다
+- 그보다 큰 정수는 숫자만 든 문자열로 보내고, 받을 때 `strtoll`로 바꾸면서 넘침과 남은 글을 확인한다
+- 어느 항목이 문자열에 든 정수인지 형식에 적어 둔다
+
+## 참고 문서
+
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)
+- [RFC 8259: The JavaScript Object Notation (JSON) Data Interchange Format](https://www.rfc-editor.org/rfc/rfc8259.txt)
+- [RFC 7493: The I-JSON Message Format](https://www.rfc-editor.org/rfc/rfc7493.txt)

@@ -1,0 +1,145 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '고치는 동작을 목록으로 적는 JSON Patch: 여섯 가지 동작, 가운데서 실패하면 반만 바뀌는 문제';
+export const terms = [];
+
+문서 전체를 다시 보내는 대신 "여기를 이렇게 바꿔라"만 보낼 수 있습니다. JSON Patch(RFC 6902)는 그 동작들을 배열에 차례로 적는 형식입니다. 자리는 JSON Pointer로 적습니다. cJSON_Utils가 적용해 주고, 두 문서의 차이에서 패치를 만들어 주기도 합니다.
+
+```c nocheck pkg=libcjson_utils
+// Change a document by a list of operations: JSON Patch (RFC 6902).
+#include <cjson/cJSON.h>
+#include <cjson/cJSON_Utils.h>
+#include <stdio.h>
+
+static void show(const char *what, const cJSON *item)
+{
+    char *text = cJSON_PrintUnformatted(item);
+    printf("%-9s %s\n", what, text != NULL ? text : "(failed)");
+    cJSON_free(text);
+}
+
+// Apply a patch so that a failure leaves the document as it was.
+static int apply_or_keep(cJSON **doc, const cJSON *patch)
+{
+    cJSON *copy = cJSON_Duplicate(*doc, true);
+    if (copy == NULL)
+        return -1;
+    int error = cJSONUtils_ApplyPatchesCaseSensitive(copy, patch);
+    if (error != 0) {
+        cJSON_Delete(copy);
+        return error;
+    }
+    cJSON_Delete(*doc);
+    *doc = copy;
+    return 0;
+}
+
+int main(void)
+{
+    cJSON *doc = cJSON_Parse("{\"device\": \"node7\", \"temp\": 21.5,"
+                             " \"tags\": [\"a\", \"b\"], \"old\": 1}");
+    cJSON *patch = cJSON_Parse(
+        "[{\"op\": \"replace\", \"path\": \"/temp\", \"value\": 22},"
+        " {\"op\": \"add\", \"path\": \"/hum\", \"value\": 40},"
+        " {\"op\": \"add\", \"path\": \"/tags/1\", \"value\": \"x\"},"
+        " {\"op\": \"add\", \"path\": \"/tags/-\", \"value\": \"z\"},"
+        " {\"op\": \"remove\", \"path\": \"/old\"},"
+        " {\"op\": \"move\", \"from\": \"/hum\", \"path\": \"/humidity\"},"
+        " {\"op\": \"test\", \"path\": \"/device\", \"value\": \"node7\"}]");
+    show("before", doc);
+    printf("apply: %d\n", cJSONUtils_ApplyPatchesCaseSensitive(doc, patch));
+    show("after", doc);
+
+    // A patch whose second operation fails.
+    cJSON *bad = cJSON_Parse(
+        "[{\"op\": \"replace\", \"path\": \"/temp\", \"value\": 99},"
+        " {\"op\": \"test\", \"path\": \"/device\", \"value\": \"other\"},"
+        " {\"op\": \"remove\", \"path\": \"/tags\"}]");
+    printf("apply_or_keep: %d\n", apply_or_keep(&doc, bad));
+    show("kept", doc);
+    printf("apply directly: %d\n", cJSONUtils_ApplyPatchesCaseSensitive(doc, bad));
+    show("half done", doc);
+
+    // Make a patch from two versions. This sorts the members of both.
+    cJSON *from = cJSON_Parse("{\"interval\": 60, \"tags\": [\"a\", \"b\"]}");
+    cJSON *to = cJSON_Parse("{\"interval\": 30, \"tags\": [\"a\"],"
+                            " \"debug\": true}");
+    cJSON *made = cJSONUtils_GeneratePatchesCaseSensitive(from, to);
+    const cJSON *op = NULL;
+    cJSON_ArrayForEach(op, made)
+        show("made", op);
+
+    cJSON_Delete(doc);
+    cJSON_Delete(patch);
+    cJSON_Delete(bad);
+    cJSON_Delete(from);
+    cJSON_Delete(to);
+    cJSON_Delete(made);
+    return 0;
+}
+```
+
+```text
+before    {"device":"node7","temp":21.5,"tags":["a","b"],"old":1}
+apply: 0
+after     {"device":"node7","tags":["a","x","b","z"],"temp":22,"humidity":40}
+apply_or_keep: 1
+kept      {"device":"node7","tags":["a","x","b","z"],"temp":22,"humidity":40}
+apply directly: 1
+half done {"device":"node7","tags":["a","x","b","z"],"humidity":40,"temp":99}
+made      {"op":"add","path":"/debug","value":true}
+made      {"op":"replace","path":"/interval","value":30}
+made      {"op":"remove","path":"/tags/1"}
+```
+
+## 여섯 가지 동작
+
+| `op` | 하는 일 | 더 필요한 것 |
+|---|---|---|
+| `add` | 넣는다. 있으면 바꾼다 | `value` |
+| `remove` | 뺀다 | 없다 |
+| `replace` | 바꾼다 | `value` |
+| `move`, `copy` | 옮기거나 베낀다 | `from` |
+| `test` | 값이 같은지 본다 | `value` |
+
+- **배열에 `add`하면 그 자리에 끼운다**: `/tags/1`에 넣으니 뒤의 것이 밀렸습니다. `/tags/-`는 끝에 붙입니다
+- **`remove`와 `replace`는 대상이 있어야 한다**: 없으면 실패입니다. `add`는 없으면 만들지만 그 위의 그릇은 있어야 합니다
+- **`test`는 조건이다**: 값이 다르면 패치 전체가 실패합니다. "내가 아는 그 판일 때만 바꿔라"를 적는 길입니다
+- **차례대로 한다**: 앞 동작의 결과에 다음 동작을 합니다
+- **자리가 바뀔 수 있다**: `replace`한 `temp`가 끝으로 갔습니다. 빼고 다시 넣기 때문입니다. 값은 같습니다
+
+## 반만 바뀐다
+
+- **`cJSONUtils_ApplyPatchesCaseSensitive`는 성공하면 0을 돌려준다**: 0이 아니면 실패입니다. 수의 뜻은 문서에 없습니다
+- **실패해도 앞의 동작은 그대로 남는다**: 둘째 동작의 `test`가 실패했는데 첫째의 `temp`가 99로 바뀌어 있습니다. 보기의 `half done`입니다. 헤더가 이 점을 경고합니다
+- **베낀 것에 적용하고 성공하면 바꿔 끼운다**: 보기의 `apply_or_keep`입니다. 실패하면 베낀 것을 버리므로 원래 문서가 그대로입니다. 헤더의 주석에 있는 방법이고, 문서를 통째로 베끼므로 느립니다([「복제」](#/read/cjson/md-duplicate))
+- **설정처럼 반쯤 바뀌면 안 되는 것에는 꼭 이렇게 한다**
+
+## 패치 만들기
+
+- **`cJSONUtils_GeneratePatchesCaseSensitive(from, to)`**: 두 문서의 차이를 패치로 돌려줍니다. 새로 지은 나무이니 `cJSON_Delete`로 지웁니다
+- **두 문서의 항목이 이름 순으로 바뀐다**: 견주려고 정렬합니다. 값은 그대로지만 찍히는 순서가 달라집니다. 순서를 지켜야 하면 베낀 것을 넘깁니다
+- **가장 짧은 패치를 찾아 주지는 않는다**: 배열을 자리마다 견줍니다. `[1,2,3]`에서 가운데를 뺀 `[1,3]`으로 가는 패치가 `remove` 하나가 아니라 `replace`와 `remove`로 나왔습니다
+
+## 쓸 것인가
+
+- **받는 쪽이 이 형식을 알 때 쓴다**: HTTP의 PATCH에서 `application/json-patch+json`으로 주고받는 서버가 있습니다
+- **내 기기끼리라면 더 간단한 길이 있다**: 바꿀 항목만 담은 객체를 보내는 Merge Patch가 읽기도 쉽습니다([「Merge Patch」](#/read/cjson/ut-merge))
+- **밖에서 온 패치는 어디든 고칠 수 있다**: 자리를 가려서 받습니다. 고쳐도 되는 자리의 목록을 두고, 적용한 뒤에 문서 전체를 다시 확인합니다([「믿을 수 없는 입력」](#/read/cjson/vl-untrusted))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, 패키지의 cJSON_Utils 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 동작의 뜻은 RFC 6902에서 읽었습니다. RFC는 동작이 실패하면 패치 전체가 성공한 것이 아니라고 적고, HTTP PATCH는 통째로 되거나 안 되어야 한다고 적습니다. cJSON_Utils가 그렇게 해 주지 않는다는 것은 헤더의 주석에서 읽고 돌려 확인했습니다. 실패할 때의 돌려주는 값은 따로 열 가지 패치로 돌려 보았고 1, 2, 3, 9, 10, 13이 나왔습니다. 배열의 가운데를 뺀 패치도 그때 만들어 보았습니다.
+{/* 확인 필요: ApplyPatches 가 돌려주는 수의 뜻은 문서에 없다. 소스(cJSON_Utils.c)를 읽어 표로 만들지 정할 것. 지금은 0 인지 아닌지만 쓰라고 적었다 */}
+</Note>
+
+## 정리
+
+- JSON Patch는 `add`, `remove`, `replace`, `move`, `copy`, `test`를 배열에 차례로 적는다
+- `cJSONUtils_ApplyPatchesCaseSensitive`는 가운데서 실패하면 앞의 동작을 되돌리지 않는다. 베낀 것에 적용하고 성공하면 바꿔 끼운다
+- 두 문서에서 패치를 만드는 함수는 두 문서의 항목 순서를 바꾼다
+
+## 참고 문서
+
+- [RFC 6902: JavaScript Object Notation (JSON) Patch](https://www.rfc-editor.org/rfc/rfc6902.txt)
+- [RFC 6901: JavaScript Object Notation (JSON) Pointer](https://www.rfc-editor.org/rfc/rfc6901.txt)
+- [cJSON 1.7.17: cJSON_Utils.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON_Utils.h)

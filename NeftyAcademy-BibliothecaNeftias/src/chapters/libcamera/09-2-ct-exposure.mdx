@@ -1,0 +1,98 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '자동 노출을 끄고 노출 시간과 게인을 손으로 주기, 밝기만 미는 ExposureValue, 실제 값 읽기';
+export const terms = ['controls::AeEnable', 'controls::ExposureTime', 'controls::AnalogueGain', 'controls::ExposureValue'];
+
+그림의 밝기는 두 가지로 정해집니다. 센서가 빛을 얼마나 오래 모으는가(노출 시간)와, 모은 신호를 얼마나 키우는가(게인)입니다. 보통은 자동 노출(AE)이 프레임을 보며 둘을 정해 줍니다. 밝기가 프레임마다 흔들리면 안 되는 일에서는 자동을 끄고 손으로 줍니다.
+
+## 손으로 주기
+
+```cpp pkg=libcamera nocheck frag
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+/* 자동 노출을 끄고 노출 10ms, 게인 2배로 고정한다 */
+void fixed_exposure(Request *request)
+{
+    ControlList &c = request->controls();
+    c.set(controls::AeEnable, false);
+    c.set(controls::ExposureTime, 10000);       /* 마이크로초 */
+    c.set(controls::AnalogueGain, 2.0f);        /* 1.0이 키우지 않음 */
+}
+
+/* 자동은 켜 둔 채, 자동이 고른 것보다 한 스톱 밝게 */
+void brighter(Request *request)
+{
+    ControlList &c = request->controls();
+    c.set(controls::AeEnable, true);
+    c.set(controls::ExposureValue, 1.0f);       /* +1EV = 두 배 밝게 */
+}
+```
+
+- **단위**: `ExposureTime`은 마이크로초인 `int32_t`, `AnalogueGain`은 배수인 `float`입니다. 10ms는 10000입니다
+- **자동을 끄고 준다**: 자동 노출이 켜져 있으면 손으로 준 값을 자동이 다시 덮어씁니다. `AeEnable`을 `false`로 함께 넣습니다
+- **ExposureValue는 자동에 얹는 것**: 자동이 고른 밝기에서 몇 스톱을 더하거나 뺍니다. 역광에서 얼굴이 어둡게 나올 때처럼, 자동은 쓰되 조금 밀고 싶을 때 씁니다. 1.0이 두 배, -1.0이 절반입니다
+- **한 번만 넣으면 된다**: 첫 요청에 담거나 `start`에 넘기면 그 뒤로 이어집니다([「지원 컨트롤 보기」](#/read/libcamera/ct-list))
+
+## 시간이냐 게인이냐
+
+| | 노출 시간을 늘리면 | 게인을 올리면 |
+| --- | --- | --- |
+| 밝기 | 밝아진다 | 밝아진다 |
+| 움직이는 것 | 번진다 | 그대로다 |
+| 잡음 | 그대로다 | 늘어난다 |
+| 프레임 속도 | 프레임 간격을 넘으면 떨어진다 | 그대로다 |
+
+- **움직임이 있으면 시간을 묶는다**: 빠르게 움직이는 것을 찍으려면 노출 시간을 짧게 두고 모자란 밝기를 게인으로 채웁니다. 잡음은 감수합니다
+- **멈춰 있으면 게인을 묶는다**: 게인을 1.0에 두고 시간으로 밝기를 맞추는 것이 가장 깨끗합니다
+- **프레임 간격이 위쪽 끝이다**: 30fps에서 노출은 33ms를 넘을 수 없습니다. 더 길게 주려면 프레임 길이를 먼저 늘립니다([「프레임 길이」](#/read/libcamera/ct-fps))
+- **형광등 아래의 줄무늬**: 노출 시간이 전원 주기의 배수가 아니면 가로 줄무늬가 흐릅니다. 60Hz인 한국에서는 1/120초(8333µs)의 배수로 줍니다
+
+## 자동을 길들이기
+
+- **`AeMeteringMode`**: 밝기를 재는 곳을 고릅니다. 가운데 중심, 한 점, 온 화면이 있습니다
+- **`AeExposureMode`**: 자동이 시간과 게인 가운데 무엇을 먼저 늘릴지 고릅니다. 짧은 노출을 우선하는 모드는 움직이는 것에 알맞습니다
+- **`AeConstraintMode`**: 밝은 곳이 날아가지 않게 할지, 어두운 곳을 살릴지를 고릅니다
+- **`AeLocked`**: 메타데이터로 오는 값입니다. 자동 노출이 자리를 잡았는지 알려 줍니다. 사진을 찍기 전에 이것이 참이 되기를 기다립니다
+
+## 실제로 쓰인 값
+
+```cpp pkg=libcamera nocheck frag
+#include <iostream>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+/* 끝난 요청에서: 이 프레임을 찍은 노출과 게인 */
+void show_exposure(Request *request)
+{
+    const ControlList &md = request->metadata();
+    if (auto t = md.get(controls::ExposureTime))
+        std::cout << "노출 " << *t << "µs";
+    if (auto g = md.get(controls::AnalogueGain))
+        std::cout << ", 아날로그 게인 " << *g;
+    if (auto d = md.get(controls::DigitalGain))
+        std::cout << ", 디지털 게인 " << *d;
+    std::cout << "\n";
+}
+```
+
+- **넣은 값과 다를 수 있다**: 센서는 노출을 줄 단위로, 게인을 정해진 눈금으로만 받습니다. 10000을 넣어도 9984가 쓰일 수 있습니다
+- **자동이 고른 값도 여기서 본다**: 자동 노출이 켜져 있을 때 지금 어떤 값이 쓰이는지 알 수 있습니다. 자동으로 자리를 잡게 한 뒤 그 값을 읽어 손으로 고정하는 것이 흔한 방법입니다
+- **디지털 게인**: 아날로그 게인이 끝까지 올라간 뒤에 ISP가 숫자로 더 키운 몫입니다. 1.0보다 크면 센서가 낼 수 있는 것보다 어두운 곳이라는 뜻입니다([「메타데이터 읽기」](#/read/libcamera/ct-metadata))
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 컴파일만 했습니다. 컨트롤의 뜻과 단위는 libcamera의 컨트롤 목록을 따랐습니다. 9984는 넣은 값과 쓰인 값이 다를 수 있다는 것을 보이려고 적은 보기입니다. 더 새 libcamera에는 노출 시간과 게인을 따로 자동·수동으로 두는 컨트롤(`ExposureTimeMode`, `AnalogueGainMode`)이 더해졌다고 알고 있는데, 0.2.0에는 없어 확인하지 못했습니다. {/* 확인 필요: 파이 카메라에서 fixed_exposure와 show_exposure를 돌려 넣은 값과 쓰인 값을 적을 것. 라즈베리파이 OS의 libcamera 판에서 AeEnable의 뜻이 같은지, ExposureTimeMode가 있는지도 볼 것 */}
+</Note>
+
+## 정리
+
+- 노출을 손으로 주려면 `AeEnable`을 끄고 `ExposureTime`(µs)과 `AnalogueGain`(배수)을 함께 넣는다
+- 움직임에는 노출 시간을 짧게 묶고, 멈춘 것에는 게인을 낮게 묶는다
+- 실제로 쓰인 노출과 게인은 끝난 요청의 메타데이터에서 읽는다
+
+## 참고 문서
+
+- [libcamera: controls 이름공간(컨트롤 목록)](https://docs.libcamera.org/master/public-api/namespacelibcamera_1_1controls.html)
+- [libcamera: ControlList 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1ControlList.html)

@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'libcurl의 네 인터페이스, 전송 하나가 흐르는 순서, 돌아가는 libcurl에게 할 수 있는 일 묻기';
+export const terms = ['~curl_global_init', 'curl_version_info'];
+
+libcurl은 curl 명령 속에 든 C 라이브러리입니다. URL을 주고 옵션을 걸면 연결, 요청, 응답 받기, 리다이렉트, TLS를 대신 해 줍니다. 소켓을 직접 여는 이야기는 「네트워킹」 책에서 하고, 이 책은 그 위에서 요청을 보내고 받는 쪽만 봅니다.
+
+## 네 가지 인터페이스
+
+| 인터페이스 | 함수 앞머리 | 하는 일 |
+| --- | --- | --- |
+| easy | `curl_easy_` | 전송 하나를 끝날 때까지 돌린다 |
+| multi | `curl_multi_` | 여러 전송을 한 스레드에서 막히지 않고 돌린다 |
+| share | `curl_share_` | 쿠키, DNS 캐시, 연결을 핸들끼리 나눠 쓴다 |
+| URL | `curl_url_` | URL을 쪼개고 짓는다 |
+
+- **easy가 출발점이다**: 핸들 하나가 전송 하나입니다. `curl_easy_perform`은 전송이 끝날 때까지 돌아오지 않습니다. 이 책의 대부분은 easy로 씁니다
+- **multi는 easy 핸들을 묶는다**: easy 핸들 여럿을 multi 핸들에 넣고 조금씩 돌립니다. 기다리는 동안 다른 일도 해야 하는 프로그램에 씁니다([「여러 전송 한꺼번에」](#/read/libcurl/ml-idea))
+- **이 밖에 WebSocket 함수가 있다**: `curl_ws_`로 시작하며 뒤에서 봅니다([「WebSocket」](#/read/libcurl/ot-ws))
+
+## 전송 하나가 흐르는 순서
+
+| 순서 | 함수 | 하는 일 |
+| --- | --- | --- |
+| 1 | `curl_global_init` | 프로그램에 한 번, 다른 함수보다 먼저 |
+| 2 | `curl_easy_init` | 핸들을 얻는다 |
+| 3 | `curl_easy_setopt` | URL과 옵션을 건다 |
+| 4 | `curl_easy_perform` | 전송을 돌린다 |
+| 5 | `curl_easy_getinfo` | 상태 코드, 받은 양 같은 결과를 묻는다 |
+| 6 | `curl_easy_cleanup` | 핸들을 놓는다 |
+| 7 | `curl_global_cleanup` | 프로그램을 끝내기 전에 한 번 |
+
+- **옵션은 핸들에 남는다**: setopt로 건 값은 바꾸거나 되돌릴 때까지 핸들에 남아 있어서, 같은 핸들로 다음 전송을 돌리면 그대로 쓰입니다([「핸들 재사용」](#/read/libcurl/ru-handle))
+- **한 단계씩 다음 장에서 본다**: 1과 2, 6과 7은 [「초기화와 정리」](#/read/libcurl/ez-init), 3은 [「setopt」](#/read/libcurl/ez-setopt), 4는 [「perform」](#/read/libcurl/ez-perform), 5는 [「getinfo」](#/read/libcurl/ez-getinfo)에서 다룹니다
+
+## 돌아가는 libcurl에게 묻기
+
+libcurl은 빌드할 때 무엇을 넣었느냐에 따라 할 수 있는 일이 다릅니다. 프로그램이 지금 붙어 있는 libcurl에게 직접 물어볼 수 있습니다.
+
+```c pkg=libcurl
+#include <stdio.h>
+#include <string.h>
+#include <curl/curl.h>
+
+/* NULL로 끝나는 문자열 배열에 name이 있는가 */
+static int has(const char *const *p, const char *name)
+{
+    for (; *p; p++)
+        if (strcmp(*p, name) == 0)
+            return 1;
+    return 0;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+
+    printf("판    %s\n", v->version);
+    const char *want[] = {"file", "http", "https", "mqtt"};
+    for (int i = 0; i < 4; i++) {
+        int ok = has(v->protocols, want[i]);
+        printf("%-5s %s\n", want[i], ok ? "있음" : "없음");
+    }
+    printf("TLS   %s\n", v->ssl_version ? "있음" : "없음");
+
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+판    8.7.1
+file  있음
+http  있음
+https 있음
+mqtt  있음
+TLS   있음
+```
+
+- **묻는 상대는 실행할 때 붙은 libcurl이다**: `curl_version_info`는 머리 파일이 아니라 지금 돌아가는 라이브러리의 정보를 돌려줍니다. 같은 실행 파일도 다른 기계에서는 답이 다를 수 있습니다
+- **protocols는 NULL로 끝나는 배열이다**: 그래서 `has`가 NULL을 만날 때까지 훑습니다
+- **ssl_version이 NULL이면 TLS가 없다**: https를 쓰는 프로그램이라면 시작할 때 한 번 확인해 두면, 나중에 원인 모를 실패로 헤매지 않습니다
+- **기능 이름은 feature_names로 묻는다**: 7.87.0부터 있는, 역시 NULL로 끝나는 배열입니다. 예전의 비트 묶음 `features`는 이제 쓰지 말라고 합니다
+
+명령줄 curl도 같은 목록을 보여 줍니다.
+
+```sh
+$ curl -V | grep -E '^(Protocols|Features)' | fold -s -w 72 | sed 's/ $//'
+Protocols: dict file ftp ftps gopher gophers http https imap imaps ipfs
+ipns ldap ldaps mqtt pop3 pop3s rtsp smb smbs smtp smtps telnet tftp
+Features: alt-svc AsynchDNS GSS-API HSTS HTTP2 HTTPS-proxy IPv6
+Kerberos Largefile libz MultiSSL NTLM SPNEGO SSL threadsafe UnixSockets
+```
+
+- **fold와 sed는 화면에 맞추려고 붙였다**: 긴 줄을 72칸에서 자르고 줄 끝 빈칸을 지웠을 뿐, 내용은 `curl -V`의 두 줄 그대로입니다
+- **threadsafe가 보이면 전역 초기화도 스레드에 안전하다**: 7.84.0부터 생긴 표시입니다. 없으면 다른 스레드가 돌기 전에 `curl_global_init`을 불러야 합니다
+
+<Note>
+화면은 맥에 들어 있는 libcurl 8.7.1(SecureTransport)에서 돌린 것입니다. 라즈베리파이 OS의 libcurl은 빌드 설정과 판이 달라 목록이 다를 수 있으니, 자기 기계에서 한 번 돌려 보는 것이 가장 확실합니다. 함수와 필드의 뜻은 libcurl 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- libcurl은 curl 속의 C 라이브러리이고 easy, multi, share, URL 네 인터페이스가 있다. 출발점은 easy다
+- 전송 하나는 전역 초기화, 핸들, setopt, perform, getinfo, 정리의 순서로 흐른다
+- `curl_version_info`로 지금 붙은 libcurl의 판, 프로토콜, TLS를 실행 중에 묻는다
+
+## 참고 문서
+
+- [libcurl 개요](https://curl.se/libcurl/c/libcurl.html)
+- [curl_version_info](https://curl.se/libcurl/c/curl_version_info.html)
+- [curl_global_init](https://curl.se/libcurl/c/curl_global_init.html)

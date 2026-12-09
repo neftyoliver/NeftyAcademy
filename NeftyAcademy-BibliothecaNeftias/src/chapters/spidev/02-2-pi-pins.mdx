@@ -1,0 +1,68 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SPI0의 다섯 핀과 모듈 잇기, CS를 다른 핀으로 옮기거나 줄이는 오버레이';
+export const terms = [];
+
+SPI0는 헤더의 한쪽에 모여 있는 다섯 핀을 씁니다. 세 핀은 클럭과 데이터이고, 두 핀은 칩 선택입니다. 이 쪽은 그 핀에 모듈을 잇는 법과, 칩 선택 핀을 바꾸는 법을 봅니다.
+
+## SPI0의 핀
+
+| 신호 | GPIO | 헤더의 핀 | 모듈에서의 흔한 이름 |
+| --- | --- | --- | --- |
+| MOSI | 10 | 19 | SDI, DIN, SDA, MOSI |
+| MISO | 9 | 21 | SDO, DOUT, MISO |
+| SCLK | 11 | 23 | SCK, CLK, SCL |
+| CE0 | 8 | 24 | CS, CE, SS |
+| CE1 | 7 | 26 | 둘째 장치의 CS |
+
+- **전원과 GND는 따로**: 모듈의 전원은 3.3V 핀(1번이나 17번)에, GND는 GND 핀에 잇습니다
+- **모듈의 이름은 모듈 쪽에서 본 것이다**: 모듈의 SDI(들어오는 데이터)가 보드의 MOSI입니다([「네 줄: SCLK, MOSI, MISO, CS」](#/read/spidev/bs-wires))
+- **I2C처럼 적힌 SPI 모듈이 있다**: 작은 화면 모듈 가운데는 SPI인데도 핀에 SCL, SDA라고 적은 것이 있습니다. 클럭과 데이터라는 뜻으로 쓴 것입니다. 핀이 일곱 개쯤이고 DC, RES 같은 이름이 함께 있으면 SPI입니다
+- **3.3V다**: 이 핀들은 3.3V까지만 견딥니다. SPI는 선을 직접 밀기 때문에, 5V로 도는 장치의 MISO는 5V를 그대로 내보냅니다. 그런 장치는 사이에 전압을 낮추는 것을 둡니다(「아날로그에서 디지털로」의 [「저항 분배기로 낮추기」](#/read/analog-digital/lv-divider))
+
+## CE0와 CE1
+
+- **이름이 CE인 까닭**: 라즈베리파이의 문서는 칩 선택을 CE(chip enable)라고 적습니다. CS와 같은 것입니다
+- **`spidev0.0`이 CE0, `spidev0.1`이 CE1**: 어느 파일을 여느냐에 따라 전송하는 동안 내려가는 핀이 정해집니다
+- **커널이 올리고 내린다**: 프로그램이 전송을 시키면 커널이 그 장치의 CS를 내리고, 끝나면 올립니다. 프로그램이 CS를 직접 다루지 않습니다
+- **GPIO로 다룬다**: 라즈베리파이의 드라이버는 컨트롤러에 딸린 칩 선택 기능을 쓰지 않고, 이 핀들을 보통의 GPIO처럼 올리고 내립니다. 그래서 다른 핀으로 옮길 수 있습니다
+
+## CS 핀을 바꾸기
+
+```text
+dtoverlay=spi0-1cs
+dtoverlay=spi0-2cs,cs1_pin=25
+dtoverlay=spi0-0cs
+```
+
+- **`spi0-1cs`**: 칩 선택을 하나만 씁니다. GPIO 7이 풀려나 다른 일에 쓸 수 있고, `spidev0.1`은 생기지 않습니다
+- **`spi0-2cs`의 `cs0_pin`, `cs1_pin`**: 칩 선택을 다른 GPIO로 옮깁니다. 둘째 줄은 CE1을 GPIO 25로 옮긴 것입니다. 기본값은 8과 7입니다
+- **`spi0-0cs`**: 칩 선택 핀을 하나도 잡지 않습니다. CS가 늘 골라져 있는 장치를 달 때 씁니다
+- **`no_miso`**: 세 오버레이 모두 이 인자를 주면 MISO(GPIO 9)를 잡지 않습니다. 쓰기만 하는 장치를 달 때 핀 하나를 아낍니다
+- **하나만 적는다**: 이 오버레이들은 `dtparam=spi=on`을 대신합니다. 문서는 `spi0-2cs`가 `dtparam=spi=on`과 같다고 적습니다
+
+## 장치가 셋 이상이면
+
+- **버스를 하나 더 쓴다**: 다른 핀에 SPI 버스를 더 열 수 있습니다([「SPI 버스 더 쓰기」](#/read/spidev/pi-aux))
+- **CS를 프로그램이 직접 다룬다**: 커널이 CS를 건드리지 않게 하고, 프로그램이 아무 GPIO나 골라 전송 앞뒤로 내리고 올립니다. 드라이버가 받아 주는 모드 비트 가운데 `SPI_NO_CS`가 이것입니다([「모드, 비트 수, 속도 설정」](#/read/spidev/ap-mode))
+- **그 핀은 GPIO로 쓰지 않는다**: 칩 선택으로 잡힌 핀은 커널이 쥐고 있습니다. 클럭과 데이터의 핀도 SPI가 쓰는 동안에는 GPIO로 건드리지 않습니다(「libgpiod」의 [「핀 하나를 프로그램이 쥔다는 것」](#/read/libgpiod/gp-what))
+
+## 잇고 나서
+
+- **선은 짧게**: SPI는 빠르고 변이 가팔라, 긴 점퍼선에서 클럭이 울립니다. 10cm 안팎으로 합니다([「배선과 길이」](#/read/spidev/tr-wiring))
+- **장치 없이 먼저 확인한다**: MOSI와 MISO를 선 하나로 이으면, 보낸 것이 그대로 돌아오는지로 보드 쪽을 확인할 수 있습니다([「루프백 시험」](#/read/spidev/tr-loopback))
+
+<Note>
+이 쪽에는 돌려 본 코드가 없습니다. SPI0의 다섯 핀의 GPIO 번호와 헤더의 핀 번호, 드라이버가 컨트롤러의 칩 선택 기능을 쓰지 않고 GPIO로 다룬다는 것, `spi0-2cs`가 `dtparam=spi=on`과 같다는 것, 받아 주는 모드 비트에 `SPI_NO_CS`가 있다는 것은 라즈베리파이 문서의 SPI 절에서 확인했습니다. 오버레이의 이름과 인자(`cs0_pin` 기본 8, `cs1_pin` 기본 7, `no_miso`)는 라즈베리파이 펌웨어의 오버레이 README에서 보았습니다. 모듈의 흔한 이름들은 여러 모듈에서 보는 것을 모은 것이고, 모듈마다 다릅니다. "10cm 안팎"은 어림입니다. {/* 확인 필요: dtoverlay=spi0-1cs 뒤에 spidev0.1이 사라지고 GPIO 7을 libgpiod로 요청할 수 있는지, dtoverlay=spi0-2cs,cs1_pin=25 뒤에 spidev0.1로 전송할 때 GPIO 25가 내려가는지 볼 것. SPI가 켜진 채로 GPIO 8(CE0)과 GPIO 10(MOSI)을 libgpiod로 요청하면 거절되는지, 받아들여져 SPI가 깨지는지도 */}
+</Note>
+
+## 정리
+
+- SPI0는 MOSI(GPIO 10), MISO(9), SCLK(11), CE0(8), CE1(7)의 다섯 핀이고, 헤더의 19, 21, 23, 24, 26번이다
+- 전송하는 동안 CS를 내리고 올리는 일은 커널이 하고, 어느 CS인지는 연 장치 파일이 정한다
+- 칩 선택 핀은 오버레이로 줄이거나 다른 GPIO로 옮길 수 있다
+
+## 참고 문서
+
+- [Raspberry Pi 문서: Raspberry Pi computer hardware(SPI 절: 핀, 칩 선택)](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html)
+- [Raspberry Pi 펌웨어: 오버레이 README(spi0-0cs, spi0-1cs, spi0-2cs)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

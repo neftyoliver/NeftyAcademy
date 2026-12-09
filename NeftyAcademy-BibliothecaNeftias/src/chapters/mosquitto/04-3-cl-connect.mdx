@@ -1,0 +1,185 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'mosquitto_connect와 disconnect: 돌아온 0과 정말 붙은 것의 차이, 이름과 암호, 거절과 실패';
+export const terms = [];
+
+`mosquitto_connect`는 브로커에 TCP로 붙고 CONNECT 패킷을 보냅니다. 여기까지 되면 0을 돌려줍니다. 그런데 그때는 아직 MQTT로 붙은 것이 아닙니다. 브로커의 답인 CONNACK은 그 뒤에 루프가 받아서 콜백으로 알려 줍니다. 받아 주었는지 거절했는지는 콜백에서 압니다.
+
+## 붙고 끊기
+
+```c nocheck pkg=libmosquitto
+#include <mosquitto.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+struct app {
+    bool connected;
+    bool finished;
+};
+
+static void on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    struct app *app = obj;
+
+    (void)mosq;
+    printf("on_connect:    %d (%s)\n", rc, mosquitto_connack_string(rc));
+    if (rc == 0) {
+        app->connected = true;
+    } else {
+        app->finished = true;       /* 브로커가 거절했다 */
+    }
+}
+
+static void on_disconnect(struct mosquitto *mosq, void *obj, int rc)
+{
+    struct app *app = obj;
+
+    (void)mosq;
+    printf("on_disconnect: %d\n", rc);
+    app->connected = false;
+    app->finished = true;
+}
+
+int main(int argc, char **argv)
+{
+    int port = argc > 1 ? atoi(argv[1]) : 1883;
+    const char *username = argc > 2 ? argv[2] : NULL;
+    const char *password = argc > 3 ? argv[3] : NULL;
+    struct app app = {.connected = false, .finished = false};
+
+    mosquitto_lib_init();
+    struct mosquitto *mosq = mosquitto_new("cl-connect", true, &app);
+    if (!mosq) {
+        perror("mosquitto_new");
+        return 1;
+    }
+    mosquitto_connect_callback_set(mosq, on_connect);
+    mosquitto_disconnect_callback_set(mosq, on_disconnect);
+    if (username) {
+        mosquitto_username_pw_set(mosq, username, password);
+    }
+
+    int rc = mosquitto_connect(mosq, "localhost", port, 60);
+    printf("connect():     %s\n", mosquitto_strerror(rc));
+    printf("connected yet: %s\n", app.connected ? "yes" : "no");
+    if (rc != MOSQ_ERR_SUCCESS) {
+        mosquitto_destroy(mosq);
+        mosquitto_lib_cleanup();
+        return 1;
+    }
+
+    /* CONNACK 이 올 때까지 루프를 돌린다 */
+    for (int i = 0; i < 50 && !app.connected && !app.finished; i++) {
+        mosquitto_loop(mosq, 100, 1);
+    }
+
+    if (app.connected) {
+        rc = mosquitto_disconnect(mosq);
+        printf("disconnect():  %s\n", mosquitto_strerror(rc));
+        for (int i = 0; i < 50 && !app.finished; i++) {
+            mosquitto_loop(mosq, 100, 1);
+        }
+    }
+
+    mosquitto_destroy(mosq);
+    mosquitto_lib_cleanup();
+    return app.finished ? 0 : 1;
+}
+```
+
+```text
+connect():     No error.
+connected yet: no
+on_connect:    0 (Connection Accepted.)
+on_disconnect: 0
+disconnect():  No error.
+```
+
+- **인자는 클라이언트, 호스트, 포트, keep-alive다**: keep-alive는 초이고, 5보다 작으면 `MOSQ_ERR_INVAL`입니다. 60이 흔합니다([「세션과 keep-alive」](#/read/mosquitto/mq-session))
+- **0이 돌아왔는데 아직 붙지 않았다**: 둘째 줄이 `no`입니다. `mosquitto_connect`는 CONNECT를 보내 놓고 돌아옵니다
+- **CONNACK은 루프가 받는다**: `mosquitto_loop`를 돌리니 연결 콜백이 불렸습니다. 루프를 돌리지 않으면 영영 붙지 않습니다([「loop를 직접 돌리기」](#/read/mosquitto/lp-manual))
+- **연결 콜백의 `rc`가 0이면 받아들여진 것이다**: 구독처럼 붙은 뒤에 할 일은 여기에서 시작합니다([「다시 구독」](#/read/mosquitto/rc-resubscribe))
+- **`mosquitto_disconnect`는 작별 인사를 보낸다**: 브로커는 곱게 끊은 것으로 알고 유언을 버립니다. 끊김 콜백의 `rc`가 0이면 내가 끊은 것입니다
+- **끊김 콜백이 `mosquitto_disconnect`의 안에서 불렸다**: 넷째 줄과 다섯째 줄의 차례가 그렇습니다. 함수가 돌아오기 전에 콜백이 먼저 돌았습니다. 콜백에서 쓰는 것은 그 전에 준비되어 있어야 합니다
+- **이름을 찾고 TCP로 붙는 동안은 기다린다**: 브로커가 답하지 않는 주소라면 오래 걸릴 수 있습니다. 기다리지 않으려면 `mosquitto_connect_async`를 씁니다([「loop_start」](#/read/mosquitto/lp-start))
+
+## 이름과 암호
+
+보기는 인자로 포트, 이름, 암호를 받습니다. 이름 없는 연결을 막아 둔 브로커(18860)에 세 번 걸어 보았습니다.
+
+```sh
+./clconnect 18860
+./clconnect 18860 node7 wrong
+./clconnect 18860 node7 kettle-black
+```
+
+```text
+connect():     No error.
+connected yet: no
+on_connect:    5 (Connection Refused: not authorised.)
+on_disconnect: 5
+
+connect():     No error.
+connected yet: no
+on_connect:    5 (Connection Refused: not authorised.)
+on_disconnect: 5
+
+connect():     No error.
+connected yet: no
+on_connect:    0 (Connection Accepted.)
+on_disconnect: 0
+disconnect():  No error.
+```
+
+- **`mosquitto_username_pw_set`을 연결하기 전에 부른다**: 이름과 암호는 CONNECT 패킷에 실려 갑니다. 이름에 `NULL`을 주면 아무것도 보내지 않습니다
+- **거절되어도 `mosquitto_connect`는 0을 돌려준다**: TCP로는 붙었기 때문입니다. 거절은 연결 콜백의 `rc`로 옵니다. 5가 권한 없음입니다
+- **`mosquitto_connack_string`이 수를 글로 바꾼다**: 연결 콜백의 `rc`에 씁니다. `mosquitto_strerror`와 수의 뜻이 다르니 섞어 쓰지 않습니다([「오류 값」](#/read/mosquitto/cl-errors))
+- **거절된 뒤에는 끊김 콜백도 불린다**: 브로커가 CONNACK을 보내고 연결을 닫기 때문입니다
+- **암호가 평문으로 간다**: TLS 없이 쓰면 네트워크에서 그대로 보입니다([「서버 인증서 확인」](#/read/mosquitto/ts-server))
+
+## 거절되면 그만두기
+
+- **`mosquitto_loop_forever`는 거절되어도 다시 건다**: 위의 브로커에 틀린 암호로 붙여 놓고 돌렸더니, 1초마다 다시 걸어 3초 동안 연결 콜백이 네 번 불렸습니다. 암호가 틀렸는데 끝없이 두드리는 꼴입니다
+- **연결 콜백에서 `rc`가 0이 아니면 `mosquitto_disconnect`를 부른다**: 그러면 루프가 돌아옵니다. 같은 시험에서 콜백이 한 번만 불리고 끝났습니다
+- **다시 걸 만한 거절과 아닌 거절을 가른다**: 브로커가 잠깐 바쁜 것(3)이라면 기다렸다 다시 걸 만하고, 이름과 암호가 틀린 것(4, 5)이라면 사람이 고쳐야 합니다([「자동 재연결」](#/read/mosquitto/rc-auto))
+
+## 붙지 못할 때
+
+| 까닭 | `mosquitto_connect`가 돌려준 것 |
+|---|---|
+| 그 포트에서 듣는 프로그램이 없다 | `MOSQ_ERR_ERRNO`, `errno`는 `ECONNREFUSED` |
+| 호스트 이름을 찾지 못한다 | `MOSQ_ERR_EAI` |
+| keep-alive가 5보다 작다, 호스트가 `NULL`이다 | `MOSQ_ERR_INVAL` |
+
+- **이때에는 콜백이 불리지 않는다**: 돌려준 값을 바로 봅니다. 0이 아니면 CONNACK을 기다릴 일이 없으니, 다시 걸지 그만둘지를 정합니다
+- **`MOSQ_ERR_ERRNO`는 `errno`를 보라는 뜻이다**: `mosquitto_strerror`에 넣으면 `errno`의 글(`Connection refused`)이 나옵니다
+- **브로커가 아직 뜨지 않았을 수 있다**: 보드가 켜질 때 내 프로그램이 브로커보다 먼저 뜨면 첫 줄의 꼴이 됩니다. 한 번 실패했다고 끝내지 말고 잠깐 뒤에 다시 겁니다([「백오프」](#/read/mosquitto/rc-backoff))
+
+## 다른 연결 함수
+
+| 함수 | 다른 점 |
+|---|---|
+| `mosquitto_connect_async` | 기다리지 않고 돌아온다. `mosquitto_loop_start`와 함께 쓴다 |
+| `mosquitto_connect_bind` | 나가는 쪽의 주소를 고른다. 랜 카드가 둘일 때 |
+| `mosquitto_connect_bind_v5` | CONNECT에 MQTT 5의 프로퍼티를 싣는다 |
+| `mosquitto_reconnect` | 앞서 준 호스트와 포트로 다시 건다 |
+
+- **`mosquitto_reconnect`는 `mosquitto_connect`를 한 번 부른 뒤에만 쓴다**: 호스트와 포트를 기억해 둔 것을 씁니다
+
+<Note>
+보기는 우분투 24.04(x86-64)에서 GCC 14와 clang 18로 지어, 같은 컴퓨터의 Mosquitto 2.0.18 브로커에 대고 돌렸습니다. 암호를 쓰는 브로커는 [「사용자와 암호」](#/read/mosquitto/br-auth)의 설정으로 18860 포트에 따로 띄운 것이고, 이름과 암호도 거기에서 만든 것입니다. `mosquitto_loop_forever`가 다시 거는 것은 짧은 시험 프로그램으로 본 것이고, 1초마다인 것은 소스(lib/loop.c)의 기본값과 맞습니다. 표의 세 줄은 [「오류 값」](#/read/mosquitto/cl-errors)의 보기에서 실제로 돌려받은 것입니다. 인자의 뜻은 헤더(mosquitto.h)의 주석에서 읽었습니다. 답하지 않는 주소에 걸었을 때 얼마나 기다리는지는 재 보지 않았습니다. 끊김 콜백이 `mosquitto_disconnect`의 안에서 불리는 것은 이 판에서 본 것이고, 헤더가 약속한 차례는 아닙니다.
+{/* 확인 필요: 답하지 않는 주소(전원이 꺼진 기기)에 mosquitto_connect 를 걸었을 때 돌아오기까지의 시간을 재 볼 것. CONNACK 3(브로커를 쓸 수 없음)을 실제로 받아 보지는 않았다 */}
+</Note>
+
+## 정리
+
+- `mosquitto_connect`가 0을 돌려준 것은 CONNECT를 보냈다는 뜻이다. 붙었는지는 루프를 돌려 연결 콜백의 `rc`로 안다
+- 이름과 암호는 연결하기 전에 `mosquitto_username_pw_set`으로 준다. 거절은 콜백의 `rc` 5로 온다
+- 끊을 때에는 `mosquitto_disconnect`를 부른다. 거절되었을 때에도 불러서 루프가 다시 걸지 않게 한다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mosquitto.h](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Mosquitto 2.0.18: lib/loop.c(mosquitto_loop_forever)](https://github.com/eclipse/mosquitto/blob/v2.0.18/lib/loop.c)
+- [OASIS: MQTT Version 3.1.1(3.2.2.3절: CONNACK의 반환 코드)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)

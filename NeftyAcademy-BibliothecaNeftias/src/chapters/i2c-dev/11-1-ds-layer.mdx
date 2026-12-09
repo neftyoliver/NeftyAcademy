@@ -1,0 +1,182 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '버스를 다루는 코드와 장치를 아는 코드를 나누기: 층 사이의 두 함수, 무엇을 어느 층에 두나';
+export const terms = [];
+
+센서 하나를 읽는 작은 프로그램은 `ioctl`과 레지스터 번호가 한데 섞여 있어도 괜찮습니다. 장치가 늘고 프로그램이 커지면, 두 가지를 나눠 두는 쪽이 낫습니다. 버스를 어떻게 다루는지 아는 코드와, 칩의 레지스터가 무슨 뜻인지 아는 코드입니다. 이 쪽은 그 둘을 나누는 법을 봅니다.
+
+## 세 층
+
+| 층 | 아는 것 | 모르는 것 |
+| --- | --- | --- |
+| 버스 층 | `/dev/i2c-N`, `ioctl`, 오류 번호 | 칩의 레지스터 |
+| 장치 층 | 데이터시트: 레지스터와 순서, 식 | 버스가 어떻게 생겼는지 |
+| 쓰는 쪽 | 섭씨와 헥토파스칼 | 그 아래의 모든 것 |
+
+- **층 사이는 두 함수다**: "이 주소의 이 레지스터부터 몇 바이트를 읽어라"와 "써라"입니다. 이 책이 내내 써 온 `reg_read`와 `reg_write`가 이미 그 꼴입니다([「레지스터 읽기 패턴」](#/read/i2c-dev/rg-read))
+- **장치 층은 그 두 함수만 부른다**: `ioctl`도 `open`도 나오지 않습니다
+
+## 나눈 꼴
+
+```c
+// 버스 층과 장치 층을 나눈다. 장치의 코드는 버스가 진짜인지 가짜인지 모른다
+#include <stdint.h>
+#include <stdio.h>
+
+// 버스 층이 내놓는 것: 어느 주소의 레지스터를 읽고 쓰는 두 함수
+struct bus {
+    int (*read)(void* self, int address, uint8_t reg, uint8_t* buf, size_t len);
+    int (*write)(void* self, int address, uint8_t reg, const uint8_t* data,
+                 size_t len);
+    void* self;
+};
+
+// ---- 장치 층: BME280. 레지스터의 번호와 순서만 안다 ----
+struct bme280 {
+    struct bus bus;
+    int address;
+};
+
+// 맞는 칩이면 0, 대답이 없으면 -1, 다른 칩이면 -2
+static int bme280_check(const struct bme280* dev) {
+    uint8_t id;
+    if (dev->bus.read(dev->bus.self, dev->address, 0xD0, &id, 1) < 0)
+        return -1;
+    return id == 0x60 ? 0 : -2;
+}
+
+// 한 번 재게 시킨다: ctrl_hum을 먼저, ctrl_meas를 나중에
+static int bme280_start(const struct bme280* dev) {
+    const uint8_t hum = 0x01, meas = 0x25;
+    if (dev->bus.write(dev->bus.self, dev->address, 0xF2, &hum, 1) < 0)
+        return -1;
+    return dev->bus.write(dev->bus.self, dev->address, 0xF4, &meas, 1);
+}
+
+// ---- 버스 층의 한 가지: 메모리 안의 가짜 장치 ----
+struct fake {
+    int address;
+    uint8_t regs[256];
+    int transfers;
+};
+
+static int fake_read(void* self, int address, uint8_t reg, uint8_t* buf,
+                     size_t len) {
+    struct fake* f = self;
+    if (address != f->address)
+        return -1;    // 그 주소에는 아무도 없다
+    for (size_t i = 0; i < len; ++i)
+        buf[i] = f->regs[(uint8_t)(reg + i)];
+    ++f->transfers;
+    return 0;
+}
+
+static int fake_write(void* self, int address, uint8_t reg, const uint8_t* data,
+                      size_t len) {
+    struct fake* f = self;
+    if (address != f->address)
+        return -1;
+    for (size_t i = 0; i < len; ++i)
+        f->regs[(uint8_t)(reg + i)] = data[i];
+    ++f->transfers;
+    return 0;
+}
+
+int main(void) {
+    struct fake chip = {.address = 0x76};
+    chip.regs[0xD0] = 0x60;
+    struct bme280 sensor = {.bus = {fake_read, fake_write, &chip}, .address = 0x76};
+
+    printf("check %d\n", bme280_check(&sensor));
+    printf("start %d\n", bme280_start(&sensor));
+    printf("ctrl_hum 0x%02X, ctrl_meas 0x%02X, transfers %d\n", chip.regs[0xF2],
+           chip.regs[0xF4], chip.transfers);
+
+    sensor.address = 0x77;    // 틀린 주소
+    printf("check at 0x77: %d\n", bme280_check(&sensor));
+    sensor.address = 0x76;
+    chip.regs[0xD0] = 0x58;    // 다른 칩
+    printf("check with id 0x58: %d\n", bme280_check(&sensor));
+}
+```
+
+```text
+check 0
+start 0
+ctrl_hum 0x01, ctrl_meas 0x25, transfers 3
+check at 0x77: -1
+check with id 0x58: -2
+```
+
+- **`struct bus`가 층 사이의 약속이다**: 함수 포인터 둘과, 그 함수에 넘겨 줄 것 하나입니다. 버스가 무엇이든 이 꼴만 갖추면 장치 층이 씁니다
+- **장치의 코드는 가짜와 진짜를 가리지 못한다**: `bme280_check`는 넘겨받은 `read`를 부를 뿐입니다. 여기서는 그 `read`가 배열에서 값을 꺼내 줍니다
+- **돌려주는 값에 뜻을 싣는다**: 버스 층은 "됐다, 안 됐다"만 알고, 장치 층이 "대답이 없다"와 "다른 칩이다"를 가려 위로 올립니다
+- **전송이 세 번이었다**: ID를 읽는 것 하나와 쓰기 둘입니다. 가짜 버스는 이런 것을 세어 줄 수 있습니다
+
+## 진짜 버스를 끼우기
+
+```c nocheck frag
+// 버스 층의 또 한 가지: 리눅스의 /dev/i2c-N. 앞의 struct bus에 끼워 넣는다
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+
+struct linux_bus {
+    int fd;    // 열어 둔 /dev/i2c-N
+};
+
+int linux_read(void* self, int address, uint8_t reg, uint8_t* buf, size_t len) {
+    struct linux_bus* b = self;
+    struct i2c_msg msgs[2] = {
+        {.addr = (uint16_t)address, .flags = 0, .len = 1, .buf = &reg},
+        {.addr = (uint16_t)address, .flags = I2C_M_RD, .len = (uint16_t)len,
+         .buf = buf},
+    };
+    struct i2c_rdwr_ioctl_data xfer = {.msgs = msgs, .nmsgs = 2};
+    return ioctl(b->fd, I2C_RDWR, &xfer) < 0 ? -1 : 0;
+}
+
+// 쓰는 쪽에서는 가짜 대신 이것을 넣는다:
+//   struct linux_bus real = {.fd = open("/dev/i2c-1", O_RDWR)};
+//   struct bme280 sensor = {.bus = {linux_read, linux_write, &real},
+//                           .address = 0x76};
+```
+
+- **같은 꼴의 함수를 하나 더 만든다**: 이번에는 `I2C_RDWR`로 실제 전송을 합니다. 쓰는 함수도 같은 식으로 만듭니다([「I2C_RDWR: 반복 시작을 낀 전송」](#/read/i2c-dev/ap-rdwr))
+- **장치 층은 한 줄도 바뀌지 않는다**: 가짜를 끼우던 자리에 이것을 끼울 뿐입니다
+
+## 무엇을 어느 층에 두나
+
+- **다시 해 보기**: 잡음으로 한 번 실패한 전송을 다시 보내는 것은 버스 층의 일입니다. 모든 장치가 함께 덕을 봅니다([「오류 값 읽기」](#/read/i2c-dev/ap-errors))
+- **장치의 사정으로 기다리기**: EEPROM이 쓴 뒤에 대답하지 않는 것, 센서가 재는 동안 기다리는 것은 그 칩의 일이므로 장치 층에 둡니다
+- **멀티플렉서의 채널 고르기**: 버스 층에 둡니다. 장치 층은 자기 앞에 멀티플렉서가 있는지 몰라도 됩니다([「주소가 겹칠 때: 멀티플렉서」](#/read/i2c-dev/dv-mux))
+- **지나간 전송을 적어 두기**: 버스 층 한곳에서 모든 전송을 찍으면, 고장을 찾을 때 분석기를 물리기 전에 볼 것이 생깁니다
+- **단위 바꾸기**: 날 값을 섭씨로 바꾸는 것은 장치 층입니다. 쓰는 쪽에는 날 값이 올라가지 않게 합니다
+
+## 얻는 것
+
+- **하드웨어 없이 시험한다**: 가짜 버스를 끼우면 장치 층을 책상 위에서, 칩 없이 돌려 볼 수 있습니다([「하드웨어 없이 시험하기」](#/read/i2c-dev/ds-test))
+- **다른 곳으로 옮긴다**: 같은 칩을 마이크로컨트롤러에서 쓰게 되면 버스 층만 새로 씁니다. 데이터시트를 옮긴 장치 층은 그대로 갑니다
+- **전송하는 방식을 바꾼다**: `I2C_RDWR`을 못 하는 컨트롤러를 만나 SMBus 방식으로 바꿔야 할 때도 버스 층만 손댑니다([「I2C_SMBUS ioctl」](#/read/i2c-dev/sm-ioctl))
+
+## 지나치지 않게
+
+- **센서 하나짜리 프로그램에는 과하다**: 함수 포인터를 두르지 않아도, `reg_read`와 `reg_write`만 따로 두고 나머지가 그것만 부르게 하면 층은 이미 나뉜 것입니다
+- **약속은 작게**: 층 사이의 함수를 늘리기 시작하면 가짜를 만들기가 어려워집니다. 읽기와 쓰기 둘로 버텨 봅니다
+- **이미 있는 층을 본다**: 커널에 그 칩의 드라이버가 있다면, 버스 층과 장치 층을 남이 이미 짜 둔 것입니다([「사용자 공간 대신 드라이버에 맡기기」](#/read/i2c-dev/kd-bind))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 둘째 코드는 조각이라 컴파일만 했고, 실제 버스에 끼워 돌려 보지는 못했습니다. 이 쪽의 나누는 법은 규격이나 문서에서 가져온 것이 아니라, 흔히 쓰는 짜임을 이 책의 두 함수에 맞춰 적은 것입니다. 무엇을 어느 층에 두느냐는 제 판단이고, 다르게 나눠도 됩니다. {/* 확인 필요: BME280 모듈에서 linux_read와 같은 꼴의 linux_write를 만들어 끼웠을 때 bme280_check와 bme280_start가 그대로 도는지 볼 것 */}
+</Note>
+
+## 정리
+
+- 버스 층은 전송을, 장치 층은 레지스터의 뜻을 맡고, 둘 사이는 "레지스터 읽기"와 "레지스터 쓰기" 두 함수로 잇는다
+- 다시 해 보기와 채널 고르기는 버스 층에, 칩의 사정으로 기다리는 일과 단위 바꾸기는 장치 층에 둔다
+- 이렇게 나누면 가짜 버스로 시험할 수 있고, 다른 보드로 옮길 때 버스 층만 새로 쓴다
+
+## 참고 문서
+
+- [커널 문서: Implementing I2C device drivers in userspace(버스 층이 쓰는 ioctl들)](https://docs.kernel.org/i2c/dev-interface.html)

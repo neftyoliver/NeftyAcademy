@@ -1,0 +1,169 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '프레임을 파일에 적기: 줄 끝의 남는 바이트를 빼고 줄 단위로, 그리고 그림으로 열어 확인하기';
+export const terms = [];
+
+끝난 요청의 버퍼를 매핑했으면([「dmabuf를 매핑해 읽기」](#/read/libcamera/bf-mmap)) 그 바이트를 파일에 적을 수 있습니다. 가장 단순한 저장은 압축 없이 픽셀을 그대로 적는 것입니다. 이 쪽은 그 방법과, 적은 파일을 눈으로 확인하는 법을 봅니다. 사진 파일다운 저장은 다음 쪽 [「JPEG으로 누르기」](#/read/libcamera/ot-jpeg)에서 합니다.
+
+## 버퍼를 통째로 적으면 안 되는 까닭
+
+- **줄 끝에 남는 바이트가 있다**: 한 줄은 너비가 아니라 stride만큼의 바이트를 차지합니다. 버퍼를 통째로 적으면 그 남는 바이트까지 파일에 들어갑니다([「평면과 stride」](#/read/libcamera/bf-planes))
+- **읽는 쪽은 stride를 모른다**: 머리가 없는 파일을 읽는 도구는 "너비 × 높이"로 줄을 나눕니다. 남는 바이트가 섞여 있으면 줄마다 조금씩 밀립니다
+- **그래서 줄 단위로 적는다**: 평면마다, 줄마다, 실제로 쓰는 바이트 수만큼만 적습니다. stride가 너비와 같은 구성이라면 통째로 적어도 결과가 같습니다
+
+## 줄 단위로 적기
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+struct PlaneView {
+    const uint8_t *data;
+    unsigned stride;    /* 한 줄의 시작에서 다음 줄의 시작까지 */
+    unsigned width;     /* 그 줄에서 실제로 쓰는 바이트 수 */
+    unsigned rows;
+};
+
+/* 줄 끝의 남는 바이트를 빼고 줄마다 적는다 */
+static size_t write_plane(std::FILE *f, const PlaneView &p)
+{
+    size_t n = 0;
+    for (unsigned y = 0; y < p.rows; y++)
+        n += std::fwrite(p.data + y * p.stride, 1, p.width, f);
+    return n;
+}
+
+int main()
+{
+    /* 카메라가 준 YUV420 버퍼를 흉내 낸다: 1000x700, 한 줄 1024바이트 */
+    const unsigned w = 1000, h = 700, stride = 1024;
+    const unsigned y_size = stride * h, c_size = (stride / 2) * (h / 2);
+    std::vector<uint8_t> buf(y_size + 2 * c_size, 0xEE);   /* 0xEE: 남는 바이트 */
+    for (unsigned y = 0; y < h; y++)
+        for (unsigned x = 0; x < w; x++)
+            buf[y * stride + x] = static_cast<uint8_t>(x * 255 / (w - 1));
+    for (unsigned y = 0; y < h / 2; y++)
+        for (unsigned x = 0; x < w / 2; x++) {
+            buf[y_size + y * (stride / 2) + x] = 128;            /* Cb */
+            buf[y_size + c_size + y * (stride / 2) + x] = 128;   /* Cr */
+        }
+
+    const PlaneView planes[3] = {
+        {buf.data(), stride, w, h},
+        {buf.data() + y_size, stride / 2, w / 2, h / 2},
+        {buf.data() + y_size + c_size, stride / 2, w / 2, h / 2},
+    };
+
+    std::FILE *f = std::fopen("frame-1000x700.yuv", "wb");
+    if (!f) {
+        std::perror("frame-1000x700.yuv");
+        return 1;
+    }
+    size_t total = 0;
+    for (const PlaneView &p : planes)
+        total += write_plane(f, p);
+    if (std::fclose(f) != 0) {
+        std::perror("fclose");
+        return 1;
+    }
+
+    std::printf("버퍼 %zu바이트 가운데 %zu바이트를 적었다\n", buf.size(), total);
+    std::printf("너비 x 높이 x 1.5 = %u\n", w * h * 3 / 2);
+    return 0;
+}
+```
+
+```text
+버퍼 1075200바이트 가운데 1050000바이트를 적었다
+너비 x 높이 x 1.5 = 1050000
+```
+
+- **PlaneView가 평면 하나다**: 시작 주소, 한 줄의 바이트 수, 그 줄에서 쓰는 바이트 수, 줄 수입니다. YUV420의 색 평면은 가로세로가 절반이라 세 값이 모두 절반입니다
+- **25,200바이트가 빠졌다**: 버퍼는 1,075,200바이트였고 파일은 1,050,000바이트입니다. 밝기 평면에서 줄마다 24바이트, 색 평면에서 줄마다 12바이트씩 남던 것이 빠졌습니다
+- **파일의 크기로 확인한다**: YUV420은 픽셀당 1.5바이트이니 파일은 너비 × 높이 × 1.5여야 합니다. 이 값과 다르면 줄을 잘못 적은 것입니다
+
+## 카메라의 버퍼에 잇기
+
+```cpp pkg=libcamera nocheck frag
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+/* 매핑해 둔 YUV420 프레임을 파일에 적는다.
+ * planes는 「dmabuf를 매핑해 읽기」의 MappedBuffer::planes()가 준 것이다 */
+bool save_yuv420(const char *path, const StreamConfiguration &cfg,
+                 const std::vector<Span<uint8_t>> &planes)
+{
+    if (cfg.pixelFormat != formats::YUV420 || planes.size() != 3)
+        return false;
+
+    std::FILE *f = std::fopen(path, "wb");
+    if (!f)
+        return false;
+
+    bool ok = true;
+    for (unsigned i = 0; i < 3 && ok; i++) {
+        const unsigned div = i == 0 ? 1 : 2;        /* 색 평면은 절반 */
+        const unsigned stride = cfg.stride / div;
+        const unsigned width = cfg.size.width / div;
+        const unsigned rows = cfg.size.height / div;
+        if (planes[i].size() < static_cast<size_t>(stride) * rows)
+            ok = false;                             /* 구성과 버퍼가 안 맞는다 */
+        for (unsigned y = 0; y < rows && ok; y++)
+            ok = std::fwrite(planes[i].data() + y * stride, 1, width, f) == width;
+    }
+    return std::fclose(f) == 0 && ok;
+}
+```
+
+- **stride는 구성에서 온다**: `validate`가 끝난 `StreamConfiguration`의 `stride`가 첫 평면의 값이고, YUV420의 색 평면은 그 절반입니다([「크기와 픽셀 포맷」](#/read/libcamera/cf-stream))
+- **요청을 다시 넣기 전에 적는다**: 다시 넣으면 카메라가 그 메모리에 다음 프레임을 씁니다([「다시 넣기」](#/read/libcamera/rq-reuse))
+- **콜백 안에서 적지 않는다**: 파일 쓰기는 느리고, 걸리는 시간이 들쭉날쭉합니다. 콜백에서는 프레임을 옮겨 두기만 하고, 쓰기는 다른 스레드가 합니다([「콜백이 불리는 스레드」](#/read/libcamera/rq-thread))
+- **파일 이름에 크기를 넣는다**: 파일에는 머리가 없어 크기도 포맷도 적혀 있지 않습니다. `frame-1280x720.yuv`처럼 이름에 적어 두지 않으면 나중에 열 수 없습니다
+
+## 그림으로 열어 보기
+
+```sh
+ffmpeg -f rawvideo -pixel_format yuv420p -video_size 1000x700 \
+       -i frame-1000x700.yuv frame.png
+```
+
+- **포맷과 크기를 알려 준다**: 머리가 없는 파일이라 `-pixel_format`과 `-video_size`를 `-i` 앞에 적어 줘야 합니다. 위의 보기가 만든 파일은 왼쪽에서 오른쪽으로 밝아지는 회색 그림으로 열립니다
+- **통째로 적은 파일을 열면**: 같은 버퍼를 통째로 적어 같은 명령으로 열어 보면, 세로로 고르게 뻗어야 할 밝기가 비스듬히 누운 줄무늬가 되고 위쪽에 엉뚱한 색 띠가 생깁니다. 이런 그림이 보이면 stride를 의심합니다
+- **여러 장을 이어 적으면 영상이다**: 프레임을 한 파일에 차례로 이어 적으면 ffmpeg는 그것을 영상으로 읽습니다. `-framerate 30`을 함께 줍니다
+
+| libcamera의 포맷 | ffmpeg의 `-pixel_format` |
+| --- | --- |
+| `formats::YUV420` | `yuv420p` |
+| `formats::NV12` | `nv12` |
+| `formats::YUYV` | `yuyv422` |
+| `formats::RGB888` | `bgr24` |
+| `formats::BGR888` | `rgb24` |
+
+- **RGB888이 bgr24다**: libcamera의 `RGB888`은 메모리에 파랑, 초록, 빨강의 순서로 놓이기 때문입니다. 빨강과 파랑이 바뀌어 보이면 이 짝을 거꾸로 적은 것입니다
+
+## 언제 이렇게 저장하나
+
+- **확인할 때**: 구성과 버퍼를 제대로 읽고 있는지 보는 가장 빠른 길입니다. 압축 라이브러리가 끼지 않으니 잘못될 곳이 적습니다. 「V4L2」의 [「한 장 저장하기」](#/read/v4l2/st-save)에서 한 것과 같은 일입니다
+- **다른 프로그램의 입력으로**: 픽셀을 그대로 받는 프로그램에 넘길 때 씁니다
+- **오래 둘 파일로는 아니다**: 1080p YUV420 한 장이 약 3MB입니다. 사진은 JPEG으로, 영상은 인코더로 누릅니다([「하드웨어 인코더로 넘기기」](#/read/libcamera/ot-encode))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 만든 파일을 ffmpeg 6.1.1의 위 명령으로 PNG로 바꿔 그림을 확인했습니다. 통째로 적은 파일의 모습과, 세 장을 이어 붙인 파일이 세 프레임으로 읽히는 것도 같은 ffmpeg로 확인했습니다. 표의 이름은 ffmpeg의 픽셀 포맷 목록에 있는 것이고, 이 가운데 실제 파일로 열어 본 것은 `yuv420p`뿐입니다. 둘째 코드는 libcamera-dev 0.2.0으로 컴파일만 했습니다. {/* 확인 필요: 파이 카메라에서 save_yuv420으로 적은 실제 프레임을 ffmpeg로 연 그림을 붙일 것. stride가 너비와 다른 크기(예: 1000x700을 청했을 때 validate가 준 stride)도 적을 것. RGB888을 bgr24로 열었을 때 색이 맞는지도 */}
+</Note>
+
+## 정리
+
+- 버퍼에는 줄 끝의 남는 바이트가 있을 수 있으니, 파일에는 평면마다 줄 단위로 쓰는 만큼만 적는다
+- 머리가 없는 파일이므로 포맷과 크기를 따로 적어 두고, ffmpeg에 그 둘을 알려 줘 그림으로 열어 본다
+- 그대로 적는 저장은 확인과 중간 전달에 쓰고, 오래 둘 것은 JPEG이나 인코더로 누른다
+
+## 참고 문서
+
+- [FFmpeg Formats Documentation (rawvideo)](https://ffmpeg.org/ffmpeg-formats.html#rawvideo)
+- [libcamera: StreamConfiguration (stride)](https://docs.libcamera.org/master/public-api/structlibcamera_1_1StreamConfiguration.html)
+- [libcamera: PixelFormat 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1PixelFormat.html)

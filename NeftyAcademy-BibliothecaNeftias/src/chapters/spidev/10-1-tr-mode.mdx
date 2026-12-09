@@ -1,0 +1,143 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '모드가 틀리면 값이 한 비트 밀려 두 배나 반이 된다: 증상, 네 모드로 읽기, 다른 탈과 가리기';
+export const terms = [];
+
+모드가 틀려도 SPI는 오류를 내지 않습니다. 값이 돌아오기는 하는데 틀린 값이 돌아옵니다. 다행히 틀리는 꼴에 버릇이 있습니다. 한 비트씩 밀려서, 두 배이거나 반인 값으로 보입니다.
+
+## 한 비트 밀린 값
+
+```c
+// 한 비트 늦게, 또는 한 비트 일찍 읽으면 받은 바이트가 어떻게 보이나
+#include <stdint.h>
+#include <stdio.h>
+
+// late가 1이면 한 비트 늦게(왼쪽으로 민 것), 0이면 한 비트 일찍(오른쪽으로 민 것)
+static void misread(const uint8_t* sent, int len, int late, uint8_t* out) {
+    for (int i = 0; i < len; ++i) {
+        if (late)
+            out[i] = (uint8_t)(sent[i] << 1 | (i + 1 < len ? sent[i + 1] >> 7 : 0));
+        else
+            out[i] = (uint8_t)(sent[i] >> 1 | (i > 0 ? sent[i - 1] << 7 : 0));
+    }
+}
+
+// 바이트들을 한 칸에 찍는다. width가 0이면 뒤를 채우지 않는다
+static void print_bytes(const uint8_t* bytes, int len, int width) {
+    char text[16] = "";
+    int at = 0;
+    for (int i = 0; i < len; ++i)
+        at += snprintf(text + at, sizeof text - (size_t)at, i ? " %02X" : "%02X",
+                       bytes[i]);
+    printf("%-*s", width, text);
+}
+
+static void show(const char* what, const uint8_t* sent, int len) {
+    uint8_t late[4], early[4];
+    misread(sent, len, 1, late);
+    misread(sent, len, 0, early);
+    printf("  %-20s", what);
+    print_bytes(sent, len, 11);
+    print_bytes(late, len, 11);
+    print_bytes(early, len, 0);
+    printf("\n");
+}
+
+int main(void) {
+    printf("  %-20s%-11s%-11s%s\n", "what the chip sent", "as sent", "one late",
+           "one early");
+    show("BME280 id", (uint8_t[]){0x60}, 1);
+    show("flash id", (uint8_t[]){0xEF, 0x40, 0x18}, 3);
+    show("radio status", (uint8_t[]){0x0E}, 1);
+    show("a 16-bit value", (uint8_t[]){0x12, 0x34}, 2);
+    show("all ones", (uint8_t[]){0xFF, 0xFF}, 2);
+    show("all zeros", (uint8_t[]){0x00, 0x00}, 2);
+}
+```
+
+```text
+  what the chip sent  as sent    one late   one early
+  BME280 id           60         C0         30
+  flash id            EF 40 18   DE 80 30   77 A0 0C
+  radio status        0E         1C         07
+  a 16-bit value      12 34      24 68      09 1A
+  all ones            FF FF      FF FE      7F FF
+  all zeros           00 00      00 00      00 00
+```
+
+- **한 비트 늦게 읽으면 두 배다**: BME280의 칩 ID 0x60이 0xC0으로 읽힙니다. 비트들이 왼쪽으로 한 칸씩 밀린 것입니다
+- **한 비트 일찍 읽으면 반이다**: 같은 0x60이 0x30으로 읽힙니다
+- **바이트의 경계를 넘어 밀린다**: 0x12 0x34는 0x24 0x68이나 0x09 0x1A가 됩니다. 16비트 값으로 보면 0x1234가 0x2468이나 0x091A, 곧 두 배나 반입니다
+- **0과 1이 섞인 아는 값이 드러낸다**: 칩 ID처럼 정해진 값을 읽어 보는 것이 가장 빠릅니다(「오실로스코프 읽기」의 [「SPI: 클럭과 데이터」](#/read/scope/bs-spi))
+- **모두 1이거나 모두 0인 값으로는 알 수 없다**: 0xFF 0xFF는 밀려도 끝의 한 비트만 다릅니다. 대답이 0xFF뿐일 때는 모드가 아니라 배선을 봅니다
+
+## 왜 밀리나
+
+- **데이터가 바뀌는 바로 그 변에서 읽기 때문이다**: 모드가 맞으면 읽는 변의 앞뒤로 데이터가 가만히 있습니다. 틀리면 바뀌는 순간을 읽습니다([「모드 0~3: 극성과 위상」](#/read/spidev/bs-modes))
+- **바뀌기 전의 값이 잡히면 일찍, 바뀐 뒤의 값이 잡히면 늦게 읽은 것이다**: 어느 쪽이 될지는 선의 길이와 칩의 빠르기에 달렸습니다
+- **그래서 될 때도 있다**: 틀린 모드로도 책상 위에서는 맞는 값이 나오다가, 선을 바꾸거나 클럭을 올리면 밀립니다. 가끔만 틀리는 장치는 모드부터 다시 봅니다
+
+## 네 모드로 읽어 보기
+
+```c nocheck frag
+// 값을 아는 레지스터를 네 모드로 읽어 본다
+#include <linux/spi/spidev.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+
+// tx를 보내고 받은 것을 모드마다 한 줄씩 찍는다. len은 16까지
+int probe_modes(int fd, const uint8_t* tx, size_t len) {
+    uint8_t rx[16];
+    if (len > sizeof rx)
+        return -1;
+    for (uint8_t mode = 0; mode < 4; ++mode) {
+        struct spi_ioc_transfer t = {
+            .tx_buf = (uintptr_t)tx,
+            .rx_buf = (uintptr_t)rx,
+            .len = (uint32_t)len,
+        };
+        if (ioctl(fd, SPI_IOC_WR_MODE, &mode) < 0 ||
+            ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0)
+            return -1;
+        printf("mode %d:", mode);
+        for (size_t i = 0; i < len; ++i)
+            printf(" %02X", rx[i]);
+        printf("\n");
+    }
+    return 0;
+}
+```
+
+- **값을 아는 레지스터를 읽는다**: BME280이면 `{0xD0, 0x00}`을 보내 둘째 바이트가 0x60인지 봅니다
+- **맞는 모드가 둘일 수 있다**: 0과 3, 1과 2는 읽는 변이 같아서 함께 맞기도 합니다. 그때는 데이터시트의 그림에서 클럭이 쉬는 높이를 보고 고릅니다
+- **틀린 모드에서는 보낸 것도 밀려 들어간다**: 장치도 MOSI를 엉뚱한 변에서 읽습니다. 번지가 밀리면 다른 레지스터의 값이 돌아오므로, 밀린 꼴이 아닌 엉뚱한 값도 모드 탓일 수 있습니다
+- **끝나면 모드를 되돌린다**: 써 넣은 모드는 장치에 남아, 닫았다 열어도 그대로입니다([「모드, 비트 수, 속도 설정」](#/read/spidev/ap-mode))
+- **SPI1에서는 모드 1과 3을 쓸 수 없다**: 보조 SPI의 드라이버가 받지 않습니다([「SPI 버스 더 쓰기」](#/read/spidev/pi-aux))
+
+## 다른 탈과 가리기
+
+| 증상 | 먼저 볼 곳 |
+|---|---|
+| 늘 같은 꼴로 한 비트 밀린다 | 모드 |
+| 느린 클럭에서는 맞고 빠르면 밀린다 | [「배선과 길이」](#/read/spidev/tr-wiring) |
+| 모두 0x00이거나 0xFF다 | CS, 전원, MISO의 배선 |
+| 가끔 한두 비트가 틀린다 | 접촉, 잡음 |
+| 대답이 한 바이트 늦게 온다 | [「더미 바이트」](#/read/spidev/pt-dummy) |
+
+- **클럭을 낮춰 본다**: 클럭을 10분의 1로 낮춰도 똑같이 밀리면 모드이고, 낮추면 고쳐지면 배선입니다
+- **선을 직접 본다**: 그래도 모르겠으면 로직 분석기로 클럭의 어느 변에서 데이터가 바뀌는지를 봅니다([「로직 분석기로 보기」](#/read/spidev/tr-analyzer))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 바이트의 줄을 한 비트씩 밀어 본 셈입니다. 틀린 모드에서 한 비트 밀린 값이 나온다는 것은 「모드 0~3: 극성과 위상」의 흉내에서 본 0x9F가 0x3E나 0x4F로 읽히는 것과 같은 일입니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 컴파일만 했습니다. 칩 ID의 값들은 앞 쪽들에서 각 데이터시트로 확인한 것입니다. 표의 "먼저 볼 곳"은 이 책의 다른 쪽들에서 따진 것을 모은 것이고, 장치에서 일부러 모드를 틀려 보고 적은 것이 아닙니다. {/* 확인 필요: BME280이나 MPU-6500에서 probe_modes로 네 모드의 값을 찍어, 틀린 모드에서 정말 두 배나 반이 나오는지, 맞는 모드가 둘인지 볼 것. 클럭을 낮추면 틀린 모드의 값이 달라지는지도 */}
+</Note>
+
+## 정리
+
+- 모드가 틀리면 데이터가 바뀌는 변에서 읽게 되어, 값이 한 비트 밀려 두 배나 반으로 보인다
+- 값을 아는 레지스터를 네 모드로 읽어 보면 맞는 모드가 드러난다
+- 클럭을 낮춰도 똑같이 밀리면 모드이고, 낮추면 고쳐지면 배선이다
+
+## 참고 문서
+
+- [커널 문서: Overview of Linux kernel SPI support(네 가지 클럭 모드)](https://docs.kernel.org/spi/spi-summary.html)

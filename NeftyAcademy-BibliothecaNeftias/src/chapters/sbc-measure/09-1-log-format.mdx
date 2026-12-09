@@ -1,0 +1,150 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '값, 단위, 시각, 품질을 함께 적기: 한 줄에 담을 여덟 칸, CSV와 JSON Lines, 품질 표시, 적는 꼴';
+export const terms = [];
+
+기록은 재는 프로그램보다 오래 삽니다. 몇 달 뒤에 파일을 여는 사람은 프로그램의 소스를 보지 않습니다. 그 사람이 한 줄만 보고도 무엇을, 언제, 어떤 단위로, 얼마나 믿을 만하게 잰 것인지 알 수 있어야 합니다. 이 책에서 값에 붙여 온 것들을 한 줄에 모읍니다.
+
+## 한 줄에 담는 것
+
+```c
+// 값 하나를 적을 때 함께 적을 것들: 시각, 무엇을, 단위, 못 믿는 폭, 품질, 날것
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+
+enum quality {
+    Q_OK = 0,
+    Q_UNCALIBRATED = 1,     // 보정값 없이 잰 것
+    Q_SUSPECT = 2,          // 검사에 걸린 것
+    Q_CLAMPED = 4,          // 범위의 끝에 붙은 것
+    Q_FILLED = 8,           // 재지 않고 이어서 구한 것
+};
+
+struct record {
+    int64_t wall_ns;        // 잰 시각, 1970년부터의 나노초(UTC)
+    const char* sensor;     // 어느 센서인가
+    const char* quantity;   // 무엇을 쟀는가
+    const char* unit;
+    double value, uncertainty;      // 넓힌 불확도, k = 2
+    unsigned quality;
+    long raw;
+};
+
+static void time_text(int64_t wall_ns, char* text, size_t size) {
+    const time_t seconds = (time_t)(wall_ns / 1000000000);
+    struct tm parts;
+    gmtime_r(&seconds, &parts);
+    const size_t n = strftime(text, size, "%Y-%m-%dT%H:%M:%S", &parts);
+    snprintf(text + n, size - n, ".%03dZ", (int)(wall_ns % 1000000000 / 1000000));
+}
+
+void write_csv(FILE* out, const struct record* r) {
+    char when[40];
+    time_text(r->wall_ns, when, sizeof when);
+    fprintf(out, "%s,%s,%s,%.2f,%.2f,%s,%u,%ld\n", when, r->sensor, r->quantity,
+            r->value, r->uncertainty, r->unit, r->quality, r->raw);
+}
+
+void write_jsonl(FILE* out, const struct record* r) {
+    char when[40];
+    time_text(r->wall_ns, when, sizeof when);
+    fprintf(out, "{\"t\":\"%s\",\"id\":\"%s\",", when, r->quantity);
+    fprintf(out, "\"v\":%.2f,\"unit\":\"%s\",\"q\":%u}\n", r->value, r->unit,
+            r->quality);
+}
+
+int main(void) {
+    const int64_t t0 = 1796463000 * (int64_t)1000000000;
+    const struct record r[] = {
+        {t0, "tmp102-0x48", "t_air", "degC", 23.44, 0.58, Q_OK, 375},
+        {t0 + 250000000, "tmp102-0x48", "t_air", "degC", 23.50, 0.58,
+         Q_OK, 376},
+        {t0 + 500000000, "tmp102-0x48", "t_air", "degC", 127.94, 0.58,
+         Q_SUSPECT | Q_CLAMPED, 2047},
+        {t0 + 500000000, "ads1115-0x49-ch0", "vbat", "V", 11.99, 0.19,
+         Q_UNCALIBRATED, 23980},
+    };
+    printf("time,sensor,quantity,value,uncertainty_k2,unit,quality,raw\n");
+    for (int i = 0; i < 4; ++i)
+        write_csv(stdout, &r[i]);
+    for (int i = 2; i < 4; ++i)
+        write_jsonl(stdout, &r[i]);
+}
+```
+
+```text
+time,sensor,quantity,value,uncertainty_k2,unit,quality,raw
+2026-12-05T09:30:00.000Z,tmp102-0x48,t_air,23.44,0.58,degC,0,375
+2026-12-05T09:30:00.250Z,tmp102-0x48,t_air,23.50,0.58,degC,0,376
+2026-12-05T09:30:00.500Z,tmp102-0x48,t_air,127.94,0.58,degC,6,2047
+2026-12-05T09:30:00.500Z,ads1115-0x49-ch0,vbat,11.99,0.19,V,1,23980
+{"t":"2026-12-05T09:30:00.500Z","id":"t_air","v":127.94,"unit":"degC","q":6}
+{"t":"2026-12-05T09:30:00.500Z","id":"vbat","v":11.99,"unit":"V","q":1}
+```
+
+- **첫 줄은 칸의 이름이다**: 한 번만 적습니다. 불확도의 칸에는 두 배로 넓힌 값이라는 것까지 이름에 넣었습니다
+- **시각은 세계 표준시로, 자릿수를 맞춰 적는다**: `2026-12-05T09:30:00.250Z`의 꼴입니다. 끝의 `Z`가 세계 표준시라는 표시입니다. 자릿수가 늘 같으면 글자의 차례로 놓은 것이 곧 시간의 차례입니다
+- **어느 센서의 무엇인지를 적는다**: 센서를 가리는 이름과 잰 것의 이름이 따로 있습니다. 온도 센서가 둘이 되는 날 고칠 것이 없습니다
+- **값은 불확도에 맞는 자리까지만**: 불확도가 0.58이면 값도 소수 둘째 자리까지입니다([「불확도 적는 법」](#/read/sbc-measure/err-uncertainty))
+- **단위는 줄마다 적는다**: 칸의 이름에만 적어 두면 줄을 잘라 붙일 때 떨어져 나갑니다
+- **품질과 날것이 마지막이다**: 셋째 줄의 127.94도는 범위의 끝에 붙은 값이라 품질이 6입니다. 날것 2047을 보면 12비트의 가장 큰 값이라는 것을 알 수 있습니다
+- **아래 두 줄은 같은 기록의 다른 꼴이다**: 한 줄이 JSON 값 하나입니다. 지면에 맞추느라 칸을 줄였습니다
+
+## 칸마다
+
+| 칸 | 적는 것 | 빠지면 |
+|---|---|---|
+| 시각 | 잰 때, 세계 표준시 | 다른 기록과 맞출 수 없다 |
+| 센서, 잰 것 | 가릴 수 있는 이름 | 센서를 바꾼 전후를 가를 수 없다 |
+| 값, 단위 | 수와 그 단위 | 수가 무엇인지 모른다 |
+| 불확도, 품질, 날것 | 믿을 만한 정도와 되짚을 근거 | 틀린 값을 가려낼 수 없다 |
+
+- **시각은 잰 때다**: 적은 때가 아닙니다. 단조 시계로 들고 있던 시각을 적을 때 벽시계로 바꿉니다([「단조 시계와 벽시계」](#/read/sbc-measure/tm-clock))
+- **단위는 글자로 통일한다**: `degC`, `V`, `Pa`, `m/s2`처럼 정해 두고 그대로 씁니다. `µ`나 `°`는 파일에 따라 깨지므로 피합니다([「접두어와 2진 접두어」](#/read/sbc-measure/un-prefix))
+- **날것은 다시 셈할 길이다**: 보정값이나 식이 틀렸다는 것을 나중에 알았을 때, 날것이 있으면 고쳐서 다시 셈합니다([「보정값 보관하기」](#/read/sbc-measure/cal-store))
+
+## 품질 표시
+
+| 값 | 뜻 |
+|---|---|
+| 0 | 검사를 모두 지났다 |
+| 1 | 보정값 없이 쟀다 |
+| 2 | 검사에 걸렸다 |
+| 4 | 범위의 끝에 붙었다 |
+| 8 | 재지 않고 이어서 구했다 |
+
+- **비트마다 한 가지다**: 여럿이 겹치면 더합니다. 6은 "검사에 걸렸고 끝에 붙었다"입니다
+- **이상한 값도 적는다**: 지우지 않고 표시를 붙여 남깁니다. 버릴지는 읽는 쪽이 정합니다. 걸러서 적으면 무엇이 걸러졌는지가 영영 사라집니다([「이상한 값 알아채기」](#/read/sbc-measure/log-validate))
+- **재지 못한 것도 한 줄이다**: 읽기에 실패했으면 값의 칸을 비우고 품질에 적습니다. 줄이 없으면 프로그램이 죽었던 것과 가릴 수 없습니다
+
+## 두 가지 꼴
+
+- **CSV는 작고 표 계산 프로그램에서 바로 열린다**: 칸의 차례가 약속이라, 칸을 더하면 옛 파일과 꼴이 달라집니다. 파일의 첫머리에 꼴의 번호를 적어 둡니다
+- **JSON Lines는 줄마다 이름을 들고 다닌다**: 한 줄이 JSON 값 하나이고, UTF-8로 적고, 줄은 `\n`으로 끝냅니다. 칸을 더해도 옛 줄을 읽는 프로그램이 깨지지 않습니다. 그 대신 파일이 큽니다
+- **둘 다 한 줄씩 덧붙이는 꼴이다**: 쓰다가 전원이 나가도 마지막 줄 하나만 상합니다. 파일 전체가 하나의 묶음인 꼴은 닫는 괄호를 못 쓰고 죽으면 통째로 못 읽습니다
+- **값에 쉼표나 따옴표가 들어갈 수 있으면 CSV를 피한다**: 센서의 이름처럼 프로그램이 정하는 글자만 적는다면 문제없습니다
+- **수가 아닌 값은 JSON에 적을 수 없다**: JSON에는 NaN이 없습니다. `null`을 적고 품질에 표시합니다
+
+## 조심할 곳
+
+- **소수점의 글자가 바뀔 수 있다**: 프로그램이 지역 설정을 불러들이면 `printf`가 소수점을 쉼표로 찍는 나라가 있습니다. CSV가 깨집니다. 기록을 적는 프로그램에서는 수의 지역 설정을 건드리지 않습니다
+- **지역의 시각으로 적지 않는다**: 여름 시간이 있는 곳에서는 같은 시각이 두 번 나옵니다. 세계 표준시로 적고, 보여 줄 때 바꿉니다
+- **파일 이름에 날짜를 넣는다**: 하루나 한 시간마다 파일을 바꾸면 지우고 옮기기 쉽습니다. 이름도 세계 표준시로 짓습니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 64비트 ARM의 리눅스(에뮬레이터)에서도 같은 출력을 봤습니다. 기록의 값들은 제가 적어 넣은 것입니다. 시각의 꼴과 `Z`의 뜻, 자릿수가 같으면 글자의 차례가 시간의 차례라는 것, 세계 표준시가 여름 시간의 탈을 피한다는 것은 RFC 3339에서 읽었습니다. JSON Lines의 세 가지 요구(UTF-8, 한 줄에 값 하나, `\n`)와 `.jsonl`이라는 이름은 jsonlines.org에서 읽었습니다. JSON에 NaN이 없다는 것과 지역 설정이 소수점의 글자를 바꾼다는 것은 이번에 문서를 다시 열어 보지 않고 적었습니다. 칸의 구성과 품질의 번호는 이 책이 고른 것이고 표준이 아닙니다.
+{/* 확인 필요: JSON 에 NaN 이 없다는 것을 RFC 8259 에서, 지역 설정과 소수점의 관계를 setlocale 의 매뉴얼에서 확인할 것. 이 꼴로 며칠 치를 실제로 적어 표 계산 프로그램과 다른 도구에서 열어 볼 것 */}
+</Note>
+
+## 정리
+
+- 한 줄에 시각, 센서와 잰 것, 값과 단위, 불확도, 품질, 날것을 함께 적는다
+- 이상한 값과 재지 못한 것도 지우지 않고 표시를 붙여 적는다
+- 시각은 세계 표준시로 자릿수를 맞추고, 한 줄씩 덧붙이는 꼴로 적는다
+
+## 참고 문서
+
+- [RFC 3339: Date and Time on the Internet: Timestamps](https://www.rfc-editor.org/rfc/rfc3339)
+- [JSON Lines](https://jsonlines.org/)

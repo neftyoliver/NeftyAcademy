@@ -1,0 +1,67 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'libcamera-dev 꾸러미, pkg-config의 libcamera, C++17, version.h로 판 확인';
+export const terms = [];
+
+libcamera로 프로그램을 짜려면 머리 파일과 라이브러리가 든 개발 꾸러미가 있어야 합니다. 빌드할 때 넘길 플래그는 pkg-config가 알려 줍니다.
+
+## 꾸러미
+
+- **라즈베리파이 OS**: `sudo apt install libcamera-dev`. 라즈베리파이가 손본 libcamera라서 라즈베리파이 카메라의 기능이 다 들어 있습니다
+- **다른 배포판**: 우분투와 데비안에도 같은 이름의 꾸러미가 있지만, 판과 기능이 라즈베리파이 OS의 것과 다릅니다. 우분투 24.04의 것은 0.2.0입니다
+- **pkg-config 이름은 `libcamera`**: `pkg-config --cflags --libs libcamera`가 머리 파일 자리와 링크할 라이브러리를 줍니다
+- **C++17 이상**: API가 C++17을 씁니다. 컴파일러에 `-std=c++17`이나 그 뒤의 표준을 줍니다
+
+```sh
+sudo apt install libcamera-dev
+g++ -std=c++17 -o app app.cpp $(pkg-config --cflags --libs libcamera)
+```
+
+## 판 확인하기
+
+API가 판마다 조금씩 바뀌어서, 어느 판으로 빌드했는지 알아 두면 좋습니다.
+
+```cpp pkg=libcamera nocheck
+#include <iostream>
+#include <libcamera/version.h>
+
+int main()
+{
+    std::cout << "libcamera " << LIBCAMERA_VERSION_MAJOR << "."
+              << LIBCAMERA_VERSION_MINOR << "." << LIBCAMERA_VERSION_PATCH << "\n";
+    return 0;
+}
+```
+
+```text
+libcamera 0.2.0
+```
+
+- **머리 파일 하나로 다**: 보통은 `<libcamera/libcamera.h>` 하나를 넣습니다. 여기서는 판만 보려고 `version.h`만 넣었습니다
+- **0.x 판이다**: 아직 1.0 전이라 판이 오르면서 API가 바뀔 수 있습니다. 예제가 안 되면 먼저 판을 봅니다
+- **실행 중의 판**: `CameraManager::version()`은 실행 중인 라이브러리의 판을 문자열로 줍니다([「CameraManager」](#/read/libcamera/fs-manager))
+
+## CMake로
+
+CMake에서는 pkg-config 모듈로 찾습니다([「CMake로 잇기」](#/read/libcamera/bd-cmake)).
+
+```cmake
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBCAMERA REQUIRED IMPORTED_TARGET libcamera)
+target_link_libraries(app PRIVATE PkgConfig::LIBCAMERA)
+```
+
+<Note>
+맥에는 libcamera가 없어 이 코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 돌렸습니다. 라즈베리파이 OS에서는 판 번호가 다르게 나옵니다.
+</Note>
+
+## 정리
+
+- 라즈베리파이 OS에서는 `libcamera-dev`를 깔고, 플래그는 `pkg-config libcamera`로 얻는다
+- C++17 이상으로 빌드하고, 라즈베리파이 OS의 판과 다른 배포판의 판은 기능이 다르다
+- 0.x 판이라 API가 바뀔 수 있으니, version.h나 CameraManager::version()으로 판을 확인한다
+
+## 참고 문서
+
+- [libcamera: Getting started](https://libcamera.org/getting-started.html)
+- [Raspberry Pi: libcamera](https://www.raspberrypi.com/documentation/computers/camera_software.html#libcamera)

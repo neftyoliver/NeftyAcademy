@@ -1,0 +1,40 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '베이어 원본이 수신기와 ISP를 거쳐 프레임이 되기까지, 파이프라인 핸들러와 IPA';
+export const terms = [];
+
+라즈베리파이의 CSI 카메라는 웹캠과 달리 다 만든 프레임을 주지 않습니다. 센서는 날것의 빛 값을 주고, 색과 밝기를 만드는 일은 보드가 합니다. 이 여러 단계를 하나의 카메라처럼 묶어 주는 것이 libcamera입니다.
+
+## 프레임이 되기까지
+
+- **센서**: 렌즈로 들어온 빛을 베이어 원본으로 바꿉니다. 픽셀마다 빨강, 초록, 파랑 가운데 하나만 잽니다([「베이어 원본 받기」](#/read/libcamera/rw-bayer))
+- **CSI-2 수신기**: 리본 케이블로 들어온 원본을 메모리에 받습니다
+- **ISP(이미지 신호 처리기)**: 원본에서 색을 채우고(디모자이크), 잡음을 줄이고, 화이트 밸런스와 렌즈 그늘을 고치고, 원하는 크기와 포맷(YUV, RGB)으로 만듭니다. 라즈베리파이 4는 VideoCore의 ISP를, 5는 새로 만든 PiSP를 씁니다
+- **알고리즘**: 노출과 게인(AGC), 화이트 밸런스(AWB), 초점 같은 값을 프레임마다 통계를 보고 다시 정합니다. 이것을 3A라고 부릅니다
+
+## libcamera가 나눈 몫
+
+- **파이프라인 핸들러**: 보드마다 센서, 수신기, ISP의 V4L2 노드를 잇고 버퍼를 흘리는 부분입니다. 라즈베리파이 4와 5는 핸들러가 다릅니다(`rpi/vc4`, `rpi/pisp`)
+- **IPA 모듈**: 3A 알고리즘이 사는 곳입니다. 센서와 렌즈마다 다른 값은 튜닝 파일에서 읽습니다([「튜닝 파일」](#/read/libcamera/tn-file))
+- **응용 프로그램이 보는 것**: 카메라 하나, 스트림 몇 개, 요청과 컨트롤입니다. 노드가 몇 개인지, ISP가 무엇인지는 몰라도 됩니다
+
+## 그 위의 프로그램들
+
+- **rpicam-apps**: 라즈베리파이 OS의 카메라 명령(rpicam-hello, rpicam-still, rpicam-vid)입니다. libcamera로 짠 것이라 좋은 예제이기도 합니다([「rpicam-hello」](#/read/libcamera/ap-hello))
+- **Picamera2**: libcamera 위의 파이썬 라이브러리입니다([「Picamera2」](#/read/libcamera/oh-picamera2))
+- **직접 짜기**: 이 책은 C++로 libcamera API를 직접 씁니다. 카메라 관리자, 구성, 버퍼, 요청의 순서로 나아갑니다([「CameraManager」](#/read/libcamera/fs-manager))
+
+<Note>
+단계와 이름은 libcamera 문서(Architecture)와 라즈베리파이 카메라 문서를 따랐습니다. 파이프라인 핸들러의 이름은 libcamera 소스의 `pipeline/rpi` 아래 이름입니다.
+</Note>
+
+## 정리
+
+- CSI 카메라의 원본은 수신기와 ISP, 그리고 3A 알고리즘을 거쳐야 쓸 만한 프레임이 된다
+- libcamera는 보드마다의 파이프라인 핸들러와 알고리즘의 IPA 모듈로 이 과정을 감춘다
+- 응용 프로그램은 카메라, 스트림, 요청, 컨트롤만 보고, rpicam-apps와 Picamera2도 그 위에 있다
+
+## 참고 문서
+
+- [libcamera: Architecture](https://docs.libcamera.org/master/libcamera_architecture.html)
+- [Raspberry Pi: Camera software](https://www.raspberrypi.com/documentation/computers/camera_software.html)

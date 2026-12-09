@@ -1,0 +1,110 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '4선 팬의 제어선: 25kHz 언저리의 PWM, 켜진 비율이 속도, 20% 아래와 끊긴 선, 라즈베리파이에 잇기';
+export const terms = [];
+
+컴퓨터의 4선 팬은 전원을 건드리지 않고 속도를 바꿉니다. 넷째 선에 PWM을 주면 팬 안의 회로가 그 켜진 비율을 읽어 스스로 속도를 맞춥니다. 전원을 끊었다 이었다 하는 것이 아니라 신호를 주는 것이라, 핀이 큰 전류를 감당할 필요가 없습니다. 이 쪽은 그 신호의 약속과 라즈베리파이에 잇는 법을 봅니다.
+
+## 제어선에 줄 값
+
+```c
+// 4선 팬의 제어선에 줄 값을 셈한다: 25kHz 언저리의 주기와, 속도에 맞는 켜진 시간
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    uint64_t period_ns, duty_ns;
+} Pwm;
+
+// 속도(0~1)를 팬의 PWM으로. 사이의 트랜지스터가 뒤집으면 inverted를 참으로 준다
+static Pwm fan_pwm(double speed, uint64_t period_ns, bool inverted) {
+    const uint64_t on = (uint64_t)((double)period_ns * speed + 0.5);
+    return (Pwm){period_ns, inverted ? period_ns - on : on};
+}
+
+// 팬이 20%에서 가장 느리고 100%에서 가장 빠르며 그 사이가 곧다고 본 어림
+static double expected_rpm(double speed, double min_rpm, double max_rpm) {
+    if (speed < 0.2)
+        return min_rpm;         // 20% 아래에서 어떻게 되는지는 팬마다 다르다
+    return min_rpm + (max_rpm - min_rpm) * (speed - 0.2) / 0.8;
+}
+
+int main(void) {
+    printf("allowed period: %.0f ns (28 kHz) to %.0f ns (21 kHz)\n", 1e9 / 28000,
+           1e9 / 21000);
+    printf("the Pi 5 fan uses 41566 ns: %.0f Hz\n", 1e9 / 41566);
+
+    printf("speed  duty_cycle  through a transistor  expected rpm\n");
+    const double speeds[] = {0, 0.2, 0.4, 0.6, 0.8, 1.0};
+    for (int i = 0; i < 6; ++i) {
+        const Pwm direct = fan_pwm(speeds[i], 40000, false);
+        const Pwm flipped = fan_pwm(speeds[i], 40000, true);
+        printf("%4.0f%%  %10llu  %20llu  %12.0f\n", 100 * speeds[i],
+               (unsigned long long)direct.duty_ns,
+               (unsigned long long)flipped.duty_ns,
+               expected_rpm(speeds[i], 450, 2000));
+    }
+}
+```
+
+```text
+allowed period: 35714 ns (28 kHz) to 47619 ns (21 kHz)
+the Pi 5 fan uses 41566 ns: 24058 Hz
+speed  duty_cycle  through a transistor  expected rpm
+   0%           0                 40000           450
+  20%        8000                 32000           450
+  40%       16000                 24000           838
+  60%       24000                 16000          1225
+  80%       32000                  8000          1612
+ 100%       40000                     0          2000
+```
+
+- **주파수는 25kHz가 목표다**: 21kHz에서 28kHz 사이면 됩니다. 주기로는 35,714ns에서 47,619ns입니다
+- **켜진 비율이 속도다**: 100%가 가장 빠르고, 뒤집혀 있지 않습니다. 20%에서 그 팬의 가장 느린 속도가 되고 그 사이는 거의 곧게 이어집니다
+- **20% 아래는 팬마다 다르다**: 규격이 정하지 않았습니다. 더 느려지다 0%에서 서는 팬도 있고, 가장 느린 속도를 지키는 팬도 있습니다
+- **제어선을 잇지 않으면 가장 빠르게 돈다**: 신호가 없는 팬은 최고 속도로 돕니다. 선이 빠져도 식히기는 계속됩니다
+- **회전수의 칸은 어림이다**: 450에서 2,000rpm인 팬을 지어내고 곧게 이었습니다. 실제 값은 회전수 선으로 읽습니다([「회전수 읽기」](#/read/pwm/fn-tach))
+
+## 선의 약속
+
+| 항목 | Noctua의 문서가 적는 값 |
+|---|---|
+| 제어선 | 넷째 핀 |
+| 낮다고 읽는 전압 | 0.8V 이하 |
+| 제어선의 풀업 | 팬 안에서 3.3V나 5V로 |
+| 제어선의 한계 | 5.25V, 5mA |
+| 회전수 선 | 오픈 컬렉터, 한 바퀴에 펄스 둘 |
+
+- **제어선은 팬이 당겨 올린다**: 바깥에서 풀업을 달 필요가 없습니다. 내 쪽은 낮게 끌어내리기만 해도 됩니다
+- **12V를 제어선에 대면 팬이 상한다**: 전원선과 헷갈리지 않습니다
+- **팬의 전원은 따로 댄다**: 12V 팬이라면 12V 전원이 필요하고, GND는 라즈베리파이와 묶습니다([「전원 따로 주기」](#/read/pwm/sv-power))
+
+## 라즈베리파이에 잇기
+
+- **3.3V 핀으로 바로 잇는 길**: 핀이 높을 때 3.3V, 낮을 때 0V를 냅니다. 팬 안의 풀업이 5V라면 핀이 높은 동안 그 5V와 맞닿게 되므로, 쓰는 팬의 풀업 전압을 먼저 봅니다(「라즈베리파이 시작하기」의 [「3.3V 논리와 전류 한계」](#/read/sbc-start/hdr-voltage))
+- **트랜지스터를 거치는 길**: 핀이 트랜지스터를 켜면 제어선이 낮아집니다. 핀은 팬의 전압을 보지 않습니다. 그 대신 높낮이가 뒤집힙니다. 보기의 셋째 칸처럼 주기에서 뺀 값을 적거나 극성을 뒤집습니다([「enable과 polarity」](#/read/pwm/sy-enable))
+- **5의 팬 단자가 그렇게 되어 있다**: 장치 트리에 뒤집힌 극성과 주기 41,566ns(24kHz)로 적혀 있습니다. 이 단자는 커널이 다룹니다([「커널의 열 관리에 맡기기」](#/read/pwm/fn-thermal))
+- **채널을 팬에 하나 쓴다**: 주기가 40,000ns로 정해지므로 같은 채널을 다른 용도와 나눌 수 없습니다. 눈금은 2,000단계라 넉넉합니다([「분해능과 주파수의 맞바꿈」](#/read/pwm/pw-resolution))
+
+## 선이 셋이나 둘인 팬
+
+- **제어선이 없다**: 3선 팬은 전원, GND, 회전수 선뿐이고 2선 팬은 전원뿐입니다. 속도를 바꾸려면 전원 자체를 켰다 껐다 해야 합니다
+- **그것은 모터를 돌리는 일이다**: 핀이 아니라 트랜지스터나 드라이버가 전류를 끊고 잇습니다. 주파수도 다시 골라야 합니다([「주파수 고르기」](#/read/pwm/mt-frequency))
+- **켜고 끄기만 하는 길도 있다**: 라즈베리파이의 `gpio-fan` 오버레이는 온도에 따라 핀 하나로 팬을 켜고 끕니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 셈만 한 것입니다. 팬을 이어 돌려 본 것이 아닙니다. 25kHz와 21~28kHz, 0.8V, 5.25V와 5mA, 팬 안의 풀업, 100%가 최고 속도라는 것, 20% 아래, 신호가 없을 때, 12V의 경고, 회전수 선은 Noctua의 PWM 사양 문서에서 읽었습니다. 그 문서는 핀의 배치 표가 글로 뽑히지 않아 넷째 핀이 제어선이라는 것만 보았습니다. 5의 팬의 극성과 주기는 라즈베리파이 커널 rpi-6.12.y의 bcm2712-rpi-5-b.dts에서, `gpio-fan`은 오버레이 README에서 읽었습니다. 3.3V 핀을 5V 풀업의 제어선에 바로 이어도 되는지는 판단하지 않았습니다.
+{/* 확인 필요: 실제 4선 팬이 이 값들로 속도가 바뀌는지, 3.3V 핀을 바로 이었을 때 문제가 없는지, 5의 팬 단자가 실제로 트랜지스터를 거치는지(장치 트리의 극성만 보았다), 팬의 나머지 세 핀의 차례는 확인하지 못했다 */}
+</Note>
+
+## 정리
+
+- 4선 팬은 넷째 선의 PWM을 읽어 스스로 속도를 맞추고, 주파수는 25kHz 언저리(21~28kHz)를 바란다
+- 켜진 비율 100%가 가장 빠르고, 20% 아래의 동작과 신호가 끊겼을 때 최고 속도로 도는 것을 알아 둔다
+- 트랜지스터를 거쳐 이으면 높낮이가 뒤집히므로 극성을 뒤집거나 주기에서 뺀 값을 적는다
+
+## 참고 문서
+
+- [Noctua: PWM specifications white paper](https://noctua.at/pub/media/wysiwyg/Noctua_PWM_specifications_white_paper.pdf)
+- [라즈베리파이 커널 rpi-6.12.y: arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts(cooling_fan)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts)
+- [라즈베리파이 커널 rpi-6.12.y: overlays/README(gpio-fan)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/README)

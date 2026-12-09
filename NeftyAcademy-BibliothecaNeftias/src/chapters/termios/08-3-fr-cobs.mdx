@@ -1,0 +1,174 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '끝 표지가 내용에 나오지 않게 바꿔 적기: SLIP의 두 값 바꾸기, COBS의 0 없애기, 늘어나는 크기';
+export const terms = [];
+
+틀의 끝을 바이트 하나로 알릴 수 있으면 받는 쪽이 아주 쉬워집니다. 그 값이 나올 때까지 모으면 되고, 어긋나도 다음 끝 표지에서 저절로 맞습니다. 문제는 그 값이 내용에도 나온다는 것입니다. 내용을 바꿔 적어 그 값을 없애는 방법이 둘 있습니다.
+
+## 두 가지 바꿔 적기
+
+```c
+// 틀의 끝을 한 바이트 값으로 알리는 두 방법: SLIP은 바꿔 적고, COBS는 0을 없앤다
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { END = 0xC0, ESC = 0xDB, ESC_END = 0xDC, ESC_ESC = 0xDD };
+
+// SLIP: 내용 속의 END와 ESC를 두 바이트로 바꿔 적고, 끝에 END를 붙인다
+static size_t slip_encode(const uint8_t* in, size_t len, uint8_t* out) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (in[i] == END) {
+            out[n++] = ESC;
+            out[n++] = ESC_END;
+        } else if (in[i] == ESC) {
+            out[n++] = ESC;
+            out[n++] = ESC_ESC;
+        } else {
+            out[n++] = in[i];
+        }
+    }
+    out[n++] = END;
+    return n;
+}
+
+// COBS: 0이 나올 자리마다 "다음 0까지의 거리"를 적어 0을 없애고, 끝에 0을 붙인다
+static size_t cobs_encode(const uint8_t* in, size_t len, uint8_t* out) {
+    size_t n = 1, code_at = 0;              // code_at: 거리를 적을 자리
+    uint8_t code = 1;
+    for (size_t i = 0; i < len; ++i) {
+        if (in[i] != 0) {
+            out[n++] = in[i];
+            ++code;
+        }
+        if (in[i] == 0 || code == 0xFF) {   // 0을 만났거나 254바이트가 찼다
+            out[code_at] = code;
+            code = 1;
+            code_at = n;
+            if (in[i] == 0 || i + 1 < len)  // 뒤에 더 있을 때에만 자리를 잡는다
+                ++n;
+        }
+    }
+    out[code_at] = code;
+    out[n++] = 0;                           // 틀의 끝
+    return n;
+}
+
+// 끝의 0을 뗀 COBS 틀을 푼다. 틀이 망가졌으면 false
+static bool cobs_decode(const uint8_t* in, size_t len, uint8_t* out,
+                        size_t* out_len) {
+    size_t n = 0, i = 0;
+    while (i < len) {
+        const uint8_t code = in[i++];
+        if (code == 0 || i + code - 1 > len)
+            return false;
+        for (uint8_t k = 1; k < code; ++k)
+            out[n++] = in[i++];
+        if (code != 0xFF && i < len)
+            out[n++] = 0;                   // 거리 끝에는 0이 있었다
+    }
+    *out_len = n;
+    return true;
+}
+
+static void show(const char* what, const uint8_t* bytes, size_t len) {
+    printf("  %-5s", what);
+    for (size_t i = 0; i < len; ++i)
+        printf(" %02X", bytes[i]);
+    printf("\n");
+}
+
+int main(void) {
+    const uint8_t samples[][4] = {{0x11, 0x22, 0x00, 0x33},
+                                  {0x11, 0x00, 0x00, 0x00},
+                                  {0xC0, 0xDB, 0x00, 0x01}};
+    for (int s = 0; s < 3; ++s) {
+        uint8_t wire[16], back[16];
+        size_t back_len = 0;
+        show("data", samples[s], 4);
+        show("SLIP", wire, slip_encode(samples[s], 4, wire));
+        const size_t n = cobs_encode(samples[s], 4, wire);
+        show("COBS", wire, n);
+        const bool ok = cobs_decode(wire, n - 1, back, &back_len) &&
+                        back_len == 4 && memcmp(back, samples[s], 4) == 0;
+        printf("  COBS decodes back: %s\n", ok ? "yes" : "no");
+    }
+
+    // 가장 나쁜 경우: SLIP은 모든 바이트가 END일 때, COBS는 0이 하나도 없을 때
+    static uint8_t big[1000], wire[2100];
+    memset(big, END, sizeof big);
+    printf("1000 bytes, worst case: SLIP %zu,", slip_encode(big, sizeof big, wire));
+    memset(big, 0x55, sizeof big);
+    printf(" COBS %zu\n", cobs_encode(big, sizeof big, wire));
+}
+```
+
+```text
+  data  11 22 00 33
+  SLIP  11 22 00 33 C0
+  COBS  03 11 22 02 33 00
+  COBS decodes back: yes
+  data  11 00 00 00
+  SLIP  11 00 00 00 C0
+  COBS  02 11 01 01 01 00
+  COBS decodes back: yes
+  data  C0 DB 00 01
+  SLIP  DB DC DB DD 00 01 C0
+  COBS  03 C0 DB 02 01 00
+  COBS decodes back: yes
+1000 bytes, worst case: SLIP 2001, COBS 1005
+```
+
+## SLIP
+
+| 이름 | 값 | 쓰임 |
+|---|---|---|
+| END | 0xC0 | 틀의 끝 |
+| ESC | 0xDB | 뒤의 바이트가 바꿔 적은 것이라는 표시 |
+| ESC_END | 0xDC | ESC 뒤에서 0xC0을 뜻한다 |
+| ESC_ESC | 0xDD | ESC 뒤에서 0xDB를 뜻한다 |
+
+- **두 값만 바꿔 적는다**: 내용 속의 0xC0은 0xDB 0xDC로, 0xDB는 0xDB 0xDD로 적습니다. 나머지는 그대로 보냅니다. 보기의 셋째 묶음에서 두 바이트가 네 바이트가 됐습니다
+- **받는 쪽은 END가 나올 때까지 모은다**: ESC를 만나면 다음 바이트를 원래 값으로 되돌립니다
+- **틀의 앞에도 END를 보내면 좋다**: 규격은 앞에 END를 하나 더 보내라고 권합니다. 선의 잡음으로 생긴 바이트가 빈 틀로 떨어져 나갑니다
+- **늘어나는 크기를 미리 알 수 없다**: 내용이 온통 0xC0이면 두 배가 됩니다. 보기에서 1000바이트가 2001바이트가 됐습니다. 보내는 데 걸리는 시간이 내용에 따라 달라집니다
+- **검사 값은 없다**: SLIP은 경계만 정합니다. 내용이 깨졌는지는 그 안에 따로 넣은 검사 값으로 봅니다([「체크섬과 CRC」](#/read/termios/fr-checksum))
+
+## COBS
+
+- **0을 없애고 0을 끝 표지로 쓴다**: 바꿔 적은 틀 안에는 0x00이 하나도 없습니다. 그래서 0x00을 만나면 그것은 틀의 끝입니다
+- **0이 있던 자리에 "다음 0까지의 거리"를 적는다**: 틀의 첫 바이트가 첫 0까지의 거리이고, 0이 있던 자리마다 그다음 0까지의 거리가 들어갑니다. 첫 묶음의 `03 11 22 02 33`은 "세 칸째가 0이었다, 거기서 두 칸째가 끝이다"로 읽습니다
+- **0이 이어지면 01이 이어진다**: 둘째 묶음의 `01 01 01`은 바로 다음 칸이 또 0이었다는 뜻입니다
+- **254바이트 동안 0이 없으면 0xFF를 적는다**: 거리를 한 바이트에 적어야 해서 생긴 약속입니다. 0xFF는 "254바이트가 이어지고, 그 끝에 0은 없었다"를 뜻합니다
+- **늘어나는 크기가 정해져 있다**: 254바이트마다 많아야 한 바이트입니다. 보기에서 1000바이트가 끝 표지까지 1005바이트가 됐습니다. 가장 나쁜 경우에도 이것뿐입니다
+- **풀 때에는 거리를 따라간다**: 거리만큼 그대로 옮기고 0을 하나 넣습니다. 거리가 0이거나 틀 밖을 가리키면 망가진 틀입니다
+
+## 무엇을 고를까
+
+| 살필 것 | SLIP | COBS |
+|---|---|---|
+| 끝 표지 | 0xC0 | 0x00 |
+| 가장 나쁜 크기 | 두 배 | 254바이트에 한 바이트 |
+| 보내면서 바로 바꿀 수 있나 | 된다 | 거리를 알아야 해서 조금 모아야 한다 |
+| 구현 | 아주 쉽다 | 조금 까다롭다 |
+
+- **이미 정해진 약속이 있으면 그것을 따른다**: 건너편의 펌웨어가 쓰는 방식에 맞춥니다
+- **새로 정한다면 COBS가 무난하다**: 크기가 일정하게 늘어나 버퍼와 시간을 셈하기 쉽습니다
+- **틀이 작고 드물다면 길이 접두로도 된다**: 바꿔 적기 없이 표지와 길이와 검사 값으로 다시 맞출 수 있습니다([「길이 접두」](#/read/termios/fr-length))
+- **어느 쪽이든 받는 쪽이 쉬워진다**: 끝 표지까지 모으고, 풀고, 검사 값을 봅니다. 어긋나면 다음 끝 표지에서 저절로 맞습니다([「줄 단위」](#/read/termios/fr-line))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. COBS는 쪽에 싣지 않은 시험으로 길이 0부터 600까지의 네 가지 무늬를 바꿔 적었다가 풀어 원래와 같은지, 바꿔 적은 것 안에 0이 없는지를 보았습니다. 다른 사람의 구현과 주고받아 본 것은 아닙니다. SLIP의 네 값과 바꿔 적는 법, 앞에 END를 보내라는 권고, 검사 값이 없다는 것은 RFC 1055에서 읽었습니다. COBS의 거리 바이트와 0xFF의 뜻, 254바이트에 많아야 한 바이트라는 것은 Cheshire와 Baker의 논문에서 읽었습니다. 표의 "보내면서 바로 바꿀 수 있나"와 "구현"은 두 방식의 생김새에서 제가 따진 것입니다. {/* 확인 필요: 다른 COBS 구현(마이크로컨트롤러 쪽의 라이브러리)이 만든 틀을 cobs_decode가 풀고, cobs_encode가 만든 틀을 그쪽이 푸는지 볼 것. 254바이트짜리 덩어리의 경계에서 두 구현이 같은 바이트를 내는지도 */}
+</Note>
+
+## 정리
+
+- SLIP은 끝 표지 0xC0과 ESC 두 값을 두 바이트로 바꿔 적고, 가장 나쁠 때 크기가 두 배가 된다
+- COBS는 0이 있던 자리에 다음 0까지의 거리를 적어 0을 없애고, 254바이트마다 많아야 한 바이트가 는다
+- 둘 다 끝 표지가 내용에 나오지 않게 해서, 받는 쪽이 표지까지 모으기만 하면 되게 한다
+
+## 참고 문서
+
+- [RFC 1055: A Nonstandard for Transmission of IP Datagrams over Serial Lines: SLIP(네 값과 바꿔 적기)](https://www.rfc-editor.org/rfc/rfc1055)
+- [Cheshire, Baker: Consistent Overhead Byte Stuffing(IEEE/ACM Transactions on Networking, 1999)](http://www.stuartcheshire.org/papers/COBSforToN.pdf)

@@ -1,0 +1,81 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '전체 시간제한과 연결 시간제한, 너무 느린 전송 끊기, NOSIGNAL, 28번 오류';
+export const terms = ['CURLOPT_TIMEOUT', 'CURLOPT_NOSIGNAL', 'CURLOPT_CONNECTTIMEOUT', 'CURLOPT_LOW_SPEED_LIMIT'];
+
+[「perform」](#/read/libcurl/ez-perform)에서 본 것처럼 libcurl은 기본으로 전송 전체를 끝없이 기다립니다. 네트워크가 반쯤 끊긴 채로 perform 안에 멈춰 있으면 작은 기기의 프로그램은 아무 일도 하지 못합니다. 그래서 기기에서 도는 프로그램은 늘 끝을 정해 둡니다.
+
+## 끝 정하기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+static void get(CURL *h, const char *url, long timeout_ms)
+{
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, timeout_ms);
+    CURLcode rc = curl_easy_perform(h);
+    curl_off_t us = 0;
+    curl_easy_getinfo(h, CURLINFO_TOTAL_TIME_T, &us);
+    printf("끝 %4ldms: %2d %-22s %.1f초\n", timeout_ms, (int)rc,
+           curl_easy_strerror(rc), us / 1e6);
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);          /* 시그널을 쓰지 않는다 */
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
+
+    get(h, "http://127.0.0.1:8765/slow?s=2", 500);     /* 2초 걸릴 것을 0.5초만 */
+    get(h, "http://127.0.0.1:8765/slow?s=1", 3000);    /* 1초짜리를 3초 안에 */
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+끝  500ms: 28 Timeout was reached    0.5초
+끝 3000ms:  0 No error               1.0초
+```
+
+- **TIMEOUT은 전송 전체의 끝이다**: 이름 풀기부터 마지막 바이트까지 모두 들어갑니다. 2초가 걸리는 응답을 0.5초에서 끊자 28(`CURLE_OPERATION_TIMEDOUT`)이 돌아왔습니다. 초 단위는 `CURLOPT_TIMEOUT`, 밀리초는 `_MS`가 붙은 쪽입니다
+- **CONNECTTIMEOUT은 연결까지의 끝이다**: TCP와 TLS 악수가 끝날 때까지만 잽니다. 기본값은 300초라서, 서버가 꺼진 채 대답이 없는 망이라면 5분을 기다립니다
+- **끝은 넉넉히, 그러나 반드시**: 전체 시간제한은 정상적인 전송까지 자를 수 있습니다. 받을 양과 망의 빠르기를 보고, 보통 걸리는 시간의 몇 배로 잡습니다
+- **시간은 시작부터 잰다**: getinfo의 TOTAL_TIME_T로 실제로 걸린 시간을 볼 수 있습니다([「getinfo」](#/read/libcurl/ez-getinfo))
+
+## 느린 전송과 시그널
+
+- **너무 느리면 끊는다**: `CURLOPT_LOW_SPEED_LIMIT`(초당 바이트)와 `CURLOPT_LOW_SPEED_TIME`(초)을 함께 걸면, 그 시간 동안 그보다 느릴 때 28로 끊습니다. 큰 파일처럼 전체 시간을 미리 정하기 어려울 때 전체 시간제한 대신 씁니다
+- **스레드가 있으면 NOSIGNAL**: 이름 풀기에 시스템 기본 해석기를 쓰는 libcurl은 시간제한을 시그널로 구현합니다. 여러 스레드가 도는 프로그램이라면 `CURLOPT_NOSIGNAL`을 1로 겁니다. 그러면 그런 libcurl에서는 이름 풀기 동안에는 시간제한이 걸리지 않습니다
+- **스레드 해석기를 쓰는 libcurl이면 걱정이 적다**: features에 AsynchDNS가 있으면 이름 풀기를 따로 해서, NOSIGNAL을 걸어도 시간제한이 동작합니다([「libcurl」](#/read/libcurl/ov-library))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버의 `/slow`로 돌린 것입니다. 걸린 시간은 소수 첫째 자리까지만 찍었고, 그보다 아래 자리는 돌릴 때마다 조금씩 다릅니다. 옵션의 뜻과 기본값, NOSIGNAL과 해석기의 관계는 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- `CURLOPT_TIMEOUT(_MS)`는 전송 전체, `CURLOPT_CONNECTTIMEOUT(_MS)`는 연결까지의 끝이다. 걸리면 28이 돌아온다
+- 전체 시간을 정하기 어려우면 LOW_SPEED_LIMIT와 LOW_SPEED_TIME으로 너무 느린 전송만 끊는다
+- 스레드가 도는 프로그램에서는 NOSIGNAL을 1로 건다. 기본 해석기의 libcurl에서는 이름 풀기에 시간제한이 걸리지 않게 된다
+
+## 참고 문서
+
+- [CURLOPT_TIMEOUT](https://curl.se/libcurl/c/CURLOPT_TIMEOUT.html)
+- [CURLOPT_CONNECTTIMEOUT](https://curl.se/libcurl/c/CURLOPT_CONNECTTIMEOUT.html)
+- [CURLOPT_LOW_SPEED_LIMIT](https://curl.se/libcurl/c/CURLOPT_LOW_SPEED_LIMIT.html)
+- [CURLOPT_NOSIGNAL](https://curl.se/libcurl/c/CURLOPT_NOSIGNAL.html)

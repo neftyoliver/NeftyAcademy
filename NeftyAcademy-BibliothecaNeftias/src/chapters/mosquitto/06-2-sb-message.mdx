@@ -1,0 +1,207 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '메시지 콜백에 오는 구조체, 내용을 글자열로 믿지 않고 읽기, 베껴서 줄 세우고 콜백 밖에서 다루기';
+export const terms = [];
+
+구독한 토픽에 메시지가 발행되면 메시지 콜백이 불립니다. 콜백은 `struct mosquitto_message`를 가리키는 포인터를 받습니다. 여기에서 조심할 것이 셋입니다. 내용은 글자열이 아니고, 바깥에서 온 것이라 믿을 수 없고, 콜백이 끝나면 사라집니다.
+
+## 구조체
+
+| 필드 | 뜻 |
+|---|---|
+| `topic` | 발행된 토픽. 0으로 끝나는 글자열 |
+| `payload`, `payloadlen` | 내용과 그 길이. 빈 메시지이면 `payload`가 `NULL`일 수 있다 |
+| `qos` | 닿은 QoS |
+| `retain` | 구독하자마자 온 옛 보관 값이면 `true` |
+| `mid` | 메시지 ID. QoS 0이면 0 |
+
+- **토픽은 필터가 아니라 실제 토픽이다**: `sensors/+/temp`로 구독했어도 `topic`에는 `sensors/node7/temp`가 옵니다. 어느 기기의 것인지는 여기에서 꺼냅니다([「토픽 맞춰 보기」](#/read/mosquitto/sb-match))
+- **`mid`는 브로커가 나에게 보내면서 붙인 번호다**: 발행한 쪽의 번호와 다릅니다. 메시지를 가리는 데에는 쓸 수 없습니다
+
+## 받아서 읽기
+
+```c nocheck pkg=libmosquitto
+#include <errno.h>
+#include <math.h>
+#include <mosquitto.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define QUEUE 8
+
+struct app {
+    struct mosquitto_message queue[QUEUE];  /* 콜백이 베껴 둔 메시지들 */
+    int count;
+    int dropped;
+    int subscribed;
+    int handled;
+};
+
+/* 콜백: 베껴서 줄에 세우고 바로 돌아간다 */
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message)
+{
+    struct app *app = obj;
+
+    (void)mosq;
+    if (app->count == QUEUE) {
+        app->dropped++;
+        return;
+    }
+    if (mosquitto_message_copy(&app->queue[app->count], message)
+        == MOSQ_ERR_SUCCESS) {
+        app->count++;
+    }
+}
+
+static void on_subscribe(struct mosquitto *mosq, void *obj, int mid,
+                         int qos_count, const int *granted_qos)
+{
+    (void)mosq;
+    (void)mid;
+    (void)qos_count;
+    (void)granted_qos;
+    ((struct app *)obj)->subscribed = 1;
+}
+
+/* 내용을 수로 읽는다. 길이만큼만 보고, 끝까지 수였는지 확인한다 */
+static bool parse_number(const struct mosquitto_message *message, double *value)
+{
+    char text[32];
+    size_t length = (size_t)message->payloadlen;
+
+    if (message->payloadlen <= 0 || length >= sizeof text) {
+        return false;
+    }
+    memcpy(text, message->payload, length);
+    text[length] = '\0';            /* 끝의 0 은 내가 붙인다 */
+
+    char *end = NULL;
+    errno = 0;
+    *value = strtod(text, &end);
+    return errno == 0 && end == text + length && isfinite(*value);
+}
+
+/* 루프 밖: 줄에 선 것을 하나씩 다루고 풀어 준다 */
+static void drain(struct app *app)
+{
+    for (int i = 0; i < app->count; i++) {
+        struct mosquitto_message *message = &app->queue[i];
+        double value = 0.0;
+
+        printf("%s, %2d bytes, qos %d: ", message->topic, message->payloadlen,
+               message->qos);
+        if (parse_number(message, &value)) {
+            printf("%.2f\n", value);
+        } else {
+            printf("not a number\n");
+        }
+        mosquitto_message_free_contents(message);
+        app->handled++;
+    }
+    app->count = 0;
+}
+
+int main(void)
+{
+    static const struct {
+        const char *bytes;
+        int length;
+    } samples[] = {
+        {"21.5", 4}, {"-3", 2}, {"1e3", 3}, {"21.5 C", 6}, {"", 0},
+        {"nan", 3}, {"2\0005", 3},
+        {"0.000000000000000000000000000000000001", 38},
+    };
+    const int sample_count = (int)(sizeof samples / sizeof samples[0]);
+    struct app app = {0};
+
+    mosquitto_lib_init();
+    struct mosquitto *mosq = mosquitto_new("sb-message", true, &app);
+    mosquitto_subscribe_callback_set(mosq, on_subscribe);
+    mosquitto_message_callback_set(mosq, on_message);
+    if (mosquitto_connect(mosq, "localhost", 1883, 60) != MOSQ_ERR_SUCCESS) {
+        fprintf(stderr, "cannot connect\n");
+        return 1;
+    }
+    mosquitto_subscribe(mosq, NULL, "demo/msg/temp", 1);
+    for (int i = 0; i < 100 && !app.subscribed; i++) {
+        mosquitto_loop(mosq, 50, 1);
+    }
+
+    for (int i = 0; i < sample_count; i++) {
+        mosquitto_publish(mosq, NULL, "demo/msg/temp", samples[i].length,
+                          samples[i].bytes, 1, false);
+    }
+    for (int i = 0; i < 200 && app.handled < sample_count; i++) {
+        mosquitto_loop(mosq, 50, 1);
+        drain(&app);
+    }
+    printf("handled %d, dropped %d\n", app.handled, app.dropped);
+
+    mosquitto_disconnect(mosq);
+    mosquitto_destroy(mosq);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+demo/msg/temp,  4 bytes, qos 1: 21.50
+demo/msg/temp,  2 bytes, qos 1: -3.00
+demo/msg/temp,  3 bytes, qos 1: 1000.00
+demo/msg/temp,  6 bytes, qos 1: not a number
+demo/msg/temp,  0 bytes, qos 1: not a number
+demo/msg/temp,  3 bytes, qos 1: not a number
+demo/msg/temp,  3 bytes, qos 1: not a number
+demo/msg/temp, 38 bytes, qos 1: not a number
+handled 8, dropped 0
+```
+
+- **콜백은 베껴서 줄에 세우기만 한다**: `mosquitto_message_copy`가 토픽과 내용까지 통째로 베낍니다. 읽고 따지는 일은 루프 밖의 `drain`이 합니다. 콜백이 짧아야 루프가 막히지 않습니다([「콜백들」](#/read/mosquitto/cl-callbacks))
+- **베낀 것은 내가 푼다**: `mosquitto_message_free_contents`가 베낀 토픽과 내용을 풉니다. 구조체 자체는 내 배열의 것이라 그대로 둡니다
+- **줄이 차면 버리고 센다**: 받는 것보다 다루는 것이 느리면 언젠가 찹니다. 끝없이 쌓는 것보다 버린 수를 세어 알리는 편이 낫습니다
+- **콜백에 온 포인터를 그대로 들고 있으면 안 된다**: 콜백이 돌아가면 라이브러리가 풉니다. 나중에 쓰려면 베끼는 길뿐입니다
+
+## 내용을 믿지 않기
+
+보기는 여덟 가지 내용을 발행해 놓고 수로 읽어 봅니다. 앞의 셋만 수로 받아들였습니다.
+
+| 보낸 것 | 받아들였나 | 까닭 |
+|---|---|---|
+| `21.5`, `-3`, `1e3` | 예 | |
+| `21.5 C` | 아니오 | 수의 뒤에 글자가 남았다 |
+| 빈 내용 | 아니오 | 길이가 0이다 |
+| `nan` | 아니오 | `strtod`는 읽지만 쓸 수 있는 값이 아니다 |
+| `2`, 0, `5`의 세 바이트 | 아니오 | 가운데의 0에서 읽기가 멈췄다 |
+| 38바이트짜리 수 | 아니오 | 버퍼보다 길다 |
+
+- **끝의 0에 기대지 않는다**: 2.0.18은 받은 내용의 뒤에 0을 하나 더 두지만, 헤더가 약속한 것이 아닙니다. 빈 메시지에서는 `payload`가 `NULL`이라 `printf("%s")`에 그대로 넘길 수도 없습니다. 길이를 재고, 내 버퍼에 베끼고, 0을 붙인 뒤에 읽습니다
+- **길이부터 본다**: 버퍼에 들어가지 않는 것은 읽기 전에 버립니다
+- **끝까지 읽혔는지 본다**: `strtod`가 멈춘 곳이 내용의 끝과 같아야 합니다. `21.5 C`를 21.5로 받아 주면 편해 보이지만, 틀린 꼴을 받아 주기 시작하면 보내는 쪽의 버그가 숨습니다
+- **값의 범위도 본다**: 보기는 `isfinite`만 보지만, 온도라면 말이 되는 범위인지까지 봅니다(「측정값 다루기」의 [「이상한 값 알아채기」](#/read/sbc-measure/log-validate))
+- **누가 보냈는지는 메시지에 없다**: 브로커에 붙을 수 있는 누구든 그 토픽에 발행할 수 있습니다. 명령을 받는 토픽이라면 ACL로 쓸 수 있는 쪽을 묶어 둡니다([「ACL」](#/read/mosquitto/br-acl))
+
+## 다루는 꼴
+
+- **토픽으로 갈래를 타고, 내용을 읽고, 일을 한다**: 구독이 여럿이면 콜백 하나가 모두 받으니, 먼저 토픽을 보고 어느 일인지 가릅니다([「토픽 맞춰 보기」](#/read/mosquitto/sb-match))
+- **`retain`을 보고 옛 값을 가린다**: 붙자마자 오는 보관 메시지를 방금 일어난 일로 다루지 않습니다([「보관」](#/read/mosquitto/pb-retain))
+- **같은 메시지가 두 번 올 수 있다**: QoS 1은 그럴 수 있습니다. 두 번 다뤄도 탈이 없게 짭니다([「QoS 고르기」](#/read/mosquitto/pb-qos))
+- **루프를 다른 스레드가 돌리면 줄을 잠근다**: 보기는 루프와 `drain`이 한 스레드에서 번갈아 돌아서 잠글 것이 없습니다. `mosquitto_loop_start`를 쓰면 콜백이 다른 스레드에서 불리니 줄에 뮤텍스를 겁니다([「스레드 안전성」](#/read/mosquitto/lp-threads))
+
+<Note>
+보기는 우분투 24.04(x86-64)에서 GCC 14와 clang 18로 지어, 같은 컴퓨터의 Mosquitto 2.0.18 브로커에 대고 돌렸습니다. 보기는 제가 발행한 것을 제가 받습니다. 구조체의 필드와 메시지가 콜백 뒤에 풀린다는 것, `mosquitto_message_copy`와 `mosquitto_message_free_contents`의 뜻은 헤더(mosquitto.h)의 주석에서 읽었습니다. 빈 메시지에서 `payload`가 `NULL`일 수 있다는 것도 헤더의 말이고, 보기는 길이가 0이면 포인터를 보지 않습니다. 보기의 검사는 앞에 빈칸이 붙은 수를 받아들입니다. 받은 내용의 뒤에 0을 하나 더 둔다는 것과 빈 메시지에서 포인터가 `NULL`이라는 것은 소스(lib/handle_publish.c)에서 읽었습니다. `strtod`가 앞의 빈칸을 넘기고 `nan`을 받는다는 것은 cppreference에서 읽었습니다.
+{/* 확인 필요: 줄이 차서 버리는 경우(dropped)는 보기에서 일어나지 않았다. 느린 처리로 실제로 채워 볼 것. mid 가 발행한 쪽과 다르다는 것은 4장의 로그(m2 로 보내고 m1 로 받음)로 본 것이다 */}
+</Note>
+
+## 정리
+
+- 메시지 콜백은 토픽, 내용, 길이, QoS, 보관 표시를 받는다. 내용은 길이만큼의 바이트이고 글자열이 아니다
+- 콜백에 온 것은 콜백이 끝나면 사라진다. `mosquitto_message_copy`로 베껴 줄에 세우고 밖에서 다룬다
+- 내용은 바깥에서 온 것이다. 길이, 꼴, 범위를 보고 받아들인다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mosquitto.h(struct mosquitto_message, mosquitto_message_copy)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Mosquitto 2.0.18: lib/handle_publish.c](https://github.com/eclipse/mosquitto/blob/v2.0.18/lib/handle_publish.c)
+- [cppreference: strtof, strtod, strtold](https://en.cppreference.com/w/c/string/byte/strtof)

@@ -1,0 +1,106 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '글을 나무로 바꾸는 cJSON_Parse와 변형들: 돌려준 값 확인, 값 뒤의 남은 글, 여러 값을 차례로 읽기';
+export const terms = [];
+
+cJSON으로 JSON을 읽는 일은 세 걸음입니다. 글을 `cJSON_Parse`에 주어 나무를 받고, 나무에서 값을 꺼내 쓰고, 다 쓰면 `cJSON_Delete`로 지웁니다. 이 쪽은 첫 걸음을 다룹니다. 함수는 넷이지만 하는 일은 하나이고, 길이를 주는지와 옵션을 주는지만 다릅니다.
+
+```c nocheck pkg=libcjson
+// Parse a text, use the tree, delete it. Then the variants with options.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void)
+{
+    char text[] = "{\"device\": \"node7\", \"temp\": 21.5}";
+
+    cJSON *root = cJSON_Parse(text);
+    if (root == NULL) {
+        printf("not JSON\n");
+        return 1;
+    }
+    memset(text, 'x', sizeof text - 1); // the tree does not point into the text
+    const cJSON *device = cJSON_GetObjectItemCaseSensitive(root, "device");
+    const cJSON *temp = cJSON_GetObjectItemCaseSensitive(root, "temp");
+    if (cJSON_IsString(device) && cJSON_IsNumber(temp))
+        printf("%s reads %.1f\n", device->valuestring, temp->valuedouble);
+    cJSON_Delete(root);
+
+    // Text after the value: accepted by default, refused when asked.
+    const char *extra = "{\"a\": 1} trailing";
+    cJSON *loose = cJSON_Parse(extra);
+    cJSON *strict = cJSON_ParseWithOpts(extra, NULL, true);
+    printf("text after the value: default %s, strict %s\n",
+           loose ? "accepted" : "refused", strict ? "accepted" : "refused");
+    cJSON_Delete(loose);
+    cJSON_Delete(strict);
+
+    // Several values in one string: ask where each one ended.
+    const char *all = "{\"n\": 1} {\"n\": 2}\n{\"n\": 3}";
+    const char *p = all;
+    int count = 0;
+    for (;;) {
+        const char *end = NULL;
+        cJSON *v = cJSON_ParseWithOpts(p, &end, false);
+        if (v == NULL)
+            break;
+        const cJSON *n = cJSON_GetObjectItemCaseSensitive(v, "n");
+        printf("value %d: n = %d, ended at offset %td\n", ++count,
+               cJSON_IsNumber(n) ? n->valueint : -1, end - all);
+        cJSON_Delete(v);
+        p = end;
+    }
+    return 0;
+}
+```
+
+```text
+node7 reads 21.5
+text after the value: default accepted, strict refused
+value 1: n = 1, ended at offset 8
+value 2: n = 2, ended at offset 17
+value 3: n = 3, ended at offset 26
+```
+
+## 함수 넷
+
+| 함수 | 글의 끝 | 옵션 |
+|---|---|---|
+| `cJSON_Parse` | 0 바이트 | 없다 |
+| `cJSON_ParseWithLength` | 준 길이 | 없다 |
+| `cJSON_ParseWithOpts` | 0 바이트 | 끝난 자리, 남은 글 거절 |
+| `cJSON_ParseWithLengthOpts` | 준 길이 | 끝난 자리, 남은 글 거절 |
+
+- **돌려준 값이 `NULL`이면 실패다**: JSON이 아니었거나 메모리가 모자랐습니다. 쓰기 전에 꼭 확인합니다. 어디서 멈췄는지는 따로 묻습니다([「오류 위치」](#/read/cjson/ps-error))
+- **나무는 글을 가리키지 않는다**: 이름과 문자열을 모두 새로 잡은 메모리에 복사합니다. 보기는 읽은 뒤에 글을 `x`로 덮었지만 값이 그대로입니다. 받은 버퍼를 바로 다시 써도 됩니다
+- **받은 나무는 내 것이다**: `cJSON_Delete`로 지울 책임이 나에게 있습니다([「지우기」](#/read/cjson/ps-delete))
+- **`NULL`을 주면 `NULL`을 돌려준다**
+- **0으로 끝나지 않는 바이트는 길이를 주는 함수로 읽는다**: 메시지의 페이로드가 그렇습니다([「길이를 아는 버퍼」](#/read/cjson/ps-length))
+
+## 옵션 둘
+
+- **`require_null_terminated`**: 참이면 값 뒤에 공백 말고 다른 글이 있을 때 실패합니다. 기본은 값 하나를 읽고 나머지를 보지 않는 것입니다. 보기의 `{"a": 1} trailing`이 기본으로는 받아들여졌습니다. 설정 파일이나 메시지처럼 값 하나만 와야 하는 곳에서는 켭니다
+- **`return_parse_end`**: 포인터의 주소를 주면 읽기가 끝난 자리를 적어 줍니다. 성공하면 값 바로 뒤이고, 실패하면 멈춘 자리입니다
+- **끝난 자리로 여러 값을 차례로 읽는다**: 보기의 마지막 부분입니다. 한 줄에 값 하나씩 적은 기록 파일을 이렇게 읽습니다. 끝난 자리에서 다시 읽기를 되풀이하고, `NULL`이 나오면 멈춥니다. 글이 끝나서 멈춘 것인지 틀린 글을 만나서 멈춘 것인지는 끝난 자리 뒤에 공백만 남았는지로 가립니다
+
+## 받아 주는 것
+
+cJSON은 규격보다 조금 너그럽습니다. 앞에 0이 붙은 수, 문자열 안의 줄 바꿈을 받습니다([「문법」](#/read/cjson/js-syntax)). 깊이가 1000을 넘으면 거절합니다([「깊이」](#/read/cjson/lm-depth)). 믿을 수 없는 곳에서 온 글이면 읽은 뒤에 내용을 확인합니다([「믿을 수 없는 입력」](#/read/cjson/vl-untrusted)).
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 지어 돌렸습니다. 주소 검사기(`-fsanitize=address,undefined`)를 켠 채였고 걸린 것이 없었습니다. 함수의 뜻은 README의 Parsing JSON과 헤더의 주석에서, `NULL`을 주었을 때와 글을 복사한다는 것은 소스(cJSON.c)에서 읽고 돌려 확인했습니다.
+{/* 확인 필요: 메모리가 모자라 NULL 이 나오는 경우는 돌려 보지 않았다. 할당자를 바꾸는 쪽(ow-hooks)에서 실패하는 할당자로 확인할 것 */}
+</Note>
+
+## 정리
+
+- `cJSON_Parse`가 돌려준 값이 `NULL`인지 확인하고, 다 쓴 나무는 `cJSON_Delete`로 지운다
+- 나무는 글을 복사해 가지므로 읽은 뒤에 버퍼를 다시 써도 된다
+- 값 뒤의 남은 글을 거절하려면 `cJSON_ParseWithOpts`의 `require_null_terminated`를 켠다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Parsing JSON)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)

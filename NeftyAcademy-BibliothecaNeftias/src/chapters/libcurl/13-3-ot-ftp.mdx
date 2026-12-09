@@ -1,0 +1,120 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'FTP, FTPS, SFTP의 차이, CURLOPT_UPLOAD와 읽기 콜백, known_hosts, 폴더 만들기와 이름 바꾸기';
+export const terms = ['CURLOPT_SSH_KNOWNHOSTS', 'CURLOPT_QUOTE'];
+
+기록 파일이나 사진을 밤마다 서버에 올리는 기기에서는 아직 FTP와 SFTP를 씁니다. libcurl에서 올리는 코드는 프로토콜과 상관없이 같고, URL과 인증만 다릅니다.
+
+## 셋의 차이
+
+- **FTP**: 1970년대부터 쓰인 프로토콜입니다. 이름과 암호, 내용이 모두 평문으로 흐릅니다
+- **FTPS**: FTP에 TLS를 씌운 것입니다. `ftp://`에 `CURLOPT_USE_SSL`을 `CURLUSESSL_ALL`로 두면 처음에 TLS로 올리자고 청하고, `ftps://`는 처음부터 TLS입니다
+- **SFTP**: 이름만 비슷할 뿐 SSH 위에서 도는 다른 프로토콜입니다. 서버에 SSH가 켜져 있다면 따로 FTP 서버를 세우지 않아도 됩니다
+- **libcurl에 있는지 본다**: 맥의 libcurl 8.7.1에는 sftp가 없고, 우분투 24.04의 8.5.0에는 libssh와 함께 들어 있습니다. `curl -V`의 Protocols에서 봅니다
+
+## 올리기
+
+서버 없이 시험하려고 `file://`로 올립니다. 올리는 코드는 FTP와 SFTP에서도 그대로입니다.
+
+```c pkg=libcurl
+#define _POSIX_C_SOURCE 200809L /* getcwd */
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <curl/curl.h>
+
+struct src {
+    const char *p;
+    size_t left;
+};
+
+/* 읽기 콜백: 올릴 것을 조금씩 내준다 */
+static size_t feed(char *buf, size_t size, size_t nitems, void *userdata)
+{
+    struct src *s = userdata;
+    size_t n = size * nitems;
+    if (n > s->left)
+        n = s->left;
+    memcpy(buf, s->p, n);
+    s->p += n;
+    s->left -= n;
+    return n;
+}
+
+int main(void)
+{
+    char dir[512];
+    if (!getcwd(dir, sizeof dir))
+        return 1;
+    char url[600];
+    snprintf(url, sizeof url, "file://%s/log.txt", dir);
+
+    const char *text = "2026-11-29 09:00 21.5\n2026-11-29 09:01 21.7\n";
+    struct src s = {text, strlen(text)};
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(h, CURLOPT_READFUNCTION, feed);
+    curl_easy_setopt(h, CURLOPT_READDATA, &s);
+    curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, (curl_off_t)strlen(text));
+    CURLcode rc = curl_easy_perform(h);
+    curl_off_t up = 0;
+    curl_easy_getinfo(h, CURLINFO_SIZE_UPLOAD_T, &up);
+    printf("올림: 결과 %d, %ld바이트\n", (int)rc, (long)up);
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+
+    /* 올라간 파일을 읽어 본다 */
+    FILE *f = fopen("log.txt", "r");
+    if (!f)
+        return 1;
+    char line[128];
+    while (fgets(line, sizeof line, f))
+        printf("  %s", line);
+    fclose(f);
+    return 0;
+}
+```
+
+```text
+올림: 결과 0, 44바이트
+  2026-11-29 09:00 21.5
+  2026-11-29 09:01 21.7
+```
+
+- **CURLOPT_UPLOAD와 읽기 콜백**: 올리기를 켜면 perform이 읽기 콜백에서 내용을 받아 보냅니다. 0을 돌려주면 끝입니다([「읽기 콜백」](#/read/libcurl/sn-read))
+- **크기를 알려 준다**: `CURLOPT_INFILESIZE_LARGE`로 크기를 주면 서버가 미리 압니다
+- **URL만 바꾸면 된다**: `ftp://서버/logs/log.txt`나 `sftp://서버/home/pi/logs/log.txt`로 바꾸면 같은 코드로 올라갑니다
+
+## FTP와 SFTP에서 더 쓰는 것
+
+- **인증**: `CURLOPT_USERNAME`와 `CURLOPT_PASSWORD`로 줍니다. SFTP에서는 암호보다 키를 씁니다(`CURLOPT_SSH_PRIVATE_KEYFILE`)
+- **서버 확인(SFTP)**: `CURLOPT_SSH_KNOWNHOSTS`에 known_hosts 파일을 주면 거기 적힌 키와 맞는 서버만 받습니다. 가짜 서버에 올리지 않도록 늘 지정해 둡니다. 키의 SHA256 해시를 박아 두는 `CURLOPT_SSH_HOST_PUBLIC_KEY_SHA256`은 libssh2로 빌드된 libcurl에서만 됩니다
+- **없는 폴더 만들기**: `CURLOPT_FTP_CREATE_MISSING_DIRS`를 `CURLFTP_CREATE_DIR`로 두면 올릴 곳의 폴더가 없을 때 만듭니다. FTP와 SFTP 모두 됩니다
+- **목록 보기**: 주소를 `/`로 끝내면 폴더 목록을 받습니다. `CURLOPT_DIRLISTONLY`를 켜면 이름만 받습니다
+- **올린 뒤 이름 바꾸기**: 올리다 끊기면 반쪽 파일이 남습니다. 임시 이름으로 올린 뒤 `CURLOPT_POSTQUOTE`로 이름을 바꿉니다. FTP는 `RNFR 옛이름`과 `RNTO 새이름`, SFTP는 `rename 옛이름 새이름`입니다. 전송이 성공했을 때만 실행됩니다([「파일로 받기」](#/read/libcurl/rc-file)의 .part와 같은 생각입니다)
+
+## 기기에서는
+
+- **평문 FTP는 피한다**: 집안 망이라도 암호가 그대로 흐릅니다. 되도록 SFTP를 쓰고, 기기 전용 키와 계정을 둡니다
+- **크기가 큰 파일**: 이어 올리기를 쓰지 않으면 끊겼을 때 처음부터 다시 올리게 됩니다. FTP는 `CURLOPT_RESUME_FROM_LARGE`에 -1을 주면 서버에 이미 있는 만큼을 건너뛰고 이어 올립니다([「이어 받기」](#/read/libcurl/rb-resume)). {/* 확인 필요: FTP 이어 올리기(RESUME_FROM_LARGE에 -1)는 설명서만 보고 적음. 서버를 두고 돌려 보지 못함 */} 사진처럼 큰 파일이 많다면 하나씩 따로 올려 실패의 크기를 줄입니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1로 돌린 것입니다. 맥에는 FTP와 SFTP 서버가 없어 `file://`로 올렸습니다. FTP와 SFTP 옵션의 설명은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- 올리기는 CURLOPT_UPLOAD와 읽기 콜백으로 하고, 프로토콜이 달라도 코드는 같다
+- FTP는 평문이니 FTPS나 SFTP를 쓰고, SFTP에서는 known_hosts로 서버를 확인한다
+- 폴더 만들기, 목록, 올린 뒤 이름 바꾸기처럼 FTP와 SFTP에만 있는 옵션을 더한다
+
+## 참고 문서
+
+- [CURLOPT_UPLOAD](https://curl.se/libcurl/c/CURLOPT_UPLOAD.html)
+- [CURLOPT_SSH_KNOWNHOSTS](https://curl.se/libcurl/c/CURLOPT_SSH_KNOWNHOSTS.html)
+- [CURLOPT_QUOTE](https://curl.se/libcurl/c/CURLOPT_QUOTE.html)

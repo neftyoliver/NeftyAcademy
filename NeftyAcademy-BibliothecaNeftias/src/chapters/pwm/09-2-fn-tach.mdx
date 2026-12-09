@@ -1,0 +1,102 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '팬의 회전수 읽기: 한 바퀴에 펄스 둘, 세는 법과 간격을 재는 법, 풀업은 3.3V로, 커널의 fan1_input';
+export const terms = [];
+
+4선 팬과 3선 팬에는 회전수를 알리는 선이 있습니다. 팬이 한 바퀴 돌 때마다 이 선이 두 번 낮아졌다 올라옵니다. 그 펄스를 세면 분당 회전수가 나옵니다. PWM을 주는 일과는 따로이지만, 준 값대로 팬이 돌고 있는지, 멈추지는 않았는지를 아는 길입니다. 이 쪽은 펄스를 회전수로 바꾸는 두 가지 방법과 선을 잇는 법을 봅니다.
+
+## 펄스에서 회전수로
+
+```c
+// 팬의 회전수 선에서 오는 펄스로 분당 회전수를 셈하는 두 가지 방법
+#include <stdio.h>
+
+enum { PULSES_PER_TURN = 2 };
+
+// 정해진 시간 동안 센 펄스의 수로 셈한다
+static double rpm_from_count(int pulses, double seconds) {
+    return pulses * 60.0 / (PULSES_PER_TURN * seconds);
+}
+
+// 펄스 하나와 다음 펄스 사이의 시간으로 셈한다
+static double rpm_from_gap(double gap_seconds) {
+    return 60.0 / (PULSES_PER_TURN * gap_seconds);
+}
+
+int main(void) {
+    const double true_rpm[] = {450, 1375, 2000};
+    printf("true rpm  pulses/s  counted in 1 s  -> rpm   by one gap -> rpm\n");
+    for (int i = 0; i < 3; ++i) {
+        const double per_second = true_rpm[i] * PULSES_PER_TURN / 60;
+        const int counted = (int)per_second;        // 끝나지 않은 펄스는 못 센다
+        printf("%8.0f  %8.2f  %14d  %8.0f  %10.2f ms %6.0f\n", true_rpm[i],
+               per_second, counted, rpm_from_count(counted, 1), 1e3 / per_second,
+               rpm_from_gap(1 / per_second));
+    }
+    printf("one count more or less changes the result by:\n");
+    const double windows[] = {0.25, 1, 4};
+    for (int i = 0; i < 3; ++i)
+        printf("  counting for %.2f s: %.1f rpm\n", windows[i],
+               rpm_from_count(1, windows[i]));
+}
+```
+
+```text
+true rpm  pulses/s  counted in 1 s  -> rpm   by one gap -> rpm
+     450     15.00              15       450       66.67 ms    450
+    1375     45.83              45      1350       21.82 ms   1375
+    2000     66.67              66      1980       15.00 ms   2000
+one count more or less changes the result by:
+  counting for 0.25 s: 120.0 rpm
+  counting for 1.00 s: 30.0 rpm
+  counting for 4.00 s: 7.5 rpm
+```
+
+- **한 바퀴에 펄스가 둘이다**: 초당 펄스의 수에 60을 곱하고 2로 나누면 분당 회전수입니다. 1,375rpm은 초에 45.83번입니다
+- **세는 방법은 끝수를 버린다**: 1초 동안 센 수는 정수라서 45가 되고 1,350rpm으로 나옵니다. 하나를 더 세고 덜 세는 차이가 30rpm입니다
+- **오래 셀수록 잘다**: 4초를 세면 한 칸이 7.5rpm이고, 0.25초면 120rpm입니다. 그 대신 값이 늦게 나옵니다
+- **간격을 재는 방법은 빠르고 잘다**: 펄스 하나와 다음 펄스 사이의 시간으로 셈하면 한 번에 딱 맞는 값이 나옵니다. 그 대신 시간을 얼마나 정확히 재느냐에 달렸습니다
+- **느린 팬은 간격으로, 빠른 팬은 수로**: 간격이 길수록 재는 오차의 몫이 줄고, 펄스가 많을수록 세는 오차의 몫이 줍니다. 둘을 섞어 쓰기도 합니다
+
+## 선 잇기
+
+- **오픈 컬렉터다**: 팬은 이 선을 낮게 끌어내리기만 합니다. 높게 올리는 것은 내 쪽의 풀업입니다
+- **풀업은 3.3V로 건다**: 12V나 5V로 걸면 그 전압이 핀에 들어옵니다. 핀의 풀업을 켜거나 3.3V에 저항을 답니다(「libgpiod」의 [「바이어스 설정」](#/read/libgpiod/in-bias))
+- **팬의 GND와 묶는다**: 팬의 전원이 따로여도 GND가 이어져 있어야 낮은 상태가 0V로 읽힙니다
+- **멈춘 팬은 펄스가 없다**: 날개가 걸리면 선이 높거나 낮은 채로 가만히 있습니다. 한동안 펄스가 없으면 멈춘 것으로 봅니다
+
+## 프로그램에서 읽기
+
+- **에지를 기다려 읽는다**: 내려가는 변마다 사건을 받아 수를 세거나, 사건에 붙은 시각의 차이로 간격을 잽니다(「libgpiod」의 [「에지 감지 켜기」](#/read/libgpiod/ed-request), [「타임스탬프와 시계 고르기」](#/read/libgpiod/ed-timestamp))
+- **시각은 커널이 찍은 것을 쓴다**: 프로그램이 사건을 늦게 받아도 변이 일어난 시각은 그대로입니다. 간격을 재는 방법이 쓸 만해지는 까닭입니다
+- **잡음을 거른다**: PWM의 변이 회전수 선에 옮아 가짜 펄스가 끼기도 합니다. 터무니없이 짧은 간격은 버립니다([「디바운스」](#/read/libgpiod/ed-debounce))
+- **값을 고르게 편다**: 간격 몇 개를 평균하면 숫자가 덜 흔들립니다
+
+## 커널이 읽어 주는 길
+
+```sh
+cat /sys/class/hwmon/hwmon*/fan1_input      # 분당 회전수
+cat /sys/class/hwmon/hwmon*/pwm1            # 지금 주고 있는 세기(0~255)
+```
+
+- **`pwm-fan` 드라이버가 세어 준다**: 회전수 선을 인터럽트로 받아 1초마다 회전수를 셈해 `fan1_input`에 내놓습니다. 한 바퀴의 펄스 수는 따로 적지 않으면 2로 봅니다
+- **5의 팬 단자는 이 길이다**: 프로그램이 핀을 건드릴 일이 없습니다([「커널의 열 관리에 맡기기」](#/read/pwm/fn-thermal))
+- **`hwmon` 뒤의 번호는 바뀔 수 있다**: 그 디렉터리의 `name` 파일로 어느 장치인지 확인합니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 셈만 한 것입니다. 팬의 회전수 선을 읽어 본 것이 아닙니다. 오픈 컬렉터이고 한 바퀴에 펄스가 둘이라는 것, 회전수의 식, 날개가 걸렸을 때 선이 높거나 낮은 채로 있다는 것은 Noctua의 PWM 사양 문서에서 읽었습니다. `fan1_input`이 1초 동안의 인터럽트로 셈한 값이라는 것과 `pwm1`은 리눅스 커널 6.12의 pwm-fan 문서와 drivers/hwmon/pwm-fan.c에서, 펄스 수의 기본값 2는 pwm-fan.yaml에서 읽었습니다. 풀업을 3.3V로 걸라는 것과 잡음, 평균은 근거를 대지 않고 적은 일반적인 지식입니다.
+{/* 확인 필요: 실제 팬의 회전수 선을 3.3V 풀업으로 읽었을 때 펄스가 깨끗한지, PWM의 변이 옮아 오는지, 5에서 fan1_input이 어느 hwmon 디렉터리에 나오는지는 보지 못했다. 5의 드라이버는 RP1의 레지스터로 회전수를 읽게 고쳐져 있어(rpm-regmap) 인터럽트로 센다는 설명과 다를 수 있다 */}
+</Note>
+
+## 정리
+
+- 회전수 선은 한 바퀴에 펄스 둘을 내므로, 초당 펄스 수에 30을 곱하면 분당 회전수다
+- 정해진 시간 동안 세는 방법은 끝수만큼 거칠고, 펄스 사이의 간격을 재는 방법은 빠르고 잘다
+- 선은 오픈 컬렉터라 3.3V로 풀업을 걸고, 커널의 `pwm-fan`이 맡은 팬은 `fan1_input`을 읽는다
+
+## 참고 문서
+
+- [Noctua: PWM specifications white paper](https://noctua.at/pub/media/wysiwyg/Noctua_PWM_specifications_white_paper.pdf)
+- [리눅스 커널 6.12: Documentation/hwmon/pwm-fan.rst](https://github.com/torvalds/linux/blob/v6.12/Documentation/hwmon/pwm-fan.rst)
+- [리눅스 커널 6.12: drivers/hwmon/pwm-fan.c(sample_timer)](https://github.com/torvalds/linux/blob/v6.12/drivers/hwmon/pwm-fan.c)
+- [리눅스 커널 6.12: Documentation/devicetree/bindings/hwmon/pwm-fan.yaml](https://github.com/torvalds/linux/blob/v6.12/Documentation/devicetree/bindings/hwmon/pwm-fan.yaml)

@@ -1,0 +1,108 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '카메라의 버퍼를 복사 없이 V4L2 인코더에 넣기: 파일 기술자 넘기기, 돌려주는 때, 5에서의 길';
+export const terms = [];
+
+영상으로 남기려면 프레임을 H.264 같은 코덱으로 눌러야 합니다. 라즈베리파이 4와 그 앞의 보드에는 하드웨어 인코더가 있고, 그것은 V4L2의 M2M 장치입니다. libcamera의 버퍼는 dmabuf라서 그 장치에 파일 기술자째 넘길 수 있습니다. 인코더를 다루는 법 자체는 「V4L2」의 [「H.264 인코딩」](#/read/v4l2/mm-encode)에 있고, 이 쪽은 libcamera의 버퍼를 거기에 잇는 부분만 봅니다.
+
+## 흐름
+
+1. 카메라를 YUV420으로 구성하고, 인코더의 넣는 큐를 같은 크기와 같은 한 줄 길이로 맞춘다
+2. 인코더의 넣는 큐를 `V4L2_MEMORY_DMABUF`로 잡는다
+3. 요청이 끝나면 그 버퍼의 파일 기술자를 인코더의 넣는 큐에 넣는다
+4. 인코더의 받는 큐에서 눌린 프레임을 꺼내 파일에 쓴다
+5. 인코더가 넣는 큐의 버퍼를 놓으면, 그제야 카메라의 요청을 다시 넣는다
+
+- **픽셀은 한 번도 옮기지 않는다**: 프로그램이 다루는 것은 파일 기술자와 번호뿐입니다. 이것이 「V4L2」의 [「다른 장치에 넘기기」](#/read/v4l2/dm-import)에서 본 고리이고, 주는 쪽이 V4L2 장치에서 libcamera로 바뀌었을 뿐입니다
+
+## 버퍼를 인코더에 넣기
+
+```cpp pkg=libcamera nocheck frag
+#include <cstdint>
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+/* 카메라의 버퍼를 인코더의 입력 큐에 파일 기술자째 넣는다.
+ * enc_fd는 포맷을 맞추고 REQBUFS(V4L2_MEMORY_DMABUF)와 STREAMON까지 끝낸
+ * 인코더 장치이고, index는 인코더 쪽에서 비어 있는 버퍼의 번호다 */
+int queue_to_encoder(int enc_fd, unsigned index, const FrameBuffer *buffer,
+                     int64_t timestamp_ns)
+{
+    /* 평면 셋이 dmabuf 하나에 이어져 있는 YUV420이라고 본다 */
+    const auto &src = buffer->planes();
+    unsigned total = 0;
+    for (const FrameBuffer::Plane &p : src) {
+        if (p.fd.get() != src[0].fd.get())
+            return -1;      /* 파일 기술자가 여럿이면 이 방법으로는 안 된다 */
+        total += p.length;
+    }
+
+    v4l2_plane planes[VIDEO_MAX_PLANES] = {};
+    v4l2_buffer buf = {};
+    buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    buf.memory = V4L2_MEMORY_DMABUF;
+    buf.index = index;
+    buf.field = V4L2_FIELD_NONE;
+    buf.length = 1;                     /* 인코더가 보는 평면의 수 */
+    buf.m.planes = planes;
+    planes[0].m.fd = src[0].fd.get();
+    planes[0].length = total;
+    planes[0].bytesused = total;
+    /* 시각을 실어 보내면 눌린 프레임에 같은 시각이 붙어 나온다 */
+    buf.timestamp.tv_sec = timestamp_ns / 1'000'000'000;
+    buf.timestamp.tv_usec = (timestamp_ns % 1'000'000'000) / 1000;
+
+    return ioctl(enc_fd, VIDIOC_QBUF, &buf);
+}
+```
+
+- **평면 셋을 하나로 넘긴다**: libcamera는 YUV420을 평면 셋으로 알려 주지만, 인코더의 넣는 큐는 그것을 이어진 한 덩어리(평면 하나)로 받습니다. 세 평면이 같은 dmabuf에 차례로 놓여 있을 때만 이렇게 넘길 수 있어서, 먼저 파일 기술자가 같은지 봅니다([「dmabuf를 매핑해 읽기」](#/read/libcamera/bf-mmap))
+- **index는 인코더의 번호다**: 카메라의 버퍼와는 상관없는, 인코더의 넣는 큐에서의 자리 번호입니다. 카메라의 버퍼 하나에 번호 하나를 짝지어 두고 늘 같은 짝으로 넣습니다
+- **어느 요청의 것인지 적어 둔다**: 인코더가 번호를 돌려줬을 때 어느 요청을 다시 넣을지 알아야 합니다. 번호에서 `Request *`로 가는 표를 둡니다
+- **시각을 실어 보낸다**: 넣을 때 적은 `timestamp`가 눌린 프레임에 그대로 붙어 나옵니다. 요청의 메타데이터에서 읽은 `SensorTimestamp`를 넣어 두면 눌린 프레임이 언제 찍힌 것인지 알 수 있습니다([「프레임 타임스탬프」](#/read/libcamera/tm-timestamp))
+
+## 맞춰야 하는 것
+
+- **포맷과 크기**: 카메라의 스트림과 인코더의 넣는 큐가 같은 픽셀 포맷, 같은 너비와 높이여야 합니다. 라즈베리파이의 인코더에는 YUV420을 줍니다
+- **한 줄의 길이**: 카메라의 `StreamConfiguration::stride`와 인코더가 받아들인 `bytesperline`이 같아야 합니다. 인코더의 포맷을 정할 때 `bytesperline`에 카메라의 stride를 적어 주고, 돌아온 값이 그대로인지 봅니다. 다르면 그림이 비스듬히 밀립니다([「평면과 stride」](#/read/libcamera/bf-planes))
+- **색 공간**: 인코더의 넣는 큐에 카메라의 색 공간을 알려 줘야 플레이어가 색을 제대로 풉니다. 구성의 `colorSpace`에 카메라가 정한 값이 들어 있습니다(「V4L2」의 [「색 공간과 범위」](#/read/v4l2/px-colorspace))
+- **프레임 속도**: 인코더는 비트레이트를 프레임 속도로 나눠 씁니다. 카메라의 프레임 길이를 고정했다면 그 값을 인코더에도 줍니다([「프레임 길이」](#/read/libcamera/ct-fps))
+
+## 돌려주는 때
+
+- **인코더가 놓은 뒤에**: 3에서 넣자마자 요청을 다시 넣으면, 인코더가 읽는 도중에 카메라가 그 메모리에 다음 프레임을 씁니다. 인코더의 넣는 큐에서 `VIDIOC_DQBUF`로 그 번호가 돌아온 것을 보고 나서 다시 넣습니다([「다시 넣기」](#/read/libcamera/rq-reuse))
+- **버퍼를 넉넉히**: 프레임이 카메라와 인코더에 걸쳐 있는 동안 그 버퍼는 묶여 있습니다. 구성의 `bufferCount`를 기본값보다 늘려 잡습니다([「FrameBufferAllocator」](#/read/libcamera/bf-allocator))
+- **기다릴 것이 셋**: 카메라의 끝난 요청, 인코더의 눌린 프레임, 인코더가 놓은 버퍼입니다. 인코더의 파일 기술자를 poll에 걸고, 카메라 쪽은 eventfd로 같은 루프에 잇습니다([「이벤트 루프와 잇기」](#/read/libcamera/rq-loop))
+- **끝낼 때**: 카메라를 먼저 멈추고, 인코더에 "더 넣지 않는다"고 알린 뒤 남은 것을 끝까지 꺼냅니다
+
+## 라즈베리파이 5에서는
+
+- **하드웨어 H.264 인코더가 없다**: 5에서는 넘길 장치가 없으니 이 쪽의 길을 쓸 수 없습니다. CPU로 누릅니다(「V4L2」의 [「라즈베리파이 4와 5의 차이」](#/read/v4l2/mm-pi))
+- **소프트웨어 인코더에는 복사해 넘긴다**: 버퍼를 매핑해 FFmpeg의 라이브러리(libavcodec)나 libx264에 프레임으로 넘깁니다. 이때도 줄은 stride로 셉니다
+- **두 보드에서 다 돌게 하려면**: 시작할 때 인코더 장치를 찾아보고 없으면 소프트웨어로 넘어가게 짭니다. rpicam-vid도 보드에 따라 다른 인코더를 씁니다([「rpicam-vid」](#/read/libcamera/ap-vid))
+
+## 직접 짜지 않는 길
+
+- **rpicam-vid의 출력을 받는다**: `rpicam-vid -o -`로 눌린 스트림을 표준 출력으로 받아 파이프로 읽으면, 인코더를 다루는 코드가 하나도 필요 없습니다
+- **GStreamer**: `libcamerasrc`에서 인코더 요소로 잇는 한 줄이 같은 일을 합니다. 버퍼를 넘기고 돌려받는 일을 틀이 맡습니다([「libcamerasrc」](#/read/libcamera/oh-gstreamer))
+- **직접 짜는 것은**: 프레임마다 인코더의 설정을 바꾸거나, 눌리기 전의 프레임과 눌린 프레임을 같은 프로그램에서 함께 다뤄야 할 때입니다
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 커널 6.8의 헤더, GCC 14로 컴파일만 했습니다. 카메라도 인코더도 없는 곳이라 돌려 보지 못했습니다. 넣는 큐를 평면 하나로 잡고 dmabuf 하나를 넘기는 꼴은 rpicam-apps의 H.264 인코더 코드가 하는 방식을 따랐습니다. 라즈베리파이 5에 하드웨어 H.264 인코더가 없다는 것은 「V4L2」 책에서 확인한 내용입니다. {/* 확인 필요: 파이 4에서 카메라(YUV420 1280x720)와 인코더를 이어 .h264 파일을 만들어 볼 것. 세 평면이 정말 한 dmabuf에 이어져 있는지, 카메라의 stride와 인코더의 bytesperline이 같은지, colorSpace를 안 알려 주면 색이 어떻게 달라지는지 적을 것. 돌아가는 온전한 보기를 만들면 이 쪽에 실을 것 */}
+</Note>
+
+## 정리
+
+- libcamera의 버퍼는 dmabuf라서, 그 파일 기술자를 V4L2 인코더의 넣는 큐에 넣으면 픽셀을 복사하지 않고 누를 수 있다
+- 카메라와 인코더의 포맷, 크기, 한 줄의 길이를 맞추고, 인코더가 버퍼를 놓은 뒤에야 요청을 다시 넣는다
+- 라즈베리파이 5에는 하드웨어 H.264 인코더가 없어 소프트웨어 인코더에 복사해 넘긴다
+
+## 참고 문서
+
+- [커널 문서: Memory-to-Memory Stateful Video Encoder Interface](https://docs.kernel.org/userspace-api/media/v4l/dev-encoder.html)
+- [커널 문서: Streaming I/O (DMA buffer importing)](https://docs.kernel.org/userspace-api/media/v4l/dmabuf.html)
+- [libcamera: FrameBuffer 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1FrameBuffer.html)
+- [rpicam-apps 저장소](https://github.com/raspberrypi/rpicam-apps)

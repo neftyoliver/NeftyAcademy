@@ -1,0 +1,240 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '설정 파일을 JSON으로: 주석을 허락해 읽기, 틀린 줄 알리기, 기본값으로 돌기, 찢어지지 않게 저장';
+export const terms = [];
+
+앞의 장들을 한데 모아 설정 파일을 다룹니다. 설정 파일은 사람이 고칩니다. 그래서 틀리게 적힐 수 있고, 주석을 달고 싶어 하고, 틀렸을 때 어디가 틀렸는지 알려 줘야 합니다. 프로그램이 스스로 고쳐 쓸 때에는 쓰다가 전원이 나가도 파일이 망가지지 않아야 합니다.
+
+```c nocheck pkg=libcjson
+// A settings file in JSON: read it with comments allowed, report where it
+// is wrong, fall back to defaults, and write it back without tearing it.
+#define _POSIX_C_SOURCE 200809L
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct {
+    char device[16];
+    int interval; // seconds
+    double low, high;
+} config;
+
+static const config defaults = {"node", 60, 5, 40};
+
+// Turn // and /* */ comments into spaces, in place. Line breaks stay, so
+// positions in the text still match the file.
+static void blank_comments(char *s)
+{
+    for (bool in_string = false; *s != '\0'; s++) {
+        if (in_string) {
+            if (*s == '\\' && s[1] != '\0')
+                s++;
+            else if (*s == '"')
+                in_string = false;
+        } else if (*s == '"') {
+            in_string = true;
+        } else if (s[0] == '/' && s[1] == '/') {
+            for (; *s != '\0' && *s != '\n'; s++)
+                *s = ' ';
+            s--;
+        } else if (s[0] == '/' && s[1] == '*') {
+            for (; *s != '\0' && !(s[0] == '*' && s[1] == '/'); s++)
+                if (*s != '\n')
+                    *s = ' ';
+            if (*s != '\0')
+                s[0] = s[1] = ' ';
+        }
+    }
+}
+
+// A number member in [min, max]. A missing member keeps the default.
+static bool take_real(const cJSON *o, const char *name, double min, double max,
+                      double *out)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(o, name);
+    if (item == NULL)
+        return true;
+    if (!cJSON_IsNumber(item) || !(item->valuedouble >= min) ||
+        !(item->valuedouble <= max))
+        return false;
+    *out = item->valuedouble;
+    return true;
+}
+
+// Copy the members into *c. NULL when all is well, else what was wrong.
+static const char *fill(const cJSON *root, config *c)
+{
+    if (!cJSON_IsObject(root))
+        return "the top level";
+    const char *name =
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "device"));
+    if (name == NULL || name[0] == '\0' || strlen(name) >= sizeof c->device)
+        return "device";
+    strcpy(c->device, name);
+    double interval = c->interval;
+    if (!take_real(root, "interval", 1, 3600, &interval) ||
+        interval != (int)interval)
+        return "interval";
+    c->interval = (int)interval;
+    if (!take_real(root, "low", -40, 125, &c->low))
+        return "low";
+    if (!take_real(root, "high", -40, 125, &c->high))
+        return "high";
+    return c->low < c->high ? NULL : "low and high";
+}
+
+// Load path into *out. On failure *out is untouched and why explains.
+static bool config_load(const char *path, config *out, char *why, size_t size)
+{
+    static char text[4096];
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        snprintf(why, size, "cannot open %s", path);
+        return false;
+    }
+    size_t len = fread(text, 1, sizeof text, f);
+    fclose(f);
+    if (len == sizeof text) {
+        snprintf(why, size, "%s is too large", path);
+        return false;
+    }
+    text[len] = '\0';
+    blank_comments(text);
+
+    const char *end = NULL;
+    cJSON *root = cJSON_ParseWithOpts(text, &end, true);
+    if (root == NULL) {
+        int line = 1, column = 1;
+        for (const char *p = text; p < end; p++) {
+            column = *p == '\n' ? 1 : column + 1;
+            line += *p == '\n';
+        }
+        snprintf(why, size, "%s:%d:%d: not JSON", path, line, column);
+        return false;
+    }
+    config c = defaults;
+    const char *bad = fill(root, &c);
+    cJSON_Delete(root);
+    if (bad != NULL) {
+        snprintf(why, size, "%s: bad value for %s", path, bad);
+        return false;
+    }
+    *out = c; // everything was good: hand it over in one go
+    return true;
+}
+
+// Write to a second file, ask for it to reach the disk, then rename it
+// over the old one. Nobody ever sees a half-written settings file.
+static bool config_save(const char *path, const config *c)
+{
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "device", c->device);
+    cJSON_AddNumberToObject(root, "interval", c->interval);
+    cJSON_AddNumberToObject(root, "low", c->low);
+    cJSON_AddNumberToObject(root, "high", c->high);
+    char *text = cJSON_Print(root);
+    cJSON_Delete(root);
+    FILE *f = text != NULL ? fopen(tmp, "wb") : NULL;
+    bool ok = f != NULL && fprintf(f, "%s\n", text) > 0 && fflush(f) == 0 &&
+              fsync(fileno(f)) == 0;
+    if (f != NULL)
+        ok = fclose(f) == 0 && ok;
+    cJSON_free(text);
+    return ok && rename(tmp, path) == 0;
+}
+
+static void put(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    if (f != NULL) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static void try(const char *path)
+{
+    config c = defaults;
+    char why[96];
+    if (config_load(path, &c, why, sizeof why))
+        printf("%-10s %s every %d s, limits %g to %g\n", path, c.device,
+               c.interval, c.low, c.high);
+    else
+        printf("%-10s using defaults: %s\n", path, why);
+}
+
+int main(void)
+{
+    put("good.json", "{\n  // which board this is\n  \"device\": \"node7\",\n"
+                     "  \"interval\": 30, /* seconds */\n  \"high\": 35.5\n}\n");
+    put("comma.json", "{\n  \"device\": \"node7\"\n  \"interval\": 30\n}\n");
+    put("range.json", "{\"device\": \"node7\", \"interval\": 0}");
+    try("good.json");
+    try("comma.json");
+    try("range.json");
+    try("none.json");
+
+    config c = {"node8", 10, 0, 30};
+    if (config_save("saved.json", &c))
+        try("saved.json");
+    remove("good.json");
+    remove("comma.json");
+    remove("range.json");
+    remove("saved.json");
+    return 0;
+}
+```
+
+```text
+good.json  node7 every 30 s, limits 5 to 35.5
+comma.json using defaults: comma.json:3:3: not JSON
+range.json using defaults: range.json: bad value for interval
+none.json  using defaults: cannot open none.json
+saved.json node8 every 10 s, limits 0 to 30
+```
+
+## 읽기
+
+- **크기를 정해 놓고 읽는다**: 4096바이트 버퍼에 읽고, 꽉 찼으면 너무 큰 파일로 봅니다. 설정 파일이 그보다 클 까닭이 없습니다([「믿을 수 없는 입력」](#/read/cjson/vl-untrusted))
+- **주석을 공백으로 바꾼다**: JSON에는 주석이 없지만 설정 파일에는 있으면 좋습니다. 보기의 `blank_comments`가 `//`와 `/* */`를 공백으로 덮습니다. 문자열 안은 건드리지 않고 줄 바꿈은 남깁니다
+- **`cJSON_Minify`를 쓰지 않은 까닭**: 그 함수도 주석을 지우지만 글을 앞으로 당깁니다. 그러면 틀린 자리의 줄 번호가 원래 파일과 맞지 않습니다([「Print와 PrintUnformatted」](#/read/cjson/pr-print))
+- **틀린 자리를 줄과 칸으로 알린다**: 쉼표가 빠진 파일에서 `comma.json:3:3`이 나왔습니다. 편집기가 알아보는 꼴입니다([「오류 위치」](#/read/cjson/ps-error))
+- **값 하나만 받는다**: `require_null_terminated`를 켰습니다. 닫는 괄호 뒤에 잘못 붙은 글을 놓치지 않습니다
+
+## 확인하고 넘기기
+
+- **기본값에서 시작한다**: `config c = defaults`에 파일의 값을 덮습니다. 파일에 없는 항목은 기본값이 남습니다. 첫 파일에 `low`가 없어 5가 나왔습니다([「없을 때의 값」](#/read/cjson/ac-default))
+- **없는 것과 틀린 것을 가른다**: `take_real`은 항목이 없으면 참을, 있는데 수가 아니거나 범위 밖이면 거짓을 돌려줍니다([「범위」](#/read/cjson/vl-range))
+- **다 맞을 때에만 넘긴다**: `*out = c`는 맨 끝에 한 번입니다. 실패하면 받은 구조체는 그대로입니다([「구조체로」](#/read/cjson/mp-to-struct))
+- **파일이 없거나 틀리면 어떻게 할지를 정한다**: 보기는 까닭을 알리고 기본값으로 돕니다. 틀린 설정으로는 아예 시작하지 않는 쪽이 맞는 장치도 있습니다. 어느 쪽이든 까닭을 기록에 남깁니다
+
+## 쓰기
+
+- **보기 좋은 꼴로 적는다**: 사람이 다시 열어 볼 파일입니다. `cJSON_Print`를 씁니다
+- **다른 이름으로 다 적고 이름을 바꾼다**: 설정 파일에 바로 쓰다가 프로그램이 죽거나 전원이 나가면 반쯤 적힌 파일이 남고, 다음에 켰을 때 읽지 못합니다. 보기는 `.tmp`에 적고, `fsync`로 디스크에 내려 달라고 하고, `rename`으로 바꿉니다. `rename`이 도는 동안 그 이름은 옛 파일이나 새 파일 가운데 하나를 가리킵니다
+- **프로그램이 적으면 주석이 사라진다**: 나무에는 주석이 없습니다. 사람이 고치는 파일과 프로그램이 고치는 파일을 나누는 것이 깔끔합니다
+- **적은 것을 다시 읽어 본다**: 보기는 저장한 파일을 읽는 함수에 넣어 확인합니다
+
+## 돌면서 바꾸기
+
+- **바뀐 항목만 받아 겹친다**: 돌고 있는 기기의 설정은 Merge Patch로 받습니다. 지금 설정에 겹치고, 전체를 다시 확인하고, 맞으면 저장합니다([「Merge Patch」](#/read/cjson/ut-merge))
+- **옛 파일을 하나 남긴다**: 저장하기 전에 지금 파일을 `.bak`으로 남기면 새 설정이 말썽일 때 돌아갈 곳이 있습니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 파일은 프로그램이 도는 폴더에 만들었다가 지웁니다. `blank_comments`는 보기와 따로 여섯 가지 글(문자열 안의 `//`, 이스케이프된 따옴표, 닫히지 않은 주석 들)로 돌려 보았습니다. POSIX는 `rename`이 도는 동안 새 이름이 옛 파일이나 새 파일 가운데 하나를 가리킨다고 정하고, 전원이 나갔을 때의 일은 적지 않습니다. 이렇게 저장한 것이 전원이 나가도 안전한지는 전원을 끊어 시험하지 않았습니다. 폴더까지 `fsync`해야 이름 바꾸기가 디스크에 남는다는 이야기는 다루지 않았습니다. SD 카드에서의 동작도 확인하지 않았습니다.
+{/* 확인 필요: 저장 도중에 전원을 끊는 시험을 라즈베리파이의 SD 카드에서 해 볼 것. 폴더의 fsync 가 필요한지도 「임베디드 리눅스 시스템」을 쓸 때 정리할 것 */}
+</Note>
+
+## 정리
+
+- 읽을 때에는 크기를 끊고, 주석을 공백으로 바꾸고, 틀린 자리를 줄과 칸으로 알린다
+- 기본값에 파일의 값을 덮고, 다 맞을 때에만 넘긴다. 실패하면 까닭을 알리고 정해 둔 대로 한다
+- 쓸 때에는 다른 이름으로 다 적은 뒤에 `rename`으로 바꾼다
+
+## 참고 문서
+
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [POSIX.1-2017: rename](https://pubs.opengroup.org/onlinepubs/9699919799/functions/rename.html)

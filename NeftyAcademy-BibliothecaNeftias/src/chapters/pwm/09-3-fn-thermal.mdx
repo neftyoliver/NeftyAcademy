@@ -1,0 +1,122 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '팬을 커널의 열 관리에 맡기기: 온도 단계와 되돌아오는 여유, 5의 기본값과 dtparam, hwmon의 pwm1';
+export const terms = [];
+
+보드를 식히는 팬은 프로그램이 돌리지 않는 것이 낫습니다. 프로그램이 죽거나 아직 뜨지 않았을 때에도 팬은 돌아야 하기 때문입니다. 커널에는 온도를 보고 팬의 단계를 오르내리는 장치가 있고, 라즈베리파이 5의 팬 단자는 처음부터 그렇게 엮여 있습니다. 이 쪽은 그 규칙과 값을 바꾸는 법을 봅니다.
+
+## 단계가 오르내리는 규칙
+
+```c
+// 온도에 따라 팬의 단계를 오르내리는 규칙을 5의 기본값으로 흉내 낸다
+#include <stdio.h>
+
+enum { LEVELS = 4 };
+static const double trip_c[LEVELS] = {50, 60, 67.5, 75};   // 단계가 켜지는 온도
+static const double hysteresis_c = 5;                      // 꺼질 때의 여유
+static const int fan_pwm[LEVELS + 1] = {0, 75, 125, 175, 250};     // 세기(0~255)
+
+static bool active[LEVELS];
+
+// 온도 하나를 받아 단계를 고친다. 켜질 때와 꺼질 때의 문턱이 다르다
+static int step(double celsius) {
+    int level = 0;
+    for (int i = 0; i < LEVELS; ++i) {
+        if (celsius >= trip_c[i])
+            active[i] = true;
+        else if (celsius < trip_c[i] - hysteresis_c)
+            active[i] = false;
+        if (active[i])
+            level = i + 1;
+    }
+    return level;
+}
+
+int main(void) {
+    const double temps[] = {45, 52, 58, 61, 66, 68, 76, 72,
+                            69, 63, 61, 56, 51, 46, 44};
+    printf("temp   level  pwm  duty\n");
+    for (size_t i = 0; i < sizeof temps / sizeof temps[0]; ++i) {
+        const int level = step(temps[i]);
+        printf("%4.0f C  %5d  %3d  %3.0f%%\n", temps[i], level, fan_pwm[level],
+               100.0 * fan_pwm[level] / 255);
+    }
+}
+```
+
+```text
+temp   level  pwm  duty
+  45 C      0    0    0%
+  52 C      1   75   29%
+  58 C      1   75   29%
+  61 C      2  125   49%
+  66 C      2  125   49%
+  68 C      3  175   69%
+  76 C      4  250   98%
+  72 C      4  250   98%
+  69 C      3  175   69%
+  63 C      3  175   69%
+  61 C      2  125   49%
+  56 C      2  125   49%
+  51 C      1   75   29%
+  46 C      1   75   29%
+  44 C      0    0    0%
+```
+
+- **5의 기본값으로 흉내 냈다**: 50, 60, 67.5, 75도에서 한 단계씩 오르고, 단계마다의 세기는 255를 가득으로 75, 125, 175, 250입니다
+- **내려올 때의 문턱은 5도 아래다**: 76도에서 넷째 단계에 올랐다가 72도에서는 그대로이고, 70도 아래인 69도에서 셋째로 내려옵니다. 이 여유가 없으면 문턱 언저리에서 팬이 오르락내리락합니다
+- **같은 온도라도 오는 길에 따라 단계가 다르다**: 61도는 올라가는 길에도 내려가는 길에도 둘째 단계이지만, 63도는 내려가는 길에서 셋째입니다
+- **세기는 PWM의 켜진 비율이 된다**: 75는 29%, 250은 98%입니다. 드라이버가 이 수를 주기에 견줘 켜진 시간으로 바꿉니다
+- **규칙만 옮긴 것이다**: 커널의 열 관리가 단계를 고르는 실제 코드는 이보다 복잡합니다
+
+## 값을 바꾸기
+
+```text
+dtparam=fan_temp0=55000,fan_temp0_hyst=5000,fan_temp0_speed=100
+dtparam=fan_temp3=70000,fan_temp3_speed=255
+```
+
+- **`config.txt`의 `dtparam`으로 바꾼다**: 단계 0부터 3까지 온도(`fan_tempN`), 여유(`fan_tempN_hyst`), 세기(`fan_tempN_speed`)가 있습니다. 온도는 천분의 일 도입니다(「라즈베리파이 시작하기」의 [「config.txt와 cmdline.txt」](#/read/sbc-start/cfg-config-txt))
+- **5에서만 듣는다**: README가 이 매개변수들에 "Pi5 only"라고 적습니다
+- **조용하게 하려면 온도를 올리고, 식히려면 세기를 올린다**: 첫 단계의 온도를 올리면 팬이 늦게 돌기 시작합니다. 보드가 스스로 속도를 낮추는 온도보다는 아래에 둡니다(「라즈베리파이 시작하기」의 [「온도와 스로틀링 확인하기」](#/read/sbc-start/care-thermal))
+
+## 지금 상태 보기
+
+```sh
+cat /sys/class/thermal/thermal_zone0/temp       # 온도. 천분의 일 도
+cat /sys/class/hwmon/hwmon*/pwm1                # 팬의 세기(0~255)
+cat /sys/class/hwmon/hwmon*/fan1_input          # 분당 회전수
+cat /sys/class/thermal/cooling_device*/cur_state    # 지금의 단계
+```
+
+- **`pwm1`에 적으면 손으로 돌릴 수 있다**: 0부터 255까지입니다. 다만 온도가 다음 문턱을 넘으면 커널이 제 값으로 다시 적습니다
+- **이 채널은 sysfs의 PWM으로 내놓을 수 없다**: 커널의 드라이버가 쥐고 있어서 export가 `EBUSY`입니다([「pwmchip과 export」](#/read/pwm/sy-export))
+- **회전수는 같은 자리에서 읽는다**: [「회전수 읽기」](#/read/pwm/fn-tach)에서 본 `fan1_input`입니다
+
+## 4까지의 보드에서
+
+| 오버레이 | 하는 일 | 기본값 |
+|---|---|---|
+| `gpio-fan` | 핀 하나로 켜고 끈다 | GPIO 12, 55도에서 켜고 10도 아래에서 끈다 |
+| `pwm-gpio-fan` | 소프트웨어 PWM으로 네 단계 | GPIO 18, 55·60·67.5·75도 |
+
+- **`pwm-gpio-fan`은 커널 안의 소프트웨어 PWM을 쓴다**: 하드웨어 채널을 쓰지 않습니다. 팬은 폭이 조금 흔들려도 괜찮은 장치입니다([「소프트웨어 PWM을 써도 되는 경우」](#/read/pwm/ex-soft))
+- **기본 세기는 114, 152, 204, 255다**: 45%, 60%, 80%, 100%입니다. 매개변수의 이름은 5의 것과 같은 꼴입니다
+- **프로그램으로 돌리던 것을 옮긴다**: 온도를 읽어 PWM을 적는 프로그램을 따로 돌리고 있었다면, 이 오버레이 한 줄이 같은 일을 프로그램 없이 합니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 규칙을 옮겨 적은 모형입니다. 보드의 온도와 팬을 본 것이 아닙니다. 5의 온도와 여유, 세기의 기본값과 `dtparam`의 이름, `gpio-fan`과 `pwm-gpio-fan`의 기본값은 라즈베리파이 커널 rpi-6.12.y의 오버레이 README에서, 팬 노드의 단계(0, 75, 125, 175, 250)와 온도마다 단계를 잇는 표는 bcm2712-rpi-5-b.dts에서, `pwm1`과 `fan1_input`은 리눅스 커널 6.12의 pwm-fan 문서에서 읽었습니다. `dtparam` 줄의 값(55000, 100, 70000, 255)은 꼴을 보이려고 지어낸 것입니다.
+{/* 확인 필요: 5에서 온도가 오르내릴 때 단계가 실제로 이렇게 바뀌는지, pwm1에 손으로 적은 값이 언제 덮이는지, thermal_zone0과 cooling_device의 경로가 맞는지는 보지 못했다. 커널의 열 관리(step_wise)가 여유를 다루는 방식은 소스로 확인하지 않았다 */}
+</Note>
+
+## 정리
+
+- 커널은 온도가 문턱을 넘으면 팬의 단계를 올리고, 문턱보다 여유만큼 내려가야 단계를 내린다
+- 5의 팬은 50, 60, 67.5, 75도의 네 단계가 기본이고 `dtparam=fan_tempN…`으로 바꾼다
+- 4까지의 보드는 `gpio-fan`이나 `pwm-gpio-fan` 오버레이로 같은 일을 프로그램 없이 시킨다
+
+## 참고 문서
+
+- [라즈베리파이 커널 rpi-6.12.y: overlays/README(fan_temp0~3, gpio-fan, pwm-gpio-fan)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/README)
+- [라즈베리파이 커널 rpi-6.12.y: arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts(cooling_fan, cooling_maps)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts)
+- [리눅스 커널 6.12: Documentation/hwmon/pwm-fan.rst](https://github.com/torvalds/linux/blob/v6.12/Documentation/hwmon/pwm-fan.rst)

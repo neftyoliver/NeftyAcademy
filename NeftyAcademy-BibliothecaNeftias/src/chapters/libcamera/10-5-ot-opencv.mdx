@@ -1,0 +1,118 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '카메라의 버퍼를 복사 없이 cv::Mat으로 감싸기: 한 줄의 길이, BGR 순서, 옮겨 둘 때, YUV420일 때';
+export const terms = ['cv::Mat'];
+
+OpenCV의 함수는 모두 `cv::Mat`을 받습니다. `cv::Mat`은 이미 있는 메모리를 감싸기만 할 수도 있어서, 카메라의 버퍼를 매핑한 주소를 그대로 넘기면 복사 없이 OpenCV의 함수를 쓸 수 있습니다. 이 쪽은 감싸는 법과, 그때 지켜야 할 것을 봅니다. OpenCV 자체는 「OpenCV」 책에서 다룹니다.
+
+## 카메라를 OpenCV에 맞춰 구성한다
+
+- **RGB888로 받는다**: OpenCV의 색 그림은 파랑, 초록, 빨강의 순서로 3바이트씩입니다. libcamera의 `formats::RGB888`이 메모리에 바로 그 순서로 놓입니다. 이름과 달리 BGR입니다([「크기와 픽셀 포맷」](#/read/libcamera/cf-stream))
+- **색 변환을 ISP에 맡기는 셈이다**: YUV로 받아 OpenCV로 바꾸면 CPU가 그 일을 합니다. 처음부터 RGB888을 청하면 ISP가 해 줍니다
+- **처리할 크기로 받는다**: 큰 프레임을 받아 `cv::resize`로 줄이지 말고, 필요한 크기의 스트림을 청합니다. 줄이는 일도 ISP가 합니다([「스트림 둘 이상」](#/read/libcamera/cf-multi))
+
+## 감싸기
+
+```cpp pkg=opencv4 flags=-Wno-deprecated-enum-enum-conversion nocheck
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
+int main()
+{
+    /* 카메라가 준 RGB888 버퍼를 흉내 낸다: 1000x700, 한 줄 3008바이트 */
+    const int w = 1000, h = 700, stride = 3008;
+    std::vector<uint8_t> buf(static_cast<size_t>(stride) * h, 0);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t *p = &buf[static_cast<size_t>(y) * stride + x * 3];
+            p[0] = 10;      /* B */
+            p[1] = 20;      /* G */
+            p[2] = 200;     /* R */
+        }
+
+    /* 버퍼를 감싸기만 한다. 복사하지 않는다 */
+    cv::Mat frame(h, w, CV_8UC3, buf.data(), stride);
+    std::printf("감싼 것: 같은 메모리 %s, 한 줄 %zu바이트, 이어져 있다 %s\n",
+                frame.data == buf.data() ? "그렇다" : "아니다",
+                static_cast<size_t>(frame.step),
+                frame.isContinuous() ? "그렇다" : "아니다");
+
+    const cv::Vec3b px = frame.at<cv::Vec3b>(20, 10);   /* (행, 열) */
+    std::printf("(10, 20)의 픽셀: B %d, G %d, R %d\n", px[0], px[1], px[2]);
+
+    /* 버퍼를 돌려준 뒤에도 쓸 것이면 옮겨 둔다 */
+    cv::Mat own = frame.clone();
+    std::printf("옮긴 것: 같은 메모리 %s, 한 줄 %zu바이트, 이어져 있다 %s\n",
+                own.data == buf.data() ? "그렇다" : "아니다",
+                static_cast<size_t>(own.step),
+                own.isContinuous() ? "그렇다" : "아니다");
+
+    /* OpenCV의 함수는 감싼 것을 그대로 받는다 */
+    cv::Mat gray;
+    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+    std::printf("회색: %dx%d, 채널 %d, (10, 20)의 값 %d\n", gray.cols, gray.rows,
+                gray.channels(), gray.at<uint8_t>(20, 10));
+    return 0;
+}
+```
+
+```text
+감싼 것: 같은 메모리 그렇다, 한 줄 3008바이트, 이어져 있다 아니다
+(10, 20)의 픽셀: B 10, G 20, R 200
+옮긴 것: 같은 메모리 아니다, 한 줄 3000바이트, 이어져 있다 그렇다
+회색: 1000x700, 채널 1, (10, 20)의 값 73
+```
+
+- **다섯째 인자가 한 줄의 길이다**: `cv::Mat(높이, 너비, 타입, 주소, 한 줄의 바이트 수)`입니다. 여기에 구성의 `stride`를 줍니다. 빼먹으면 OpenCV는 한 줄을 `너비 × 3`바이트로 보고, 줄 끝에 남는 바이트가 있는 버퍼에서는 그림이 비스듬히 밀립니다([「평면과 stride」](#/read/libcamera/bf-planes))
+- **높이가 먼저다**: 생성자도 `at`도 (행, 열)의 순서입니다. (x, y)로 쓰던 버릇대로 적으면 뒤집힙니다
+- **이어져 있지 않다**: 줄 끝에 남는 바이트가 있으면 `isContinuous()`가 거짓입니다. OpenCV의 함수는 이것을 알아서 다루지만, `data`를 한 덩어리로 보고 직접 훑는 코드는 틀립니다
+- **clone이 옮긴다**: `clone()`은 새 메모리에 픽셀을 옮기고, 그때 남는 바이트를 빼서 한 줄이 3,000바이트인 이어진 행렬이 됩니다
+- **73은 회색으로 바꾼 값이다**: 0.299 × 200 + 0.587 × 20 + 0.114 × 10을 반올림한 것입니다. 빨강을 200으로 채운 것이 빨강으로 읽혔다는 뜻이니, 순서가 맞습니다
+
+## 감싼 행렬의 수명
+
+- **Mat은 버퍼의 주인이 아니다**: 감싼 `cv::Mat`은 메모리를 가리키기만 하고, 사라질 때도 그 메모리를 놓지 않습니다. 매핑을 푸는 것은 여전히 프로그램의 일입니다([「dmabuf를 매핑해 읽기」](#/read/libcamera/bf-mmap))
+- **요청을 다시 넣으면 내용이 바뀐다**: 카메라가 같은 메모리에 다음 프레임을 씁니다. 감싼 행렬을 다른 스레드에 넘겨 놓고 요청을 다시 넣으면, 처리하는 도중에 그림이 바뀝니다([「다시 넣기」](#/read/libcamera/rq-reuse))
+- **두 가지 길**: 처리를 끝낸 뒤에 요청을 다시 넣거나, `clone()`으로 옮겨 놓고 바로 다시 넣습니다. 처리가 프레임 간격보다 오래 걸리면 옮기는 쪽이 카메라를 막지 않습니다
+- **쓰려면 쓸 수 있게 매핑한다**: 프레임 위에 `cv::rectangle` 같은 것으로 그려 넣으려면 매핑할 때 `PROT_WRITE`를 함께 줍니다. 읽기만으로 매핑한 메모리에 쓰면 프로그램이 죽습니다
+
+## YUV420으로 받았을 때
+
+- **밝기만 쓸 것이면 가장 싸다**: 첫 평면이 그대로 회색 그림입니다. `cv::Mat(높이, 너비, CV_8UC1, Y의 주소, stride)`로 감싸면 색 변환 없이 회색 그림을 얻습니다. 움직임을 찾거나 마커를 읽는 일은 대개 회색으로 충분합니다
+- **색으로 바꾸려면**: `cv::cvtColor`에 `cv::COLOR_YUV2BGR_I420`을 줍니다. 입력은 높이가 1.5배인 한 채널 행렬 하나이고, 세 평면이 남는 바이트 없이 이어져 있어야 합니다
+- **stride가 너비와 다르면**: 세 평면을 한 행렬로 감쌀 수 없습니다. 줄 단위로 옮겨 이어 붙인 뒤에 바꾸거나, 처음부터 RGB888로 받습니다([「파일로 저장」](#/read/libcamera/ot-save))
+
+## VideoCapture와 무엇이 다른가
+
+- **VideoCapture는 V4L2로 연다**: `cv::VideoCapture(0)`은 `/dev/video0`을 V4L2 장치로 엽니다. USB 웹캠은 이렇게 열리지만, 라즈베리파이의 카메라 모듈은 libcamera를 거쳐야 해서 이 방법으로는 그림이 나오지 않습니다([「V4L2 호환 층」](#/read/libcamera/oh-v4l2))
+- **GStreamer를 거치는 길**: OpenCV가 GStreamer와 함께 빌드되어 있으면 `libcamerasrc`로 시작하는 파이프라인 문자열을 `cv::VideoCapture`에 줄 수 있습니다. 짧지만 프레임마다의 컨트롤과 메타데이터는 손에 닿지 않습니다
+- **직접 잇는 길이 이 쪽이다**: libcamera로 받아 `cv::Mat`으로 감싸면 노출과 초점, 타임스탬프를 모두 쥔 채로 OpenCV를 씁니다. 같은 이야기를 OpenCV 쪽에서 보는 것은 「OpenCV」의 [「라즈베리파이 카메라 잇기」](#/read/opencv/io-pi-camera)의 몫입니다
+
+## 빌드
+
+```sh
+sudo apt install libopencv-dev
+pkg-config --cflags --libs opencv4
+```
+
+- **필요한 모듈만 잇는다**: `pkg-config`는 OpenCV의 모든 모듈을 늘어놓습니다. CMake에서는 `find_package(OpenCV REQUIRED COMPONENTS core imgproc)`처럼 쓰는 것만 적습니다([「CMake로 잇기」](#/read/libcamera/bd-cmake))
+- **C++20에서 나는 경고**: OpenCV 4.6의 헤더는 C++20으로 컴파일하면 열거형끼리 더한다는 경고를 여럿 냅니다. 헤더의 문제라 고칠 수 없으니 `-Wno-deprecated-enum-enum-conversion`으로 끕니다
+
+<Note>
+보기는 우분투 24.04의 OpenCV 4.6.0과 GCC 14로 돌렸습니다. 카메라가 없어 버퍼는 손으로 만든 것입니다. YUV420 쪽은 640×480의 흰 프레임을 `COLOR_YUV2BGR_I420`으로 바꿔 흰색(255, 255, 255)이 나오는 것과, 첫 평면을 회색 행렬로 감싸 평균이 넣은 값과 같은 것까지만 확인했습니다. C++20 경고는 GCC 14에서 본 것입니다. `cv::VideoCapture`가 파이 카메라를 못 여는 것과 GStreamer를 거치는 길은 해 보지 못하고 적었습니다. {/* 확인 필요: 파이 카메라에서 RGB888 스트림을 감싸 cv::imwrite로 저장해 색과 줄이 맞는지 볼 것(stride가 너비 x 3과 다른 크기로도). cv::VideoCapture(0)이 파이 카메라에서 어떻게 실패하는지, libcamerasrc 파이프라인으로는 열리는지 적을 것. 라즈베리파이 OS의 OpenCV 판과 C++20 경고가 나는지도 */}
+</Note>
+
+## 정리
+
+- 카메라를 `RGB888`로 구성하면 메모리의 순서가 OpenCV의 BGR과 같아, 매핑한 주소를 `cv::Mat`으로 감싸기만 하면 된다
+- 감쌀 때 한 줄의 길이로 stride를 주고, 요청을 다시 넣기 전에 처리를 끝내거나 `clone()`으로 옮겨 둔다
+- 밝기만 필요하면 YUV420의 첫 평면을 회색 행렬로 감싸는 것이 가장 싸다
+
+## 참고 문서
+
+- [OpenCV: cv::Mat 클래스](https://docs.opencv.org/4.x/d3/d63/classcv_1_1Mat.html)
+- [OpenCV: Color Space Conversions (cvtColor)](https://docs.opencv.org/4.x/d8/d01/group__imgproc__color__conversions.html)
+- [libcamera: PixelFormat 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1PixelFormat.html)

@@ -1,0 +1,95 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '전역 초기화와 정리, 핸들의 한살이, duphandle로 베끼기, reset으로 되돌리기, cleanup이 닫는 것';
+export const terms = ['~curl_easy_init', '~curl_easy_cleanup', '~curl_global_cleanup', 'curl_easy_duphandle', 'curl_easy_reset'];
+
+libcurl을 쓰는 프로그램에는 시작과 끝이 두 겹 있습니다. 프로그램 전체에 한 번 하는 전역 초기화와, 전송마다 쓰는 핸들입니다. 이 장의 예제는 모두 프로그램이 스스로 만든 파일을 `file://`로 받습니다. 서버 없이 어디서나 같은 결과가 나오게 하려는 것입니다.
+
+## 전역 초기화
+
+- **프로그램에 한 번, 가장 먼저**: `curl_global_init`은 다른 libcurl 함수보다 먼저 부릅니다. 0이 아닌 값이 돌아오면 libcurl을 쓸 수 없습니다. 끝낼 때는 `curl_global_cleanup`을 부릅니다
+- **플래그는 `CURL_GLOBAL_DEFAULT`면 된다**: TLS와, 윈도에서는 소켓 라이브러리까지 초기화합니다. `CURL_GLOBAL_ALL`은 알려진 것을 모두 켭니다
+- **여러 번 불러도 된다**: libcurl이 부른 횟수를 세므로, 프로그램이 쓰는 다른 라이브러리가 안에서 또 불러도 괜찮습니다. 짝을 맞춰 정리하면 됩니다
+- **잊으면 `curl_easy_init`이 대신 부르지만 기대지 않는다**: 전역 초기화가 스레드에 안전하지 않은 기기에서는 위험하고, 짝이 되는 정리도 없게 됩니다. 스레드에 안전한지는 [「libcurl」](#/read/libcurl/ov-library)에서 본 threadsafe 표시로 압니다
+
+## 핸들의 한살이
+
+```c pkg=libcurl
+#define _POSIX_C_SOURCE 200809L /* getcwd */
+#include <stdio.h>
+#include <unistd.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    /* 받을 파일과 그 file:// 주소 */
+    FILE *f = fopen("hello.txt", "w");
+    if (!f)
+        return 1;
+    fputs("안녕, libcurl\n", f);
+    fclose(f);
+    char cwd[512], url[600];
+    if (!getcwd(cwd, sizeof cwd))
+        return 1;
+    snprintf(url, sizeof url, "file://%s/hello.txt", cwd);
+
+    CURLcode rc = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (rc != CURLE_OK) {
+        fprintf(stderr, "전역 초기화 실패: %s\n", curl_easy_strerror(rc));
+        return 1;
+    }
+    CURL *h = curl_easy_init();
+    if (!h) {
+        fprintf(stderr, "핸들을 만들지 못했다\n");
+        curl_global_cleanup();
+        return 1;
+    }
+
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_perform(h);                   /* 1. 원래 핸들 */
+
+    CURL *copy = curl_easy_duphandle(h);    /* 옵션을 베낀 새 핸들 */
+    if (copy) {
+        curl_easy_perform(copy);            /* 2. 베낀 핸들 */
+        curl_easy_cleanup(copy);
+    }
+
+    curl_easy_reset(h);                     /* 옵션을 처음으로 되돌린다 */
+    rc = curl_easy_perform(h);              /* 3. 이제 URL이 없다 */
+    printf("되돌린 뒤 %d: %s\n", (int)rc, curl_easy_strerror(rc));
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+안녕, libcurl
+안녕, libcurl
+되돌린 뒤 3: URL using bad/illegal format or missing URL
+```
+
+- **`curl_easy_init`의 NULL을 확인한다**: NULL이 돌아오면 그 핸들로는 아무것도 할 수 없습니다. 전역 초기화를 정리하고 끝냅니다
+- **duphandle은 옵션만 베낀다**: 새 핸들은 옵션을 모두 물려받아 같은 파일을 받았습니다. 열어 둔 연결, TLS 세션, 쿠키 같은 상태는 물려받지 않습니다. 두 핸들은 따로 정리합니다
+- **reset은 옵션만 되돌린다**: 막 만든 핸들처럼 옵션이 기본값으로 돌아가서, 셋째 전송은 URL이 없다는 3번 오류로 끝났습니다. 열어 둔 연결, DNS 캐시, 쿠키는 그대로 남습니다
+- **cleanup은 연결까지 닫는다**: 핸들이 열어 둔 연결을 모두 닫고 메모리를 놓습니다. 그 뒤로 핸들을 쓰면 안 되고, NULL을 넘기면 아무 일도 하지 않습니다. 전송을 더 할 거라면 정리하지 말고 다시 씁니다([「핸들 재사용」](#/read/libcurl/ru-handle))
+- **핸들 하나는 한 번에 한 곳에서만 쓴다**: 같은 핸들로 두 스레드가 동시에 perform을 부르면 안 됩니다. 전송을 나란히 돌리려면 핸들을 여럿 만듭니다([「스레드」](#/read/libcurl/threads))
+
+<Note>
+출력은 맥의 libcurl 8.7.1(Apple clang)에서 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 결과가 나왔습니다. `_POSIX_C_SOURCE`는 `-std=c23`으로 컴파일할 때 glibc가 `getcwd`를 보여 주게 하려고 둔 것입니다. 함수마다의 약속은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- `curl_global_init`은 프로그램 처음에 한 번, `curl_global_cleanup`은 끝에 한 번 부른다
+- 핸들은 `curl_easy_init`으로 얻고 NULL을 확인한다. duphandle은 옵션만 베끼고, reset은 옵션만 되돌린다
+- `curl_easy_cleanup`은 핸들의 연결까지 닫는다. 전송을 더 할 핸들은 정리하지 않고 다시 쓴다
+
+## 참고 문서
+
+- [curl_global_init](https://curl.se/libcurl/c/curl_global_init.html)
+- [curl_easy_init](https://curl.se/libcurl/c/curl_easy_init.html)
+- [curl_easy_duphandle](https://curl.se/libcurl/c/curl_easy_duphandle.html)
+- [curl_easy_reset](https://curl.se/libcurl/c/curl_easy_reset.html)
+- [curl_easy_cleanup](https://curl.se/libcurl/c/curl_easy_cleanup.html)

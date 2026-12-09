@@ -1,0 +1,135 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '_MPLANE 버퍼 형과 pix_mp, 색 평면과 메모리 평면의 수는 다르다, 평면마다 매핑하기';
+export const terms = ['v4l2_pix_format_mplane', 'v4l2_plane', 'V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE', 'V4L2_CAP_VIDEO_CAPTURE_MPLANE', 'VIDEO_MAX_PLANES'];
+
+지금까지는 프레임 한 장이 메모리 한 덩어리에 들어 있었습니다. V4L2에는 한 장을 여러 덩어리에 나눠 담는 길이 따로 있고, 이것을 여러 평면(multi-planar) API라고 합니다. 라즈베리파이의 코덱과 ISP 노드, 많은 SoC의 카메라 노드가 이 API만 받습니다.
+
+## 두 가지 API
+
+| | 평면 하나 | 여러 평면 |
+| --- | --- | --- |
+| 버퍼 형 | `V4L2_BUF_TYPE_VIDEO_CAPTURE` | `V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE` |
+| 포맷 구조체 | `fmt.pix` | `fmt.pix_mp` |
+| 능력 비트 | `V4L2_CAP_VIDEO_CAPTURE` | `V4L2_CAP_VIDEO_CAPTURE_MPLANE` |
+
+- **장치가 정한다**: 어느 API를 쓸지는 프로그램이 고르는 것이 아니라 드라이버가 정해 둔 것입니다. `VIDIOC_QUERYCAP`의 `device_caps`를 보고 갈라 탑니다([「VIDIOC_QUERYCAP」](#/read/v4l2/qr-cap))
+- **웹캠은 평면 하나**: uvcvideo는 평면 하나짜리 API만 받습니다. `_MPLANE` 형으로 포맷을 청하면 `EINVAL`이 납니다
+- **ioctl은 같다**: `VIDIOC_S_FMT`, `VIDIOC_REQBUFS`, `VIDIOC_QBUF`를 그대로 쓰고, 넘기는 구조체의 `type`과 그 안에서 읽는 자리만 다릅니다
+
+## 색 평면과 메모리 평면
+
+여기서 "평면"은 두 가지 뜻으로 쓰여 헷갈립니다.
+
+- **색 평면**: 픽셀 포맷의 짜임입니다. NV12는 Y 평면과 CbCr 평면, 둘로 되어 있습니다([「NV12와 YUV420」](#/read/v4l2/px-nv12))
+- **메모리 평면**: 따로 잡힌 버퍼의 수입니다. `num_planes`가 세는 것은 이쪽입니다
+- **NV12는 메모리 평면이 하나**: Y 뒤에 CbCr을 이어 붙여 한 덩어리로 줍니다. 여러 평면 API로 받아도 `num_planes`는 1입니다
+- **NV12M은 메모리 평면이 둘**: 같은 픽셀 짜임인데 Y와 CbCr을 따로 잡은 버퍼에 줍니다. FourCC도 `NM12`로 다릅니다. 이름 끝의 M이 "메모리가 나뉘어 있다"는 표시입니다
+
+## 평면마다 묻기
+
+```c nocheck
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <linux/videodev2.h>
+
+static int xioctl(int fd, unsigned long req, void *arg)
+{
+    int r;
+    do
+        r = ioctl(fd, req, arg);
+    while (r == -1 && errno == EINTR);
+    return r;
+}
+
+static int fail(const char *what)
+{
+    perror(what);
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    const char *dev = argc > 1 ? argv[1] : "/dev/video0";
+    int fd = open(dev, O_RDWR);
+    if (fd < 0)
+        return fail(dev);
+
+    struct v4l2_capability cap;
+    if (xioctl(fd, VIDIOC_QUERYCAP, &cap) < 0)
+        return fail("VIDIOC_QUERYCAP");
+    if (!(cap.device_caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE)) {
+        fprintf(stderr, "여러 평면 캡처 장치가 아니다\n");
+        return 1;
+    }
+
+    /* 포맷은 fmt.pix가 아니라 fmt.pix_mp에 있다 */
+    struct v4l2_format fmt = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE};
+    if (xioctl(fd, VIDIOC_G_FMT, &fmt) < 0)
+        return fail("VIDIOC_G_FMT");
+    struct v4l2_pix_format_mplane *mp = &fmt.fmt.pix_mp;
+    printf("%ux%u, 메모리 평면 %u개\n", mp->width, mp->height, mp->num_planes);
+    for (unsigned i = 0; i < mp->num_planes; i++)
+        printf("  평면 %u: 한 줄 %u바이트, 모두 %u바이트\n", i,
+               mp->plane_fmt[i].bytesperline, mp->plane_fmt[i].sizeimage);
+
+    struct v4l2_requestbuffers req = {
+        .count = 1,
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+        .memory = V4L2_MEMORY_MMAP,
+    };
+    if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0)
+        return fail("VIDIOC_REQBUFS");
+
+    /* 버퍼를 물을 때는 평면 배열을 함께 넘긴다 */
+    struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+    struct v4l2_buffer b = {
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+        .memory = V4L2_MEMORY_MMAP,
+        .index = 0,
+        .length = VIDEO_MAX_PLANES,             /* 배열의 칸 수 */
+        .m.planes = planes,
+    };
+    if (xioctl(fd, VIDIOC_QUERYBUF, &b) < 0)
+        return fail("VIDIOC_QUERYBUF");
+    for (unsigned i = 0; i < mp->num_planes; i++)
+        printf("  버퍼 0의 평면 %u: %u바이트, mmap 오프셋 %u\n", i,
+               planes[i].length, planes[i].m.mem_offset);
+
+    req.count = 0;                              /* 버퍼를 돌려준다 */
+    xioctl(fd, VIDIOC_REQBUFS, &req);
+    close(fd);
+    return 0;
+}
+```
+
+- **length의 뜻이 바뀐다**: 평면 하나짜리에서 `v4l2_buffer.length`는 버퍼의 바이트 수였습니다. 여러 평면에서는 `m.planes`가 가리키는 배열의 칸 수입니다. 바이트 수는 평면마다의 `planes[i].length`에 있습니다
+- **매핑도 평면마다**: `planes[i].m.mem_offset`과 `planes[i].length`로 평면 하나씩 `mmap`합니다. 버퍼 넷에 평면 둘이면 매핑은 여덟 번입니다([「버퍼 요청과 매핑」](#/read/v4l2/bf-reqbufs))
+- **QBUF와 DQBUF에도 배열을**: 넣고 꺼낼 때마다 `m.planes`와 `length`를 채워 넘깁니다. 꺼낸 뒤 실제로 찬 바이트 수는 `planes[i].bytesused`에서 읽습니다
+- **data_offset**: 평면 앞에 머리가 붙는 포맷에서는 `planes[i].data_offset`만큼 건너뛴 곳부터가 데이터입니다. 대부분 0입니다
+- **VIDEO_MAX_PLANES는 8**: 배열은 이 크기로 잡아 두면 모자랄 일이 없습니다
+
+## 프로그램을 어떻게 짜나
+
+- **두 길을 다 받게 짠다**: 웹캠과 SoC 카메라를 모두 받으려면 능력 비트를 보고 `type`을 고른 뒤, 포맷과 버퍼를 읽는 부분만 두 갈래로 둡니다. 캡처 루프의 뼈대는 같습니다([「캡처 루프」](#/read/v4l2/st-loop))
+- **평면이 하나여도 _MPLANE일 수 있다**: 여러 평면 API를 쓰는 장치가 `num_planes` 1짜리 포맷만 주는 일도 흔합니다. API의 갈래와 평면의 수는 따로입니다
+- **M2M 장치는 양쪽 다**: 코덱처럼 큐가 둘인 장치는 `V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE`과 `V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE`을 함께 씁니다([「M2M 장치의 두 큐」](#/read/v4l2/mm-idea))
+
+<Note>
+코드는 리눅스(우분투 22.04 aarch64, GCC 11)에서 컴파일만 했습니다. 여러 평면 API를 쓰는 장치가 없어 돌린 화면은 싣지 못했습니다. 구조체의 뜻은 커널 문서의 Single- and multi-planar APIs와 struct v4l2_plane을 따랐습니다. {/* 확인 필요: 라즈베리파이의 코덱이나 ISP 노드에서 돌린 화면을 붙일 것. uvcvideo에 _MPLANE을 청했을 때의 EINVAL도 돌려 볼 것 */}
+</Note>
+
+## 정리
+
+- 여러 평면 API는 `_MPLANE` 버퍼 형과 `fmt.pix_mp`를 쓰고, 어느 API인지는 장치의 능력 비트가 정한다
+- `num_planes`는 메모리 평면의 수다. NV12는 색 평면이 둘이어도 메모리 평면은 하나, NV12M은 둘이다
+- 버퍼를 묻고 넣고 꺼낼 때 `v4l2_plane` 배열을 함께 넘기고, 길이와 오프셋과 찬 바이트 수는 평면마다 읽는다
+
+## 참고 문서
+
+- [V4L2: Single- and multi-planar APIs](https://docs.kernel.org/userspace-api/media/v4l/planar-apis.html)
+- [V4L2: Multi-planar format structures](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-v4l2-mplane.html)
+- [V4L2: Buffers (struct v4l2_plane)](https://docs.kernel.org/userspace-api/media/v4l/buffer.html)

@@ -1,0 +1,221 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Home Assistant의 MQTT 자동 발견: 소개 글의 토픽과 내용, 언제 내는가, C로 만들어 내기';
+export const terms = [];
+
+Home Assistant는 집 안의 기기들을 한 화면에 모으는 프로그램입니다. MQTT로 붙는 기기가 "나는 이런 센서이고 값은 이 토픽에 있다"는 소개 글을 정해진 토픽에 내면, 설정을 손으로 적지 않아도 화면에 나타납니다. 이것을 MQTT 자동 발견이라고 합니다. 기기 쪽에서는 소개 글만 더 내면 되고, 값을 내는 토픽은 바꾸지 않아도 됩니다.
+
+```c nocheck pkg=libmosquitto libs=-lcjson
+#include <cjson/cJSON.h>
+#include <mosquitto.h>
+#include <stdio.h>
+#include <string.h>
+
+#define STATE_TOPIC "home/node7/state/climate"
+#define STATUS_TOPIC "home/node7/status"
+
+/* 센서 하나의 소개 글을 만들어 homeassistant/sensor/<id>/config 에 낸다 */
+static void announce(struct mosquitto *mosq, const char *id, const char *name,
+                     const char *device_class, const char *unit,
+                     const char *template)
+{
+    char topic[64];
+    char text[512];
+    cJSON *config = cJSON_CreateObject();
+    cJSON *device = cJSON_AddObjectToObject(config, "device");
+
+    cJSON_AddStringToObject(config, "name", name);
+    cJSON_AddStringToObject(config, "unique_id", id);
+    cJSON_AddStringToObject(config, "state_topic", STATE_TOPIC);
+    cJSON_AddStringToObject(config, "value_template", template);
+    cJSON_AddStringToObject(config, "device_class", device_class);
+    cJSON_AddStringToObject(config, "unit_of_measurement", unit);
+    cJSON_AddStringToObject(config, "availability_topic", STATUS_TOPIC);
+    cJSON_AddStringToObject(device, "identifiers", "node7");
+    cJSON_AddStringToObject(device, "name", "Node 7");
+    snprintf(topic, sizeof topic, "homeassistant/sensor/%s/config", id);
+    if (cJSON_PrintPreallocated(config, text, sizeof text, false)) {
+        mosquitto_publish(mosq, NULL, topic, (int)strlen(text), text, 1, false);
+    }
+    cJSON_Delete(config);
+}
+
+static void announce_all(struct mosquitto *mosq)
+{
+    announce(mosq, "node7_temp", "Temperature", "temperature", "°C",
+             "{{ value_json.temp }}");
+    announce(mosq, "node7_rh", "Humidity", "humidity", "%",
+             "{{ value_json.rh }}");
+}
+
+static void node_on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    const char *state = "{\"temp\":21.5,\"rh\":40.2}";
+
+    (void)obj;
+    if (rc == 0) {
+        mosquitto_subscribe(mosq, NULL, "homeassistant/status", 1);
+        announce_all(mosq);
+        mosquitto_publish(mosq, NULL, STATUS_TOPIC, 6, "online", 1, true);
+        mosquitto_publish(mosq, NULL, STATE_TOPIC, (int)strlen(state), state, 1,
+                          true);
+    }
+}
+
+/* Home Assistant 가 다시 뜨면 "online" 을 낸다. 그때 소개를 다시 한다 */
+static void node_on_message(struct mosquitto *mosq, void *obj,
+                            const struct mosquitto_message *message)
+{
+    (void)obj;
+    if (message->payloadlen == 6
+        && memcmp(message->payload, "online", 6) == 0) {
+        announce_all(mosq);
+    }
+}
+
+static void watcher_on_message(struct mosquitto *mosq, void *obj,
+                               const struct mosquitto_message *message)
+{
+    int *shown = obj;           /* 소개 글을 풀어서 찍은 횟수 */
+    cJSON *json = NULL;
+
+    (void)mosq;
+    if (*shown == 0 && strstr(message->topic, "node7_temp/config") != NULL) {
+        json = cJSON_ParseWithLength(message->payload,
+                                     (size_t)message->payloadlen);
+    }
+    if (json != NULL) {
+        char *pretty = cJSON_Print(json);
+
+        printf("%s\n", message->topic);
+        for (const char *c = pretty; *c != '\0'; c++) {     /* 탭을 빈칸으로 */
+            printf("%s", *c != '\t' ? (char[]){*c, '\0'}
+                         : c[-1] == ':' ? " " : "  ");
+        }
+        printf("\n");
+        cJSON_free(pretty);
+        cJSON_Delete(json);
+        (*shown)++;
+    } else if (strstr(message->topic, "/config") != NULL) {
+        printf("%s (%d bytes)\n", message->topic, message->payloadlen);
+    } else {
+        printf("%s %.*s\n", message->topic, message->payloadlen,
+               (const char *)message->payload);
+    }
+}
+
+static void pump(struct mosquitto *a, struct mosquitto *b, int rounds)
+{
+    for (int i = 0; i < rounds; i++) {
+        mosquitto_loop(a, 10, 1);
+        mosquitto_loop(b, 10, 1);
+    }
+}
+
+int main(void)
+{
+    mosquitto_lib_init();
+    int shown = 0;
+    struct mosquitto *watcher = mosquitto_new("ha-watcher", true, &shown);
+    struct mosquitto *node = mosquitto_new("ha-node7", true, NULL);
+
+    mosquitto_message_callback_set(watcher, watcher_on_message);
+    mosquitto_connect(watcher, "localhost", 1883, 60);
+    pump(watcher, watcher, 10);
+    mosquitto_subscribe(watcher, NULL, "homeassistant/#", 1);
+    mosquitto_subscribe(watcher, NULL, "home/node7/#", 1);
+    pump(watcher, watcher, 10);
+
+    printf("-- the node starts:\n");
+    mosquitto_connect_callback_set(node, node_on_connect);
+    mosquitto_message_callback_set(node, node_on_message);
+    mosquitto_will_set(node, STATUS_TOPIC, 7, "offline", 1, true);
+    mosquitto_connect(node, "localhost", 1883, 60);
+    pump(node, watcher, 30);
+
+    printf("-- Home Assistant restarts (played by the watcher):\n");
+    mosquitto_publish(watcher, NULL, "homeassistant/status", 6, "online", 1,
+                      false);
+    pump(node, watcher, 30);
+
+    /* 뒷정리: 보관된 것을 지운다 */
+    mosquitto_unsubscribe(watcher, NULL, "home/node7/#");
+    pump(node, watcher, 20);
+    mosquitto_publish(node, NULL, STATUS_TOPIC, 0, NULL, 1, true);
+    mosquitto_publish(node, NULL, STATE_TOPIC, 0, NULL, 1, true);
+    pump(node, watcher, 20);
+    mosquitto_disconnect(node);
+    mosquitto_disconnect(watcher);
+    mosquitto_destroy(node);
+    mosquitto_destroy(watcher);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+-- the node starts:
+homeassistant/sensor/node7_temp/config
+{
+  "device": {
+    "identifiers": "node7",
+    "name": "Node 7"
+  },
+  "name": "Temperature",
+  "unique_id": "node7_temp",
+  "state_topic": "home/node7/state/climate",
+  "value_template": "{{ value_json.temp }}",
+  "device_class": "temperature",
+  "unit_of_measurement": "°C",
+  "availability_topic": "home/node7/status"
+}
+homeassistant/sensor/node7_rh/config (264 bytes)
+home/node7/status online
+home/node7/state/climate {"temp":21.5,"rh":40.2}
+-- Home Assistant restarts (played by the watcher):
+homeassistant/status online
+homeassistant/sensor/node7_temp/config (276 bytes)
+homeassistant/sensor/node7_rh/config (264 bytes)
+```
+
+## 소개 글
+
+- **토픽은 `앞머리/종류/이름/config`다**: 앞머리의 기본값이 `homeassistant`입니다. 종류는 `sensor`, `switch` 같은 것이고, 이름 자리에는 `unique_id`를 쓰라고 문서가 권합니다
+- **`state_topic`이 값이 있는 토픽이다**: 내가 이미 쓰던 토픽을 적습니다. Home Assistant가 그것을 구독합니다
+- **`value_template`이 내용에서 값을 꺼내는 식이다**: 보기는 온도와 습도를 한 JSON에 넣었으므로 센서 둘이 같은 토픽을 가리키고 식만 다릅니다([「JSON」](#/read/mosquitto/pl-json))
+- **`unique_id`는 다시 켜도 같아야 한다**: 이것으로 같은 센서인지를 가립니다. 기기의 이름에서 만듭니다
+- **`device`의 `identifiers`가 같으면 한 기기로 묶인다**: 센서 둘이 "Node 7" 아래에 모입니다
+- **`availability_topic`은 [「온라인 표시」](#/read/mosquitto/ds-status)의 토픽 그대로다**: 기본으로 `online`과 `offline`을 기다립니다
+- **`device_class`와 `unit_of_measurement`가 화면의 모양과 단위를 정한다**: 보기는 `temperature`와 `°C`를 주었습니다
+
+## 언제 내나
+
+- **붙을 때마다 낸다**: 소개 글 다음에 `online`과 값을 냅니다
+- **Home Assistant가 다시 뜨면 또 낸다**: Home Assistant는 뜰 때 `homeassistant/status`에 `online`을 냅니다. 기기는 그 토픽을 구독해 두었다가 소개를 되풀이합니다. 보기의 아래쪽이 그것입니다
+- **보관으로 낼 수도 있지만 문서는 위의 길을 권한다**: 보관된 소개 글은 없앤 기기가 화면에 남는 까닭이 됩니다
+- **기기가 많으면 조금씩 미뤄서 낸다**: 모두가 한꺼번에 소개하면 브로커가 바빠집니다. 문서는 작은 무작위 지연을 권합니다
+- **없애려면 같은 토픽에 빈 내용을 낸다**: 그 센서가 Home Assistant에서 없어집니다
+
+## C에서
+
+- **cJSON으로 만든다**: 글자열이 많고 겹친 객체가 있어 `snprintf`로는 틀리기 쉽습니다. 보기의 소개 글 하나가 276바이트였습니다. 버퍼를 넉넉히 잡고 `cJSON_PrintPreallocated`가 실패하는지를 봅니다
+- **식의 겹중괄호는 C에서 그대로 글자열이다**: `"{{ value_json.temp }}"`를 Home Assistant가 풀어 씁니다
+- **내 토픽 틀은 그대로 둔다**: Home Assistant에 맞춘 것은 소개 글뿐입니다. 다른 프로그램은 `home/node7/state/climate`를 전처럼 받습니다([「이름 규칙」](#/read/mosquitto/ds-naming))
+- **줄임말이 있다**: `state_topic`을 `stat_t`로, `unique_id`를 `uniq_id`로 적을 수 있습니다. 메모리가 빠듯한 기기에서 씁니다
+- **기기 하나를 한 메시지로 소개하는 새 길도 있다**: `homeassistant/device/이름/config`에 센서들을 한꺼번에 적습니다. 여기서는 다루지 않습니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 여러 번 돌렸고 찍힌 것이 같았습니다. Home Assistant는 돌리지 않았습니다. 보기의 "Home Assistant가 다시 뜬다"는 지켜보는 클라이언트가 `homeassistant/status`에 `online`을 낸 것입니다. 그래서 이 소개 글로 실제 화면에 센서가 생기는지는 보지 못했습니다. 토픽의 꼴, 열쇠의 이름과 줄임말, `online`과 `offline`의 기본값, 소개를 되풀이하라는 권고, 빈 내용으로 없애는 것, 기기 단위의 새 길은 Home Assistant의 MQTT 문서에서 2026년 12월 5일에 읽었습니다. 찍힌 JSON은 cJSON이 탭으로 들여 쓴 것을 빈칸으로 바꾼 것입니다.
+{/* 확인 필요: 실제 Home Assistant 에 붙여 센서 둘이 한 기기 아래에 생기는지, availability 가 듣는지 볼 것. 기기 단위 발견(homeassistant/device/...)으로도 해 볼 것 */}
+</Note>
+
+## 정리
+
+- `homeassistant/종류/이름/config`에 JSON으로 소개 글을 내면 Home Assistant가 센서를 만든다
+- 붙을 때마다, 그리고 `homeassistant/status`에 `online`이 올 때마다 소개를 낸다
+- 값을 내는 토픽과 살아 있음을 알리는 토픽은 내 틀 그대로 쓴다
+
+## 참고 문서
+
+- [Home Assistant: MQTT(MQTT Discovery)](https://www.home-assistant.io/integrations/mqtt/)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)

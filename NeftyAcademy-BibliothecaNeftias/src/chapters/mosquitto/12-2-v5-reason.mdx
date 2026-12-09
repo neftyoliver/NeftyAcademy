@@ -1,0 +1,228 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '이유 코드: 답마다 붙는 까닭, 콜백에서 받기, 128부터가 실패, 끊김 콜백의 값이 가진 두 가지 뜻';
+export const terms = [];
+
+MQTT 3.1.1에서는 권한이 없는 토픽에 발행해도 받았다는 답이 왔습니다. 안 된 까닭을 알 길이 없었습니다. MQTT 5는 답으로 오는 패킷마다 이유 코드를 붙입니다. 0은 성공이고 128부터가 실패입니다. 브로커가 클라이언트를 끊을 때에도 까닭을 적은 DISCONNECT를 먼저 보냅니다.
+
+보기의 브로커는 리스너가 둘입니다. 하나는 이름 없이 받되 ACL로 `open/#`에만 쓰게 하고, 다른 하나는 이름 없이는 받지 않습니다.
+
+```c nocheck pkg=libmosquitto
+#include <mosquitto.h>
+#include <mqtt_protocol.h>
+#include <stdio.h>
+#include <string.h>
+
+static void on_connect(struct mosquitto *mosq, void *obj, int reason, int flags,
+                       const mosquitto_property *properties)
+{
+    (void)mosq;
+    (void)flags;
+    (void)properties;
+    if (((const char *)obj)[0] != '\0') {
+        printf("  %s: CONNACK reason %d, %s\n", (const char *)obj, reason,
+               mosquitto_reason_string(reason));
+    }
+}
+
+static void on_publish(struct mosquitto *mosq, void *obj, int mid, int reason,
+                       const mosquitto_property *properties)
+{
+    (void)mosq;
+    (void)obj;
+    (void)properties;
+    printf("  message %d: reason %d, %s\n", mid, reason,
+           mosquitto_reason_string(reason));
+}
+
+/* SUBACK 에는 필터마다 하나씩 온다. 0, 1, 2 는 허락된 QoS 이고
+   128 부터는 거절이다 */
+static void on_subscribe(struct mosquitto *mosq, void *obj, int mid,
+                         int count, const int *granted,
+                         const mosquitto_property *properties)
+{
+    (void)mosq;
+    (void)mid;
+    (void)properties;
+    for (int i = 0; i < count && ((const char *)obj)[0] != '\0'; i++) {
+        if (granted[i] >= 128) {
+            printf("  refused: reason %d, %s\n", granted[i],
+                   mosquitto_reason_string(granted[i]));
+        } else {
+            printf("  granted QoS %d\n", granted[i]);
+        }
+    }
+}
+
+/* 브로커가 DISCONNECT 를 보냈으면 이유 코드가, 라이브러리가 스스로
+   끊었으면 mosq_err_t 값이 온다. 128 부터를 이유 코드로 본다 */
+static void on_disconnect(struct mosquitto *mosq, void *obj, int reason,
+                          const mosquitto_property *properties)
+{
+    (void)mosq;
+    (void)properties;
+    if (reason >= 128) {
+        printf("  %s: DISCONNECT reason %d, %s\n", (const char *)obj, reason,
+               mosquitto_reason_string(reason));
+    } else if (reason != 0) {
+        printf("  %s: closed by the library, error %d\n", (const char *)obj,
+               reason);
+    }
+}
+
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message,
+                       const mosquitto_property *properties)
+{
+    (void)mosq;
+    (void)obj;
+    (void)properties;
+    printf("  the watcher got \"%.*s\" on %s\n", message->payloadlen,
+           (const char *)message->payload, message->topic);
+}
+
+static struct mosquitto *client(const char *id, char *label)
+{
+    struct mosquitto *mosq = mosquitto_new(id, true, label);
+
+    mosquitto_int_option(mosq, MOSQ_OPT_PROTOCOL_VERSION, MQTT_PROTOCOL_V5);
+    mosquitto_connect_v5_callback_set(mosq, on_connect);
+    mosquitto_publish_v5_callback_set(mosq, on_publish);
+    mosquitto_subscribe_v5_callback_set(mosq, on_subscribe);
+    mosquitto_disconnect_v5_callback_set(mosq, on_disconnect);
+    mosquitto_message_v5_callback_set(mosq, on_message);
+    return mosq;
+}
+
+static void pump(struct mosquitto *a, struct mosquitto *b, int rounds)
+{
+    for (int i = 0; i < rounds; i++) {
+        mosquitto_loop(a, 10, 1);
+        mosquitto_loop(b, 10, 1);
+    }
+}
+
+int main(void)
+{
+    char *const filters[] = {"open/#", "closed/#"};
+
+    mosquitto_lib_init();
+    struct mosquitto *stranger = client("v5-reason-x", "stranger");
+    struct mosquitto *node = client("v5-reason-node", "node");
+    struct mosquitto *twin = client("v5-reason-node", "");
+    struct mosquitto *watcher = client("v5-reason-watcher", "");
+
+    printf("connecting:\n");
+    mosquitto_connect(stranger, "localhost", 18921, 60);    /* 이름을 요구한다 */
+    pump(stranger, stranger, 20);
+    mosquitto_connect(node, "localhost", 18920, 60);
+    mosquitto_connect(watcher, "localhost", 18920, 60);
+    pump(node, watcher, 20);
+    mosquitto_subscribe(watcher, NULL, "open/will", 0);
+    pump(node, watcher, 20);
+
+    printf("publishing, QoS 1, where nobody listens:\n");
+    mosquitto_publish_v5(node, NULL, "open/nobody", 2, "hi", 1, false, NULL);
+    pump(node, watcher, 20);
+    printf("publishing, QoS 1, where I may not write:\n");
+    mosquitto_publish_v5(node, NULL, "readonly/x", 2, "hi", 1, false, NULL);
+    pump(node, watcher, 20);
+    printf("publishing, QoS 0, to the same topic:\n");
+    mosquitto_publish_v5(node, NULL, "readonly/x", 2, "hi", 0, false, NULL);
+    pump(node, watcher, 20);
+
+    printf("subscribing to open/# and closed/#:\n");
+    mosquitto_subscribe_multiple(node, NULL, 2, filters, 1, 0, NULL);
+    pump(node, watcher, 20);
+
+    printf("another client connects with my ID:\n");
+    mosquitto_connect(twin, "localhost", 18920, 60);
+    pump(node, twin, 20);
+
+    printf("leaving, but asking for the will to be sent:\n");
+    mosquitto_disconnect(twin);
+    mosquitto_will_set(node, "open/will", 4, "gone", 0, false);
+    mosquitto_reconnect(node);
+    pump(node, twin, 20);
+    mosquitto_disconnect_v5(node, MQTT_RC_DISCONNECT_WITH_WILL_MSG, NULL);
+    pump(node, watcher, 20);
+
+    mosquitto_disconnect(watcher);
+    mosquitto_destroy(stranger);
+    mosquitto_destroy(node);
+    mosquitto_destroy(twin);
+    mosquitto_destroy(watcher);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+connecting:
+  stranger: CONNACK reason 135, Not authorized
+  stranger: closed by the library, error 2
+  node: CONNACK reason 0, Success
+publishing, QoS 1, where nobody listens:
+  message 1: reason 16, No matching subscribers
+publishing, QoS 1, where I may not write:
+  message 2: reason 135, Not authorized
+publishing, QoS 0, to the same topic:
+  message 3: reason 0, Success
+subscribing to open/# and closed/#:
+  granted QoS 1
+  granted QoS 1
+another client connects with my ID:
+  node: DISCONNECT reason 142, Session taken over
+leaving, but asking for the will to be sent:
+  node: CONNACK reason 0, Success
+  the watcher got "gone" on open/will
+```
+
+## 콜백에서 받기
+
+- **`_v5` 콜백에 이유 코드가 온다**: 연결 콜백과 발행 콜백에는 인자로 오고, 구독 콜백에는 허락된 QoS가 오던 배열에 함께 옵니다
+- **`mosquitto_reason_string`이 글로 바꿔 준다**: 번호의 이름은 mqtt_protocol.h에 `MQTT_RC_NOT_AUTHORIZED`처럼 있습니다
+- **128부터가 실패다**: 그보다 작은 것은 성공이거나 알려 주는 말입니다. 16은 발행은 되었는데 받을 쪽이 없었다는 뜻입니다
+- **QoS 0에는 답이 없다**: 셋째 발행은 권한이 없는 토픽인데도 성공으로 찍혔습니다. 보냈다는 뜻일 뿐입니다. 까닭을 알려면 QoS 1 이상으로 보냅니다([「메시지 ID와 완료 콜백」](#/read/mosquitto/pb-mid))
+
+## 본 것
+
+| 코드 | 이름 | 여기서 온 때 |
+|---|---|---|
+| 0 | Success | 붙었을 때, QoS 0을 보냈을 때 |
+| 16 | No matching subscribers | 아무도 구독하지 않는 토픽에 발행 |
+| 135 | Not authorized | 이름 없이 붙으려 할 때, 쓸 수 없는 토픽에 발행 |
+| 142 | Session taken over | 같은 ID로 다른 클라이언트가 붙음 |
+
+- **구독은 거절되지 않았다**: `closed/#`은 읽을 권한이 없는데도 QoS 1로 허락되었습니다. Mosquitto의 ACL 파일은 구독을 막지 않고 메시지를 주지 않을 뿐입니다([「ACL」](#/read/mosquitto/br-acl))
+- **같은 ID로 밀려난 것을 이제 안다**: 3.1.1에서는 그냥 끊겼습니다. 142를 받았으면 곧바로 다시 붙지 않습니다. 서로 밀어내기를 되풀이하게 됩니다([「클라이언트 만들기」](#/read/mosquitto/cl-new))
+- **16은 실패가 아니다**: 받을 쪽이 아직 붙지 않았을 뿐일 수 있습니다. 보관할 메시지라면 문제가 없습니다
+
+## 끊김 콜백의 값
+
+- **브로커가 DISCONNECT를 보냈으면 이유 코드가 온다**: 142가 그것입니다
+- **라이브러리가 스스로 끊었으면 `mosq_err_t` 값이 온다**: 연결이 거절된 뒤의 `error 2`가 그것입니다. `MOSQ_ERR_PROTOCOL`입니다. 이것을 `mosquitto_reason_string`에 넣으면 `Granted QoS 2`라는 엉뚱한 글이 나옵니다
+- **둘은 같은 인자로 온다**: 보기는 128부터를 이유 코드로 보았습니다. 작은 값은 `mosquitto_strerror`로 읽습니다([「오류 값」](#/read/mosquitto/cl-errors))
+
+## 내가 끊을 때
+
+- **`mosquitto_disconnect_v5`에 이유 코드를 줄 수 있다**: 보통은 0입니다
+- **4를 주면 인사하고 끊어도 유언이 나간다**: `MQTT_RC_DISCONNECT_WITH_WILL_MSG`입니다. 마지막 줄에서 지켜보던 쪽이 유언을 받았습니다. 끌 때 `offline`을 따로 발행하지 않아도 됩니다([「온라인 표시」](#/read/mosquitto/ds-status))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 여러 번 돌렸고 찍힌 것이 같았습니다. 브로커는 `per_listener_settings true` 아래에 리스너를 둘 두었습니다. 18920은 `allow_anonymous true`에 `acl_file`(`topic readwrite open/#`, `topic read readonly/#`)을, 18921은 `allow_anonymous false`를 적었습니다. 둘 다 `127.0.0.1`에만 열었습니다. 연결이 거절된 뒤에 끊김 콜백이 2를 받는 까닭은 라이브러리의 소스(lib/handle_connack.c)에서 확인했습니다. 이유 코드의 이름과 번호는 mqtt_protocol.h에서 읽었습니다. 브로커가 `reason-string` 프로퍼티를 함께 보내는 경우는 보지 못했습니다.
+{/* 확인 필요: 구독이 135 로 거절되는 경우(dynamic security 플러그인 등)를 돌려 볼 것. reason-string 을 보내는 브로커로 볼 것 */}
+</Note>
+
+## 정리
+
+- MQTT 5는 답마다 이유 코드를 붙인다. `_v5` 콜백에서 받고, 128부터가 실패다
+- QoS 0에는 답이 없으므로 까닭도 오지 않는다
+- 끊김 콜백의 값은 브로커의 이유 코드일 수도, 라이브러리의 오류 값일 수도 있다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mqtt_protocol.h(mqtt5_return_codes)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mqtt_protocol.h)
+- [Mosquitto 2.0.18: include/mosquitto.h(mosquitto_reason_string, mosquitto_disconnect_v5)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Mosquitto 2.0.18: lib/handle_connack.c](https://github.com/eclipse/mosquitto/blob/v2.0.18/lib/handle_connack.c)
+- [OASIS: MQTT Version 5.0](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)

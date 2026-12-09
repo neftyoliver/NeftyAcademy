@@ -1,0 +1,123 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '나무에서 값을 빼는 두 길: 지우는 Delete와 내 것으로 받는 Detach, 다른 나무로 옮기기, 돌면서 빼기';
+export const terms = [];
+
+나무에서 값을 빼는 함수는 두 벌입니다. `Delete`가 붙은 것은 빼서 지우고, `Detach`가 붙은 것은 빼서 나에게 돌려줍니다. 돌려받은 값은 내 것이 됩니다. 다른 나무에 더하거나 내가 지워야 합니다.
+
+```c nocheck pkg=libcjson
+// Take items out of a tree: to delete them, or to move them elsewhere.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+
+static void show(const char *what, const cJSON *root)
+{
+    char *text = cJSON_PrintUnformatted(root);
+    printf("%-9s %s\n", what, text != NULL ? text : "(failed)");
+    cJSON_free(text);
+}
+
+// Remove every item of an array that is not a number. Returns how many.
+static int keep_numbers(cJSON *array)
+{
+    int removed = 0;
+    cJSON *next = NULL;
+    for (cJSON *item = array != NULL ? array->child : NULL; item != NULL;
+         item = next) {
+        next = item->next; // read it before the item is taken out
+        if (!cJSON_IsNumber(item)) {
+            cJSON_Delete(cJSON_DetachItemViaPointer(array, item));
+            removed++;
+        }
+    }
+    return removed;
+}
+
+int main(void)
+{
+    cJSON *root = cJSON_Parse(
+        "{\"id\": \"n7\", \"debug\": true,"
+        " \"samples\": [21.5, \"n/a\", 21.7, null],"
+        " \"tags\": [\"a\", \"b\"]}");
+    cJSON *other = cJSON_CreateObject();
+    if (root == NULL || other == NULL)
+        return 1;
+    show("first", root);
+
+    // Delete: take out and free in one call. A missing name does nothing.
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "debug");
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "missing");
+    cJSON_DeleteItemFromArray(cJSON_GetObjectItemCaseSensitive(root, "tags"), 0);
+    show("deleted", root);
+
+    // Detach: the item leaves the tree and becomes ours. Here it moves.
+    cJSON *tags = cJSON_DetachItemFromObjectCaseSensitive(root, "tags");
+    if (!cJSON_AddItemToObject(other, "labels", tags))
+        cJSON_Delete(tags);
+    show("from", root);
+    show("to", other);
+
+    // Taking items out while walking: remember next first.
+    cJSON *samples = cJSON_GetObjectItemCaseSensitive(root, "samples");
+    int removed = keep_numbers(samples);
+    printf("removed %d, %d left\n", removed, cJSON_GetArraySize(samples));
+    show("filtered", root);
+
+    cJSON_Delete(root);
+    cJSON_Delete(other);
+    return 0;
+}
+```
+
+```text
+first     {"id":"n7","debug":true,"samples":[21.5,"n/a",21.7,null],"tags":["a","b"]}
+deleted   {"id":"n7","samples":[21.5,"n/a",21.7,null],"tags":["b"]}
+from      {"id":"n7","samples":[21.5,"n/a",21.7,null]}
+to        {"labels":["b"]}
+removed 2, 2 left
+filtered  {"id":"n7","samples":[21.5,21.7]}
+```
+
+## 함수 두 벌
+
+| 어디서 | 지운다 | 떼어 돌려준다 |
+|---|---|---|
+| 객체, 이름으로 | `cJSON_DeleteItemFromObjectCaseSensitive` | `cJSON_DetachItemFromObjectCaseSensitive` |
+| 배열, 번호로 | `cJSON_DeleteItemFromArray` | `cJSON_DetachItemFromArray` |
+| 포인터로 | 없다 | `cJSON_DetachItemViaPointer` |
+
+- **지우기는 떼어 내고 지우는 것이다**: 소스에서 `cJSON_Delete(cJSON_Detach...(...))` 한 줄입니다
+- **없는 이름이나 범위 밖의 번호에는 아무 일도 없다**: 떼는 쪽은 `NULL`을 돌려주고, 지우는 쪽은 조용히 돌아옵니다. 보기의 `missing`입니다
+- **지운 값을 가리키던 포인터는 죽는다**: 그 아래에 달린 것까지 모두입니다
+- **`CaseSensitive`가 붙은 것을 쓴다**: 짧은 이름의 함수들은 대소문자를 가리지 않습니다([「객체에서 찾기」](#/read/cjson/ac-object))
+
+## 떼어 낸 값
+
+- **내 것이 된다**: 더는 나무의 것이 아닙니다. 그대로 두면 샙니다. 돌려받은 포인터를 꼭 변수에 받습니다
+- **다른 곳에 더하면 옮기기가 된다**: 보기는 `tags`를 떼어 다른 객체에 `labels`라는 이름으로 더했습니다. 복사가 없습니다. 이름은 더할 때 새로 붙습니다
+- **더하기가 실패하면 지운다**: 떼어 낸 뒤로는 어느 나무에도 달려 있지 않습니다([「더하기」](#/read/cjson/bd-add))
+- **이름 바꾸기도 이렇게 한다**: 떼어서 같은 객체에 새 이름으로 더합니다. 자리는 끝으로 갑니다
+
+## 돌면서 빼기
+
+- **`cJSON_ArrayForEach` 안에서 빼지 않는다**: 매크로가 다음으로 넘어가려고 방금 지운 값의 `next`를 읽습니다. 주소 검사기가 지운 메모리를 읽었다고 멈췄습니다([「흔한 누수」](#/read/cjson/ow-leaks))
+- **다음 값을 먼저 적어 두고 뺀다**: 보기의 `keep_numbers`입니다. `next`를 읽어 둔 뒤에 지금 값을 `cJSON_DetachItemViaPointer`로 떼어 지웁니다. 수가 아닌 둘이 빠졌습니다
+- **번호로 빼면 번호가 당겨진다**: 0번을 빼면 1번이 0번이 됩니다. 앞에서부터 번호로 돌며 빼면 하나씩 건너뜁니다. 포인터로 빼는 쪽이 헷갈리지 않습니다
+- **`cJSON_DetachItemViaPointer`는 그 값이 정말 그 그릇의 것인지 보지 않는다**: 다른 그릇의 값을 주면 줄이 엉킵니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸고, 걸린 것이 없었습니다. 함수들의 동작은 README와 소스(cJSON.c)에서 읽었습니다. 도는 중에 `cJSON_ArrayForEach` 안에서 빼서 지우는 것은 보기와 따로 돌려 보았고, 주소 검사기가 `heap-use-after-free`로 멈췄습니다. 다른 그릇의 값을 `cJSON_DetachItemViaPointer`에 주는 것은 돌려 보지 않았습니다. 1.7.19의 CHANGELOG에 `cJSON_DetachItemViaPointer`에 `NULL` 확인을 더했다는 줄이 있습니다.
+{/* 확인 필요: 다른 그릇의 값을 cJSON_DetachItemViaPointer 에 주었을 때 어떻게 망가지는지는 돌려 보지 않았다(소스에 확인이 없는 것만 읽었다) */}
+</Note>
+
+## 정리
+
+- `Delete`가 붙은 함수는 빼서 지우고, `Detach`가 붙은 함수는 빼서 돌려준다
+- 떼어 낸 값은 내 것이다. 다른 나무에 더하거나 `cJSON_Delete`로 지운다
+- 돌면서 뺄 때에는 다음 값을 먼저 적어 두고 포인터로 뺀다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Arrays, Objects)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)
+- [cJSON: CHANGELOG](https://github.com/DaveGamble/cJSON/blob/master/CHANGELOG.md)

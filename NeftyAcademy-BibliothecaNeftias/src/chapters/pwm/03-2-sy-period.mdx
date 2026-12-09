@@ -1,0 +1,135 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'period와 duty_cycle 적기: 나노초, 켠 채로는 켜진 시간이 주기를 넘지 못한다, 그래서 생기는 순서';
+export const terms = [];
+
+`pwm0` 안의 `period`와 `duty_cycle`에 나노초 값을 적으면 신호가 정해집니다. 두 파일을 한 번에 적을 수는 없어서, 켜 둔 채널의 값을 바꿀 때에는 적는 순서가 문제가 됩니다. 커널이 중간 상태를 검사하기 때문입니다. 이 쪽은 그 규칙과, 어느 쪽을 먼저 적어야 하는지를 봅니다.
+
+## 받는 순서와 받지 않는 순서
+
+```c
+// period와 duty_cycle을 적을 때 커널이 받는 순서와 받지 않는 순서를 흉내 낸다
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    uint64_t period, duty;
+    bool enabled;
+} State;
+
+static State now;       // 방금 export한 채널: 주기 0, 켜진 시간 0, 꺼짐
+
+// 커널의 규칙: 켜진 상태는 주기가 0이 아니고 켜진 시간이 주기를 넘지 않아야 한다
+static int apply(State want) {
+    if (want.enabled && (want.period == 0 || want.duty > want.period))
+        return -EINVAL;
+    now = want;
+    return 0;
+}
+
+static int write_period(uint64_t ns) {
+    State s = now;
+    s.period = ns;
+    return apply(s);
+}
+
+static int write_duty(uint64_t ns) {
+    State s = now;
+    s.duty = ns;
+    return apply(s);
+}
+
+static int write_enable(bool on) {
+    State s = now;
+    s.enabled = on;
+    return apply(s);
+}
+
+// 둘을 함께 바꾼다. 중간 상태가 규칙을 어기지 않는 순서를 고른다
+static int set_both(uint64_t period, uint64_t duty) {
+    if (period < now.duty) {            // 주기가 지금의 켜진 시간보다 짧아진다
+        const int r = write_duty(duty);
+        return r ? r : write_period(period);
+    }
+    const int r = write_period(period);
+    return r ? r : write_duty(duty);
+}
+
+static void show(const char* what, int r) {
+    printf("%-30s %-6s now %llu/%llu %s\n", what, r ? "EINVAL" : "ok",
+           (unsigned long long)now.duty, (unsigned long long)now.period,
+           now.enabled ? "on" : "off");
+}
+
+int main(void) {
+    show("enable 1 on a fresh channel", write_enable(true));
+    show("period 1000000", write_period(1000000));
+    show("duty_cycle 250000", write_duty(250000));
+    show("enable 1", write_enable(true));
+    show("period 40000", write_period(40000));
+    show("duty_cycle 16000", write_duty(16000));
+    show("period 40000", write_period(40000));
+    show("duty_cycle 1500000", write_duty(1500000));
+    show("set_both(20000000, 1500000)", set_both(20000000, 1500000));
+    show("set_both(40000, 16000)", set_both(40000, 16000));
+}
+```
+
+```text
+enable 1 on a fresh channel    EINVAL now 0/0 off
+period 1000000                 ok     now 0/1000000 off
+duty_cycle 250000              ok     now 250000/1000000 off
+enable 1                       ok     now 250000/1000000 on
+period 40000                   EINVAL now 250000/1000000 on
+duty_cycle 16000               ok     now 16000/1000000 on
+period 40000                   ok     now 16000/40000 on
+duty_cycle 1500000             EINVAL now 16000/40000 on
+set_both(20000000, 1500000)    ok     now 1500000/20000000 on
+set_both(40000, 16000)         ok     now 16000/40000 on
+```
+
+- **커널의 규칙을 옮겨 적은 것이다**: 켜진 상태에서는 주기가 0이 아니고 켜진 시간이 주기를 넘지 않아야 합니다. 꺼진 상태에서는 무엇을 적어도 받습니다. 줄의 끝은 그때의 켜진 시간/주기입니다
+- **주기를 적기 전에는 켤 수 없다**: 방금 내놓은 채널은 주기가 0입니다. 첫 줄이 그래서 실패합니다
+- **켠 채로 주기를 줄이면 막힌다**: 주기를 40,000으로 줄이려는데 켜진 시간이 250,000이라 다섯째 줄이 실패했습니다. 켜진 시간을 먼저 줄이면 됩니다
+- **켠 채로 켜진 시간을 늘려도 막힌다**: 여덟째 줄입니다. 이때에는 주기를 먼저 늘립니다
+- **`set_both`가 순서를 고른다**: 새 주기가 지금의 켜진 시간보다 짧으면 켜진 시간부터, 아니면 주기부터 적습니다. 어느 쪽으로 바꾸든 중간 상태가 규칙을 지킵니다
+
+## 중간 상태는 핀에 나온다
+
+- **두 번 적는 사이에 신호가 한 번 바뀐다**: 1kHz의 25%에서 25kHz의 40%로 갈 때, 켜진 시간부터 적으면 잠깐 1kHz의 1.6%가 나옵니다
+- **LED와 모터는 모른다**: 한두 주기의 엉뚱한 값은 평균에 묻힙니다
+- **서보는 안다**: 폭을 읽는 장치는 중간의 짧은 펄스를 명령으로 받을 수 있습니다. 서보는 주기를 그대로 두고 켜진 시간만 바꿉니다([「50Hz와 1~2ms」](#/read/pwm/sv-signal))
+- **피하려면 끄고 바꾼다**: `enable`에 0을 적고, 두 값을 적고, 다시 1을 적습니다. 꺼진 동안에는 순서가 상관없습니다
+- **한 번에 바꾸는 길은 문자 장치에 있다**: 새 커널의 `/dev/pwmchipN`은 주기와 켜진 시간을 한 구조체로 받습니다([「문자 장치 /dev/pwmchipN 과 libpwm」](#/read/pwm/chardev))
+
+## 숫자 적는 법
+
+| 바라는 것 | period | duty_cycle |
+|---|---|---|
+| 1kHz, 25% | 1000000 | 250000 |
+| 서보 가운데 | 20000000 | 1500000 |
+| 25kHz, 40% | 40000 | 16000 |
+| 440Hz, 반 | 2272727 | 1136363 |
+
+- **단위는 나노초이고 단위 글자는 붙이지 않는다**: `1ms`나 `1e6` 같은 글은 `EINVAL`입니다
+- **앞에 0을 붙이지 않는다**: 0으로 시작하면 8진수로 읽습니다([「pwmchip과 export」](#/read/pwm/sy-export))
+- **읽으면 적은 값이 나온다**: 하드웨어의 눈금에 맞춰진 실제 값이 아닙니다([「분해능과 주파수의 맞바꿈」](#/read/pwm/pw-resolution))
+- **드라이버가 못 내는 값도 `EINVAL`이다**: 두 칸보다 짧은 주기처럼 하드웨어가 만들 수 없는 값은 드라이버가 돌려보냅니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 커널의 규칙을 옮겨 적은 모형입니다. 진짜 sysfs에 적어 본 것이 아닙니다. 켜진 상태를 검사하는 규칙(`pwm_state_valid`)과 파일마다 지금 상태를 읽어 한 값만 바꿔 적용한다는 것은 라즈베리파이 커널 rpi-6.12.y의 drivers/pwm/core.c에서 읽었습니다. 커널 6.12.0의 같은 함수는 조건이 뒤집혀 있었고, 여기서는 고쳐진 뒤의 것을 따랐습니다. 숫자를 읽는 규칙은 lib/kstrtox.c에서, 너무 짧은 주기를 돌려보내는 것은 pwm-bcm2835.c에서 읽었습니다.
+{/* 확인 필요: 라즈베리파이에서 이 순서대로 적었을 때의 결과와 오류 글, 두 번 적는 사이에 핀에 나오는 중간 파형, 서보가 그것에 반응하는지는 보지 못했다 */}
+</Note>
+
+## 정리
+
+- `period`와 `duty_cycle`은 나노초로 적고, 켜 둔 채널에서는 켜진 시간이 주기를 넘는 순간이 생기면 `EINVAL`이다
+- 주기를 줄일 때에는 켜진 시간부터, 늘릴 때에는 주기부터 적는다
+- 두 번 적는 사이의 중간 신호가 문제가 되면 끄고 바꾸거나 주기를 건드리지 않는다
+
+## 참고 문서
+
+- [라즈베리파이 커널 rpi-6.12.y: drivers/pwm/core.c(pwm_state_valid, period_store, duty_cycle_store)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/pwm/core.c)
+- [리눅스 커널 6.12: Documentation/driver-api/pwm.rst(period, duty_cycle)](https://github.com/torvalds/linux/blob/v6.12/Documentation/driver-api/pwm.rst)
+- [리눅스 커널 6.12: lib/kstrtox.c](https://github.com/torvalds/linux/blob/v6.12/lib/kstrtox.c)

@@ -1,0 +1,80 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '묶음 안에서 CS와 시간을 다루는 칸들: cs_change의 두 가지 뜻, 전송 뒤의 쉼, 낱말 사이의 틈';
+export const terms = ['cs_change', 'delay_usecs'];
+
+보통은 묶음이 시작될 때 CS가 내려가고 끝날 때 올라옵니다. 그런데 묶음 도중에 CS를 한 번 올렸다 내려야 하는 장치가 있고, 명령과 대답 사이에 조금 쉬어야 하는 장치가 있습니다. 전송을 적는 구조체에 그 일을 하는 칸이 있습니다.
+
+## 두 가지 일
+
+```c nocheck frag
+// 묶음 안에서 CS를 잠깐 올렸다 내리기, 전송 뒤에 쉬기
+#include <linux/spi/spidev.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+
+// 한 바이트짜리 명령 둘을, 사이에 CS를 한 번 올렸다 내리며 보낸다
+int spi_two_commands(int fd, uint8_t first, uint8_t second) {
+    struct spi_ioc_transfer t[2] = {
+        // 이 전송 뒤에 CS를 한 번 올렸다 내린다
+        {.tx_buf = (uintptr_t)&first, .len = 1, .cs_change = 1},
+        {.tx_buf = (uintptr_t)&second, .len = 1},
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(2), t) < 0 ? -1 : 0;
+}
+
+// 명령을 보낸 뒤 장치가 준비할 시간을 주고 대답을 받는다. CS는 내내 내려가 있다
+int spi_command_wait_reply(int fd, uint8_t command, uint8_t* reply, size_t len,
+                           uint16_t wait_us) {
+    struct spi_ioc_transfer t[2] = {
+        {.tx_buf = (uintptr_t)&command, .len = 1, .delay_usecs = wait_us},
+        {.rx_buf = (uintptr_t)reply, .len = (uint32_t)len},
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(2), t) < 0 ? -1 : 0;
+}
+```
+
+- **`cs_change`**: 이 전송이 끝난 뒤에 CS를 한 번 올렸다가 다음 전송 앞에서 다시 내립니다. 대화 둘을 `ioctl` 한 번으로 보내는 셈입니다
+- **`delay_usecs`**: 이 전송의 마지막 비트가 나간 뒤 그만큼(마이크로초) 쉽니다. CS는 내려간 채입니다. 16비트 칸이라 65535까지입니다
+- **둘을 함께 쓰면**: 쉰 다음에 CS가 올라갑니다
+
+## cs_change의 두 가지 뜻
+
+- **묶음의 가운데에서는**: CS를 잠깐 올렸다 내립니다. CS가 올라가야 명령이 끝나는 장치에, 명령 여럿을 한 묶음으로 보낼 때 씁니다. 그 사이에 다른 프로그램의 전송이 끼지 못합니다
+- **묶음의 마지막 전송에서는 뜻이 뒤집힌다**: 마지막 전송에 이것을 켜면, 묶음이 끝나도 CS를 내려 둔 채로 둘 수 있다는 뜻이 됩니다. 커널의 헤더가 그렇게 적습니다
+- **마지막 것은 기대지 않는다**: 같은 버스의 다른 장치로 전송이 가면 이 장치의 CS는 풀립니다. 헤더도 여러 장치가 있는 버스에서는 이것이 귀띔일 뿐이라고 적습니다. `ioctl` 여러 번에 걸쳐 CS를 내려 두고 싶으면, 커널에 맡기지 말고 CS를 GPIO로 직접 다룹니다([「핀과 CS 줄」](#/read/spidev/pi-pins))
+
+## 쉬는 시간이 필요한 때
+
+- **명령을 듣고 준비하는 장치**: 명령을 받은 뒤 대답을 마련하는 데 시간이 드는 칩이 있습니다. 데이터시트에 그 시간이 적혀 있습니다
+- **CS를 올려 두어야 하는 시간**: 대화와 대화 사이에 CS가 얼마 동안 HIGH여야 하는지도 데이터시트에 있습니다. 대개 수십에서 수백 나노초라, 리눅스에서 `ioctl`을 따로 부르면 저절로 지켜집니다
+- **프로그램에서 쉬는 것과 다르다**: 프로그램이 `ioctl` 사이에 잠을 자면 그 사이에 CS가 올라갑니다. CS를 내린 채 쉬려면 이 칸을 씁니다
+- **정확하지는 않다**: 적은 값은 "적어도 이만큼"입니다. 리눅스는 그보다 오래 쉴 수 있습니다
+
+## 낱말 사이의 틈
+
+- **`word_delay_usecs`**: 한 전송 안에서 낱말과 낱말 사이에 틈을 둡니다. 바이트마다 처리할 시간이 필요한 느린 장치(마이크로컨트롤러를 SPI 장치로 쓸 때)에 씁니다
+- **컨트롤러가 해 줘야 한다**: 커널의 헤더는 이 칸이 컨트롤러의 지원을 필요로 하고, 지원이 없으면 말없이 무시된다고 적습니다. 될 것이라고 믿지 않고 재어 봅니다
+- **안 되면 한 바이트씩 묶는다**: 한 바이트짜리 전송을 여럿 묶고 전송마다 `delay_usecs`를 적으면 같은 일이 됩니다. 한도에 걸리기 쉬운 꼴이라는 점은 알아 둡니다([「전송 여러 개를 한 묶음으로」](#/read/spidev/ap-multi))
+
+## 라즈베리파이에서
+
+- **SPI0에서는 CS가 GPIO라 이 칸들이 통한다**: CS를 커널이 GPIO로 올리고 내리기 때문입니다
+- **SPI1은 다를 수 있다**: 커널 6.12의 SPI1 드라이버의 주석은, 컨트롤러에 딸린 칩 선택을 쓸 때는 전송마다 CS가 올라가는 등의 한계가 있다고 적습니다. 오버레이로 켠 SPI1은 CS를 GPIO로 쓰므로 그 한계에 걸리지 않을 것으로 보이지만, 확인하지 못했습니다([「SPI 버스 더 쓰기」](#/read/spidev/pi-aux))
+- **확인은 분석기로**: CS와 클럭을 함께 받아, 뜻한 자리에서 CS가 움직이는지 봅니다([「로직 분석기로 보기」](#/read/spidev/tr-analyzer))
+
+<Note>
+코드는 조각이라 우분투 24.04의 GCC 14로 컴파일만 했습니다. `delay_usecs`가 마지막 비트 뒤에 쉬는 시간이고 `cs_change`가 다음 전송 앞에서 장치를 풀어 주는 것이라는 것, `word_delay_usecs`가 컨트롤러의 지원 없이는 말없이 무시된다는 것은 커널의 `spidev.h`에서 확인했습니다. `cs_change`가 가운데의 전송에서는 CS를 잠깐 풀고 마지막 전송에서는 CS를 잡아 둘 수 있다는 귀띔이 된다는 것, 여러 장치가 있는 버스에서는 다른 장치로 가는 전송이 그것을 푼다는 것은 커널 6.12의 include/linux/spi/spi.h의 설명에서 읽었습니다. SPI1 드라이버의 한계는 spi-bcm2835aux.c의 주석에서 보았습니다. CS를 올려 두어야 하는 시간이 대개 수십에서 수백 나노초라는 것은 여러 데이터시트에서 본 것을 어림한 말입니다. 어느 것도 선 위에서 재어 보지 못했습니다. {/* 확인 필요: 로직 분석기로 (1) cs_change=1인 가운데 전송 뒤에 CS가 올라갔다 내려오는 폭 (2) delay_usecs=100일 때 실제로 쉬는 시간 (3) 마지막 전송에 cs_change=1을 주면 CS가 내려간 채 남는지 (4) word_delay_usecs가 SPI0에서 통하는지 잴 것 */}
+</Note>
+
+## 정리
+
+- 가운데 전송의 `cs_change`는 CS를 한 번 올렸다 내리고, `delay_usecs`는 CS를 내린 채 그만큼 쉰다
+- 마지막 전송의 `cs_change`는 "CS를 내려 둬도 된다"는 귀띔으로 뜻이 바뀌고, 기댈 만한 것이 못 된다
+- 낱말 사이의 틈은 컨트롤러가 받아 줘야 하므로, 통하는지 재어 본다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: include/uapi/linux/spi/spidev.h(delay_usecs, cs_change, word_delay_usecs)](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/spi/spidev.h)
+- [리눅스 커널 6.12: include/linux/spi/spi.h(cs_change의 두 가지 뜻)](https://github.com/torvalds/linux/blob/v6.12/include/linux/spi/spi.h)

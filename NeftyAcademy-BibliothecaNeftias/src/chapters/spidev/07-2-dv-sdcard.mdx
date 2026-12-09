@@ -1,0 +1,243 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SD카드의 SPI 방식: 여섯 바이트 명령과 CRC7, 0xFF 뒤에 오는 대답, 깨우는 순서, 블록 하나 읽기';
+export const terms = [];
+
+SD카드에는 SPI로 말하는 방식이 따로 있습니다. 마이크로컨트롤러에서 흔히 쓰는 길입니다. 다만 SPI 장치치고는 까다롭습니다. 정해진 순서로 깨워야 하고, 대답이 몇 바이트 뒤에 올지 정해져 있지 않고, 받는 동안 MOSI를 높게 두어야 합니다.
+
+## 명령과 대답의 꼴
+
+```c
+// SD카드의 명령 여섯 바이트를 만들고, 흉내 낸 카드의 대답에서 블록을 찾는다
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// CRC7: x^7 + x^3 + 1. 윗비트부터 한 비트씩 민다
+static uint8_t crc7(const uint8_t* bytes, int len) {
+    uint8_t crc = 0;
+    for (int i = 0; i < len; ++i) {
+        for (int bit = 7; bit >= 0; --bit) {
+            crc = (uint8_t)(crc << 1);
+            if (((bytes[i] >> bit) & 1) ^ (crc >> 7))
+                crc ^= 0x89;
+        }
+    }
+    return crc & 0x7F;
+}
+
+// 명령 번호에 0x40을 더하고, 인자 네 바이트, CRC7과 끝 비트 1
+static void sd_frame(uint8_t frame[6], unsigned index, uint32_t argument) {
+    frame[0] = (uint8_t)(0x40 | index);
+    frame[1] = (uint8_t)(argument >> 24);
+    frame[2] = (uint8_t)(argument >> 16);
+    frame[3] = (uint8_t)(argument >> 8);
+    frame[4] = (uint8_t)argument;
+    frame[5] = (uint8_t)(crc7(frame, 5) << 1 | 1);
+}
+
+static void show_frame(const char* name, unsigned index, uint32_t argument) {
+    uint8_t f[6];
+    sd_frame(f, index, argument);
+    printf("  %-7s", name);
+    for (int i = 0; i < 6; ++i)
+        printf(" %02X", f[i]);
+    printf("\n");
+}
+
+// 받은 버퍼에서 블록이 시작하는 자리를 찾는다. 없으면 -1
+static int sd_find_block(const uint8_t* rx, int len, int after) {
+    int i = after;
+    while (i < len && rx[i] == 0xFF)        // 대답이 올 때까지는 0xFF
+        ++i;
+    if (i == len || rx[i] != 0x00)          // R1이 0이 아니면 거절이다
+        return -1;
+    printf("  R1 %02X at byte %d\n", rx[i], i);
+    ++i;
+    while (i < len && rx[i] == 0xFF)        // 데이터가 준비될 때까지도 0xFF
+        ++i;
+    if (i == len || rx[i] != 0xFE)
+        return -1;
+    printf("  token FE at byte %d\n", i);
+    return i + 1;
+}
+
+int main(void) {
+    printf("frames\n");
+    show_frame("CMD0", 0, 0);
+    show_frame("CMD8", 8, 0x1AA);
+    show_frame("CMD55", 55, 0);
+    show_frame("ACMD41", 41, 0x4000'0000);
+    show_frame("CMD58", 58, 0);
+    show_frame("CMD17", 17, 0);
+
+    // 흉내 낸 카드: 명령 뒤 두 바이트를 쉬고 R1, 다섯 바이트를 쉬고 토큰과 블록
+    uint8_t rx[600];
+    memset(rx, 0xFF, sizeof rx);
+    rx[8] = 0x00;
+    rx[14] = 0xFE;
+    for (int i = 0; i < 512; ++i)
+        rx[15 + i] = (uint8_t)i;
+    printf("reply to CMD17, %zu bytes received\n", sizeof rx);
+    const int at = sd_find_block(rx, sizeof rx, 6);
+    printf("  block at byte %d: %02X %02X %02X %02X ...\n", at, rx[at], rx[at + 1],
+           rx[at + 2], rx[at + 3]);
+}
+```
+
+```text
+frames
+  CMD0    40 00 00 00 00 95
+  CMD8    48 00 00 01 AA 87
+  CMD55   77 00 00 00 00 65
+  ACMD41  69 40 00 00 00 77
+  CMD58   7A 00 00 00 00 FD
+  CMD17   51 00 00 00 00 55
+reply to CMD17, 600 bytes received
+  R1 00 at byte 8
+  token FE at byte 14
+  block at byte 15: 00 01 02 03 ...
+```
+
+- **명령은 늘 여섯 바이트다**: 명령 번호에 0x40을 더한 바이트, 인자 네 바이트, 그리고 CRC7을 한 칸 밀고 1을 붙인 바이트입니다
+- **CRC는 처음 두 명령에서만 본다**: 카드는 SPI 방식에 들어가면 CRC 검사를 끕니다. CMD0과 CMD8에는 맞는 값이 있어야 해서, 위처럼 늘 셈해 넣는 편이 쉽습니다
+- **대답은 0xFF가 몇 바이트 지나간 뒤에 온다**: 여덟 바이트 안입니다. 0xFF가 아닌 첫 바이트가 대답(R1)이고, 0x00이 "잘 받았다"입니다
+- **데이터 앞에는 토큰이 온다**: 블록을 읽으면 R1 뒤에 다시 0xFF가 이어지다가 0xFE가 오고, 바로 뒤가 512바이트입니다. 그 뒤에 CRC 두 바이트가 붙습니다
+- **받는 동안 보내는 것은 0xFF다**: 카드는 MOSI가 높게 있기를 바랍니다. 0을 보내면 새 명령의 시작으로 읽힐 수 있습니다([「더미 바이트」](#/read/spidev/pt-dummy))
+
+## 깨우는 순서
+
+| 걸음 | 보내는 것 | 기다리는 대답 |
+|---|---|---|
+| 1 | CS와 MOSI를 높게 두고 클럭 74개 넘게 | 없음 |
+| 2 | CMD0 | 0x01(쉬는 상태) |
+| 3 | CMD8, 인자 0x1AA | 0x01과 0x1AA의 되울림 |
+| 4 | CMD55와 CMD41을 되풀이 | 0x00이 될 때까지 |
+| 5 | CMD58 | 0x00과 OCR 네 바이트 |
+
+- **클럭은 100kHz에서 400kHz로 시작한다**: 다 깨운 뒤에 올립니다. 카드는 20MHz나 25MHz까지 받습니다
+- **전원이 든 뒤 1ms는 기다린다**: 그다음이 첫 걸음입니다
+- **CMD0을 CS가 낮은 채로 받으면 SPI 방식이 된다**: 카드는 전원이 들면 제 본래 방식으로 깨어나 있습니다
+- **넷째 걸음은 수백 ms가 걸리기도 한다**: 카드가 속을 정리하는 동안 0x01이 돌아옵니다
+- **OCR의 비트 30**: 1이면 블록 번호로 읽는 큰 카드(SDHC, SDXC)이고, 0이면 바이트 번지로 읽는 옛 카드입니다
+
+## 코드
+
+```c nocheck frag
+// SD카드를 깨우고 블록 하나를 읽는다
+#include <linux/spi/spidev.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <threads.h>
+
+void sd_frame(uint8_t frame[6], unsigned index, uint32_t argument);    // 위의 것
+
+static int spi_transfer(int fd, const uint8_t* tx, uint8_t* rx, size_t len) {
+    struct spi_ioc_transfer t = {
+        .tx_buf = (uintptr_t)tx,
+        .rx_buf = (uintptr_t)rx,
+        .len = (uint32_t)len,
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0 ? -1 : 0;
+}
+
+// CS를 건드리지 않고 0xFF 열 바이트를 보낸다: CS와 MOSI가 높은 채 클럭 여든 개
+static int sd_wake(int fd) {
+    uint8_t mode = SPI_MODE_0 | SPI_NO_CS;
+    uint8_t ones[10];
+    memset(ones, 0xFF, sizeof ones);
+    if (ioctl(fd, SPI_IOC_WR_MODE, &mode) < 0 ||
+        spi_transfer(fd, ones, nullptr, sizeof ones) < 0)
+        return -1;
+    mode = SPI_MODE_0;
+    return ioctl(fd, SPI_IOC_WR_MODE, &mode);
+}
+
+// 명령 하나를 한 대화로 보내고 R1을 돌려준다. 뒤따르는 count바이트는 extra에
+static int sd_command(int fd, unsigned index, uint32_t argument, uint8_t* extra,
+                      int count) {
+    uint8_t tx[24], rx[24];
+    memset(tx, 0xFF, sizeof tx);            // 명령 말고는 모두 0xFF
+    sd_frame(tx + 1, index, argument);
+    if (spi_transfer(fd, tx, rx, sizeof tx) < 0)
+        return -1;
+    int i = 7;
+    while (i < 24 && rx[i] == 0xFF)         // 대답은 0xFF 몇 바이트 뒤에 온다
+        ++i;
+    if (i + count >= 24)
+        return -1;
+    if (count > 0)
+        memcpy(extra, rx + i + 1, (size_t)count);
+    return rx[i];
+}
+
+// 깨우기부터 쓸 수 있을 때까지. 블록 번호로 읽는 카드면 1, 바이트 번지면 0
+int sd_init(int fd) {
+    const struct timespec ms = {.tv_nsec = 1'000'000};
+    uint8_t echo[4], ocr[4];
+    if (sd_wake(fd) < 0 || sd_command(fd, 0, 0, nullptr, 0) != 0x01)
+        return -1;                          // CMD0: 쉬는 상태(0x01)로
+    if (sd_command(fd, 8, 0x1AA, echo, 4) != 0x01 || echo[3] != 0xAA)
+        return -1;                          // CMD8: 2판 카드인지
+    for (int tries = 0; tries < 1000; ++tries) {
+        sd_command(fd, 55, 0, nullptr, 0);  // 다음 명령은 ACMD라는 알림
+        if (sd_command(fd, 41, 0x4000'0000, nullptr, 0) == 0x00) {
+            if (sd_command(fd, 58, 0, ocr, 4) != 0x00)
+                return -1;
+            return ocr[0] >> 6 & 1;         // OCR의 비트 30
+        }
+        thrd_sleep(&ms, nullptr);
+    }
+    return -1;
+}
+
+// CMD17: 한 번의 긴 전송 안에서 R1, 토큰, 512바이트를 찾는다
+int sd_read_block(int fd, uint32_t block, uint8_t data[512]) {
+    enum { LEN = 4096 };
+    static uint8_t tx[LEN], rx[LEN];
+    memset(tx, 0xFF, LEN);
+    sd_frame(tx + 1, 17, block);
+    if (spi_transfer(fd, tx, rx, LEN) < 0)
+        return -1;
+    int i = 7;
+    while (i < LEN && rx[i] == 0xFF)
+        ++i;
+    if (i == LEN || rx[i] != 0x00)
+        return -1;
+    for (++i; i < LEN && rx[i] == 0xFF;)
+        ++i;
+    if (i + 512 >= LEN || rx[i] != 0xFE)    // 토큰이 버퍼 안에 오지 않았다
+        return -1;
+    memcpy(data, rx + i + 1, 512);
+    return 0;
+}
+```
+
+- **`sd_wake`**: 모드에 `SPI_NO_CS`를 더해 CS를 움직이지 않고 클럭만 보냅니다. 커널의 드라이버는 같은 일을 CS의 극성을 잠깐 뒤집어서 합니다
+- **`sd_command`**: 명령과 대답을 한 대화에 담습니다. 스물네 바이트를 0xFF로 채우고 둘째 바이트부터 명령을 얹은 뒤, 받은 버퍼에서 0xFF가 아닌 첫 바이트를 찾습니다
+- **`sd_read_block`**: 토큰이 언제 올지 몰라서 4096바이트를 한 번에 주고받고 그 안에서 찾습니다. CS가 낮은 채로 이어져야 하기 때문에 `ioctl`을 나누지 않았습니다
+- **옛 카드에서는 번지에 512를 곱한다**: `sd_init`이 0을 돌려준 카드는 블록 번호가 아니라 바이트 번지를 받습니다
+- **블록은 날것이다**: 파일을 읽으려면 그 위에 파일 시스템을 풀어야 합니다. 이 쪽은 거기까지 가지 않습니다
+
+## 알아 둘 것
+
+- **CS를 올려도 바로 놓지 않는다**: 카드는 CS가 올라간 뒤에도 클럭이 한 바이트 더 와야 MISO에서 손을 뗍니다. 다른 장치와 버스를 같이 쓰면 그 장치의 대답이 뭉개질 수 있습니다
+- **MISO에 풀업이 있어야 한다**: 카드가 줄을 놓은 동안 0xFF로 읽혀야 위의 코드가 맞습니다. 카드 모듈에는 대개 달려 있습니다
+- **리눅스에서는 커널에 맡기는 것이 보통이다**: 커널에는 SPI에 붙인 카드를 보통의 저장 장치로 만들어 주는 드라이버(mmc_spi)가 있습니다. 라즈베리파이의 오버레이 문서에는 이것을 켜는 항목이 없습니다
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 명령 여섯 개의 CRC는 프로그램이 셈한 것이고, CMD0의 0x95와 CMD8의 0x87이 널리 알려진 값과 같습니다. 대답 쪽은 카드가 아니라 손으로 채운 버퍼입니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 컴파일만 했습니다. 명령의 꼴(0x40을 더한 번호, 인자 넷, CRC7과 끝 비트), 0xFE 토큰, 받는 동안 1을 보내라는 것, 74클럭은 커널 6.12의 mmc_spi.c에서, CRC7의 다항식은 같은 판의 lib/crc7.c에서 확인했습니다. 깨우는 순서, 대답까지의 바이트 수, 클럭의 범위, 1ms, CRC가 꺼진다는 것, OCR의 비트 30, CS를 올린 뒤의 한 바이트, 풀업은 ChaN의 "How to Use MMC/SDC"에 있습니다. SD 규격서 자체는 읽지 못했습니다. `SPI_NO_CS`로 클럭만 보내는 것과 4096바이트 안에 토큰이 온다는 것은 내가 고른 방법이고 카드로 확인하지 못했습니다. {/* 확인 필요: 마이크로SD 모듈에서 sd_init이 1을 돌려주는지, sd_read_block(0)의 끝 두 바이트가 55 AA인지(파티션 표가 있는 카드) 볼 것. SPI_NO_CS가 라즈베리파이에서 CS를 높은 채로 두는지는 로직 분석기로. 토큰이 4096바이트 안에 오지 않는 카드가 있는지, 400kHz에서도 되는지도 */}
+</Note>
+
+## 정리
+
+- 명령은 번호, 인자 넷, CRC7의 여섯 바이트이고, 대답은 0xFF 몇 바이트 뒤에 온다
+- 클럭 74개, CMD0, CMD8, CMD55와 CMD41의 되풀이, CMD58의 순서로 깨운다
+- 블록은 CMD17 뒤에 R1, 0xFE 토큰, 512바이트, CRC 두 바이트의 차례로 오고, 그동안 0xFF를 보낸다
+
+## 참고 문서
+
+- [ChaN: How to Use MMC/SDC(SPI 방식, 깨우는 순서, 데이터 주고받기)](https://elm-chan.org/docs/mmc/mmc_e.html)
+- [리눅스 커널 6.12: drivers/mmc/host/mmc_spi.c(명령의 꼴, 토큰, 74클럭)](https://github.com/torvalds/linux/blob/v6.12/drivers/mmc/host/mmc_spi.c)
+- [리눅스 커널 6.12: lib/crc7.c(CRC7의 다항식)](https://github.com/torvalds/linux/blob/v6.12/lib/crc7.c)

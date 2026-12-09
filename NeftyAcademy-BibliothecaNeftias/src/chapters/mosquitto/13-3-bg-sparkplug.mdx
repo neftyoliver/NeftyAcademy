@@ -1,0 +1,248 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Sparkplug B: 공장 쪽의 MQTT 약속. 토픽의 틀, 탄생과 죽음 메시지, Protobuf 내용 만들어 보기';
+export const terms = [];
+
+[「이름 규칙」](#/read/mosquitto/ds-naming)부터 [「시각 넣기」](#/read/mosquitto/pl-time)까지는 토픽과 내용의 약속을 스스로 정했습니다. Sparkplug는 그 약속을 통째로 정해 둔 규격입니다. 공장의 설비와 감시 시스템을 MQTT로 잇는 데 쓰이고, Eclipse 재단이 맡고 있습니다. 토픽의 틀, 붙고 끊길 때 보낼 메시지, 내용의 꼴(Protobuf)까지 정합니다. 쓸 일이 없더라도 잘 다듬어진 설계라서 읽어 볼 만합니다.
+
+## 토픽
+
+```text
+spBv1.0/home/NBIRTH/node7
+spBv1.0/home/NDATA/node7
+spBv1.0/home/NDEATH/node7
+spBv1.0/STATE/scada1
+```
+
+- **`이름공간/무리/메시지 종류/노드/[기기]`의 틀이다**: `spBv1.0`이 Sparkplug B라는 표시입니다. 노드는 브로커에 붙는 프로그램이고, 그 뒤에 딸린 기기가 있으면 마지막 단계에 적습니다
+- **종류가 토픽에 있다**: NBIRTH와 NDEATH는 노드의 탄생과 죽음, NDATA는 값, NCMD는 노드에 내리는 명령입니다. 기기의 것은 D로 시작합니다(DBIRTH, DDATA, DCMD, DDEATH)
+- **STATE는 받는 쪽의 것이다**: 감시 시스템(호스트)이 제가 살아 있는지를 `spBv1.0/STATE/이름`에 JSON으로 보관해 둡니다. 노드는 이것으로 받는 쪽이 살아 있는지를 압니다
+- **이름에 `+`, `/`, `#`을 쓰지 못한다**: 무리, 노드, 기기의 이름이 그렇습니다
+
+## 탄생과 죽음
+
+노드 하나가 붙어서 탄생을 알리고, 값을 한 번 내고, 선이 끊기는 것을 돌려 봅니다. 내용은 Protobuf라서 [「CBOR과 Protobuf」](#/read/mosquitto/pl-binary)처럼 손으로 적었습니다.
+
+```c nocheck pkg=libmosquitto
+#define _POSIX_C_SOURCE 200809L
+#include <mosquitto.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+
+/* ---- Protobuf 를 손으로 적는 작은 도구 ---- */
+
+struct buffer {
+    uint8_t bytes[160];
+    size_t used;
+};
+
+static void put(struct buffer *buffer, const void *data, size_t length)
+{
+    if (buffer->used + length <= sizeof buffer->bytes) {
+        memcpy(buffer->bytes + buffer->used, data, length);
+        buffer->used += length;
+    }
+}
+
+static void put_varint(struct buffer *buffer, uint64_t value)
+{
+    do {
+        uint8_t byte = (uint8_t)((value & 0x7f) | (value >= 0x80 ? 0x80 : 0));
+
+        put(buffer, &byte, 1);
+        value >>= 7;
+    } while (value != 0);
+}
+
+static void put_number(struct buffer *buffer, unsigned field, uint64_t value)
+{
+    put_varint(buffer, field << 3 | 0);
+    put_varint(buffer, value);
+}
+
+static void put_bytes(struct buffer *buffer, unsigned field, const void *data,
+                      size_t length)
+{
+    put_varint(buffer, field << 3 | 2);     /* 꼴 2: 길이가 앞에 온다 */
+    put_varint(buffer, length);
+    put(buffer, data, length);
+}
+
+static void put_float(struct buffer *buffer, unsigned field, float value)
+{
+    put_varint(buffer, field << 3 | 5);     /* 이 컴퓨터는 작은 쪽이 먼저다 */
+    put(buffer, &value, 4);
+}
+
+/* ---- Sparkplug B 의 메트릭과 페이로드 ---- */
+
+enum { SP_UINT64 = 8, SP_FLOAT = 9, SP_BOOLEAN = 11 };
+
+/* name 이 NULL 이면 이름을 싣지 않고, alias 가 0 이면 별칭을 싣지 않는다 */
+static void add_metric(struct buffer *payload, const char *name, unsigned alias,
+                       unsigned datatype, double value)
+{
+    struct buffer metric = {0};
+
+    if (name != NULL) {
+        put_bytes(&metric, 1, name, strlen(name));
+    }
+    if (alias != 0) {
+        put_number(&metric, 2, alias);
+    }
+    put_number(&metric, 4, datatype);
+    if (datatype == SP_FLOAT) {
+        put_float(&metric, 12, (float)value);
+    } else if (datatype == SP_BOOLEAN) {
+        put_number(&metric, 14, value != 0.0);
+    } else {
+        put_number(&metric, 11, (uint64_t)value);
+    }
+    put_bytes(payload, 2, metric.bytes, metric.used);
+}
+
+#define GROUP "spBv1.0/home/"
+static const uint64_t stamp = UINT64_C(1796461600123);
+
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message)
+{
+    const uint8_t *bytes = message->payload;
+
+    (void)mosq;
+    (void)obj;
+    printf("%s  (%d bytes)", message->topic, message->payloadlen);
+    for (int i = 0; i < message->payloadlen; i++) {
+        printf("%s%02x", i % 32 == 0 ? "\n  " : "", bytes[i]);
+    }
+    printf("\n");
+}
+
+static void pump(struct mosquitto *a, struct mosquitto *b, int rounds)
+{
+    for (int i = 0; i < rounds; i++) {
+        mosquitto_loop(a, 10, 1);
+        mosquitto_loop(b, 10, 1);
+    }
+}
+
+int main(void)
+{
+    struct buffer payload;
+    unsigned bd_seq = 0;        /* 붙을 때마다 하나씩 올린다 */
+
+    mosquitto_lib_init();
+    struct mosquitto *host = mosquitto_new("sp-host", true, NULL);
+    struct mosquitto *node = mosquitto_new("sp-node7", true, NULL);
+    mosquitto_message_callback_set(host, on_message);
+    mosquitto_connect(host, "localhost", 1883, 60);
+    pump(host, host, 10);
+    mosquitto_subscribe(host, NULL, GROUP "#", 1);
+    pump(host, host, 10);
+
+    /* 유언이 NDEATH 다: bdSeq 하나만 싣는다. QoS 1, 보관하지 않는다 */
+    payload = (struct buffer){0};
+    put_number(&payload, 1, stamp);
+    add_metric(&payload, "bdSeq", 0, SP_UINT64, bd_seq);
+    mosquitto_will_set(node, GROUP "NDEATH/node7", (int)payload.used,
+                       payload.bytes, 1, false);
+    mosquitto_connect(node, "localhost", 1883, 60);
+    pump(node, host, 10);
+
+    /* NBIRTH: 내가 가진 모든 메트릭을 이름, 별칭, 타입, 값과 함께. seq 는 0 */
+    payload = (struct buffer){0};
+    put_number(&payload, 1, stamp);
+    add_metric(&payload, "bdSeq", 0, SP_UINT64, bd_seq);
+    add_metric(&payload, "Node Control/Rebirth", 0, SP_BOOLEAN, 0);
+    add_metric(&payload, "temp", 1, SP_FLOAT, 21.5);
+    add_metric(&payload, "rh", 2, SP_FLOAT, 40.2);
+    put_number(&payload, 3, 0);
+    mosquitto_publish(node, NULL, GROUP "NBIRTH/node7", (int)payload.used,
+                      payload.bytes, 0, false);
+    pump(node, host, 10);
+
+    /* NDATA: 바뀐 것만, 별칭으로. seq 는 하나씩 는다 */
+    payload = (struct buffer){0};
+    put_number(&payload, 1, stamp + 5000);
+    add_metric(&payload, NULL, 1, SP_FLOAT, 21.7);
+    put_number(&payload, 3, 1);
+    mosquitto_publish(node, NULL, GROUP "NDATA/node7", (int)payload.used,
+                      payload.bytes, 0, false);
+    pump(node, host, 10);
+
+    shutdown(mosquitto_socket(node), SHUT_RDWR);    /* 선이 끊겼다 */
+    pump(node, host, 20);
+
+    mosquitto_disconnect(host);
+    mosquitto_destroy(node);
+    mosquitto_destroy(host);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+spBv1.0/home/NBIRTH/node7  (82 bytes)
+  08fbbad2aba434120b0a05626453657120085800121a0a144e6f646520436f6e
+  74726f6c2f52656269727468200b7000120f0a0474656d7010012009650000ac
+  41120d0a0272681002200965cdcc20421800
+spBv1.0/home/NDATA/node7  (20 bytes)
+  0883e2d2aba434120910012009659a99ad411801
+spBv1.0/home/NDEATH/node7  (20 bytes)
+  08fbbad2aba434120b0a05626453657120085800
+```
+
+받은 바이트를 규격의 `.proto`에서 필요한 필드만 옮겨 적은 약속으로 풀면 이렇습니다. 둘째 것만 보입니다.
+
+```sh
+echo 0883e2d2aba434120910012009659a99ad411801 | xxd -r -p \
+    | protoc --decode=Payload spb.proto
+```
+
+```text
+timestamp: 1796461605123
+metrics {
+  alias: 1
+  datatype: 9
+  float_value: 21.7
+}
+seq: 1
+```
+
+- **유언이 NDEATH다**: 연결할 때 맡깁니다. QoS 1이고 보관하지 않습니다. 내용에는 `bdSeq` 하나가 들어 있습니다([「온라인 표시」](#/read/mosquitto/ds-status))
+- **NBIRTH가 자기소개다**: 노드가 가진 모든 값을 이름, 별칭, 타입, 지금 값과 함께 한 번에 보냅니다. 받는 쪽은 이것만 보고 화면을 꾸밀 수 있습니다. `seq`는 0입니다
+- **NDATA는 바뀐 값만, 별칭으로 보낸다**: 이름은 탄생 때 한 번 알려 주었으니 싣지 않습니다. 82바이트이던 것이 20바이트입니다
+- **`seq`는 하나씩 늘고 255 다음에 0으로 돌아간다**: 받는 쪽이 빠진 메시지를 알아챕니다. 빠졌으면 NCMD로 `Node Control/Rebirth`를 참으로 보내 탄생을 다시 시킵니다
+- **`bdSeq`가 탄생과 죽음을 짝짓는다**: 붙을 때마다 하나씩 올립니다. 늦게 온 옛 죽음 메시지가 새 탄생을 덮지 못합니다
+- **세션을 남기지 않는다**: 노드는 clean session으로 붙습니다. 탄생 메시지가 지금의 모습을 다 알려 주기 때문입니다
+
+## 스스로 정한 것과 견주면
+
+| | 이 책의 앞 쪽들 | Sparkplug B |
+|---|---|---|
+| 살아 있음 | `status`에 `online`, `offline`을 보관 | NBIRTH와 NDEATH, 보관하지 않음 |
+| 값 | 토픽마다 하나, 보관 | 한 메시지에 여럿, 바뀐 것만 |
+| 내용 | JSON | Protobuf |
+| 빠진 것 알기 | 넣지 않았음 | `seq` |
+
+- **보관에 기대지 않는다**: 늦게 붙은 받는 쪽은 보관된 값을 받는 대신 노드에 탄생을 다시 시킵니다
+- **받는 쪽이 Sparkplug를 알아야 한다**: `mosquitto_sub`으로 보면 바이트뿐입니다. 풀어 주는 도구나 호스트 프로그램이 있어야 합니다
+- **작은 시스템에는 무겁다**: 온습도 몇 개라면 JSON과 보관으로 충분합니다. 설비가 많고 감시 시스템이 Sparkplug를 받을 때 고릅니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 여러 번 돌렸고 찍힌 것이 같았습니다. 토픽의 틀, 메시지의 종류, 유언과 NBIRTH의 요건, `seq`와 `bdSeq`, `Node Control/Rebirth`, 필드의 번호와 타입은 Sparkplug 3.0.0 규격에서 읽었습니다. `spb.proto`는 규격에 실린 약속에서 `timestamp`, `metrics`, `seq`와 메트릭의 `name`, `alias`, `timestamp`, `datatype`, 값 여섯 가지만 제가 옮겨 적은 것입니다. 세 메시지 모두 `protoc` 3.21.12의 `--decode`로 풀렸습니다. 다만 Sparkplug를 아는 호스트 프로그램에 붙여 본 것은 아니어서, 규격에 맞는 노드라고 말할 수는 없습니다. STATE를 기다리는 것, 다시 탄생하라는 명령을 받는 것, 기기(D로 시작하는 메시지)는 만들지 않았습니다. `put_float`은 작은 쪽이 먼저인 컴퓨터에서만 맞습니다.
+{/* 확인 필요: Eclipse Tahu 의 라이브러리나 Sparkplug 호스트(Ignition 등)에 붙여 이 노드의 메시지가 받아들여지는지 볼 것. 규격의 TCK 로 볼 것 */}
+</Note>
+
+## 정리
+
+- Sparkplug B는 토픽을 `spBv1.0/무리/종류/노드`로 정하고, 내용을 Protobuf로 정한 규격이다
+- 붙으면 NBIRTH로 가진 값을 모두 알리고, 그 뒤에는 바뀐 값만 별칭으로 보낸다. 유언이 NDEATH다
+- 받는 쪽도 Sparkplug를 알아야 한다. 작은 시스템에는 무겁다
+
+## 참고 문서
+
+- [Eclipse Sparkplug: Sparkplug 3.0.0 Specification](https://sparkplug.eclipse.org/specification/version/3.0/documents/sparkplug-specification-3.0.0.pdf)
+- [Protocol Buffers: Encoding](https://protobuf.dev/programming-guides/encoding/)

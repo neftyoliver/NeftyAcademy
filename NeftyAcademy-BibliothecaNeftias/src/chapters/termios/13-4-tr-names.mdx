@@ -1,0 +1,192 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '번호가 바뀌는 포트를 같은 이름으로 열기: by-id와 by-path, 내 udev 규칙, 다시 꽂혔을 때 다시 열기';
+export const terms = [];
+
+`ttyUSB0`의 0은 약속이 아닙니다. 꽂은 순서와 그때 비어 있던 번호가 정한 것이라, 다음에는 1이 될 수 있습니다. 오래 도는 프로그램은 번호가 아니라 장치를 가리키는 이름을 열어야 합니다. 이 쪽은 번호가 바뀌는 까닭, 이미 만들어져 있는 붙박이 이름, 내 이름을 붙이는 규칙, 그리고 뽑혔다 꽂힌 장치를 다시 여는 법을 봅니다.
+
+## 번호는 왜 바뀌는가
+
+- **비어 있는 가장 작은 번호를 받는다**: USB 시리얼 드라이버는 장치가 꽂힐 때 남는 번호 가운데 가장 작은 것을 줍니다. 어댑터가 둘이면 먼저 잡힌 쪽이 0입니다
+- **쥐고 있으면 번호가 올라간다**: 뽑힌 포트의 번호는 그것을 열어 둔 프로그램이 닫아야 풀립니다. 죽은 파일 기술자를 쥔 채로 어댑터가 다시 꽂히면 `ttyUSB1`이 됩니다
+- **헤더의 UART도 이름이 보드마다 다르다**: 그래서 `/dev/serial0`이라는 이름표가 있습니다([「serial0, ttyAMA0, ttyS0」](#/read/termios/pi-names))
+
+## 이미 있는 붙박이 이름
+
+| 이름 | 무엇으로 짓나 | 맞는 때 |
+|---|---|---|
+| `/dev/serial0` | 보드의 주 UART | 헤더의 핀 |
+| `/dev/serial/by-id/` 아래 | 제조사, 제품, 일련번호, 인터페이스 | 어댑터마다 일련번호가 있다 |
+| `/dev/serial/by-path/` 아래 | 꽂힌 단자의 자리 | 일련번호가 없거나 같다 |
+
+```sh
+ls -l /dev/serial/by-id/ /dev/serial/by-path/    # 이름과 그것이 가리키는 포트
+udevadm info /dev/ttyUSB0                        # ID_SERIAL, ID_PATH 같은 값들
+```
+
+- **udev가 링크를 걸어 둔다**: USB 시리얼 장치가 생길 때마다 두 디렉터리에 그 장치로 가는 링크를 만듭니다. 프로그램은 링크를 열면 됩니다([「USB-시리얼 어댑터」](#/read/termios/pi-usb))
+- **by-id는 장치를 따라간다**: 어느 단자에 꽂아도 같은 이름입니다. 일련번호가 없는 칩 둘을 꽂으면 이름이 겹치고, 링크가 어느 쪽을 가리킬지는 정해져 있지 않습니다
+- **by-path는 자리를 따라간다**: 같은 단자에 꽂는 한 같은 이름입니다. 다른 단자로 옮기거나 사이에 허브를 끼우면 바뀝니다
+- **링크가 보이면 권한도 맞춰져 있다**: udev는 장치 파일의 그룹과 권한을 고친 다음에 링크를 겁니다([「권한과 dialout 그룹」](#/read/termios/tr-permission))
+
+## 내 이름 붙이기
+
+```text
+# /etc/udev/rules.d/99-serial-names.rules
+SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="0403", ENV{ID_MODEL_ID}=="6001", \
+  ENV{ID_SERIAL_SHORT}=="AB0CDEFG", SYMLINK+="gps"
+```
+
+```sh
+sudo udevadm control --reload      # 규칙 파일을 다시 읽는다
+sudo udevadm trigger               # 이미 꽂혀 있는 장치에 다시 적용한다
+ls -l /dev/gps
+```
+
+- **`==`는 견주고 `+=`는 더한다**: 앞의 넷이 다 맞는 장치에 `/dev/gps`라는 링크를 하나 더 겁니다. 값은 `udevadm info`가 보여 준 것을 그대로 옮깁니다
+- **파일 이름의 숫자가 순서다**: 규칙 파일은 이름 순으로 읽습니다. `ID_`로 시작하는 값들은 60번의 규칙이 채우므로 그 뒤의 번호를 씁니다
+- **자리로 고르려면 `ENV{ID_PATH}`를 견준다**: 일련번호가 없는 어댑터는 by-path에 쓰인 값을 조건으로 삼습니다
+- **커널이 쓰는 이름은 피한다**: `ttyUSB0` 같은 이름을 링크로 쓰면 무슨 일이 날지 알 수 없습니다
+- **다시 읽기만으로는 안 붙는다**: `--reload`는 새로 생기는 장치에만 듣습니다. `trigger`를 부르거나 뽑았다 꽂습니다
+- **ModemManager를 떼어 놓는 표시도 여기에 적는다**: 같은 줄에 `ENV{ID_MM_DEVICE_IGNORE}="1"`을 더하면 그 장치를 살피지 않습니다([「아무것도 안 온다」](#/read/termios/tr-nothing))
+
+## 다시 꽂혔을 때 다시 열기
+
+```c
+// 번호가 바뀌어도 같은 이름으로 다시 여는 법: 이름표(링크)를 따라 연다
+#define _XOPEN_SOURCE 700
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static void nap(int ms) {
+    nanosleep(&(struct timespec){.tv_sec = ms / 1000,
+                                 .tv_nsec = ms % 1000 * 1000000L}, nullptr);
+}
+
+// 어댑터를 꽂는다: 가짜 터미널을 만들고 이름표가 그것을 가리키게 한다
+static int plug_in(const char* label, char* node, size_t size) {
+    const int far = posix_openpt(O_RDWR | O_NOCTTY);
+    if (far < 0 || grantpt(far) < 0 || unlockpt(far) < 0)
+        exit(1);
+    snprintf(node, size, "%s", ptsname(far));
+    if (symlink(node, label) < 0)
+        exit(1);
+    return far;
+}
+
+// 이름이 나타날 때까지 기다렸다가 연다. *tries에 해 본 횟수를 적는다
+int open_when_ready(const char* path, int limit_ms, int* tries) {
+    for (int waited = 0;; waited += 50) {
+        ++*tries;
+        const int fd = open(path, O_RDWR | O_NOCTTY);
+        if (fd >= 0)
+            return fd;
+        // 없거나(아직 안 꽂혔다) 권한이 없는(막 꽂혔다) 동안에만 기다린다
+        if ((errno != ENOENT && errno != EACCES) || waited >= limit_ms)
+            return -1;
+        nap(50);
+    }
+}
+
+static void read_some(const char* what, int port) {
+    char buf[16];
+    struct pollfd wait = {.fd = port, .events = POLLIN};
+    if (poll(&wait, 1, 1000) == 0) {
+        printf("%s: nothing came\n", what);
+        return;
+    }
+    const ssize_t n = read(port, buf, sizeof buf);
+    if (n > 0)
+        printf("%s: read %zd bytes\n", what, n);
+    else
+        printf("%s: the port is gone\n", what);
+}
+
+int main(void) {
+    char dir[40], label[64], first[64], second[64];
+    snprintf(dir, sizeof dir, "/tmp/na-names-%ld", (long)getpid());
+    if (mkdir(dir, 0700) != 0)
+        return 1;
+    snprintf(label, sizeof label, "%s/gps", dir);
+
+    int tries = 0;
+    int far = plug_in(label, first, sizeof first);
+    int port = open_when_ready(label, 1000, &tries);
+    if (port < 0 || write(far, "one\n", 4) != 4)   // 새 포트는 줄 단위로 넘긴다
+        return 1;
+    printf("opened by name at once: %s\n", tries == 1 ? "yes" : "no");
+    read_some("first adapter", port);
+
+    // 뽑는다: 이름표가 사라지고 건너편이 닫힌다. 프로그램은 아직 포트를 쥐고 있다
+    unlink(label);
+    close(far);
+    read_some("after unplugging", port);
+
+    // 0.3초 뒤에 다시 꽂히게 해 두고 이름으로 기다린다. 죽은 포트는 아직 쥐고 있다
+    const pid_t replug = fork();
+    if (replug == 0) {
+        nap(300);
+        far = plug_in(label, second, sizeof second);
+        nap(300);
+        const bool sent = write(far, "two\n", 4) == 4;
+        nap(300);                               // 건너편이 읽을 틈을 준다
+        _exit(sent && strcmp(first, second) != 0 ? 0 : 1);
+    }
+    tries = 0;
+    const int again = open_when_ready(label, 2000, &tries);
+    printf("opened by name after waiting: %s\n", tries > 1 ? "yes" : "no");
+    read_some("second adapter", again);
+
+    int status = 0;
+    waitpid(replug, &status, 0);
+    printf("it came back under another number: %s\n",
+           WIFEXITED(status) && WEXITSTATUS(status) == 0 ? "yes" : "no");
+    close(port);
+    unlink(label);
+    rmdir(dir);
+}
+```
+
+```text
+opened by name at once: yes
+first adapter: read 4 bytes
+after unplugging: the port is gone
+opened by name after waiting: yes
+second adapter: read 4 bytes
+it came back under another number: yes
+```
+
+- **가짜 터미널과 링크로 흉내 냈다**: 어댑터는 가짜 터미널이고 이름표는 임시 디렉터리의 링크입니다. 꽂는 것은 링크를 거는 일, 뽑는 것은 링크를 지우고 건너편을 닫는 일입니다
+- **뽑히면 읽기가 끝난다**: `read`가 0이나 오류를 줍니다. 같은 파일 기술자로는 되살아나지 않으므로 실제 프로그램은 바로 닫습니다([「poll로 기다리기」](#/read/termios/rd-poll))
+- **이름이 나타날 때까지 다시 연다**: `open_when_ready`는 없다는 오류와 권한이 없다는 오류에만 기다렸다가 다시 해 봅니다. 다른 오류는 기다려도 풀리지 않으므로 바로 돌려줍니다
+- **돌아온 장치는 번호가 달랐다**: 마지막 줄입니다. 그것을 보이려고 보기는 죽은 포트를 끝까지 쥐고 있습니다. 이름으로 열었으므로 프로그램은 번호를 알 필요가 없었습니다
+- **설정은 새로 한다**: 새로 연 포트는 처음 설정에서 시작합니다. 열 때마다 `setup_raw`를 거치게 해 둡니다([「cfmakeraw」](#/read/termios/tm-raw))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 가짜 터미널로 돌렸고 결과가 같았습니다. USB 어댑터를 뽑고 꽂아 본 것이 아닙니다. 가장 작은 번호를 주는 것과, 번호가 열어 둔 쪽이 닫을 때 풀린다는 것은 커널 6.12의 usb-serial.c에서 읽었습니다. by-id와 by-path의 이름을 짓는 규칙은 systemd v255의 60-serial.rules에서, `ID_VENDOR_ID`, `ID_MODEL_ID`, `ID_SERIAL_SHORT`를 채우는 곳은 udev-builtin-usb_id.c에서, 권한을 고친 다음 링크를 건다는 것은 udev-event.c에서, 규칙의 문법과 겹치는 링크, `--reload`가 새 사건에만 듣는다는 것은 udev와 udevadm의 설명서에서 읽었습니다. `ID_MM_DEVICE_IGNORE`는 ModemManager의 문서에서 읽었습니다. 규칙의 USB ID와 일련번호는 지어낸 값입니다.
+{/* 확인 필요: 이 udev 규칙을 라즈베리파이에 넣어 /dev/gps가 생기는지, 열어 둔 채로 어댑터를 다시 꽂으면 ttyUSB1이 되는지, by-path의 이름이 허브를 끼웠을 때 바뀌는지는 보지 못했다. 규칙의 조건(SUBSYSTEM=="tty"와 ENV 값들)이 ttyACM 장치에도 그대로 맞는지, ID_MM_DEVICE_IGNORE를 99번 규칙에 적어도 듣는지도 확인이 필요하다 */}
+</Note>
+
+## 정리
+
+- `ttyUSB0`의 번호는 꽂은 순서와 그때 비어 있던 번호가 정하므로 프로그램은 `/dev/serial/by-id/`나 내 udev 규칙이 건 이름을 연다
+- 일련번호가 없는 어댑터는 꽂힌 자리로 지은 by-path의 이름이나 `ID_PATH`를 견주는 규칙을 쓴다
+- 뽑히면 닫고, 이름이 다시 나타날 때까지 열어 보고, 열리면 설정부터 다시 한다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: drivers/usb/serial/usb-serial.c(allocate_minors, destroy_serial)](https://github.com/torvalds/linux/blob/v6.12/drivers/usb/serial/usb-serial.c)
+- [systemd v255: rules.d/60-serial.rules(by-id, by-path 링크를 거는 규칙)](https://github.com/systemd/systemd/blob/v255/rules.d/60-serial.rules)
+- [systemd v255: src/udev/udev-builtin-usb_id.c(ID_SERIAL, ID_SERIAL_SHORT를 채우는 곳)](https://github.com/systemd/systemd/blob/v255/src/udev/udev-builtin-usb_id.c)
+- [systemd v255: src/udev/udev-event.c(update_devnode의 순서)](https://github.com/systemd/systemd/blob/v255/src/udev/udev-event.c)
+- [systemd v255: man/udev.xml(규칙의 문법, SYMLINK)](https://github.com/systemd/systemd/blob/v255/man/udev.xml)
+- [systemd v255: man/udevadm.xml(info, control --reload, trigger)](https://github.com/systemd/systemd/blob/v255/man/udevadm.xml)
+- [ModemManager: Modem filter(ID_MM_DEVICE_IGNORE)](https://www.freedesktop.org/software/ModemManager/api/latest/ref-overview-modem-filter.html)

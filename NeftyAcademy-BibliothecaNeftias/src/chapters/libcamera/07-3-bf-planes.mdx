@@ -1,0 +1,109 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '평면이 메모리에 놓이는 자리와 한 줄의 바이트 수 stride, 픽셀 하나의 위치를 셈하기';
+export const terms = [];
+
+매핑한 버퍼는 바이트의 줄일 뿐입니다. 거기서 "위에서 20번째 줄, 왼쪽에서 10번째 픽셀"을 찾으려면 두 가지를 알아야 합니다. 평면이 어디서 시작하는가, 그리고 한 줄이 몇 바이트인가입니다.
+
+## stride는 너비가 아니다
+
+- **한 줄의 바이트 수**: 한 줄의 시작에서 다음 줄의 시작까지의 바이트 수가 stride입니다. 하드웨어는 줄의 길이를 16이나 32, 64의 배수로 맞추는 일이 많아, 너비가 그 배수가 아니면 줄 끝에 쓰지 않는 바이트가 붙습니다
+- **구성에서 읽는다**: `validate`가 끝난 `StreamConfiguration`의 `stride`가 그 값입니다. 첫 평면의 것입니다([「크기와 픽셀 포맷」](#/read/libcamera/cf-stream))
+- **너비로 셈하면 밀린다**: 줄의 시작을 `y * 너비`로 셈하면 줄마다 남는 바이트만큼 어긋나, 그림이 비스듬히 밀려 보입니다. 늘 `y * stride`입니다
+
+## YUV420의 세 평면
+
+```cpp
+#include <cstdio>
+
+struct Plane {
+    unsigned offset, stride, rows;
+};
+
+/* YUV420의 세 평면이 메모리 한 덩어리에 이어져 놓일 때의 자리 */
+static void layout_yuv420(unsigned height, unsigned stride, Plane out[3])
+{
+    out[0] = {0, stride, height};                       /* Y */
+    out[1] = {stride * height, stride / 2, height / 2}; /* Cb */
+    out[2] = {out[1].offset + out[1].stride * out[1].rows, stride / 2,
+              height / 2};                              /* Cr */
+}
+
+int main()
+{
+    const struct {
+        unsigned w, h, stride;
+    } cases[] = {
+        {1280, 720, 1280},
+        {1000, 700, 1024},      /* 줄 끝에 남는 바이트가 있는 경우(보기) */
+    };
+    const char *name[] = {"Y ", "Cb", "Cr"};
+    for (const auto &c : cases) {
+        Plane p[3];
+        layout_yuv420(c.h, c.stride, p);
+        std::printf("%ux%u, stride %u\n", c.w, c.h, c.stride);
+        for (int i = 0; i < 3; i++)
+            std::printf("  %s 시작 %7u, 한 줄 %4u, %3u줄, %6u바이트\n", name[i],
+                        p[i].offset, p[i].stride, p[i].rows,
+                        p[i].stride * p[i].rows);
+        /* 픽셀 (x=10, y=20)이 있는 곳 */
+        std::printf("  (10, 20)의 Y %u, Cb %u, Cr %u\n", 20 * p[0].stride + 10,
+                    p[1].offset + 10 * p[1].stride + 5,
+                    p[2].offset + 10 * p[2].stride + 5);
+    }
+    return 0;
+}
+```
+
+```text
+1280x720, stride 1280
+  Y  시작       0, 한 줄 1280, 720줄, 921600바이트
+  Cb 시작  921600, 한 줄  640, 360줄, 230400바이트
+  Cr 시작 1152000, 한 줄  640, 360줄, 230400바이트
+  (10, 20)의 Y 25610, Cb 928005, Cr 1158405
+1000x700, stride 1024
+  Y  시작       0, 한 줄 1024, 700줄, 716800바이트
+  Cb 시작  716800, 한 줄  512, 350줄, 179200바이트
+  Cr 시작  896000, 한 줄  512, 350줄, 179200바이트
+  (10, 20)의 Y 20490, Cb 721925, Cr 901125
+```
+
+- **Y는 온 크기, 색은 반씩**: Y 평면은 높이만큼의 줄이 있고, Cb와 Cr 평면은 가로세로가 반입니다. 색 평면의 한 줄은 Y의 stride의 반입니다
+- **모두 더하면 1.5배**: 1280×720에서 921,600 + 230,400 + 230,400 = 1,382,400바이트, 픽셀당 1.5바이트입니다
+- **색은 픽셀 넷이 나눠 쓴다**: (10, 20)의 색은 색 평면의 (5, 10)에 있습니다. 좌표를 반으로 나눕니다
+- **stride가 1024면**: 너비가 1000이어도 줄마다 24바이트가 남고, 평면의 시작 자리도 그만큼 달라집니다. 너비로 셈한 자리와 견줘 보면 Cb의 시작이 700,000이 아니라 716,800입니다
+
+## 셈하지 말고 받아 쓴다
+
+위의 셈은 평면들이 빈틈없이 이어져 있다고 친 것입니다. 실제 버퍼에서는 그렇게 가정하지 않습니다.
+
+- **평면의 시작은 버퍼가 알려 준다**: `FrameBuffer::planes()`의 평면마다 `offset`이 있습니다. 매핑한 주소에 그것을 더한 곳이 그 평면의 시작입니다. 평면 사이에 빈틈이 있어도, 평면마다 다른 파일 기술자여도 맞습니다([「dmabuf를 매핑해 읽기」](#/read/libcamera/bf-mmap))
+- **프로그램이 셈하는 것은 평면 안의 자리뿐**: 평면의 시작을 받은 뒤 그 안에서 `y * stride + x`만 셈합니다
+- **색 평면의 stride**: YUV420에서는 첫 평면의 stride의 반이고, NV12에서는 CbCr 평면의 stride가 Y와 같습니다(한 줄에 Cb와 Cr이 번갈아 들어 있어서입니다)
+
+## 포맷마다
+
+| 포맷 | 평면 | 색 평면의 크기 |
+| --- | --- | --- |
+| `formats::YUV420` | Y, Cb, Cr | 가로세로 반씩 |
+| `formats::NV12` | Y, CbCr | 가로는 그대로(둘이 섞임), 세로 반 |
+| `formats::YUYV` | 하나 | 한 줄에 너비 × 2바이트 |
+| `formats::RGB888` | 하나 | 한 줄에 너비 × 3바이트 |
+
+- **꼴은 V4L2와 같다**: 평면 안의 바이트 배치는 「V4L2」의 [「NV12와 YUV420」](#/read/v4l2/px-nv12), [「YUYV」](#/read/v4l2/px-yuyv)에서 본 그대로입니다
+- **밝기만 쓸 것이면 첫 평면만**: YUV420과 NV12의 첫 평면은 그대로 흑백 그림입니다. 움직임을 찾거나 밝기를 재는 일은 첫 평면만 읽으면 됩니다
+
+<Note>
+출력은 우분투 24.04(GCC 14, ASan·UBSan)에서 돌린 것입니다. 1000×700에 stride 1024는 줄 끝에 남는 바이트를 보이려고 고른 보기이고, 어떤 카메라가 준 값이 아닙니다. 평면의 짜임은 libcamera의 픽셀 포맷 문서를 따랐습니다. {/* 확인 필요: 파이 카메라에서 여러 크기를 구성해 실제 stride와 평면마다의 offset·length를 찍어 보고, 너비가 64의 배수가 아닐 때 stride가 어떻게 나오는지 적을 것 */}
+</Note>
+
+## 정리
+
+- 줄의 시작은 `y * stride`로 셈하고, stride는 구성에서 읽는 값이지 너비가 아니다
+- YUV420은 Y 평면 뒤에 가로세로가 반인 Cb, Cr 평면이 오고, 색은 좌표를 반으로 나눈 자리에 있다
+- 평면의 시작은 셈하지 않고 버퍼의 `offset`을 쓰며, 평면 안의 자리만 셈한다
+
+## 참고 문서
+
+- [libcamera: PixelFormat 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1PixelFormat.html)
+- [libcamera: StreamConfiguration (stride)](https://docs.libcamera.org/master/public-api/structlibcamera_1_1StreamConfiguration.html)

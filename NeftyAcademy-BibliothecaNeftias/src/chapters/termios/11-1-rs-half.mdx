@@ -1,0 +1,140 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '선 한 쌍을 번갈아 쓰는 RS-485: 트랜시버의 방향 핀, 놓는 때가 이르거나 늦으면 생기는 일';
+export const terms = [];
+
+RS-485는 선 한 쌍에 장치 여럿을 물립니다. 선이 하나뿐이라 한 번에 한 장치만 말할 수 있고, 말하지 않는 장치는 선을 놓고 있어야 합니다. UART에는 "지금은 내가 말한다"는 개념이 없으므로, 보낼 때에만 선을 쥐게 하는 일을 누군가 따로 해야 합니다. 이 일의 때를 맞추는 것이 RS-485에서 가장 까다로운 부분입니다.
+
+## 트랜시버와 방향 핀
+
+| 트랜시버의 핀 | 이어지는 곳 | 하는 일 |
+|---|---|---|
+| DI | UART의 TX | 선으로 내보낼 비트 |
+| RO | UART의 RX | 선에서 읽은 비트 |
+| DE | 방향을 정하는 신호 | 높으면 선을 몬다 |
+| RE | 방향을 정하는 신호 | 낮으면 선을 듣는다 |
+| A, B | 버스의 두 선 | 차이로 비트를 싣는다 |
+
+- **DE를 올리면 말하고 내리면 놓는다**: 올린 동안에는 내 트랜시버가 선을 몰고, 내리면 선에서 손을 뗍니다. 둘이 한꺼번에 몰면 서로 싸웁니다
+- **RE는 반대로 듣는다**: 낮을 때 듣습니다. 그래서 DE와 RE를 묶어 한 신호로 다루는 일이 많습니다. 높으면 말하고 낮으면 듣습니다
+- **묶지 않으면 내 말이 내게 들린다**: RE를 늘 낮게 두면 보낸 바이트가 RX로 되돌아옵니다. 버려야 하지만, 보낸 것과 견주어 선이 멀쩡한지 볼 수도 있습니다
+- **트랜시버의 전원 전압을 본다**: MAX485는 5V로 도는 부품이라 RO가 5V를 냅니다. 라즈베리파이의 RX에는 3.3V로 도는 트랜시버를 씁니다
+- **전압과 종단은 따로 본다**: 선의 양 끝에 저항을 다는 일과 신호의 크기는 [「TTL, RS-232, RS-485」](#/read/termios/ua-levels)에서 봤습니다
+
+## 놓는 때
+
+```c
+// 반이중 버스에서 선을 놓는 때를 셈해 본다: 너무 일찍 놓으면 내 말이 잘리고,
+// 너무 늦게 놓으면 건너편의 답과 부딪친다
+#include <math.h>
+#include <stdio.h>
+
+typedef struct {
+    long baud;
+    int bits_per_char;      // 8E1이면 11
+    double reply_after_ms;  // 내 마지막 정지 비트 뒤로 건너편이 답을 시작하는 때
+} Bus;
+
+// release_ms: 내가 선을 놓은 때. 마지막 정지 비트가 끝난 때가 0이다
+static void judge(Bus bus, double release_ms) {
+    const double char_ms = bus.bits_per_char * 1000.0 / (double)bus.baud;
+    printf("  released at %+6.1f ms: ", release_ms);
+    if (release_ms < 0) {
+        printf("my frame is cut %.1f ms short\n", -release_ms);
+    } else if (release_ms > bus.reply_after_ms) {
+        const double overlap = release_ms - bus.reply_after_ms;
+        printf("fights the reply for %.1f ms, about %.0f characters\n", overlap,
+               ceil(overlap / char_ms));
+    } else {
+        printf("fine, %.1f ms to spare\n", bus.reply_after_ms - release_ms);
+    }
+}
+
+int main(void) {
+    const double releases[] = {-2.0, 0.1, 1.0, 3.0, 12.0};
+
+    // Modbus RTU, 9600 8E1: 장치는 3.5글자(4.0ms)의 침묵 뒤에 답한다고 본다
+    const Bus slow = {9600, 11, 3.5 * 11 * 1000 / 9600.0};
+    printf("9600 baud, the device answers %.1f ms after my last bit\n",
+           slow.reply_after_ms);
+    for (int i = 0; i < 5; ++i)
+        judge(slow, releases[i]);
+
+    // 115200에서는 틈이 1.75ms로 줄어든다
+    const Bus fast = {115200, 11, 1.75};
+    printf("115200 baud, the device answers %.2f ms after my last bit\n",
+           fast.reply_after_ms);
+    for (int i = 0; i < 5; ++i)
+        judge(fast, releases[i]);
+}
+```
+
+```text
+9600 baud, the device answers 4.0 ms after my last bit
+  released at   -2.0 ms: my frame is cut 2.0 ms short
+  released at   +0.1 ms: fine, 3.9 ms to spare
+  released at   +1.0 ms: fine, 3.0 ms to spare
+  released at   +3.0 ms: fine, 1.0 ms to spare
+  released at  +12.0 ms: fights the reply for 8.0 ms, about 7 characters
+115200 baud, the device answers 1.75 ms after my last bit
+  released at   -2.0 ms: my frame is cut 2.0 ms short
+  released at   +0.1 ms: fine, 1.6 ms to spare
+  released at   +1.0 ms: fine, 0.8 ms to spare
+  released at   +3.0 ms: fights the reply for 1.2 ms, about 14 characters
+  released at  +12.0 ms: fights the reply for 10.2 ms, about 108 characters
+```
+
+- **일찍 놓으면 내 말이 잘린다**: 마지막 글자가 다 나가기 전에 DE를 내리면 그 뒤는 선에 실리지 않습니다. `write`가 돌아왔다고 바로 내리면 이렇게 됩니다. 그때 바이트는 아직 커널의 버퍼에 있습니다([「tcdrain과 tcflush」](#/read/termios/wr-drain))
+- **늦게 놓으면 답과 부딪친다**: 건너편은 내 말이 끝나고 정해진 틈 뒤에 답을 시작합니다. 그때까지 내가 선을 쥐고 있으면 답의 앞머리가 깨집니다
+- **쓸 수 있는 틈은 건너편이 정한다**: 보기는 Modbus RTU의 3.5글자를 썼습니다. 9600에서는 4ms이고 115200에서는 1.75ms입니다. 속도가 빠를수록 틈이 좁습니다([「Modbus RTU」](#/read/termios/dv-modbus))
+- **프로그램이 놓는 때는 흔들린다**: 리눅스의 프로그램은 "지금"을 밀리초 아래로 맞추지 못합니다. 다른 일에 밀리면 십수 밀리초가 늦기도 합니다. 보기의 마지막 줄들이 그런 경우입니다(「libgpiod」의 [「사용자 공간에서 얼마나 정확한가」](#/read/libgpiod/tm-jitter))
+
+## 방향을 돌리는 세 가지 길
+
+| 길 | 방향을 돌리는 것 | 때의 정확함 |
+|---|---|---|
+| 스스로 돌리는 어댑터 | 어댑터의 회로 | 프로그램이 신경 쓸 것이 없다 |
+| 커널의 RS-485 방식 | UART 드라이버가 RTS 핀으로 | 마지막 비트에 맞춘다 |
+| 프로그램이 GPIO로 | 내 코드 | 밀리초 단위로 흔들린다 |
+
+- **USB-RS485 어댑터는 대개 스스로 돌린다**: 보내는 바이트가 있을 때에만 선을 쥐도록 회로가 짜여 있습니다. 프로그램은 보통의 시리얼 포트처럼 쓰면 됩니다([「USB-시리얼 어댑터」](#/read/termios/pi-usb))
+- **헤더의 UART라면 커널에 맡긴다**: 드라이버가 보내는 버퍼가 비는 때를 직접 알므로 가장 정확합니다([「커널의 RS-485 지원」](#/read/termios/rs-kernel))
+- **프로그램이 돌리는 것은 마지막 길이다**: 느린 속도에, 답이 늦게 오는 장치에만 통합니다
+
+```c frag
+#include <stdint.h>
+#include <termios.h>
+#include <unistd.h>
+
+// DE와 RE를 묶은 핀을 움직이는 함수. GPIO를 다루는 코드로 따로 만든다
+void direction_set(bool sending);
+
+// 선을 쥐고, 보내고, 다 나가기를 기다렸다가 놓는다
+bool rs485_send(int fd, const uint8_t* data, size_t count) {
+    direction_set(true);
+    const bool ok = write(fd, data, count) == (ssize_t)count && tcdrain(fd) == 0;
+    direction_set(false);
+    return ok;
+}
+```
+
+- **`tcdrain`이 빠지면 반드시 잘린다**: 다 나가기를 기다린 뒤에 놓습니다
+- **`tcdrain`이 돌아오는 때도 정확하지 않다**: 마지막 비트가 나간 뒤 얼마 만에 돌아오는지는 드라이버와 그때의 부하에 달려 있습니다. 그 사이에 건너편이 답을 시작하면 부딪칩니다
+- **되읽은 내 말을 버린다**: RE를 늘 낮게 둔 배선이라면 보낸 바이트 수만큼을 읽어서 버린 뒤에 답을 기다립니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 때를 셈한 것일 뿐 선에서 잰 것이 아닙니다. "건너편이 답을 시작하는 때"는 Modbus RTU의 3.5글자와 1.75ms를 빌려 온 것이고, 실제 장치는 그보다 한참 뒤에 답하는 것이 많습니다. `rs485_send`는 컴파일만 했습니다. 트랜시버의 핀 이름과 높낮이(RE는 낮을 때, DE는 높을 때 켜지고, DE가 낮으면 출력이 선에서 떨어진다), 전원이 5V라는 것은 MAX485의 데이터시트에서 읽었습니다. USB-RS485 어댑터가 스스로 방향을 돌린다는 것은 흔한 제품의 동작을 적은 것이며, 커널 6.12의 ftdi_sio.c, cp210x.c, ch341.c에 RS-485 설정을 받는 코드가 없다는 것만 확인했습니다. 프로그램이 놓는 때가 십수 밀리초 늦을 수 있다는 것은 「libgpiod」의 책에서 다룬 것을 따른 말입니다. {/* 확인 필요: 3.3V로 도는 트랜시버(MAX3485 같은 것)의 데이터시트에서 핀과 켜지고 꺼지는 데 걸리는 시간을 확인할 것. 라즈베리파이에서 rs485_send로 보낼 때 DE가 마지막 정지 비트 뒤 얼마 만에 내려가는지 오실로스코프로 재고, 쓰는 USB-RS485 어댑터가 정말 스스로 방향을 돌리는지도 */}
+</Note>
+
+## 정리
+
+- RS-485는 선 한 쌍을 번갈아 쓰므로, 보낼 때에만 트랜시버의 DE를 올려 선을 쥐고 다 보내면 놓는다
+- 일찍 놓으면 내 말의 꼬리가 잘리고, 늦게 놓으면 건너편 답의 머리가 깨진다
+- 방향은 어댑터가 스스로 돌리거나 커널이 RTS로 돌리게 하고, 프로그램이 GPIO로 돌리는 것은 마지막 길이다
+
+## 참고 문서
+
+- [Texas Instruments: The RS-485 Design Guide, SLLA272C(반이중 버스와 트랜시버)](https://studentspace.aau.dk/divdocu/doc/i2c/slla272c.pdf)
+- [Analog Devices: MAX481/MAX483/MAX485/MAX487-MAX491/MAX1487 데이터시트(핀의 뜻, 전원 전압)](https://www.analog.com/media/en/technical-documentation/data-sheets/MAX1487-MAX491.pdf)
+- [리눅스 커널 6.12 문서: RS485 Serial Communications(방향을 RTS로 돌리는 방식)](https://www.kernel.org/doc/html/v6.12/driver-api/serial/serial-rs485.html)
+- [리눅스 설명서: termios(3)(tcdrain)](https://man7.org/linux/man-pages/man3/termios.3.html)

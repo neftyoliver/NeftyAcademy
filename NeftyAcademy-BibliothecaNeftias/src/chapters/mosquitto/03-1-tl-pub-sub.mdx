@@ -1,0 +1,180 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '명령줄에서 발행하고 구독하기: 내용을 주는 길, 찍는 꼴, 끝내는 때, 보관 메시지 지우기, 셸과 잇기';
+export const terms = [];
+
+`mosquitto_pub`은 메시지를 발행하고 끝나고, `mosquitto_sub`는 구독해서 받은 것을 찍습니다. 코드를 한 줄도 짜지 않고 브로커와 내 프로그램을 시험할 수 있습니다. 내 프로그램이 보낸 것이 정말 나갔는지, 받아야 할 것이 정말 오는지를 가장 먼저 여기에서 봅니다. 셸 스크립트와 이으면 그대로 작은 노드가 되기도 합니다.
+
+## 내용을 주는 길
+
+```sh
+mosquitto_sub -t 'tool/#' -v &
+mosquitto_pub -t tool/a -m hello
+mosquitto_pub -t tool/b -n
+printf 'line one\nline two\n' | mosquitto_pub -t tool/c -l
+printf 'whole\ninput\n' | mosquitto_pub -t tool/d -s
+mosquitto_pub -t tool/e -f msg.json
+mosquitto_pub -t tool/f -m tick --repeat 3 --repeat-delay 0.2
+```
+
+```text
+tool/a hello
+tool/b (null)
+tool/c line one
+tool/c line two
+tool/d whole
+input
+
+tool/e {"t":21.5,"rh":40}
+tool/f tick
+tool/f tick
+tool/f tick
+```
+
+| 옵션 | 내용이 오는 곳 |
+|---|---|
+| `-m 글` | 명령줄 |
+| `-n` | 없음. 길이가 0인 메시지 |
+| `-l` | 표준 입력의 한 줄이 메시지 하나 |
+| `-s` | 표준 입력 전체가 메시지 하나 |
+| `-f 파일` | 파일의 내용 전체 |
+
+- **`-t`가 토픽이다**: 발행할 때에는 하나만, 구독할 때에는 여러 번 적을 수 있습니다. 구독하는 쪽의 토픽은 작은따옴표로 쌉니다([「토픽과 와일드카드」](#/read/mosquitto/mq-topics))
+- **`-v`를 주어야 토픽이 함께 찍힌다**: 빼면 내용만 찍힙니다
+- **`-l`은 연결 하나로 여러 번 발행한다**: 줄이 들어올 때마다 보내고, 입력이 끝나면 끊습니다
+- **`-s`는 줄바꿈까지 그대로 보낸다**: 그래서 `tool/d`의 아래에 빈 줄이 하나 더 찍혔습니다
+- **빈 메시지는 `(null)`로 찍힌다**
+- **`-f`는 바이트 그대로 보낸다**: 글이 아닌 것도 보낼 수 있습니다. 받는 쪽에서는 아래의 `%x`로 봅니다
+
+## 찍는 꼴 바꾸기
+
+같은 메시지를 `-F`를 바꿔 가며 받았습니다. 발행은 `mosquitto_pub -t tool/e -q 1 -f msg.json`입니다.
+
+```text
+-F '%I %t %p'
+2026-12-05T07:46:00+0900 tool/e {"t":21.5,"rh":40}
+
+-F '%t qos=%q retain=%r len=%l mid=%m'
+tool/e qos=1 retain=0 len=18 mid=1
+
+-F '%t %x'
+tool/e 7b2274223a32312e352c227268223a34307d
+
+-F '@H:@M:@S %t %p'
+07:46:02 tool/e {"t":21.5,"rh":40}
+```
+
+- **`%t`가 토픽, `%p`가 내용이다**: `%q`는 QoS, `%r`은 보관 표시, `%l`은 길이, `%m`은 메시지 ID입니다
+- **`%I`는 받은 시각이다**: 브로커가 붙인 것이 아니라 `mosquitto_sub`가 받은 때입니다. `@H`처럼 `@`로 시작하는 것은 `strftime`의 서식으로 넘어갑니다
+- **`%x`는 내용을 16진수로 찍는다**: 글이 아닌 페이로드를 볼 때 씁니다([「CBOR과 Protobuf」](#/read/mosquitto/pl-binary))
+- **`-F`는 `-v`를 덮는다**
+
+```text
+{"tst":"2026-12-05T07:46:01.893139+0900","topic":"tool/e","qos":1,"retain":0,
+    "payloadlen":18,"mid":1,"payload":"{\"t\":21.5,\"rh\":40}"}
+```
+
+- **`%j`는 메시지 하나를 JSON 한 줄로 찍는다**: 내용은 따옴표로 싼 글이 됩니다. 파일에 쌓아 두고 나중에 다른 프로그램으로 읽기 좋습니다
+- **`%J`는 내용을 JSON으로 풀어서 넣는다**: 내용이 JSON이 아니면 `Error: Message payload is not valid JSON on topic tool/a.`가 나옵니다. `--pretty`를 주면 여러 줄로 펴서 찍습니다([「JSON」](#/read/mosquitto/pl-json))
+
+## 끝내는 때
+
+| 옵션 | 끝나는 때 | 끝낸 값 |
+|---|---|---|
+| 없음 | 끝나지 않는다. Ctrl+C로 끈다 | |
+| `-C 2` | 메시지 둘을 받으면 | 0 |
+| `-W 3` | 3초가 지나면 | 27 |
+| `-E` | 구독이 받아들여지면 바로 | 0 |
+
+- **스크립트에서는 `-C`와 `-W`를 함께 쓴다**: 하나 받으면 끝내되 3초 넘게 기다리지는 않는다는 식입니다. 끝낸 값이 27이면 시간 안에 오지 않은 것입니다
+- **`-W`로 끝날 때에는 `Timed out`이 찍힌다**: 표준 오류로 나옵니다
+- **`-N`은 줄바꿈을 붙이지 않는다**: 값을 그대로 변수에 담을 때 씁니다
+- **`-E`는 세션만 만들어 두려 할 때 쓴다**: `-c`와 함께 주면 구독만 걸어 두고 끝납니다. 그 뒤로 오는 것은 브로커가 쌓아 둡니다([「세션과 keep-alive」](#/read/mosquitto/mq-session))
+
+## 보관 메시지
+
+```sh
+mosquitto_pub -t tool/state/lamp -m on -r
+mosquitto_pub -t tool/state/fan -m off -r
+mosquitto_sub -t 'tool/#' --retained-only -F '%r %t %p' -W 1
+mosquitto_sub -t 'tool/#' -v -R -W 1
+mosquitto_pub -t tool/state/lamp -n -r
+mosquitto_sub -t 'tool/#' -v --remove-retained --retained-only -W 1
+```
+
+```text
+1 tool/state/lamp on
+1 tool/state/fan off
+Timed out
+Timed out
+tool/state/fan off
+Timed out
+```
+
+- **`-r`이 보관해 달라는 표시다**: 구독하자마자 오는 것은 `%r`이 1입니다([「보관 메시지」](#/read/mosquitto/mq-retain))
+- **`--retained-only`는 보관된 것만 찍는다**: 지금 브로커에 무엇이 보관되어 있는지 볼 때 씁니다. `-R`은 반대로 보관된 것을 빼고 찍습니다. 넷째 명령에서는 아무것도 찍히지 않았습니다
+- **`-n -r`이 보관 메시지 하나를 지운다**: 빈 내용을 보관으로 발행하면 그 토픽의 보관이 없어집니다
+- **`--remove-retained`는 받은 보관 메시지를 모두 지운다**: 마지막 명령은 남아 있던 `fan`을 찍고 지웠습니다. `'#'`에 대고 치면 브로커의 보관 메시지가 전부 사라지니 토픽을 좁혀서 씁니다
+
+## 셸과 잇기
+
+```sh
+while true; do
+    cut -d' ' -f1 /proc/uptime
+    sleep 1
+done | mosquitto_pub -t node7/uptime -l
+```
+
+```sh
+mosquitto_sub -t cmd/node7/led | while read -r value; do
+    echo "led <- $value"
+done
+```
+
+```text
+07:50:09 node7/uptime 32524.15
+07:50:10 node7/uptime 32525.16
+07:50:11 node7/uptime 32526.16
+```
+
+```text
+led <- on
+led <- off
+```
+
+- **위의 것은 1초마다 값을 내보내는 노드다**: 루프가 찍는 줄을 `-l`이 하나씩 발행합니다. 아래의 첫 화면이 다른 터미널에서 구독해 받은 것입니다
+- **아래의 것은 명령을 받는 노드다**: 메시지가 올 때마다 루프가 한 번 돕니다. `echo`의 자리에 GPIO를 만지는 명령을 넣으면 됩니다. `cmd/node7/led`에 `on`과 `off`를 발행했을 때의 화면이 둘째입니다
+- **브로커가 꺼졌다 켜져도 다시 붙는다**: 둘을 돌려 놓고 브로커를 2초쯤 껐다 켰더니 둘 다 다시 붙었고, 구독도 다시 걸렸습니다. 꺼져 있던 동안에 발행한 둘은 사라졌습니다([「자동 재연결」](#/read/mosquitto/rc-auto))
+- **시험과 임시방편에는 이것으로 충분하다**: 값의 꼴을 검사하거나, 끊긴 동안의 것을 쌓아 두었다가 보내거나, 메시지마다 다른 일을 하려면 프로그램으로 짭니다([「끊긴 동안 쌓아 두기」](#/read/mosquitto/rc-offline))
+
+## 연결 쪽 옵션
+
+| 옵션 | 뜻 | 기본값 |
+|---|---|---|
+| `-h`, `-p` | 브로커의 주소와 포트 | `localhost`, 1883 |
+| `-u`, `-P` | 이름과 암호 | 없음 |
+| `-i` | 클라이언트 ID | 자동 |
+| `-q` | QoS | 0 |
+| `-V` | 규약의 판. `mqttv311`이나 `mqttv5` | `mqttv311` |
+| `-d` | 오가는 패킷을 찍는다 | 끔 |
+
+- **`-d`가 가장 쓸모 있다**: CONNECT부터 DISCONNECT까지 한 줄씩 찍힙니다. 발행이 정말 나갔는지, PUBACK이 왔는지가 보입니다([「로그」](#/read/mosquitto/br-log))
+- **늘 주는 옵션은 파일에 적어 둔다**: `~/.config/mosquitto_pub`에 `-h 127.0.0.1`처럼 한 줄에 옵션 하나씩 적으면 명령줄에 준 것처럼 먹힙니다. `mosquitto_sub`는 `~/.config/mosquitto_sub`입니다
+- **암호를 명령줄에 적으면 남는다**: 셸의 기록에 남으니, 위의 파일에 적고 파일의 권한을 좁혀 둡니다
+- **TLS의 옵션은 따로 있다**: `--cafile` 같은 것들입니다([「서버 인증서 확인」](#/read/mosquitto/ts-server))
+
+<Note>
+명령은 우분투 24.04의 Mosquitto 2.0.18에서, 같은 컴퓨터에 띄운 브로커에 대고 실제로 돌렸고, 화면은 그때 나온 것입니다. 화면에서 `Timed out`은 보관 메시지의 보기에만 남기고 다른 곳에서는 뺐으며, `%j`의 한 줄은 접었습니다. `msg.json`은 `{"t":21.5,"rh":40}`이 든 파일입니다. 표의 끝낸 값은 실제로 본 것입니다. 옵션의 뜻과 `-F`의 서식, 설정 파일의 자리는 mosquitto_sub(1)과 mosquitto_pub(1) 매뉴얼(2.0.21), 2.0.18의 `--help`에서 읽었고, 설정 파일은 `mosquitto_pub`에 `-h`, `-i`, `-q`를 적어 먹히는 것을 보았습니다. 다시 붙는 것은 브로커를 따로 하나 띄워서 `mosquitto_sub`와 `-l`로 도는 `mosquitto_pub`을 붙여 놓고, 브로커를 끄고 2초 뒤에 다시 띄워서 본 것입니다. 1초마다 보낸 여덟 가운데 넷째와 다섯째가 오지 않았습니다. QoS 0이었습니다.
+{/* 확인 필요: 네트워크가 오래 끊겼을 때(브로커가 아니라 랜이 죽었을 때) 두 도구가 얼마 만에 알아채고 다시 붙는지는 보지 않았다. 라즈베리파이에서 GPIO 명령을 넣어 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- `mosquitto_pub`은 `-m`, `-n`, `-l`, `-s`, `-f`로 내용을 받고, `mosquitto_sub`는 `-v`나 `-F`로 찍는 꼴을 정한다
+- 스크립트에서는 `-C`와 `-W`로 끝나는 때를 정하고, 끝낸 값 27로 시간이 다 된 것을 안다
+- 보관 메시지는 `--retained-only`로 보고, `-n -r`이나 `--remove-retained`로 지운다
+
+## 참고 문서
+
+- [Debian Manpages: mosquitto_sub(1)(2.0.21)](https://manpages.debian.org/trixie/mosquitto-clients/mosquitto_sub.1.en.html)
+- [Debian Manpages: mosquitto_pub(1)(2.0.21)](https://manpages.debian.org/trixie/mosquitto-clients/mosquitto_pub.1.en.html)

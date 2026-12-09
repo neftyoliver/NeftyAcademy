@@ -120,7 +120,7 @@ int main(void) {
 - **출력은 첫 값을 바로 낸다**: 방향을 출력으로만 적으면 기본값인 inactive가 나갑니다. 요청한 뒤에 값을 쓰면 그 사이에 핀이 잠깐 엉뚱한 값을 냅니다. 첫 값을 `gpiod_line_settings_set_output_value`로 settings에 적어 두면 그 틈이 없습니다. 릴레이처럼 잠깐의 신호에도 움직이는 것을 달았을 때 중요합니다([「릴레이와 트랜지스터 몰기」](#/read/libgpiod/out-relay))
 - **방향을 그대로 두면 핀도 그대로다**: 쥐기만 하고 아무것도 바꾸지 않습니다
 - **요청 객체에 묻기**: 줄의 수는 `gpiod_line_request_get_num_requested_lines`, 오프셋의 차례는 `gpiod_line_request_get_requested_offsets`, 칩의 이름은 `gpiod_line_request_get_chip_name`이 알려 줍니다
-- **칩은 닫아도 된다**: 요청은 제 파일 서술자를 따로 갖습니다([「칩 열기」](#/read/libgpiod/ch-open))
+- **칩은 닫아도 된다**: 요청은 제 파일 기술자를 따로 갖습니다([「칩 열기」](#/read/libgpiod/ch-open))
 
 ## 한 요청에 무엇을 넣을까
 

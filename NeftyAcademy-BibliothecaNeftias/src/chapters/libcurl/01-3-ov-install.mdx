@@ -1,0 +1,106 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'libcurl4-openssl-dev 꾸러미, 데비안 12와 13의 판, 머리 파일과 라이브러리의 판, pkg-config로 빌드';
+export const terms = ['LIBCURL_VERSION'];
+
+libcurl을 쓰는 프로그램을 컴파일하려면 머리 파일 `curl/curl.h`와 링크할 라이브러리가 있어야 합니다. 라즈베리파이 OS에서는 꾸러미 하나를 깔면 되고, 맥에는 처음부터 들어 있습니다.
+
+## 꾸러미
+
+```sh
+sudo apt update
+sudo apt install libcurl4-openssl-dev
+```
+
+| 꾸러미 | 든 것 | 필요한 곳 |
+| --- | --- | --- |
+| `libcurl4-openssl-dev` | `curl/curl.h`, `libcurl.so`, `libcurl.pc` | 컴파일하는 기기 |
+| `libcurl4t64` | 공유 라이브러리 `libcurl.so.4` | 프로그램을 돌리는 모든 기기 |
+| `curl` | 명령줄 도구 | 살펴보고 시험할 때 |
+
+- **TLS의 맛이 둘이다**: `libcurl4-gnutls-dev`도 있습니다. 함수는 같고 TLS를 GnuTLS로 하는 판인데, OpenSSL 판과 함께 깔 수 없습니다. 까닭이 없으면 OpenSSL 판을 씁니다([「TLS 백엔드」](#/read/libcurl/tl-backends))
+- **4는 판이 아니다**: `libcurl.so.4`의 4는 ABI의 번호입니다. libcurl 7.16.0(2006년)부터 4로 머물러 있고, 그 뒤로 판이 8까지 올랐습니다
+- **t64는 데비안 13의 꼬리다**: 32비트 기기의 시간 값을 64비트로 넓히면서 꾸러미 이름에 붙었고, 64비트 기기에서도 같은 이름을 씁니다. 데비안 12(북웜)에서는 그냥 `libcurl4`입니다
+
+## 판 확인하기
+
+```sh
+pkg-config --modversion libcurl    # 머리 파일과 링크용 파일의 판
+curl-config --version              # 같은 것을 curl-config로
+curl --version                     # 명령줄 도구의 판
+```
+
+| 배포판 | libcurl |
+| --- | --- |
+| 데비안 12(북웜) | 7.88.1 |
+| 데비안 13(트릭시) | 8.14.1 |
+| 트릭시의 백포트 | 8.21.0 |
+
+- **라즈베리파이 OS**: 데비안의 꾸러미를 물려받습니다. 지금 판은 트릭시, Legacy는 북웜에 바탕을 둡니다([「Raspberry Pi OS, 우분투, 그 밖의 배포판」](#/read/sbc-start/os-choices))
+- **판마다 무엇이 들어왔는지는 목록이 있다**: curl의 symbols-in-versions 목록에 함수, 옵션, 오류 번호마다 처음 들어온 판이 적혀 있습니다. 북웜의 7.88에서 돌릴 코드라면 여기서 확인합니다
+
+프로그램은 컴파일할 때의 판과 돌 때의 판을 둘 다 볼 수 있습니다.
+
+```c pkg=libcurl
+#include <stdio.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    /* 컴파일할 때의 판과 실행할 때의 판 */
+    printf("머리 파일   %s\n", LIBCURL_VERSION);
+    printf("라이브러리  %s\n", curl_version_info(CURLVERSION_NOW)->version);
+#if CURL_AT_LEAST_VERSION(7, 87, 0)
+    puts("머리 파일에 feature_names가 있다");
+#endif
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+머리 파일   8.7.1
+라이브러리  8.7.1
+머리 파일에 feature_names가 있다
+```
+
+- **`LIBCURL_VERSION`은 컴파일할 때 굳는다**: `curl/curlver.h`의 매크로라서 빌드한 기기의 머리 파일을 따릅니다. 돌 때의 판은 `curl_version_info`로 묻습니다
+- **`CURL_AT_LEAST_VERSION`은 머리 파일을 갈라 본다**: 새 기능을 쓰는 코드를 `#if`로 감싸 두면 오래된 머리 파일에서도 컴파일됩니다. 돌 때 그 기능이 있는지는 따로 물어야 합니다
+- **더 새 라이브러리에서는 언제나 돈다**: libcurl은 판을 올려도 ABI를 깨지 않는다고 약속합니다. 거꾸로 더 오래된 라이브러리로 내려가면 쓰던 옵션이 없을 수 있습니다
+
+## 빌드하기
+
+```sh
+$ pkg-config --cflags --libs libcurl
+-I/usr/include/x86_64-linux-gnu -lcurl
+$ gcc -std=c23 -Wall -Wextra version.c -o version \
+    $(pkg-config --cflags --libs libcurl)
+$ ./version
+머리 파일   8.5.0
+라이브러리  8.5.0
+머리 파일에 feature_names가 있다
+$ ldd version | grep curl
+        libcurl.so.4 => /lib/x86_64-linux-gnu/libcurl.so.4 (0x00007efc284c7000)
+```
+
+- **라이브러리는 소스 뒤에 적는다**: `-lcurl`이 빠지거나 소스 앞에 있으면 링커가 `undefined reference to 'curl_global_init'`으로 멈춥니다. 맥에서는 앞에 두어도 되지만, 이 화면의 우분투에서는 실패했습니다. 우분투의 GCC가 링커에 `--as-needed`를 기본으로 넘기기 때문입니다
+- **`curl/curl.h: No such file or directory`는 꾸러미가 없다는 뜻이다**: 공유 라이브러리만 있고 `-dev` 꾸러미가 없는 기기에서 나는 오류입니다
+- **ldd로 돌 때 물리는 파일을 본다**: 프로그램을 다른 기기로 옮겼을 때 `not found`가 보이면 그 기기에 `libcurl4t64`(북웜에서는 `libcurl4`)를 깝니다
+- **맥에서는 깔 것이 없다**: 머리 파일은 SDK에, 라이브러리는 시스템에 들어 있어서 `-lcurl` 하나면 됩니다. `pkg-config --cflags --libs libcurl`의 답도 `-lcurl`뿐입니다. Homebrew의 curl은 시스템 것을 가리지 않게 따로 두는(keg-only) 꾸러미라, 그것으로 빌드하려면 경로를 직접 알려 줍니다
+
+<Note>
+프로그램은 맥의 libcurl 8.7.1에서 돌렸고, 빌드 화면은 우분투 24.04(x86-64)의 `libcurl4-openssl-dev` 8.5.0에 GCC 14.2를 써서 돌린 것입니다. 64비트 라즈베리파이 OS에서는 경로의 `x86_64-linux-gnu`가 `aarch64-linux-gnu`로 바뀌고, ldd가 찍는 주소는 돌릴 때마다 다릅니다. 라즈베리파이 OS에서 직접 돌려 보지는 못했습니다. 배포판마다의 판과 꾸러미 이름은 2026년 11월 29일에 본 데비안의 꾸러미 정보에서, ABI의 약속은 curl의 ABI 문서에서 옮겼습니다.
+</Note>
+
+## 정리
+
+- 라즈베리파이 OS에서는 `libcurl4-openssl-dev`를 깔고, 돌리기만 할 기기에는 `libcurl4t64`가 있으면 된다
+- `LIBCURL_VERSION`은 컴파일할 때의 판, `curl_version_info`는 돌 때의 판이다. 라이브러리는 더 새것이어도 된다
+- `gcc ... $(pkg-config --cflags --libs libcurl)`로 빌드한다. 라이브러리는 소스 뒤에 온다. 맥에서는 `-lcurl` 하나다
+
+## 참고 문서
+
+- [데비안 꾸러미 추적: libcurl4-openssl-dev(배포판마다의 판)](https://tracker.debian.org/pkg/libcurl4-openssl-dev)
+- [curl의 ABI 문서(SONAME 4와 판올림의 약속)](https://curl.se/libcurl/abi.html)
+- [libcurl의 기호가 들어온 판(symbols-in-versions)](https://curl.se/libcurl/c/symbols-in-versions.html)

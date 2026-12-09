@@ -1,0 +1,51 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '마이크로컨트롤러의 MQTT 클라이언트: ESP-MQTT와 PubSubClient의 제약, 브로커 쪽에서 맞춰 줄 것';
+export const terms = [];
+
+라즈베리파이에 브로커를 두면, 거기에 붙는 기기는 흔히 ESP32 같은 마이크로컨트롤러입니다. 그쪽의 클라이언트 라이브러리는 메모리가 작아서 MQTT의 일부만 하는 것이 많습니다. 브로커와 토픽을 짜는 쪽이 그 제약을 알고 있어야 합니다. 이 쪽은 두 라이브러리의 문서에 적힌 것을 옮긴 것이고, 보드에서 돌려 본 것은 없습니다.
+
+## 둘
+
+| | ESP-MQTT | PubSubClient |
+|---|---|---|
+| 어디서 | ESP-IDF(ESP32) | 아두이노 |
+| 발행의 QoS | 0, 1, 2 | 0만 |
+| 구독의 QoS | 0, 1, 2 | 0, 1 |
+| TLS | Mbed TLS로 된다 | 아래의 네트워크 클라이언트에 달렸다 |
+
+- **ESP-MQTT는 ESP-IDF에 든 클라이언트다**: TCP, TLS, WebSocket으로 붙고, 유언과 keep-alive와 세 QoS를 다 한다고 문서가 적습니다. 주소를 `mqtt://`, `mqtts://`, `ws://`, `wss://`로 시작하는 URI로 줍니다
+- **ESP-MQTT는 일이 생기면 이벤트로 알린다**: 붙었을 때 `MQTT_EVENT_CONNECTED`가 옵니다. libmosquitto의 연결 콜백 자리입니다([「콜백들」](#/read/mosquitto/cl-callbacks))
+- **PubSubClient는 작은 대신 덜 한다**: QoS 0으로만 발행합니다. 패킷 하나가 머리까지 256바이트를 넘지 못하는 것이 기본값이고, keep-alive의 기본은 15초입니다
+
+## 브로커 쪽에서 맞춰 줄 것
+
+- **토픽과 내용을 짧게 짓는다**: 256바이트에 토픽과 내용이 함께 들어가야 합니다. 긴 JSON은 잘리거나 발행에 실패합니다([「이름 규칙」](#/read/mosquitto/ds-naming), [「JSON」](#/read/mosquitto/pl-json))
+- **기기가 QoS 0으로만 보낸다면 놓쳐도 되게 짠다**: 측정값은 다음 것이 곧 옵니다. 놓치면 안 되는 것은 세는 수를 넣어 빠진 것을 알게 합니다([「시각 넣기」](#/read/mosquitto/pl-time))
+- **기기에 보내는 명령은 짧게, 그리고 보관하지 않는다**: 받는 버퍼도 같은 크기입니다([「명령과 응답」](#/read/mosquitto/ds-command))
+- **keep-alive가 짧으면 표시가 빨리 바뀐다**: 15초라면 선이 뽑히고 20초 남짓이면 브로커가 압니다. Wi-Fi가 잠깐씩 끊기는 곳에서는 `offline`이 자주 지나갑니다([「온라인 표시」](#/read/mosquitto/ds-status))
+- **클라이언트 ID를 기기마다 다르게 굽는다**: 같은 펌웨어를 여러 대에 올리면 ID가 같아져 서로를 밀어냅니다. 기기의 고유한 번호에서 만듭니다([「클라이언트 만들기」](#/read/mosquitto/cl-new))
+- **TLS는 기기의 메모리를 먹는다**: 작은 보드는 못 할 수 있습니다. 그런 기기는 집 안의 망에만 두고, 바깥으로는 브리지가 TLS로 나갑니다([「브로커끼리 잇기」](#/read/mosquitto/bg-bridge))
+- **MQTT 5를 못 하는 기기가 섞인다**: 없으면 안 되는 것을 프로퍼티에만 두지 않습니다([「프로퍼티」](#/read/mosquitto/v5-props))
+
+## 이 밖의 것
+
+- **실시간 운영체제에 클라이언트가 들어 있기도 하다**: Zephyr의 문서에는 MQTT-SN의 클라이언트가 있습니다([「MQTT-SN」](#/read/mosquitto/oc-sn))
+- **큰 컴퓨터의 라이브러리는 따로 보았다**: [「Paho」](#/read/mosquitto/oc-paho)입니다
+
+<Note>
+이 쪽은 문서만 읽고 적었습니다. ESP32도 아두이노도 붙여 본 적이 없습니다. ESP-MQTT의 것은 ESP-IDF 문서의 ESP-MQTT 쪽(v5.2)에서, PubSubClient의 것은 그 저장소의 README("Limitations")와 헤더의 기본값에서 읽었습니다. 표의 PubSubClient의 TLS 칸은 이 라이브러리가 아두이노의 네트워크 클라이언트 위에 얹힌다는 데에서 제가 그렇게 적은 것이고, 문서에서 그 말을 직접 읽은 것은 아닙니다. keep-alive 15초에서 브로커가 20초 남짓에 안다는 것은 [「세션과 keep-alive」](#/read/mosquitto/mq-session)의 1.5배에서 셈한 것입니다. "브로커 쪽에서 맞춰 줄 것"은 제 생각입니다.
+{/* 확인 필요: 이 쪽 전체. ESP32(ESP-MQTT)와 아두이노(PubSubClient)를 라즈베리파이의 Mosquitto 에 붙여 256바이트 제한과 keep-alive 를 볼 것 */}
+</Note>
+
+## 정리
+
+- 마이크로컨트롤러의 클라이언트는 MQTT의 일부만 하는 것이 있다. PubSubClient는 QoS 0으로만 발행하고 패킷이 256바이트까지다
+- 토픽과 내용을 짧게 짓고, 놓쳐도 되게 짠다
+- 클라이언트 ID는 기기마다 다르게 굽는다
+
+## 참고 문서
+
+- [ESP-IDF Programming Guide: ESP-MQTT](https://docs.espressif.com/projects/esp-idf/en/v5.2.4/esp32/api-reference/protocols/mqtt.html)
+- [PubSubClient: Arduino Client for MQTT](https://github.com/knolleary/pubsubclient)
+- [Zephyr Project: MQTT-SN](https://docs.zephyrproject.org/4.1.0/connectivity/networking/api/mqtt_sn.html)

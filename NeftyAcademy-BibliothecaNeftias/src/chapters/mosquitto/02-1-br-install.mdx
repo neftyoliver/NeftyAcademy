@@ -1,0 +1,130 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Mosquitto 깔기, 꾸러미에 든 것, 서비스로 돌리기, 손으로 띄우기, 로컬 전용 모드, 옵션과 신호';
+export const terms = [];
+
+Mosquitto는 Eclipse 재단에서 만드는 MQTT 브로커입니다. 작아서 라즈베리파이에서도 가볍게 돕니다. 데비안 계열에서는 꾸러미로 깔고, 서비스로 돌립니다. 깔면 무엇이 생기는지, 서비스로 돌 때와 손으로 띄울 때 무엇이 다른지를 봅니다.
+
+## 깔기
+
+```sh
+sudo apt update
+sudo apt install mosquitto mosquitto-clients
+```
+
+- **꾸러미가 둘이다**: `mosquitto`에는 브로커와 `mosquitto_passwd`가, `mosquitto-clients`에는 `mosquitto_pub`, `mosquitto_sub`, `mosquitto_rr`이 들어 있습니다. 브로커를 다른 기기에 둔다면 이쪽에는 `mosquitto-clients`만 깔아도 됩니다
+- **C로 클라이언트를 짤 때에는 `libmosquitto-dev`도 깐다**: 헤더와 라이브러리입니다([「라이브러리 초기화」](#/read/mosquitto/cl-init))
+- **판은 배포판을 따른다**: 데비안 12(bookworm)에는 2.0.11이, 데비안 13(trixie)에는 2.0.21이 들어 있습니다. 이 장의 화면은 우분투 24.04의 2.0.18에서 나온 것입니다
+- **2.0부터는 깔아 놓기만 해서는 바깥에서 들어오지 못한다**: 아래의 로컬 전용 모드 때문입니다. 1.6까지의 글을 보고 따라 하면 여기에서 막힙니다
+
+## 꾸러미에 든 것
+
+| 경로 | 무엇 |
+|---|---|
+| `/usr/sbin/mosquitto` | 브로커 |
+| `/etc/mosquitto/mosquitto.conf` | 설정 파일 |
+| `/etc/mosquitto/conf.d/` | 내 설정을 넣는 곳 |
+| `/lib/systemd/system/mosquitto.service` | 서비스 정의 |
+| `/var/lib/mosquitto/` | 맡아 둔 것을 적어 두는 곳 |
+| `/var/log/mosquitto/` | 로그 |
+
+- **`mosquitto`라는 사용자도 생긴다**: 브로커는 root로 시작해도 이 사용자로 내려가서 돕니다. 브로커가 읽어야 하는 파일은 이 사용자가 읽을 수 있어야 합니다. 뒤에서 암호 파일을 만들 때 걸리는 곳입니다([「사용자와 암호」](#/read/mosquitto/br-auth))
+
+## 서비스로 돌리기
+
+```text
+[Service]
+Type=notify
+ExecStart=/usr/sbin/mosquitto -c /etc/mosquitto/mosquitto.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+```
+
+```sh
+systemctl status mosquitto
+sudo systemctl restart mosquitto
+sudo systemctl reload mosquitto
+sudo tail /var/log/mosquitto/mosquitto.log
+```
+
+- **서비스는 `-c`로 설정 파일을 준다**: 위는 꾸러미에 든 서비스 정의의 한 토막입니다. 설정을 고치는 곳은 `/etc/mosquitto/` 아래입니다([「설정 파일」](#/read/mosquitto/br-conf))
+- **`reload`는 SIGHUP을 보낸다**: 브로커를 끄지 않고 설정을 다시 읽게 합니다. 다시 읽히지 않는 설정도 있어서, 그때에는 `restart`를 합니다
+- **죽으면 다시 뜬다**: `Restart=on-failure`입니다
+- **로그는 파일에 있다**: 꾸러미의 설정이 로그를 `/var/log/mosquitto/mosquitto.log`로 보냅니다. 설정이 틀려서 뜨지도 못했을 때의 오류만 표준 오류로 나오니, 그때에는 `journalctl -u mosquitto`를 봅니다([「로그」](#/read/mosquitto/br-log))
+
+## 손으로 띄워 보기
+
+```sh
+mosquitto -p 18830
+```
+
+```text
+mosquitto version 2.0.18 starting
+Using default config.
+Starting in local only mode. Connections will only be possible from clients
+    running on this machine.
+Create a configuration file which defines a listener to allow remote access.
+For more details see https://mosquitto.org/documentation/authentication-methods/
+Opening ipv4 listen socket on port 18830.
+Opening ipv6 listen socket on port 18830.
+Warning: Address family not supported by protocol
+mosquitto version 2.0.18 running
+```
+
+- **설정 파일 없이도 뜬다**: `Using default config.`가 그 말입니다. 시험할 때에는 이렇게 앞에서 띄우고 Ctrl+C로 끕니다
+- **로컬 전용 모드로 뜬다**: 설정 파일에 리스너가 없으면 이 컴퓨터 안에서 오는 연결만 받습니다. 대신 이름과 암호 없이 들어올 수 있습니다
+- **포트를 따로 준 것은 서비스와 겹치지 않게 하려는 것이다**: 서비스가 이미 1883을 쓰고 있을 때 그냥 `mosquitto`라고 치면 `Error: Address already in use`가 나옵니다
+- **경고 한 줄은 이 컴퓨터에 IPv6가 꺼져 있어서 나왔다**: IPv4 쪽은 열렸으니 도는 데에는 지장이 없습니다
+
+다른 터미널에서 주고받아 봅니다. 셋째 명령은 같은 컴퓨터의 랜 주소로 걸어 본 것입니다.
+
+```sh
+mosquitto_sub -p 18830 -i sub0 -t 'demo/#' -v &
+mosquitto_pub -p 18830 -i pub0 -t demo/hello -m hi
+mosquitto_pub -h 192.0.2.2 -p 18830 -i pub1 -t demo/hello -m hi
+```
+
+```text
+demo/hello hi
+Error: Connection refused
+```
+
+- **`localhost`로는 된다**: `-h`를 주지 않으면 `localhost`입니다. 구독한 쪽에 `demo/hello hi`가 찍혔습니다
+- **랜 주소로는 거절된다**: 같은 컴퓨터에서 걸었는데도 안 됩니다. 브로커가 루프백 주소에만 귀를 열어 두었기 때문입니다. 다른 기기에서 들어오게 하려면 리스너를 적어야 합니다([「리스너」](#/read/mosquitto/br-listeners))
+
+## 옵션과 신호
+
+| 옵션 | 뜻 |
+|---|---|
+| `-c 파일` | 설정 파일을 읽는다 |
+| `-p 포트` | 그 포트에서 듣는다. `-c`와 함께 쓰지 않는다 |
+| `-d` | 뒤로 가서 돈다 |
+| `-v` | 모든 종류의 로그를 켠다. 설정 파일의 로그 설정을 덮는다 |
+
+| 신호 | 브로커가 하는 일 |
+|---|---|
+| SIGHUP | 설정 파일을 다시 읽는다. 인증서도 다시 읽는다 |
+| SIGUSR1 | 맡아 둔 것을 디스크에 적는다(지속성을 켰을 때) |
+| SIGUSR2 | 구독의 나무를 찍는다. 시험용이다 |
+| SIGINT, SIGTERM | 끝낸다 |
+
+- **`-p`로 연 포트도 로컬 전용이다**: 2.0부터 그렇습니다. 설정 파일에 리스너가 있으면 `-p`는 무시됩니다
+- **`-v`는 문제를 찾을 때 켠다**: 오가는 패킷이 한 줄씩 찍힙니다. 늘 켜 두기에는 많습니다
+- **서비스로 돌 때의 신호는 `systemctl`이 보낸다**: `reload`가 SIGHUP입니다. 손으로 띄웠을 때에는 `kill -HUP 번호`처럼 보냅니다
+
+<Note>
+`apt`와 `systemctl`의 줄은 돌려 보지 않았습니다. 제가 쓴 곳은 Mosquitto 2.0.18이 이미 깔려 있고 systemd가 돌지 않는 우분투 24.04 컨테이너입니다. 꾸러미에 든 파일의 목록과 서비스 정의는 거기에 깔린 꾸러미(2.0.18-1build3)에서 읽었습니다. 손으로 띄운 화면과 주고받은 화면은 실제로 나온 것이고, 로그 앞의 시각은 뺐으며 긴 줄 하나를 접었습니다. 192.0.2.2는 그 컨테이너의 주소입니다. 옵션과 SIGHUP, SIGUSR1, SIGUSR2의 뜻, `-p`가 2.0부터 로컬 전용이라는 것은 mosquitto(8) 매뉴얼(2.0.21)에서 읽었습니다. SIGINT와 SIGTERM은 매뉴얼에 없고, `kill`과 `timeout`으로 끝냈을 때 `terminating`이 찍히는 것을 본 것입니다. 데비안의 판 번호는 데비안 보안 추적기의 표에서 읽었습니다.
+{/* 확인 필요: 라즈베리파이 OS 에서 apt 로 깔리는 판, 깔자마자 서비스가 켜지는지, systemctl status 의 화면을 실제 보드에서 볼 것. 서비스 정의가 데비안 쪽 꾸러미에서도 같은지 볼 것 */}
+</Note>
+
+## 정리
+
+- `mosquitto`와 `mosquitto-clients`를 깔면 브로커와 명령줄 도구가 생긴다
+- 설정 없이 뜬 브로커는 로컬 전용이다. 다른 기기에서 오게 하려면 리스너를 적는다
+- 설정을 고친 뒤에는 `reload`(SIGHUP)나 `restart`를 한다
+
+## 참고 문서
+
+- [Debian Manpages: mosquitto(8)(2.0.21)](https://manpages.debian.org/trixie/mosquitto/mosquitto.8.en.html)
+- [Mosquitto: Authentication methods](https://mosquitto.org/documentation/authentication-methods/)
+- [Debian Security Tracker: mosquitto(배포판마다의 판)](https://security-tracker.debian.org/tracker/source-package/mosquitto)

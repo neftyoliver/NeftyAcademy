@@ -1,0 +1,231 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'MQTT 5의 요청과 응답: response-topic과 correlation-data, 답하는 쪽과 묻는 쪽의 코드, 조심할 곳';
+export const terms = [];
+
+[「명령과 응답」](#/read/mosquitto/ds-command)에서는 요청 번호를 내용에 넣고 답 토픽을 미리 약속했습니다. MQTT 5는 이 둘을 프로퍼티로 옮겼습니다. 묻는 쪽이 답 받을 토픽(`response-topic`)과 짝을 맞출 값(`correlation-data`)을 요청에 붙이고, 답하는 쪽은 그 토픽으로 그 값을 그대로 돌려줍니다. 내용은 명령만 담으면 됩니다.
+
+```c nocheck pkg=libmosquitto
+#include <mosquitto.h>
+#include <mqtt_protocol.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- 답하는 쪽: 답할 곳과 짝 번호를 프로퍼티에서 읽는다 ---- */
+
+static void node_on_connect(struct mosquitto *mosq, void *obj, int reason,
+                            int flags, const mosquitto_property *properties)
+{
+    (void)obj;
+    (void)flags;
+    (void)properties;
+    if (reason == 0) {
+        mosquitto_subscribe(mosq, NULL, "home/node7/cmd/+", 1);
+    }
+}
+
+static void node_on_message(struct mosquitto *mosq, void *obj,
+                            const struct mosquitto_message *message,
+                            const mosquitto_property *properties)
+{
+    char *reply_topic = NULL;
+    void *correlation = NULL;
+    uint16_t correlation_length = 0;
+    mosquitto_property *reply_properties = NULL;
+
+    (void)obj;
+    mosquitto_property_read_string(properties, MQTT_PROP_RESPONSE_TOPIC,
+                                   &reply_topic, false);
+    mosquitto_property_read_binary(properties, MQTT_PROP_CORRELATION_DATA,
+                                   &correlation, &correlation_length, false);
+    printf("  node7: %s \"%.*s\", reply to %s\n", message->topic,
+           message->payloadlen, (const char *)message->payload,
+           reply_topic != NULL ? reply_topic : "(nowhere)");
+    if (reply_topic != NULL) {
+        if (correlation != NULL) {          /* 받은 그대로 돌려준다 */
+            mosquitto_property_add_binary(&reply_properties,
+                                          MQTT_PROP_CORRELATION_DATA,
+                                          correlation, correlation_length);
+        }
+        mosquitto_publish_v5(mosq, NULL, reply_topic, 2, "ok", 1, false,
+                             reply_properties);
+        mosquitto_property_free_all(&reply_properties);
+    }
+    free(reply_topic);
+    free(correlation);
+}
+
+/* ---- 묻는 쪽: 제 답 토픽을 구독하고, 짝 번호로 답을 가린다 ---- */
+
+struct requester {
+    int subscribed;
+    uint32_t waiting;       /* 기다리는 짝 번호. 0 이면 없다 */
+    bool answered;
+};
+
+static void ctl_on_connect(struct mosquitto *mosq, void *obj, int reason,
+                           int flags, const mosquitto_property *properties)
+{
+    (void)obj;
+    (void)flags;
+    (void)properties;
+    if (reason == 0) {
+        mosquitto_subscribe(mosq, NULL, "home/ctl1/reply", 1);
+    }
+}
+
+static void ctl_on_subscribe(struct mosquitto *mosq, void *obj, int mid,
+                             int count, const int *granted,
+                             const mosquitto_property *properties)
+{
+    (void)mosq;
+    (void)mid;
+    (void)count;
+    (void)granted;
+    (void)properties;
+    ((struct requester *)obj)->subscribed++;
+}
+
+static void ctl_on_message(struct mosquitto *mosq, void *obj,
+                           const struct mosquitto_message *message,
+                           const mosquitto_property *properties)
+{
+    struct requester *requester = obj;
+    void *correlation = NULL;
+    uint16_t length = 0;
+    uint32_t number = 0;
+
+    (void)mosq;
+    mosquitto_property_read_binary(properties, MQTT_PROP_CORRELATION_DATA,
+                                   &correlation, &length, false);
+    if (correlation != NULL && length == sizeof number) {
+        memcpy(&number, correlation, sizeof number);
+    }
+    free(correlation);
+    if (number != 0 && number == requester->waiting) {
+        printf("  ctl1:  reply \"%.*s\" for request %u\n", message->payloadlen,
+               (const char *)message->payload, (unsigned)number);
+        requester->answered = true;
+    } else {
+        printf("  ctl1:  a reply I am not waiting for, dropped\n");
+    }
+}
+
+static struct mosquitto *node, *ctl;
+static struct requester requester;
+
+static void pump(int rounds)
+{
+    for (int i = 0; i < rounds; i++) {
+        mosquitto_loop(node, 10, 1);
+        mosquitto_loop(ctl, 10, 1);
+    }
+}
+
+static void request(const char *topic, const char *text, uint32_t number,
+                    bool with_reply_topic)
+{
+    mosquitto_property *properties = NULL;
+
+    if (with_reply_topic) {
+        mosquitto_property_add_string(&properties, MQTT_PROP_RESPONSE_TOPIC,
+                                      "home/ctl1/reply");
+        mosquitto_property_add_binary(&properties, MQTT_PROP_CORRELATION_DATA,
+                                      &number, sizeof number);
+    }
+    requester.waiting = number;
+    requester.answered = false;
+    mosquitto_publish_v5(ctl, NULL, topic, (int)strlen(text), text, 1, false,
+                         properties);
+    mosquitto_property_free_all(&properties);
+    for (int i = 0; i < 30 && !requester.answered; i++) {
+        pump(1);
+    }
+    if (!requester.answered) {
+        printf("  ctl1:  no reply to request %u\n", (unsigned)number);
+    }
+}
+
+int main(void)
+{
+    mosquitto_lib_init();
+    node = mosquitto_new("v5-request-node7", true, NULL);
+    ctl = mosquitto_new("v5-request-ctl1", true, &requester);
+    mosquitto_int_option(node, MOSQ_OPT_PROTOCOL_VERSION, MQTT_PROTOCOL_V5);
+    mosquitto_int_option(ctl, MOSQ_OPT_PROTOCOL_VERSION, MQTT_PROTOCOL_V5);
+    mosquitto_connect_v5_callback_set(node, node_on_connect);
+    mosquitto_message_v5_callback_set(node, node_on_message);
+    mosquitto_connect_v5_callback_set(ctl, ctl_on_connect);
+    mosquitto_subscribe_v5_callback_set(ctl, ctl_on_subscribe);
+    mosquitto_message_v5_callback_set(ctl, ctl_on_message);
+    mosquitto_connect(node, "localhost", 1883, 60);
+    mosquitto_connect(ctl, "localhost", 1883, 60);
+    while (requester.subscribed == 0) {
+        pump(1);
+    }
+    pump(10);
+
+    printf("1. a request with a reply topic and correlation data:\n");
+    request("home/node7/cmd/led", "on", 41, true);
+    printf("2. a request without them:\n");
+    request("home/node7/cmd/led", "off", 42, false);
+    printf("3. a request to a device that is not there:\n");
+    request("home/node9/cmd/led", "on", 43, true);
+
+    mosquitto_disconnect(node);
+    mosquitto_disconnect(ctl);
+    mosquitto_destroy(node);
+    mosquitto_destroy(ctl);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+1. a request with a reply topic and correlation data:
+  node7: home/node7/cmd/led "on", reply to home/ctl1/reply
+  ctl1:  reply "ok" for request 41
+2. a request without them:
+  node7: home/node7/cmd/led "off", reply to (nowhere)
+  ctl1:  no reply to request 42
+3. a request to a device that is not there:
+  ctl1:  no reply to request 43
+```
+
+## 답하는 쪽
+
+- **답할 곳을 프로퍼티에서 읽는다**: `mosquitto_property_read_string`으로 `MQTT_PROP_RESPONSE_TOPIC`을 꺼냅니다. 미리 약속한 답 토픽이 없어도 됩니다
+- **`correlation-data`는 뜯어 보지 않고 그대로 돌려준다**: 바이트 묶음입니다. 뜻은 묻는 쪽만 압니다. `mosquitto_property_read_binary`가 길이와 함께 줍니다
+- **답할 곳이 없으면 답하지 않는다**: 2번입니다. 명령은 그대로 합니다
+- **꺼낸 것은 `free`로 푼다**: 글자열도 바이트 묶음도 라이브러리가 새로 잡아 준 것입니다([「프로퍼티」](#/read/mosquitto/v5-props))
+
+## 묻는 쪽
+
+- **답 토픽을 먼저 구독한다**: 요청을 보내기 전에 구독이 끝나 있어야 합니다. 규격도 그렇게 적습니다
+- **답 토픽은 묻는 쪽마다 따로 둔다**: `home/ctl1/reply`입니다. 남의 답이 섞이지 않고, ACL로 남이 읽지 못하게 할 수 있습니다
+- **짝 번호로 답을 가린다**: 요청마다 다른 값을 붙이고, 답에 같은 값이 왔는지를 봅니다. 보기는 4바이트 정수를 그대로 넣었습니다
+- **기한은 여전히 둔다**: 3번입니다. 프로퍼티가 생겼어도 없는 기기는 답하지 않습니다
+
+## 조심할 곳
+
+- **답하는 쪽은 남이 시킨 토픽에 발행하게 된다**: 요청에 아무 토픽이나 적어 보내면 기기가 거기에 씁니다. ACL로 기기가 쓸 수 있는 곳을 답 토픽들로 좁히거나, 코드에서 앞머리를 확인합니다([「ACL」](#/read/mosquitto/br-acl))
+- **3.1.1 클라이언트는 이 길을 쓰지 못한다**: 프로퍼티가 가지 않습니다. 섞여 있다면 내용에 번호를 넣는 옛 길을 씁니다
+- **두 번 오는 요청은 여전히 가려야 한다**: QoS 1의 중복은 그대로입니다. `correlation-data`를 기억해 두고 같은 것이 또 오면 하지 않습니다
+- **`mosquitto_rr`이 같은 일을 한다**: `response-topic`을 알아서 붙입니다([「mosquitto_rr」](#/read/mosquitto/tl-rr))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 여러 번 돌렸고 찍힌 것이 같았습니다. 묻는 쪽이 답 토픽을 정하고 답하는 쪽이 `correlation-data`를 그대로 돌려준다는 것, 먼저 구독하라는 것은 MQTT 5 규격의 4.10에서 읽었습니다. 규격에는 브로커가 CONNACK으로 답 토픽의 앞머리를 알려 주는 길(`response-information`)도 있는데 돌려 보지 않았습니다. 보기의 기한은 루프를 서른 번 도는 동안이고, 시각으로 재지 않았습니다. "조심할 곳"은 제 생각입니다.
+{/* 확인 필요: response-information 을 Mosquitto 가 주는지 볼 것. 묻는 쪽이 둘일 때를 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- 묻는 쪽이 `response-topic`과 `correlation-data`를 요청에 붙이고, 답하는 쪽이 그 토픽으로 그 값을 돌려준다
+- 묻는 쪽은 답 토픽을 먼저 구독하고, 짝 번호로 가리고, 기한을 둔다
+- 답하는 쪽이 쓸 수 있는 토픽을 ACL로 좁힌다
+
+## 참고 문서
+
+- [OASIS: MQTT Version 5.0(4.10 Request / Response)](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+- [Mosquitto 2.0.18: include/mosquitto.h(mosquitto_property_read_binary)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)

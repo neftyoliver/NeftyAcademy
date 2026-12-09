@@ -1,0 +1,109 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '값의 자리를 /device/place/room 꼴의 글로 적는 JSON Pointer와 cJSON_Utils로 그 자리의 값 찾기';
+export const terms = [];
+
+여러 단 아래의 값을 찾을 때 찾는 함수를 단마다 부르는 대신, 자리를 글 한 줄로 적을 수 있습니다. `/device/place/room` 같은 꼴입니다. JSON Pointer라는 규격(RFC 6901)이고, cJSON에 딸린 cJSON_Utils가 이것을 읽어 줍니다. 자리를 코드가 아니라 자료로 다룰 수 있게 됩니다.
+
+```c nocheck pkg=libcjson_utils
+// Reach values by a path written as text: JSON Pointer (RFC 6901).
+#include <cjson/cJSON.h>
+#include <cjson/cJSON_Utils.h>
+#include <stdio.h>
+#include <string.h>
+
+static void at(const cJSON *root, const char *pointer)
+{
+    // The function takes a non-const tree but does not change it.
+    const cJSON *item = cJSONUtils_GetPointerCaseSensitive((cJSON *)root, pointer);
+    char *text = cJSON_PrintUnformatted(item);
+    printf("%-20s %.40s%s\n", pointer[0] != '\0' ? pointer : "(empty)",
+           text != NULL ? text : "not there",
+           text != NULL && strlen(text) > 40 ? "..." : "");
+    cJSON_free(text);
+}
+
+int main(void)
+{
+    cJSON *root = cJSON_Parse(
+        "{\"device\": {\"name\": \"node7\", \"place\": {\"room\": \"lab\"}},"
+        " \"sensors\": [{\"kind\": \"temp\"}, {\"kind\": \"hum\"}],"
+        " \"a/b\": 1, \"m~n\": 2}");
+    if (root == NULL)
+        return 1;
+
+    at(root, "/device/place/room");
+    at(root, "/sensors/1/kind");
+    at(root, "/sensors/1");
+    at(root, "/a~1b"); // ~1 stands for a slash inside a name
+    at(root, "/m~0n"); // ~0 stands for a tilde
+    at(root, "");      // the empty pointer is the whole document
+    at(root, "/missing");
+    at(root, "/sensors/9");
+    at(root, "/sensors/01");
+    at(root, "/Device");
+    at(root, "device"); // no leading slash: not a pointer at all
+
+    // The other way round: where in the tree is this item?
+    const cJSON *kind = cJSONUtils_GetPointerCaseSensitive(root, "/sensors/1/kind");
+    char *where = cJSONUtils_FindPointerFromObjectTo(root, kind);
+    printf("the item is at %s\n", where != NULL ? where : "(not in this tree)");
+    cJSON_free(where);
+
+    cJSON_Delete(root);
+    return 0;
+}
+```
+
+```text
+/device/place/room   "lab"
+/sensors/1/kind      "hum"
+/sensors/1           {"kind":"hum"}
+/a~1b                1
+/m~0n                2
+(empty)              {"device":{"name":"node7","place":{"room...
+/missing             not there
+/sensors/9           not there
+/sensors/01          not there
+/Device              not there
+device               {"device":{"name":"node7","place":{"room...
+the item is at /sensors/1/kind
+```
+
+## 적는 법
+
+- **빗금으로 시작하고 빗금으로 잇는다**: 조각 하나가 이름 하나이거나 배열의 번호 하나입니다. `/sensors/1/kind`는 `sensors`의 둘째 값의 `kind`입니다
+- **빈 글은 문서 전체다**: `/`가 아닙니다. `/`는 이름이 빈 문자열인 항목입니다
+- **번호는 0부터이고 앞에 0을 붙이지 않는다**: `/sensors/01`은 찾지 못했습니다
+- **이름 안의 빗금은 `~1`, 물결은 `~0`으로 적는다**: 이름이 `a/b`인 항목은 `/a~1b`입니다. 풀 때에는 `~1`을 먼저 풉니다
+- **대소문자를 가린다**: `/Device`는 없습니다. 함수 이름에 `CaseSensitive`가 붙은 것을 씁니다. 붙지 않은 `cJSONUtils_GetPointer`는 가리지 않습니다
+
+## cJSON_Utils
+
+- **따로 든 라이브러리다**: 헤더는 `<cjson/cJSON_Utils.h>`이고 `-lcjson_utils`로 잇습니다. `pkg-config`에는 `libcjson_utils`로 묻습니다([「패키지로 설치」](#/read/cjson/st-package))
+- **없으면 `NULL`이다**: 가운데가 없어도, 번호가 범위 밖이어도 같습니다. 돌려받은 것은 나무의 한 부분이니 풀지 않습니다([「깊은 값」](#/read/cjson/ac-nested))
+- **빗금으로 시작하지 않는 글은 문서 전체를 돌려준다**: 보기의 마지막 `device`입니다. 틀린 포인터인데 `NULL`이 아니라 뿌리가 나왔습니다. 밖에서 받은 포인터라면 빈 글이 아닌데 `/`로 시작하지 않는 것을 먼저 거절합니다
+- **거꾸로도 된다**: `cJSONUtils_FindPointerFromObjectTo(root, item)`은 값의 자리를 글로 돌려줍니다. 새로 잡은 문자열이니 `cJSON_free`로 풉니다. 나무를 뒤지며 찾으므로 큰 나무에서는 느립니다
+
+## 쓰는 곳
+
+- **자리를 설정이나 메시지에 적을 때**: "이 자리의 값을 읽어라"를 자료로 줄 수 있습니다. JSON Patch가 이렇게 씁니다([「JSON Patch」](#/read/cjson/ut-patch))
+- **틀린 자리를 알릴 때**: 확인하다가 틀린 값을 만나면 그 자리를 `/sensors/1/pin`처럼 알립니다([「필수 항목」](#/read/cjson/vl-required))
+- **코드에 박힌 자리라면 찾는 함수가 낫다**: 포인터 글은 실행할 때마다 풀어 읽고, 틀리게 적어도 컴파일러가 모릅니다. 라이브러리도 하나 더 이어야 합니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, 패키지의 cJSON_Utils 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 긴 출력은 40글자에서 끊어 찍었습니다. 적는 법은 RFC 6901에서 읽었습니다. 빗금 없는 글이 뿌리를 돌려주는 것은 돌려서 본 것이고 문서에는 없습니다. RFC는 틀린 포인터를 어떻게 다룰지를 쓰는 쪽에 맡깁니다. 배열의 끝 다음을 뜻하는 `-`는 찾기에서는 없다고 나왔습니다.
+{/* 확인 필요: 빗금 없는 포인터가 뿌리를 돌려주는 것이 새 판에서도 같은지 볼 것. 1.7.19 CHANGELOG 에 포인터의 배열 번호 확인을 고쳤다는 줄이 있다 */}
+</Note>
+
+## 정리
+
+- JSON Pointer는 값의 자리를 빗금으로 이은 글로 적는다. 빈 글이 문서 전체다
+- `cJSONUtils_GetPointerCaseSensitive`가 그 자리의 값을 돌려준다. 없으면 `NULL`이다
+- 빗금으로 시작하지 않는 글은 거절되지 않고 뿌리가 나온다. 밖에서 받은 포인터는 먼저 확인한다
+
+## 참고 문서
+
+- [RFC 6901: JavaScript Object Notation (JSON) Pointer](https://www.rfc-editor.org/rfc/rfc6901.txt)
+- [cJSON 1.7.17: cJSON_Utils.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON_Utils.h)
+- [cJSON: CHANGELOG](https://github.com/DaveGamble/cJSON/blob/master/CHANGELOG.md)

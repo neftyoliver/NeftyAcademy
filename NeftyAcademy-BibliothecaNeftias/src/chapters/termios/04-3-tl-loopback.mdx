@@ -1,0 +1,150 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'TX와 RX를 선 하나로 이어 보낸 것을 되받기: 셸과 프로그램으로 하는 시험, 가려 주는 것과 아닌 것';
+export const terms = [];
+
+포트의 TX와 RX를 선 하나로 이으면 보낸 글자가 그대로 돌아옵니다. 건너편 장치 없이 포트와 설정과 내 프로그램을 시험하는 가장 간단한 방법입니다. 장치가 말을 안 들을 때에도 여기서부터 시작하면 문제가 내 쪽인지 건너편인지가 갈립니다.
+
+## 선 하나
+
+| 포트 | 이을 두 곳 |
+|---|---|
+| 헤더의 주 UART | 8번 핀(GPIO 14, TX)과 10번 핀(GPIO 15, RX) |
+| 더 켠 UART | 그 오버레이의 TX 핀과 RX 핀 |
+| USB-시리얼 어댑터 | 어댑터의 TX 단자와 RX 단자 |
+
+- **장치는 떼고 잇는다**: 장치의 TX와 내 TX가 같은 선에 물리면 두 출력이 싸웁니다. 전원을 끄고 선을 옮깁니다
+- **흐름 제어를 쓴다면 RTS와 CTS도 잇는다**: `CRTSCTS`를 켠 포트는 CTS가 허락해야 보냅니다([「흐름 제어」](#/read/termios/ua-flow))
+- **콘솔은 꺼 둔다**: 콘솔이 쥔 포트에서는 커널이 찍은 글이 돌아와 로그인 프로그램으로 들어갑니다([「시리얼 콘솔 끄기」](#/read/termios/pi-console))
+
+## 셸에서
+
+```sh
+stty -F /dev/serial0 115200 raw -echo
+cat /dev/serial0 &
+echo hello > /dev/serial0          # hello가 찍히면 된 것이다
+kill %1
+```
+
+- **`-echo`를 빠뜨리지 않는다**: 되찍기가 켜져 있으면 돌아온 글자를 커널이 다시 내보내고, 그것이 또 돌아옵니다. 선을 뺄 때까지 같은 글자가 돕니다([「텔레타이프에서 온 것들」](#/read/termios/ty-history))
+- **선을 빼면 안 찍혀야 한다**: 선이 없는데도 찍힌다면 보고 있는 것이 루프백이 아니라 다른 되찍기입니다
+- **터미널 프로그램으로도 된다**: `picocom`을 열고 치면 친 글자가 보입니다. 선을 빼면 보이지 않습니다([「minicom, picocom, screen」](#/read/termios/tl-term))
+
+## 프로그램으로
+
+```c
+// 루프백 시험: 보낸 것이 그대로 돌아오는지 본다. 선 대신 자식 프로세스가 되돌린다
+#define _XOPEN_SOURCE 700
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+// fd로 0x00부터 0xFF까지 보내고, 되돌아온 것을 보낸 것과 견준다
+static void loopback(const char* what, int fd) {
+    unsigned char out[256], in[256];
+    for (int i = 0; i < 256; ++i)
+        out[i] = (unsigned char)i;
+    tcflush(fd, TCIOFLUSH);                 // 앞서 남은 것을 비우고 시작한다
+    if (write(fd, out, sizeof out) != sizeof out)
+        exit(1);
+
+    size_t got = 0;
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    while (got < sizeof in && poll(&p, 1, 300) > 0) {
+        const ssize_t n = read(fd, in + got, sizeof in - got);
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    int same = 0;
+    for (size_t i = 0; i < got; ++i)
+        same += in[i] == out[i];
+    printf("%-10s sent 256, got %3zu back, %3d match: %s\n", what, got, same,
+           same == 256 ? "PASS" : "FAIL");
+}
+
+// TX와 RX를 이은 선 노릇: 나온 것을 그대로 되돌려 넣는다
+static void wire(int far) {
+    struct pollfd p = {.fd = far, .events = POLLIN};
+    unsigned char buf[512];
+    while (poll(&p, 1, 1000) > 0) {
+        const ssize_t n = read(far, buf, sizeof buf);
+        if (n <= 0 || write(far, buf, (size_t)n) != n)
+            break;
+    }
+}
+
+int main(void) {
+    const int far = posix_openpt(O_RDWR | O_NOCTTY);
+    if (far < 0 || grantpt(far) < 0 || unlockpt(far) < 0)
+        return 1;
+    const int port = open(ptsname(far), O_RDWR | O_NOCTTY);
+    struct termios t;
+    if (port < 0 || tcgetattr(port, &t) < 0)
+        return 1;
+    t.c_lflag &= ~(tcflag_t)ECHO;           // 되찍기를 켠 채로 이으면 끝없이 돈다
+    if (tcsetattr(port, TCSANOW, &t) < 0)
+        return 1;
+
+    const pid_t child = fork();
+    if (child == 0) {
+        wire(far);
+        _exit(0);
+    }
+
+    loopback("as opened", port);
+
+    t.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR |
+                             ICRNL | IXON);
+    t.c_oflag &= ~(tcflag_t)OPOST;
+    t.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    if (tcsetattr(port, TCSANOW, &t) < 0)
+        return 1;
+    loopback("raw", port);
+
+    waitpid(child, nullptr, 0);
+}
+```
+
+```text
+as opened  sent 256, got   0 back,   0 match: FAIL
+raw        sent 256, got 256 back, 256 match: PASS
+```
+
+- **256가지 값을 다 보낸다**: 글자 몇 개만 보내면 설정이 먹는 값을 놓칩니다. 0x00부터 0xFF까지 보내야 날것으로 열렸는지가 드러납니다([「날것으로 쓰려면 꺼야 하는 것들」](#/read/termios/ty-surprises))
+- **연 그대로는 떨어진다**: 줄 모으기와 신호 글자 때문에 한 바이트도 돌아오지 않았습니다. 선이 멀쩡해도 설정이 틀리면 시험이 떨어집니다
+- **비우고 시작한다**: `tcflush`가 앞선 시험이 남긴 것을 버립니다([「tcdrain과 tcflush」](#/read/termios/wr-drain))
+- **시간제한을 둔다**: `poll`이 0.3초 동안 아무것도 못 받으면 그만둡니다. 선이 빠져 있어도 프로그램이 멈춰 서지 않습니다([「poll로 기다리기」](#/read/termios/rd-poll))
+- **보기에서는 자식 프로세스가 선이다**: 가짜 터미널의 건너편에서 나온 것을 그대로 되돌려 넣습니다. 진짜 포트에서는 `wire`가 필요 없고, `loopback`에 포트의 파일 기술자를 줍니다
+
+## 가려 주는 것과 못 가려 주는 것
+
+| 루프백이 되면 | 그래도 모르는 것 |
+|---|---|
+| 포트가 켜져 있고 핀 자리가 맞다 | 속도가 건너편과 맞는가 |
+| 포트를 열 권한이 있다 | 전압이 건너편과 맞는가 |
+| 다른 프로그램이 글자를 가져가지 않는다 | 장치와 TX, RX를 바르게 엇갈렸는가 |
+| 내 설정이 바이트를 건드리지 않는다 | 장치가 살아 있는가 |
+
+- **속도는 가려 주지 못한다**: 보내는 쪽과 받는 쪽이 같은 포트라 같은 클럭을 씁니다. 어떤 속도로 맞춰도 통합니다. 속도는 오실로스코프로 잽니다(「오실로스코프 읽기」의 [「UART 프레임 읽기」](#/read/scope/bs-uart))
+- **포트 둘을 서로 이으면 더 알 수 있다**: USB 어댑터와 헤더의 UART를 TX와 RX를 엇갈려 잇고, 한쪽에서 보내고 다른 쪽에서 받습니다. 속도나 패리티가 다르면 깨진 글자가 보입니다([「깨진 글자」](#/read/termios/tr-garbage))
+- **안 되면 순서대로 본다**: 포트가 있는가, 권한이 있는가, 콘솔이 꺼졌는가, 핀이 맞는가를 차례로 봅니다([「아무것도 안 온다」](#/read/termios/tr-nothing))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 가짜 터미널로 돌렸고 두 곳의 결과가 같았습니다. 선을 이은 포트에서 돌린 것이 아닙니다. 가짜 터미널의 건너편에서 자식 프로세스가 받은 것을 되돌려 넣어 선을 흉내 냈습니다. 되찍기를 켠 채로 선을 이으면 같은 글자가 계속 돈다는 것은 `ECHO`가 하는 일에서 미루어 적었고, 해 보지 않았습니다. 핀 자리는 Raspberry Pi 문서에서 읽은 것입니다. 속도를 가려 주지 못한다는 것은 한 UART의 보내는 쪽과 받는 쪽이 같은 나눔수를 쓴다는 데서 나온 말입니다. {/* 확인 필요: 라즈베리파이의 8번과 10번 핀을 이어 셸의 순서와 loopback()이 되는지 볼 것. stty에서 -echo를 뺐을 때 글자가 정말 계속 도는지와 그때의 CPU 사용, 미니 UART와 PL011에서 같은지, USB 어댑터와 헤더를 엇갈려 이었을 때 속도가 다르면 무엇이 보이는지도 */}
+</Note>
+
+## 정리
+
+- TX와 RX를 선 하나로 이으면 장치 없이 포트와 설정과 프로그램을 시험할 수 있다
+- 시험은 256가지 값을 모두 보내고, 시작 전에 비우고, 시간제한을 둔다
+- 루프백은 속도와 전압이 건너편과 맞는지는 가려 주지 못한다
+
+## 참고 문서
+
+- [리눅스 설명서: termios(3)(ECHO, tcflush)](https://man7.org/linux/man-pages/man3/termios.3.html)
+- [Raspberry Pi 문서: Configuration(Configure UARTs: GPIO 14와 15)](https://www.raspberrypi.com/documentation/computers/configuration.html)

@@ -1,0 +1,99 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '네 약속 VOH·VOL·VIH·VIL, 그 사이의 잡음 여유, 전류를 낼수록 줄어드는 여유, 데이터시트에서 찾기';
+export const terms = [];
+
+「오실로스코프 읽기」에서는 받는 칩의 문턱 둘에 커서를 놓고 선의 높이를 쟀습니다([「논리 레벨과 문턱」](#/read/scope/bs-levels)). 이 쪽에서는 그 숫자들이 어디서 오는지 봅니다. 디지털 칩의 데이터시트에는 전압에 관한 약속이 넷 있고, 두 칩을 이을 때는 그 넷을 둘씩 짝지어 견줍니다. 견주고 남는 몫을 잡음 여유라고 합니다.
+
+## 네 개의 약속
+
+| 숫자 | 누구의 약속인가 | 뜻 |
+| --- | --- | --- |
+| VOH(최소) | 보내는 쪽의 출력 | HIGH를 낼 때 적어도 이만큼은 된다 |
+| VOL(최대) | 보내는 쪽의 출력 | LOW를 낼 때 많아야 이만큼이다 |
+| VIH(최소) | 받는 쪽의 입력 | 이보다 높으면 HIGH로 읽는다 |
+| VIL(최대) | 받는 쪽의 입력 | 이보다 낮으면 LOW로 읽는다 |
+
+- **출력의 약속과 입력의 약속은 따로다**: VOH와 VOL은 핀이 내는 전압이고, VIH와 VIL은 핀이 읽는 기준입니다. 한 칩의 데이터시트에 넷이 다 있지만, 이을 때 견주는 것은 보내는 칩의 VOH·VOL과 받는 칩의 VIH·VIL입니다
+- **이어서 되려면 부등식 둘이 맞아야 한다**: VOH가 VIH보다 높고, VOL이 VIL보다 낮아야 합니다. 하나라도 어긋나면 어떤 때는 읽히고 어떤 때는 안 읽힙니다
+- **최소와 최대는 나쁜 쪽의 끝이다**: 실제 값은 칩마다, 온도마다, 전원 전압마다 다릅니다. 데이터시트의 숫자는 그 모든 경우에 지키는 한계입니다. 칩 하나를 재 보고 "되더라"는 것은 다른 칩에서도 된다는 보장이 아닙니다
+- **문턱 하나(Vt)는 약속이 아니다**: 실제로 값이 바뀌는 전압은 VIL과 VIH 사이의 어딘가입니다. TI는 이것을 대략의 값으로만 적습니다(TTL 계열 1.5V, 5V CMOS 2.5V). 설계에 쓰는 것은 VIH와 VIL입니다([「어중간한 전압이 하는 일」](#/read/analog-digital/tw-undefined))
+
+## 잡음 여유
+
+위 여유는 VOH − VIH이고 아래 여유는 VIL − VOL입니다. HIGH인 선에 위 여유보다 작은 잡음이 얹히면 여전히 HIGH로 읽힙니다.
+
+```python
+# VOH, VOL, VIH, VIL (V)
+fams = {
+    "5V TTL": (2.4, 0.4, 2.0, 0.8),
+    "5V CMOS": (4.44, 0.5, 3.5, 1.5),
+    "3.3V": (2.4, 0.4, 2.0, 0.8),
+    "1.8V": (1.35, 0.45, 1.17, 0.63),
+}
+for name in fams:
+    oh, ol, ih, il = fams[name]
+    hi, lo = oh - ih, il - ol
+    print(f"{name:8s} 위 {hi:.2f}V"
+          f"  아래 {lo:.2f}V")
+```
+
+```text
+5V TTL   위 0.40V  아래 0.40V
+5V CMOS  위 0.94V  아래 1.00V
+3.3V     위 0.40V  아래 0.40V
+1.8V     위 0.18V  아래 0.18V
+```
+
+- **같은 계열끼리 이을 때의 여유다**: 5V와 3.3V의 숫자는 TI가 정리한 계열별 대푯값입니다. 1.8V는 JEDEC 표준의 꼴(VIH는 전원의 65%, VIL은 35%, VOH는 전원보다 0.45V 아래, VOL은 0.45V)을 따랐습니다
+- **3.3V의 여유는 0.4V다**: 5V CMOS의 절반도 안 됩니다. 전압이 낮은 계열일수록 잡음에 쓸 몫이 줄고, 1.8V끼리는 0.18V뿐입니다
+- **여유를 쓰는 것들**: 선의 울림([「링잉과 오버슈트」](#/read/scope/sh-ringing)), 두 보드의 GND 사이에 걸린 전압([「아날로그 접지와 디지털 접지」](#/read/analog-digital/ns-ground)), 옆 선에서 건너온 신호([「배선과 차폐」](#/read/analog-digital/ns-layout))가 모두 이 몫에서 나갑니다
+
+## 전류를 낼수록 여유가 줄어든다
+
+VOH와 VOL에는 늘 조건이 붙습니다. "IOH = −4mA일 때 VOH 2.4V 이상"처럼, 핀이 그만큼의 전류를 낼 때의 약속입니다. 출력 핀 안의 트랜지스터는 저항처럼 굴어서, 전류를 많이 낼수록 핀의 전압이 전원에서 멀어집니다.
+
+```python
+VDD, R = 3.3, 40   # 출력 저항 40Ω
+VIH = 2.0
+for ma in (0.1, 2, 4, 8, 16):
+    v = VDD - ma / 1000 * R
+    print(f"{ma:4.1f}mA: VOH {v:.2f}V"
+          f", 여유 {v - VIH:.2f}V")
+```
+
+```text
+ 0.1mA: VOH 3.30V, 여유 1.30V
+ 2.0mA: VOH 3.22V, 여유 1.22V
+ 4.0mA: VOH 3.14V, 여유 1.14V
+ 8.0mA: VOH 2.98V, 여유 0.98V
+16.0mA: VOH 2.66V, 여유 0.66V
+```
+
+- **한 핀이 LED도 켜고 칩의 입력도 몰면**: LED에 8mA를 주는 동안 이 핀의 HIGH는 2.98V로 내려오고, 받는 칩에게 남는 여유는 0.98V입니다. 16mA면 0.66V입니다
+- **이 셈의 숫자는 보장값이 아니다**: 출력 저항 40Ω은 제가 고른 값이고, 셈이 내놓은 VOH는 보장값 2.4V보다 높습니다. 보통의 칩은 보장값보다 좋게 굴지만, 설계는 데이터시트의 보장값으로 합니다
+- **핀이 낼 전류에는 한도가 있다**: 한도 가까이 쓸수록 HIGH가 그만큼 내려옵니다. 라즈베리파이 핀의 한도는 [「3.3V, 전류 한계, 보호 저항」](#/read/libgpiod/gp-electrical)에서 봤습니다
+
+## 데이터시트에서 찾는 법
+
+- **입력의 두 숫자는 권장 동작 조건에 있다**: VIH와 VIL은 보통 Recommended Operating Conditions 표에 전원 전압별로 적힙니다. 내 회로의 전원에 맞는 줄을 읽습니다
+- **출력의 두 숫자는 전기적 특성에 있다**: VOH와 VOL은 Electrical Characteristics 표에 전류 조건(IOH, IOL)과 함께 적힙니다. 내 회로가 그 전류보다 많이 쓰면 그 숫자는 나를 위한 약속이 아닙니다
+- **전원의 비율로 적힌 문턱도 있다**: 5V로 도는 아두이노의 입력은 1.5V와 3.0V, 곧 전원의 30%와 60%에서 갈립니다. MCP3008의 디지털 입력은 VIH가 0.7 VDD라서, 5V로 돌리면 3.5V가 넘어야 HIGH입니다. 라즈베리파이의 3.3V로는 모자라므로, 라즈베리파이에 붙일 때는 MCP3008도 3.3V로 돌립니다
+- **입력 전류와 핀 용량도 본다**: IIH·IIL과 CIN은 저항으로 전압을 나눠서 넣을 때 필요한 숫자입니다([「저항 분배기로 낮추기」](#/read/analog-digital/lv-divider))
+
+<Note>
+첫 파이썬의 숫자는 TI의 응용 노트에 실린 계열별 문턱(5V TTL, 5V CMOS, 3.3V LVTTL)과, JEDEC의 1.8V 꼴을 옮긴 Microchip의 표에서 가져왔습니다. 출력 저항 40Ω은 「논리 레벨과 문턱」의 그림에 쓴 것과 같은, 제가 고른 값입니다. 실제 핀의 VOH가 전류에 따라 내려가는 모양은 칩마다 데이터시트에 그래프로 실려 있습니다.
+</Note>
+
+## 정리
+
+- 이을 때는 보내는 칩의 VOH·VOL과 받는 칩의 VIH·VIL을 견준다. VOH가 VIH보다 높고 VOL이 VIL보다 낮아야 한다
+- 잡음 여유는 VOH − VIH와 VIL − VOL이다. 3.3V 계열은 0.4V, 1.8V 계열은 0.18V로, 전압이 낮을수록 줄어든다
+- 출력의 약속에는 전류 조건이 붙는다. 전류를 많이 낼수록 VOH가 내려와 여유를 먹는다
+
+## 참고 문서
+
+- [Texas Instruments: 1.8-V Logic for Multiplexers and Signal Switches(5V TTL, 5V CMOS, 3.3V LVTTL, 1.8V의 VOH·VIH·Vt·VIL·VOL 그림, VOH > VIH와 VOL < VIL이라는 조건)](https://www.ti.com/lit/pdf/scaa126)
+- [Microchip: 1.8V LVCMOS(VIL 0.35 VCC, VIH 0.65 VCC, VOL 0.45V, VOH VCC − 0.45V의 표)](https://onlinedocs.microchip.com/oxy/GUID-D4B0B980-06B2-4775-9723-AB191BC4A430-en-US-1/GUID-F08D3055-48D1-4F4F-A79D-47E3950803E5.html)
+- [SparkFun: Logic Levels(5V 아두이노가 1.5V와 3.0V에서 가른다는 것, 잡음 여유)](https://learn.sparkfun.com/tutorials/logic-levels/all)
+- [Microchip: MCP3008(디지털 입력의 VIH 0.7 VDD)](https://www.microchip.com/en-us/product/MCP3008)

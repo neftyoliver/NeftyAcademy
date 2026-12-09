@@ -1,0 +1,241 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '센서 값을 JSON으로 보내는 작은 프로그램: 재시도, Retry-After, 쌓아 두기를 한데 모은다';
+export const terms = [];
+
+이 책에서 하나씩 본 것을 한 프로그램에 모읍니다. 라즈베리파이에 붙은 온도 센서의 값을 서버에 JSON으로 올리는 노드입니다. 서버가 바쁘면 기다렸다가 다시 보내고, 꺼져 있으면 파일에 쌓아 두었다가 다음에 먼저 보내고, 서버가 거절한 값은 버립니다.
+
+## 무엇을 어디서 가져오나
+
+- **JSON 보내기**: `CURLOPT_COPYPOSTFIELDS`와 `Content-Type` 헤더를 씁니다([「JSON 보내기」](#/read/libcurl/sn-json))
+- **핸들 하나**: 측정마다 새로 만들지 않고 끝까지 다시 씁니다. 서버가 같으면 연결도 다시 씁니다([「핸들 재사용」](#/read/libcurl/ru-handle))
+- **시간제한**: 연결 5초, 전체 10초입니다. 망이 없어도 오래 매달리지 않습니다([「시간제한」](#/read/libcurl/rb-timeout))
+- **다시 보내기**: 서버가 `Retry-After`를 주면 그만큼, 아니면 200ms에서 두 배씩 기다리며 세 번까지 보냅니다([「재시도와 백오프」](#/read/libcurl/rb-retry))
+- **쌓아 두기**: 끝내 못 보낸 값은 JSON Lines 파일에 붙이고, 다음 측정 때 먼저 보냅니다([「보낼 것 쌓아 두기」](#/read/libcurl/dv-queue))
+- **버리기**: 서버가 4xx로 거절한 값은 다시 보내도 같으니 쌓지 않습니다. 쌓아 두면 그 줄이 맨 앞에서 막혀 뒤의 값까지 못 갑니다
+- **그 밖의 실패**: 인증서 오류(60)나 500처럼 잠깐 기다려서 풀릴 일이 아닌 실패는 다시 보내지 않고 바로 쌓습니다. 값의 탓이 아니라서 버리지는 않습니다
+
+## 프로그램
+
+```c pkg=libcurl httpd
+#define _POSIX_C_SOURCE 200809L /* nanosleep, fileno, fsync */
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <curl/curl.h>
+
+#define SPOOL "spool.jsonl"
+#define TRIES 3
+#define MAX_WAIT_MS 5000L
+
+enum { SENT, LATER, DROP };
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr;
+    (void)userdata;
+    return size * nmemb;
+}
+
+static void sleep_ms(long ms)
+{
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+/* 잠깐 뒤에 될 수 있는 실패인가(「재시도와 백오프」와 같은 가름) */
+static int transient(CURLcode rc, long code)
+{
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_GOT_NOTHING:
+        return 1;
+    case CURLE_OK:
+        return code == 429 || code == 502 || code == 503 || code == 504;
+    default:
+        return 0;
+    }
+}
+
+/* 한 줄을 보낸다. 서버가 거절하면 DROP, 끝내 못 보내면 LATER */
+static int send_json(CURL *h, const char *url, const char *json, int talk)
+{
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_COPYPOSTFIELDS, json);
+    long wait = 200;
+    for (int t = 1; t <= TRIES; t++) {
+        CURLcode rc = curl_easy_perform(h);
+        long code = 0;
+        curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+        if (rc == CURLE_OK && code / 100 == 2) {
+            if (talk)
+                printf("  시도 %d: 상태 %ld → 보냄\n", t, code);
+            return SENT;
+        }
+        if (talk) {
+            if (rc != CURLE_OK)
+                printf("  시도 %d: 결과 %d", t, (int)rc);
+            else
+                printf("  시도 %d: 상태 %ld", t, code);
+        }
+        /* 4xx는 요청 탓이라 다시 보내도 같다. 408과 429만 빼고 */
+        if (rc == CURLE_OK && code / 100 == 4 && code != 408 && code != 429) {
+            if (talk)
+                printf(" → 버림\n");
+            return DROP;
+        }
+        curl_off_t after = 0;
+        curl_easy_getinfo(h, CURLINFO_RETRY_AFTER, &after);
+        long ms = after > 0 ? (long)after * 1000 : wait;
+        /* 기다려도 풀리지 않을 실패는 다시 보내지 않고 바로 쌓는다 */
+        if (!transient(rc, code) || t == TRIES || ms > MAX_WAIT_MS) {
+            if (talk)
+                printf(" → 쌓아 둠\n");
+            return LATER;
+        }
+        if (talk)
+            printf(" → %ldms 뒤\n", ms);
+        sleep_ms(ms);
+        wait *= 2;
+    }
+    return LATER;
+}
+
+/* 못 보낸 줄을 파일 끝에 붙인다 */
+static void enqueue(const char *json)
+{
+    FILE *f = fopen(SPOOL, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", json);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+}
+
+/* 쌓인 줄을 먼저 보낸다. 하나라도 못 보내면 거기서 멈추고 나머지를 남긴다 */
+static void flush_spool(CURL *h, const char *url)
+{
+    FILE *in = fopen(SPOOL, "r");
+    if (!in)
+        return;
+    FILE *rest = fopen(SPOOL ".tmp", "w");
+    if (!rest) {
+        fclose(in);
+        return;
+    }
+    char line[256];
+    int total = 0, sent = 0, kept = 0;
+    while (fgets(line, sizeof line, in)) {
+        line[strcspn(line, "\n")] = '\0';
+        total++;
+        int r = kept ? LATER : send_json(h, url, line, 0);
+        if (r == SENT) {
+            sent++;
+        } else if (r == LATER) {
+            fprintf(rest, "%s\n", line);
+            kept++;
+        }
+    }
+    fclose(in);
+    fflush(rest);
+    fsync(fileno(rest));                    /* 디스크에 닿은 뒤에 바꾼다 */
+    fclose(rest);
+    rename(SPOOL ".tmp", SPOOL);
+    if (total > 0)
+        printf("  쌓인 %d줄 가운데 %d줄을 먼저 보냄\n", total, sent);
+}
+
+int main(void)
+{
+    remove(SPOOL);
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();             /* 핸들 하나를 끝까지 쓴다 */
+    if (!h)
+        return 1;
+    struct curl_slist *hdrs =
+        curl_slist_append(NULL, "Content-Type: application/json");
+    if (!hdrs)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(h, CURLOPT_USERAGENT, "pi-sensor/1.0");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 10L);
+
+    /* 시험용: 셋째 측정 때 서버가 꺼지고, 다섯째 값은 거절당한 셈 친다 */
+    const char *live = "http://127.0.0.1:8765/flaky?id=pi-01&n=2";
+    const char *dead = "http://127.0.0.1:1/";
+    const char *picky = "http://127.0.0.1:8765/status/400";
+    for (int i = 1; i <= 5; i++) {
+        const char *url = i == 3 ? dead : i == 5 ? picky : live;
+        double temp = 20.5 + i * 0.5;           /* 센서를 읽은 셈 */
+        char json[96];
+        snprintf(json, sizeof json,
+                 "{\"device\":\"pi-01\",\"seq\":%d,\"temp\":%.1f}", i, temp);
+        printf("측정 %d: %.1f도\n", i, temp);
+        flush_spool(h, url);
+        if (send_json(h, url, json, 1) == LATER)
+            enqueue(json);
+    }
+
+    curl_easy_cleanup(h);
+    curl_slist_free_all(hdrs);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+측정 1: 21.0도
+  시도 1: 상태 503 → 1000ms 뒤
+  시도 2: 상태 503 → 1000ms 뒤
+  시도 3: 상태 200 → 보냄
+측정 2: 21.5도
+  시도 1: 상태 200 → 보냄
+측정 3: 22.0도
+  시도 1: 결과 7 → 200ms 뒤
+  시도 2: 결과 7 → 400ms 뒤
+  시도 3: 결과 7 → 쌓아 둠
+측정 4: 22.5도
+  쌓인 1줄 가운데 1줄을 먼저 보냄
+  시도 1: 상태 200 → 보냄
+측정 5: 23.0도
+  시도 1: 상태 400 → 버림
+```
+
+- **측정 1**: 서버가 두 번 503과 `Retry-After: 1`을 주었고, 1초씩 기다린 뒤 세 번째에 들어갔습니다
+- **측정 3**: 서버가 꺼져 연결이 거절(7)되었습니다. 200ms, 400ms를 기다려도 안 되자 파일에 쌓았습니다
+- **측정 4**: 서버가 돌아오자 쌓인 줄을 먼저 보내고 새 값을 보냈습니다. 서버에는 3번이 4번보다 먼저 닿습니다
+- **측정 5**: 400은 이 값이 잘못되었다는 답이라 쌓지 않고 버렸습니다. 실제로는 버린 값을 따로 기록해 둡니다
+- **오래 기다리지 않는다**: 서버가 5초(`MAX_WAIT_MS`)보다 오래 기다리라고 하면 그 자리에서 쌓아 두고 측정을 이어 갑니다
+
+## 실제 기기로 옮길 때
+
+- **센서 읽기**: `temp`를 정하는 줄을 실제 센서를 읽는 함수로 바꾸고, 측정 사이에는 원하는 주기만큼 쉽니다
+- **HTTPS**: 주소를 https로 바꾸고 인증서 확인은 켜 둡니다. 시계가 맞기 전에는 확인이 실패하므로 부팅 직후를 조심합니다([「인증서 확인」](#/read/libcurl/tl-verify))
+- **번호는 이어 간다**: 서버가 중복을 가리려면 `seq`가 다시 켜져도 이어져야 합니다. 마지막 번호를 파일에 적어 두거나 측정 시각을 함께 보냅니다
+- **서비스로 돌린다**: systemd 서비스로 두고 `Restart=on-failure`로 죽어도 다시 뜨게 합니다. `Wants=`와 `After=`에 `network-online.target`을 두면 망이 올라온 뒤에 시작합니다
+- **기다림을 흩는다**: 같은 펌웨어의 기기가 많으면 기다림에 무작위를 조금 섞어 한꺼번에 몰리지 않게 합니다([「네트워크가 없을 때」](#/read/libcurl/dv-offline))
+- **무엇이 오가는지 본다**: 개발하는 동안에는 `CURLOPT_VERBOSE`를 켜 둡니다([「VERBOSE」](#/read/libcurl/db-verbose))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. `/flaky?id=pi-01&n=2`는 처음 두 번 503을 주는 서버, `127.0.0.1:1`은 꺼진 서버, `/status/400`은 값을 거절하는 서버를 흉내 냅니다. 기다림이 실제로 일어나서 끝나기까지 3초쯤 걸립니다.
+</Note>
+
+## 정리
+
+- 핸들 하나와 짧은 시간제한 위에서, 다시 해 볼 만한 실패만 Retry-After나 두 배씩 늘린 기다림으로 다시 보낸다
+- 끝내 못 보낸 값은 파일에 쌓아 다음에 먼저 보내고, 서버가 4xx로 거절한 값은 쌓지 않는다
+- 실제 기기에서는 센서 읽기, HTTPS와 시계, 이어지는 번호, systemd 서비스를 더한다
+
+## 참고 문서
+
+- [CURLINFO_RETRY_AFTER](https://curl.se/libcurl/c/CURLINFO_RETRY_AFTER.html)
+- [CURLOPT_COPYPOSTFIELDS](https://curl.se/libcurl/c/CURLOPT_COPYPOSTFIELDS.html)
+- [systemd: Network Configuration Synchronization Points](https://systemd.io/NETWORK_ONLINE/)

@@ -1,0 +1,67 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '브로커가 버티는 끝: 쌓아 두는 메시지의 수, 크기 제한, 연결과 메모리, 넘으면 생기는 일';
+export const terms = [];
+
+브로커 하나가 어디까지 버티는지는 대개 CPU보다 먼저 설정의 기본값과 운영체제에서 정해집니다. 무서운 것은 끝이 있다는 사실이 아니라, 끝을 넘었을 때 조용히 버려지는 것입니다. 무엇이 끝이고 넘으면 어떻게 되는지를 Mosquitto 2.0.18에서 돌려 보았습니다.
+
+## 쌓아 두는 메시지
+
+세션을 남긴 구독자가 없는 동안 QoS 1로 1500개를 발행하고, 구독자를 다시 붙였습니다.
+
+```text
+published 1500, acknowledged 1500
+the subscriber came back and received 1000 (numbers 0 to 999)
+$SYS/broker/publish/messages/dropped 500
+```
+
+- **`max_queued_messages`의 기본값이 1000이다**: 클라이언트 하나에 쌓아 두는 QoS 1과 2 메시지의 수입니다. 넘으면 뒤에 온 것을 버립니다. 먼저 온 1000개가 남았습니다
+- **발행한 쪽은 모른다**: 1500개 모두 받았다는 답을 받았습니다. QoS 1은 브로커까지를 지킬 뿐입니다([「QoS 0, 1, 2」](#/read/mosquitto/mq-qos))
+- **버린 수는 `$SYS/broker/publish/messages/dropped`에 나온다**: 이 수가 늘고 있으면 끝에 닿은 것입니다
+- **붙어 있는 구독자에게도 걸린다**: 받는 쪽이 느리면 같은 줄에 쌓입니다. QoS 1로 20000개를 한꺼번에 발행해 보니 한 번은 다 받았고 한 번은 4391개가 버려졌습니다
+- **끊긴 구독자에게 QoS 0은 쌓이지 않는다**: `queue_qos0_messages`가 기본으로 꺼져 있습니다
+- **0으로 두면 끝이 없어진다**: 그러면 메모리가 끝입니다. 매뉴얼도 권하지 않습니다. 바이트로 거는 `max_queued_bytes`가 따로 있습니다
+- **돌아오지 않는 세션은 치운다**: `persistent_client_expiration`에 `14d`처럼 적으면 그동안 붙지 않은 세션을 지웁니다. 기본은 지우지 않습니다([「clean session」](#/read/mosquitto/rc-clean))
+
+## 크기
+
+`message_size_limit 1000`과 `max_packet_size 1000`을 하나씩 적고 2000바이트를 QoS 1로 발행했습니다.
+
+| 설정 | 3.1.1 클라이언트 | MQTT 5 클라이언트 |
+|---|---|---|
+| `message_size_limit` | 받았다는 답이 오지만 구독자에게 가지 않는다 | 프로토콜 오류로 끊긴다 |
+| `max_packet_size` | 브로커가 끊는다 | 라이브러리가 발행을 거절한다 |
+
+- **3.1.1에서는 큰 메시지가 조용히 사라질 수 있다**: 위의 첫 칸입니다. 발행한 쪽에는 성공으로 보입니다
+- **MQTT 5는 미리 안다**: `max_packet_size`를 적으면 브로커가 CONNACK으로 알려 주고, `mosquitto_publish_v5`가 25(`MOSQ_ERR_OVERSIZE_PACKET`)를 돌려줍니다([「프로퍼티」](#/read/mosquitto/v5-props))
+- **기본은 끝이 없다**: 둘 다 적지 않으면 MQTT가 허락하는 268,435,455바이트까지 받습니다. 바깥에 여는 브로커라면 적어 둡니다
+
+## 연결과 메모리
+
+- **열 수 있는 파일의 수가 연결의 끝이다**: `ulimit -n 256`으로 띄운 브로커에 400개를 붙여 보니 249개만 붙었습니다. 나머지는 답을 받지 못했습니다. 매뉴얼은 `max_connections` 밖에도 한계가 있다며 limits.conf(5)를 가리킵니다([「리스너」](#/read/mosquitto/br-listeners))
+- **쉬는 연결 하나에 0.75kB쯤이다**: 1000개를 붙이니 브로커가 잡은 메모리가 40kB에서 795kB가 되었습니다. 커널이 소켓마다 쓰는 것은 여기에 들지 않습니다
+- **보관 메시지 하나에 0.4kB쯤이다**: 100바이트짜리 10000개에 4.1MB였습니다. 지우니 돌아왔습니다. 값을 토픽에 넣어 토픽이 끝없이 느는 틀이 왜 나쁜지가 여기에 있습니다([「이름 규칙」](#/read/mosquitto/ds-naming))
+- **`$SYS`로 지켜본다**: `$SYS/broker/heap/current`, `clients/connected`, `retained messages/count`가 그것입니다. `sys_interval`의 기본은 10초입니다([「로그」](#/read/mosquitto/br-log))
+- **클라이언트 쪽에도 끝이 있다**: 한 프로그램에서 libmosquitto 클라이언트를 1000개 만들어 `mosquitto_loop`로 돌리니 340개만 답을 받았습니다. 이 함수가 `select`를 쓰고, 클라이언트마다 파일 기술자를 셋 쓰기 때문입니다
+
+## 빠르기
+
+- **이 컴퓨터에서는 QoS 0으로 20000개가 0.26초에 지나갔다**: 코어 둘짜리 가상 머신에서 같은 컴퓨터 안으로 보낸 것입니다. QoS 1은 발행하는 데 0.57초가 걸렸습니다. 라즈베리파이의 수가 아닙니다
+- **브로커는 한 스레드로 돈다**: 돌고 있는 브로커의 스레드는 하나였습니다. 코어가 많아도 브로커는 하나만 씁니다
+- **집이나 작업장에서는 빠르기보다 쌓아 두는 끝에 먼저 닿는다**: 몇 초에 하나씩 보내는 기기 수십 대는 위의 수에 한참 못 미칩니다. 오래 끊기는 구독자와 느린 구독자를 먼저 살핍니다
+
+<Note>
+우분투 24.04의 Mosquitto 2.0.18을 `listener 18940 127.0.0.1`, `allow_anonymous true`, `sys_interval 1`로 띄워 돌렸습니다. 쌓아 두기, 연결 수, 보관 메시지는 libmosquitto로 짠 작은 시험 프로그램으로, 크기와 빠르기는 `mosquitto_pub`과 `mosquitto_sub`으로 보았습니다. 메모리는 `$SYS/broker/heap/current`의 값을 앞뒤로 뺀 것입니다. 빠르기는 `mosquitto_pub -l`로 20000줄을 넣고 `mosquitto_sub -C 20000`이 끝나기까지를 잰 것이고 한두 번 잰 값입니다. 4391개가 버려진 것은 되풀이되지 않았습니다. 받는 쪽이 따라가느냐에 달린 일로 보입니다. 옵션의 뜻과 기본값은 mosquitto.conf(5)에서, `select`와 파일 기술자의 수는 라이브러리의 소스(lib/loop.c)에서 읽었습니다. `message_size_limit`에 걸린 MQTT 5 클라이언트가 왜 프로토콜 오류로 끊기는지는 살펴보지 못했습니다.
+{/* 확인 필요: 라즈베리파이에서 같은 것을 재 볼 것. systemd 로 띄운 브로커의 열린 파일 수(LimitNOFILE)를 볼 것. message_size_limit 과 MQTT 5 의 동작을 브로커 소스에서 확인할 것. 느린 구독자에게서 버려지는 조건을 되풀이해 볼 것 */}
+</Note>
+
+## 정리
+
+- 클라이언트마다 쌓아 두는 메시지는 기본 1000개이고, 넘으면 조용히 버려진다. 발행한 쪽은 모른다
+- 크기 제한은 기본으로 없다. 3.1.1에서는 걸린 메시지가 성공처럼 보일 수 있다
+- 버려진 수, 연결 수, 메모리는 `$SYS`로 지켜본다
+
+## 참고 문서
+
+- [Debian Manpages: mosquitto.conf(5)(max_queued_messages, message_size_limit, max_packet_size)](https://manpages.debian.org/trixie/mosquitto/mosquitto.conf.5.en.html)
+- [Mosquitto 2.0.18: lib/loop.c](https://github.com/eclipse/mosquitto/blob/v2.0.18/lib/loop.c)

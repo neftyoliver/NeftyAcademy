@@ -1,0 +1,111 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '서보의 끝점 재기: 사양서의 범위와 실제 끝, 조금씩 넓혀 보는 차례, 각도를 폭으로 바꾸는 기록';
+export const terms = [];
+
+같은 폭의 펄스에 서보마다 다른 각도를 돕니다. 표준 범위 밖으로 얼마나 더 갈 수 있는지도 서보마다 다릅니다. 그래서 각도로 말하고 싶은 프로그램은 쓰는 서보의 끝점을 재서 적어 두어야 합니다. 이 쪽은 그 기록의 모양과, 각도를 폭으로 바꾸는 함수, 그리고 끝점을 재는 차례를 봅니다.
+
+## 서보마다의 기록
+
+```c
+// 서보마다 다른 끝점을 적어 두고, 각도를 그 서보의 펄스 폭으로 바꾼다
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    const char* name;
+    int low_us, high_us;        // 재어 둔 두 끝의 펄스 폭
+    double span_degrees;        // 그 사이에 움직인 각도
+} Servo;
+
+// 가운데를 0도로 본 각도를 펄스 폭(µs)으로. 끝점을 넘는 각도는 끝점에 붙인다
+static int pulse_us(Servo s, double degrees, bool* clamped) {
+    const double half = s.span_degrees / 2;
+    *clamped = degrees < -half || degrees > half;
+    if (degrees < -half)
+        degrees = -half;
+    if (degrees > half)
+        degrees = half;
+    const double middle = (s.low_us + s.high_us) / 2.0;
+    const double per_degree = (s.high_us - s.low_us) / s.span_degrees;
+    return (int)(middle + degrees * per_degree + 0.5);
+}
+
+int main(void) {
+    // 사양서의 범위만 쓰는 서보와, 끝점을 손으로 재어 범위를 넓힌 서보
+    const Servo servos[] = {{"by the spec sheet", 1100, 1900, 80},
+                            {"measured ends", 620, 2380, 172}};
+    const double asks[] = {-90, -40, 0, 40, 60, 90};
+    for (int s = 0; s < 2; ++s) {
+        printf("%s (%d to %d us, %.0f degrees):\n", servos[s].name,
+               servos[s].low_us, servos[s].high_us, servos[s].span_degrees);
+        for (int i = 0; i < 6; ++i) {
+            bool clamped;
+            const int us = pulse_us(servos[s], asks[i], &clamped);
+            printf("  %+4.0f degrees -> %4d us%s\n", asks[i], us,
+                   clamped ? "  (beyond the end, held there)" : "");
+        }
+    }
+}
+```
+
+```text
+by the spec sheet (1100 to 1900 us, 80 degrees):
+   -90 degrees -> 1100 us  (beyond the end, held there)
+   -40 degrees -> 1100 us
+    +0 degrees -> 1500 us
+   +40 degrees -> 1900 us
+   +60 degrees -> 1900 us  (beyond the end, held there)
+   +90 degrees -> 1900 us  (beyond the end, held there)
+measured ends (620 to 2380 us, 172 degrees):
+   -90 degrees ->  620 us  (beyond the end, held there)
+   -40 degrees -> 1091 us
+    +0 degrees -> 1500 us
+   +40 degrees -> 1909 us
+   +60 degrees -> 2114 us
+   +90 degrees -> 2380 us  (beyond the end, held there)
+```
+
+- **기록은 세 수다**: 두 끝의 펄스 폭과 그 사이에 움직인 각도입니다. 가운데와 "1도에 몇 µs"는 여기서 나옵니다
+- **첫 묶음은 사양서대로다**: HS-311의 사양서는 한쪽으로 400µs에 40도라고 적습니다. 그 범위만 쓰면 ±40도까지입니다. 60도를 청하면 끝에 붙입니다
+- **둘째 묶음은 끝을 재서 넓힌 것이다**: 숫자는 지어낸 것입니다. 같은 60도가 이번에는 2,114µs로 나옵니다
+- **넘는 각도는 끝에 붙이고 알린다**: `clamped`가 참이면 청한 자리에 가지 못한 것입니다. 조용히 끝으로 보내지 않습니다
+- **두 묶음의 40도가 다르다**: 1,900µs와 1,909µs입니다. 넓힌 범위에서 1도의 폭이 사양서의 값과 딱 같지 않기 때문입니다. 잰 값이 그 서보의 참입니다
+
+## 끝점을 재는 차례
+
+| 차례 | 하는 일 |
+|---|---|
+| 1 | 팔을 떼어 놓거나 걸릴 것이 없게 하고 1,500µs를 준다 |
+| 2 | 한쪽으로 10µs씩 넓혀 가며 팔이 따라 움직이는지 본다 |
+| 3 | 더 넓혀도 움직이지 않거나 웅웅거리면 바로 되돌린다 |
+| 4 | 멈춘 곳에서 20~30µs 안쪽을 그 끝으로 적는다 |
+| 5 | 반대쪽도 같이 하고, 두 끝 사이의 각도를 잰다 |
+
+- **끝에 붙들어 두지 않는다**: 기계의 끝에 닿은 서보는 계속 밀며 막혔을 때의 전류를 끕니다. HS-311이라면 700mA입니다. 오래 두면 뜨거워지고 상합니다
+- **안쪽으로 여유를 둔다**: 온도와 전압에 따라 끝이 조금 움직입니다
+- **각도는 각도기로 잰다**: 두 끝 사이가 몇 도인지는 보드가 알 수 없습니다. 팔에 표시를 하고 재서 적습니다
+- **가운데가 가운데가 아닐 수 있다**: 1,500µs가 움직이는 범위의 한가운데라는 보장은 없습니다. 기록의 두 끝이 비대칭이어도 됩니다
+- **서보를 바꾸면 다시 잰다**: 같은 모델이라도 낱낱이 조금씩 다릅니다
+
+## 프로그램에 담기
+
+- **기록은 설정 파일에 둔다**: 서보마다 세 수를 적어 두고 프로그램이 읽습니다. 코드에 박아 두면 서보를 바꿀 때마다 고쳐야 합니다
+- **바깥에는 각도만 내놓는다**: 나머지 코드가 µs를 몰라도 되게 합니다. 나노초로 바꿔 적는 일은 한 곳에서만 합니다([「C에서 다루기」](#/read/pwm/sy-c))
+- **움직이는 속도도 한계가 있다**: 이 서보는 짐이 없을 때 60도에 0.19초입니다. 자리를 바꾼 직후에는 아직 도는 중입니다. 다음 동작은 그만큼 기다렸다가 합니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 셈만 한 것입니다. 서보의 끝점을 실제로 재 본 것이 아닙니다. 사양서의 범위와 속도, 전류는 Hitec HS-311의 사양서에서, 범위를 넘기면 기계의 끝에 닿아 상할 수 있고 넓은 범위를 쓰려면 서보마다 맞춰야 한다는 것은 Pololu의 글에서 읽었습니다. 둘째 묶음의 끝점(620µs, 2,380µs, 172도)과 재는 차례의 걸음(10µs, 20~30µs)은 지어낸 값입니다.
+{/* 확인 필요: 이 차례로 실제 서보의 끝점을 찾을 수 있는지, 끝에 닿았을 때 소리나 전류로 알아챌 수 있는지, 넓힌 범위에서 폭과 각도가 곧게 비례하는지는 보지 못했다 */}
+</Note>
+
+## 정리
+
+- 서보마다 두 끝의 펄스 폭과 그 사이의 각도를 적어 두고, 각도를 그 기록으로 폭으로 바꾼다
+- 끝점은 가운데에서 조금씩 넓혀 가며 찾고, 멈춘 곳의 안쪽을 끝으로 삼는다
+- 기계의 끝에 닿은 채로 두면 막혔을 때의 전류가 흘러 서보가 상한다
+
+## 참고 문서
+
+- [Hitec: HS-311 General Specification](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/489/HS-311.pdf)
+- [Pololu: Servo control interface in detail](https://www.pololu.com/blog/17/servo-control-interface-in-detail)

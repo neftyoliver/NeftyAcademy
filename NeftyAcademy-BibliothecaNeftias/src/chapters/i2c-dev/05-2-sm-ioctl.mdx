@@ -1,0 +1,150 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SMBus의 꼴을 커널에 시키는 I2C_SMBUS ioctl: 구조체와 공용체, 꼴마다의 size, 블록의 첫 칸';
+export const terms = ['I2C_SMBUS', 'i2c_smbus_ioctl_data', 'i2c_smbus_data'];
+
+SMBus의 꼴 하나하나는 `I2C_SMBUS`라는 `ioctl` 하나로 부릅니다. "읽기냐 쓰기냐, 명령 바이트는 무엇이냐, 어떤 꼴이냐, 데이터는 어디 있느냐"를 구조체에 담아 넘기면 커널이 그 꼴의 전송을 내보냅니다. 흔히는 이 `ioctl`을 감싼 라이브러리 함수를 쓰지만, 그 속을 한 번 보고 가면 함수들이 무엇을 하는지가 분명해집니다.
+
+## 문 하나, 꼴 여럿
+
+```c nocheck norun
+// I2C_SMBUS ioctl로 SMBus의 꼴 세 가지를 직접 부른다
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+
+// 모든 꼴이 지나는 문 하나. 실패하면 -1(errno)
+static int smbus_access(int fd, uint8_t read_write, uint8_t command, uint32_t size,
+                        union i2c_smbus_data* data) {
+    struct i2c_smbus_ioctl_data args = {
+        .read_write = read_write,
+        .command = command,
+        .size = size,
+        .data = data,
+    };
+    return ioctl(fd, I2C_SMBUS, &args);
+}
+
+// 레지스터에서 한 바이트. 성공하면 0~255, 실패하면 -1
+static int read_byte_data(int fd, uint8_t reg) {
+    union i2c_smbus_data data;
+    if (smbus_access(fd, I2C_SMBUS_READ, reg, I2C_SMBUS_BYTE_DATA, &data) < 0)
+        return -1;
+    return data.byte;
+}
+
+// 레지스터에 한 바이트. 성공하면 0, 실패하면 -1
+static int write_byte_data(int fd, uint8_t reg, uint8_t value) {
+    union i2c_smbus_data data = {.byte = value};
+    return smbus_access(fd, I2C_SMBUS_WRITE, reg, I2C_SMBUS_BYTE_DATA, &data);
+}
+
+// 레지스터부터 len 바이트(32까지). 읽은 바이트 수, 실패하면 -1
+static int read_i2c_block(int fd, uint8_t reg, uint8_t* buf, uint8_t len) {
+    union i2c_smbus_data data;
+    if (len > I2C_SMBUS_BLOCK_MAX)
+        len = I2C_SMBUS_BLOCK_MAX;
+    data.block[0] = len;    // 읽을 길이를 첫 칸에 적어 넘긴다
+    if (smbus_access(fd, I2C_SMBUS_READ, reg, I2C_SMBUS_I2C_BLOCK_DATA, &data) < 0)
+        return -1;
+    memcpy(buf, &data.block[1], data.block[0]);    // 데이터는 둘째 칸부터
+    return data.block[0];
+}
+
+int main(void) {
+    int fd = open("/dev/i2c-1", O_RDWR);
+    if (fd < 0) {
+        perror("/dev/i2c-1");
+        return 1;
+    }
+    // SMBus의 꼴에는 주소가 들어 있지 않다. 먼저 정해 둔다
+    if (ioctl(fd, I2C_SLAVE, 0x76) < 0) {
+        perror("I2C_SLAVE");
+        close(fd);
+        return 1;
+    }
+
+    int id = read_byte_data(fd, 0xD0);
+    if (id < 0)
+        perror("칩 ID 읽기");
+    else
+        printf("칩 ID 0x%02X\n", id);
+
+    if (write_byte_data(fd, 0xF4, 0x27) < 0)
+        perror("설정 쓰기");
+
+    uint8_t raw[8];
+    int n = read_i2c_block(fd, 0xF7, raw, sizeof raw);
+    if (n < 0)
+        perror("여덟 바이트 읽기");
+    else
+        printf("%d바이트를 읽었다\n", n);
+
+    close(fd);
+}
+```
+
+- **주소는 여기에 없다**: SMBus의 꼴에는 주소를 적는 자리가 없습니다. 파일 기술자에 `I2C_SLAVE`로 정해 둔 주소가 쓰입니다. `I2C_RDWR`과 다른 점입니다([「I2C_SLAVE와 read, write」](#/read/i2c-dev/ap-slave))
+- **구조체의 네 칸**: `read_write`는 방향, `command`는 명령 바이트(레지스터 번호), `size`는 어떤 꼴인지, `data`는 주고받을 데이터가 든 공용체의 주소입니다
+- **호출 하나가 전송 하나다**: `read_byte_data`는 선 위에서 번호를 쓰고 반복 시작으로 이어 읽는 한 전송입니다. 묶음을 직접 짤 필요가 없습니다
+
+## size가 꼴을 고른다
+
+| `size` | 꼴 | 공용체에서 쓰는 칸 |
+| --- | --- | --- |
+| `I2C_SMBUS_QUICK` | 짧은 명령 | 없음 |
+| `I2C_SMBUS_BYTE` | 바이트 받기, 보내기 | `byte` |
+| `I2C_SMBUS_BYTE_DATA` | 바이트 읽기, 쓰기 | `byte` |
+| `I2C_SMBUS_WORD_DATA` | 워드 읽기, 쓰기 | `word` |
+| `I2C_SMBUS_BLOCK_DATA` | 블록 읽기, 쓰기 | `block` |
+| `I2C_SMBUS_I2C_BLOCK_DATA` | I2C 블록 읽기, 쓰기 | `block` |
+
+- **이름에 DATA가 붙으면 명령 바이트가 있다**: `I2C_SMBUS_BYTE`는 레지스터 번호 없이 한 바이트만 오가는 꼴이고, `I2C_SMBUS_BYTE_DATA`가 레지스터를 읽고 쓰는 꼴입니다. 이름이 헷갈리게 붙어 있습니다
+- **방향은 따로 준다**: 같은 `size`에 `I2C_SMBUS_READ`를 주면 읽기, `I2C_SMBUS_WRITE`를 주면 쓰기입니다
+- **word는 SMBus의 순서로 풀린다**: 커널이 먼저 온 바이트를 아래 자리에 넣어 줍니다. 윗바이트를 먼저 보내는 장치라면 받은 값을 맞바꿉니다([「I2C와 SMBus의 관계」](#/read/i2c-dev/sm-what))
+
+## 블록의 첫 칸은 길이다
+
+- **block은 34바이트 배열이다**: 첫 칸 `block[0]`이 길이이고, 데이터는 `block[1]`부터입니다. 데이터는 32바이트까지 들어갑니다
+- **I2C 블록 읽기는 길이를 적어 넘긴다**: 컨트롤러가 몇 바이트를 읽을지 정하는 꼴이라, 부르기 전에 `block[0]`에 읽을 길이를 적습니다. 돌아오면 `block[0]`에 실제로 읽은 길이가 들어 있습니다
+- **SMBus 블록 읽기는 장치가 길이를 준다**: 장치가 먼저 보낸 개수가 `block[0]`에 담겨 옵니다. 그런 꼴로 말하는 장치에만 씁니다. 흔한 센서는 I2C 블록입니다
+- **쓰기도 같은 자리다**: 블록 쓰기는 `block[0]`에 길이를, `block[1]`부터 데이터를 담아 넘깁니다
+- **32바이트를 넘으면**: 이 `ioctl`로는 안 됩니다. `I2C_RDWR`로 직접 짭니다([「I2C_RDWR: 반복 시작을 낀 전송」](#/read/i2c-dev/ap-rdwr))
+
+## I2C_RDWR과 견주면
+
+| | `I2C_SMBUS` | `I2C_RDWR` |
+| --- | --- | --- |
+| 주소 | 파일 기술자에 정해 둔 것 | 메시지마다 |
+| 전송의 꼴 | 정해진 것 가운데 고른다 | 마음대로 짠다 |
+| 길이 | 32바이트까지 | 메시지 하나에 8192바이트까지 |
+| SMBus만 하는 컨트롤러 | 된다 | 안 된다 |
+
+- **흔한 센서에는 어느 쪽이든 된다**: 레지스터 번호가 한 바이트이고 한 번에 32바이트 안쪽으로 읽는 장치는 둘 다로 다룰 수 있습니다
+- **이 ioctl이 아니면 안 되는 때**: SMBus만 하는 컨트롤러에서 돌아야 할 때, PEC를 커널에 맡기고 싶을 때입니다([「PEC」](#/read/i2c-dev/sm-pec))
+- **I2C_RDWR이 아니면 안 되는 때**: 레지스터 번호가 두 바이트일 때, 32바이트보다 길게 주고받을 때, 정해진 꼴에 없는 전송일 때입니다
+
+## 직접 부를 일은 드물다
+
+- **감싼 함수가 있다**: 위의 세 함수는 libi2c라는 라이브러리에 이미 들어 있습니다. 다음 쪽에서 봅니다([「libi2c의 도우미 함수」](#/read/i2c-dev/sm-libi2c))
+- **그래도 알아 두는 까닭**: 라이브러리를 깔 수 없는 곳에서는 위의 스무 줄이면 됩니다. 그리고 함수가 실패했을 때, 그 밑에서 무엇이 실패했는지를 압니다
+
+<Note>
+코드는 우분투 24.04의 GCC 14와 커널 6.8의 헤더로 컴파일했고, I2C가 없는 곳이라 `/dev/i2c-1`을 여는 데서 끝났습니다. 구조체와 공용체의 꼴, `size`의 상수들, 블록의 길이 32와 배열의 크기 34는 `linux/i2c.h`와 `linux/i2c-dev.h`에서 확인했습니다. I2C 블록 읽기에서 `block[0]`에 읽을 길이를 적어 넘기는 것은 libi2c가 하는 방식을 따른 것이고, 헤더나 문서에 적혀 있는 것은 아닙니다. 보기의 주소와 레지스터는 BME280의 것을 미리 빌렸습니다. {/* 확인 필요: BME280 모듈에서 이 프로그램이 "칩 ID 0x60"과 "8바이트를 읽었다"를 찍는지, 받은 여덟 바이트가 i2ctransfer로 읽은 것과 같은지 볼 것. block[0]에 길이를 안 적으면 어떻게 되는지도 */}
+</Note>
+
+## 정리
+
+- `I2C_SMBUS` ioctl은 방향, 명령 바이트, 꼴(`size`), 데이터 공용체를 받아 SMBus의 전송 하나를 내보낸다
+- 주소는 구조체에 없고 `I2C_SLAVE`로 정해 둔 것이 쓰이며, 블록은 첫 칸이 길이이고 데이터는 32바이트까지다
+- 레지스터 번호가 두 바이트이거나 32바이트보다 긴 전송은 이 `ioctl`로 못 하고 `I2C_RDWR`을 쓴다
+
+## 참고 문서
+
+- [커널 문서: Implementing I2C device drivers in userspace(I2C_SMBUS)](https://docs.kernel.org/i2c/dev-interface.html)
+- [커널 문서: The SMBus Protocol(꼴마다의 순서)](https://docs.kernel.org/i2c/smbus-protocol.html)

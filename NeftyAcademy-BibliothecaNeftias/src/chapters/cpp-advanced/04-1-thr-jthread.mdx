@@ -157,7 +157,7 @@ int main()
 
 ## 막힌 호출 깨우기
 
-조건 변수가 아니라 **운영체제의 호출**(`read`, `accept`, `poll`)에서 자고 있는 스레드는 토큰을 알지 못합니다. `stop_callback`으로 그 호출이 깨어날 일을 만들어 줍니다. 리눅스에서는 깨우는 데만 쓰는 디스크립터를 하나 더 지켜보게 합니다.
+조건 변수가 아니라 **운영체제의 호출**(`read`, `accept`, `poll`)에서 자고 있는 스레드는 토큰을 알지 못합니다. `stop_callback`으로 그 호출이 깨어날 일을 만들어 줍니다. 리눅스에서는 깨우는 데만 쓰는 파일 기술자를 하나 더 지켜보게 합니다.
 
 ```cpp
 #include <poll.h>
@@ -173,7 +173,7 @@ int main()
 {
     int data[2];
     if (::pipe(data) != 0) return 1;        // data[0] 에서 읽고 data[1] 에 쓴다
-    int wake = ::eventfd(0, EFD_CLOEXEC);   // 깨우는 데만 쓰는 디스크립터
+    int wake = ::eventfd(0, EFD_CLOEXEC);   // 깨우는 데만 쓰는 파일 기술자
 
     {
         std::jthread reader([&](std::stop_token stop) {
@@ -212,7 +212,7 @@ int main()
 main 이 끝난다
 ```
 
-`poll`에 시간제한을 주고 주기적으로 깨어나 확인하는 방법보다 낫습니다. 할 일이 없을 때 CPU를 전혀 쓰지 않고, 멈출 때는 바로 멈춥니다. 디스크립터들은 [래퍼](#/read/cpp-advanced/res-wrapper)에 담아야 하지만 여기서는 줄였습니다.
+`poll`에 시간제한을 주고 주기적으로 깨어나 확인하는 방법보다 낫습니다. 할 일이 없을 때 CPU를 전혀 쓰지 않고, 멈출 때는 바로 멈춥니다. 파일 기술자들은 [래퍼](#/read/cpp-advanced/res-wrapper)에 담아야 하지만 여기서는 줄였습니다.
 
 <Note>
 `jthread`가 토큰을 넣어 주는 것은 함수의 **첫 매개변수가 `std::stop_token`일 때**뿐입니다. 받지 않는 함수를 넘기면 `request_stop()`은 아무도 보지 않는 신호가 되고, 소멸자는 그 스레드가 스스로 끝날 때까지 기다립니다. 끝나지 않는 루프라면 프로그램이 거기서 멈춥니다.

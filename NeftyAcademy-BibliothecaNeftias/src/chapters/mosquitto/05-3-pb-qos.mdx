@@ -1,0 +1,191 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'QoS 고르기: QoS마다 오가는 패킷의 수, 받는 쪽에 닿는 QoS, 드는 값, 메시지의 갈래마다의 기준';
+export const terms = [];
+
+QoS는 `mosquitto_publish`를 부를 때마다 고르는 수입니다. 높을수록 잘 닿지만 공짜가 아닙니다. 패킷이 더 오가고, 끝날 때까지 양쪽이 메시지를 들고 있어야 합니다. 세 가지가 실제로 무엇을 주고받는지 세어 보고, 어떤 메시지에 무엇을 고를지 정합니다.
+
+## 세어 보기
+
+```c nocheck pkg=libmosquitto
+#include <mosquitto.h>
+#include <stdio.h>
+#include <string.h>
+
+#define BURST 10
+
+struct app {
+    int done;               /* 발행 콜백이 불린 횟수 */
+    int subscribed;
+    int received;
+    /* 로그에서 센 패킷들 */
+    int publish_out, pubrel_out;
+    int puback_in, pubrec_in, pubcomp_in;
+};
+
+static void on_publish(struct mosquitto *mosq, void *obj, int mid)
+{
+    struct app *app = obj;
+
+    (void)mosq;
+    (void)mid;
+    app->done++;
+}
+
+static void on_subscribe(struct mosquitto *mosq, void *obj, int mid,
+                         int qos_count, const int *granted_qos)
+{
+    struct app *app = obj;
+
+    (void)mosq;
+    (void)mid;
+    (void)qos_count;
+    printf("subscribed, granted qos %d\n", granted_qos[0]);
+    app->subscribed = 1;
+}
+
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message)
+{
+    struct app *app = obj;
+
+    (void)mosq;
+    printf("  sent as \"%.*s\", arrived with qos %d\n", message->payloadlen,
+           (const char *)message->payload, message->qos);
+    app->received++;
+}
+
+/* 라이브러리의 로그에서 오간 패킷의 이름을 센다 */
+static void on_log(struct mosquitto *mosq, void *obj, int level, const char *str)
+{
+    struct app *app = obj;
+
+    (void)mosq;
+    (void)level;
+    app->publish_out += strstr(str, "sending PUBLISH") != NULL;
+    app->pubrel_out += strstr(str, "sending PUBREL") != NULL;
+    app->puback_in += strstr(str, "received PUBACK") != NULL;
+    app->pubrec_in += strstr(str, "received PUBREC") != NULL;
+    app->pubcomp_in += strstr(str, "received PUBCOMP") != NULL;
+}
+
+static void spin_until(struct mosquitto *mosq, const int *counter, int want)
+{
+    for (int i = 0; i < 400 && *counter < want; i++) {
+        mosquitto_loop(mosq, 50, 1);
+    }
+}
+
+int main(void)
+{
+    struct app app = {0};
+
+    mosquitto_lib_init();
+    struct mosquitto *mosq = mosquitto_new("pb-qos", true, &app);
+    mosquitto_publish_callback_set(mosq, on_publish);
+    mosquitto_subscribe_callback_set(mosq, on_subscribe);
+    mosquitto_message_callback_set(mosq, on_message);
+    mosquitto_log_callback_set(mosq, on_log);
+    if (mosquitto_connect(mosq, "localhost", 1883, 60) != MOSQ_ERR_SUCCESS) {
+        fprintf(stderr, "cannot connect\n");
+        return 1;
+    }
+    for (int i = 0; i < 5; i++) {
+        mosquitto_loop(mosq, 50, 1);
+    }
+
+    /* 1. QoS 마다 열 개씩 보내고, 오간 패킷을 센다 */
+    for (int qos = 0; qos <= 2; qos++) {
+        app = (struct app){0};
+        for (int i = 0; i < BURST; i++) {
+            mosquitto_publish(mosq, NULL, "demo/qos/count", 1, "x", qos, false);
+        }
+        spin_until(mosq, &app.done, BURST);
+        printf("qos %d: out PUBLISH %d PUBREL %d | in PUBACK %d PUBREC %d "
+               "PUBCOMP %d\n", qos, app.publish_out, app.pubrel_out,
+               app.puback_in, app.pubrec_in, app.pubcomp_in);
+    }
+
+    /* 2. QoS 1 로 구독해 놓고 세 가지 QoS 로 보낸다 */
+    mosquitto_subscribe(mosq, NULL, "demo/qos/echo", 1);
+    spin_until(mosq, &app.subscribed, 1);
+    mosquitto_publish(mosq, NULL, "demo/qos/echo", 5, "qos 0", 0, false);
+    mosquitto_publish(mosq, NULL, "demo/qos/echo", 5, "qos 1", 1, false);
+    mosquitto_publish(mosq, NULL, "demo/qos/echo", 5, "qos 2", 2, false);
+    spin_until(mosq, &app.received, 3);
+
+    mosquitto_disconnect(mosq);
+    mosquitto_destroy(mosq);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+qos 0: out PUBLISH 10 PUBREL 0 | in PUBACK 0 PUBREC 0 PUBCOMP 0
+qos 1: out PUBLISH 10 PUBREL 0 | in PUBACK 10 PUBREC 0 PUBCOMP 0
+qos 2: out PUBLISH 10 PUBREL 10 | in PUBACK 0 PUBREC 10 PUBCOMP 10
+subscribed, granted qos 1
+  sent as "qos 0", arrived with qos 0
+  sent as "qos 1", arrived with qos 1
+  sent as "qos 2", arrived with qos 1
+```
+
+- **QoS 0은 PUBLISH 하나로 끝난다**: 열 개를 보내는 데 패킷이 열 개 나갔고, 돌아온 것은 없습니다. 닿았는지 알 길이 없습니다
+- **QoS 1은 PUBACK이 돌아온다**: 메시지마다 패킷이 둘입니다. 답이 없으면 다시 붙었을 때 다시 보냅니다. 그래서 두 번 닿을 수 있습니다
+- **QoS 2는 넷이다**: PUBLISH를 보내고 PUBREC를 받고, PUBREL을 보내고 PUBCOMP를 받습니다. 두 번 닿지 않게 하려고 한 번 더 오갑니다
+- **보기는 라이브러리의 로그에서 패킷의 이름을 셌다**: 로그 콜백에 오는 글에 `sending PUBLISH` 같은 말이 들어 있습니다([「콜백들」](#/read/mosquitto/cl-callbacks))
+
+## 받는 쪽에 닿는 QoS
+
+- **구독할 때에도 QoS를 준다**: 그 구독으로 받을 가장 높은 QoS입니다. 브로커가 SUBACK으로 얼마를 허락했는지 알려 주고, 보기의 `granted qos 1`이 그것입니다
+- **닿는 QoS는 둘 가운데 낮은 쪽이다**: QoS 1로 구독해 두고 0, 1, 2로 보냈더니 0, 1, 1로 왔습니다. QoS 2로 보내도 구독이 1이면 1입니다
+- **QoS는 구간마다의 약속이다**: 발행자와 브로커 사이, 브로커와 구독자 사이를 따로 지킵니다. 발행 콜백이 알려 주는 것은 브로커가 받았다는 데까지입니다. 구독자가 받았는지, 구독자가 있기는 했는지는 알 수 없습니다
+- **끝까지 닿았는지 알아야 한다면 답을 받는다**: 받은 쪽이 다른 토픽으로 알려 주게 짭니다([「명령과 응답」](#/read/mosquitto/ds-command))
+
+## 드는 값
+
+같은 컴퓨터 안의 브로커에 8바이트짜리 메시지 2000개를 보내고, 발행 콜백이 모두 불릴 때까지의 시간을 두 번 쟀습니다.
+
+| QoS | 걸린 시간 |
+|---|---|
+| 0 | 0.003초, 0.005초 |
+| 1 | 0.20초, 0.14초 |
+| 2 | 0.08초, 0.12초 |
+
+- **QoS 0과 나머지의 차이가 크다**: 답을 기다리지 않는 것과 기다리는 것의 차이입니다. 수십 배였습니다
+- **QoS 1과 2의 차례는 이 측정으로는 가릴 수 없었다**: 패킷은 QoS 2가 두 배인데 시간은 그렇지 않았습니다. 제 루프가 패킷을 기다리는 꼴과 한 컴퓨터 안이라는 사정이 섞인 수입니다
+- **네트워크를 건너면 왕복 시간이 곱해진다**: 한 컴퓨터 안에서는 왕복이 거의 공짜입니다. 와이파이나 이동통신에서는 QoS 1이 한 번, QoS 2가 두 번의 왕복을 더 기다립니다
+- **끝날 때까지 메모리를 쓴다**: QoS 1, 2의 메시지는 답이 올 때까지 클라이언트가 들고 있고, 브로커도 구독자의 답이 올 때까지 듭니다. 끊긴 구독자 앞으로는 쌓입니다([「지속성」](#/read/mosquitto/br-persist))
+
+## 고르는 기준
+
+| 메시지 | QoS | 까닭 |
+|---|---|---|
+| 주기적으로 내보내는 측정값 | 0 | 하나가 빠져도 곧 다음 값이 온다 |
+| 상태(보관과 함께) | 1 | 마지막 값은 꼭 닿아야 한다 |
+| 명령 | 1 | 닿아야 한다. 두 번 와도 괜찮게 짠다 |
+| 두 번 오면 안 되는 것 | 2 | 드물다 |
+
+- **모르겠으면 측정값은 0, 나머지는 1이다**: 대부분의 기기가 이 둘로 충분합니다
+- **QoS 1은 두 번 올 수 있다고 보고 받는 쪽을 짠다**: "켜라"는 두 번 받아도 켜져 있지만 "뒤집어라"는 두 번 받으면 제자리입니다. 명령은 바랄 상태를 말하게 짓습니다([「명령과 응답」](#/read/mosquitto/ds-command))
+- **QoS 2를 고르기 전에 정말 그런지 묻는다**: 브로커를 거쳐 한 번만 간다는 것이지, 내 프로그램이 한 번만 처리한다는 것이 아닙니다. 받은 뒤에 프로그램이 죽으면 처리는 안 된 채로 끝난 것이 됩니다. 한 번만 처리해야 한다면 메시지에 번호를 넣어 받는 쪽이 가려내는 편이 튼튼합니다
+- **QoS가 높아도 못 받는 때가 있다**: 구독자가 세션을 남기지 않고 끊겨 있었다면, 그동안의 메시지는 QoS가 무엇이든 가지 않습니다([「clean session」](#/read/mosquitto/rc-clean))
+- **브로커가 낮게 묶어 둘 수 있다**: Mosquitto의 리스너에는 `max_qos`가 있습니다. `max_qos 1`인 리스너에 QoS 2로 발행해 보니, MQTT 5에서는 `mosquitto_publish`가 바로 24(`MOSQ_ERR_QOS_NOT_SUPPORTED`)를 돌려주었습니다. 3.1.1에서는 0이 돌아온 뒤에 브로커가 연결을 끊었습니다. 3.1.1에는 브로커가 받을 수 있는 QoS를 미리 알려 줄 길이 없습니다
+
+<Note>
+보기는 우분투 24.04(x86-64)에서 GCC 14와 clang 18로 지어, 같은 컴퓨터의 Mosquitto 2.0.18 브로커에 대고 돌렸습니다. 시간의 표는 보기가 아니라 따로 짠 측정 프로그램을 두 번 돌린 것입니다. CPU 둘짜리 가상 기계의 루프백에서 잰 것이라, 크기의 차례를 보는 데에만 쓰고 수 자체는 믿지 않는 것이 좋습니다. QoS마다의 패킷과 닿는 QoS의 규칙은 MQTT 3.1.1 규격의 4.3절과 3.8.4절에서 읽었고, 보기로 세어 본 것과 맞았습니다. QoS 1이 두 번 닿는 것, QoS 2로 받은 뒤에 프로그램이 죽는 경우는 돌려 본 것이 아니라 규약의 절차에서 따져 적은 것입니다. `max_qos`는 mosquitto.conf(5)에서 읽었고, 따로 띄운 브로커에 짧은 시험 프로그램으로 걸어 보았습니다. 3.1.1에서 끊길 때의 브로커 로그는 `Too high QoS in PUBLISH from maxqos, disconnecting.`이었습니다.
+{/* 확인 필요: 라즈베리파이와 와이파이를 건너서 같은 측정을 해 볼 것. QoS 1 의 중복을 실제로 만들어 보는 것(답이 오기 전에 연결을 끊기)은 8장에서 할 것 */}
+</Note>
+
+## 정리
+
+- QoS 0은 패킷 하나, QoS 1은 둘, QoS 2는 넷이 오간다. 받는 쪽에는 발행과 구독의 QoS 가운데 낮은 쪽으로 닿는다
+- QoS는 브로커까지의 약속이다. 구독자가 받았는지는 답을 받아야 안다
+- 측정값은 0, 상태와 명령은 1을 고르고, 받는 쪽은 두 번 와도 괜찮게 짠다
+
+## 참고 문서
+
+- [OASIS: MQTT Version 3.1.1(4.3절: QoS와 절차, 3.8.4절: 구독의 QoS)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
+- [Mosquitto 2.0.18: include/mosquitto.h(mosquitto_publish)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Debian Manpages: mosquitto.conf(5)(max_qos)](https://manpages.debian.org/trixie/mosquitto/mosquitto.conf.5.en.html)

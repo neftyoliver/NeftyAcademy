@@ -1,0 +1,172 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '보정값 보관하기: 파일에 적을 것, 검사값으로 확인하기, 쓰다 죽어도 안 깨지게 쓰기, 못 읽었을 때';
+export const terms = [];
+
+보정값은 한 번 얻어 오래 씁니다. 그 사이에 파일이 깨지거나, 다른 센서의 파일이 섞이거나, 누가 손으로 고치다 틀릴 수 있습니다. 틀린 보정값은 조용히 모든 값을 틀리게 만듭니다. 적을 때와 읽을 때 확인할 것들을 봅니다.
+
+## 적고, 읽고, 확인한다
+
+```c
+// 보정값을 파일에 적고, 읽을 때 온전한지 확인한다
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct cal_record {
+    char sensor[32];        // 어느 센서의 것인지
+    char date[16];          // 언제 보정했는지
+    int32_t offset_mdegc;
+    int32_t gain_ppm;
+};
+
+// CRC-32: 파일이 한 글자라도 바뀌면 값이 달라진다
+uint32_t crc32(const char* data, size_t length) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < length; ++i) {
+        crc ^= (uint8_t)data[i];
+        for (int bit = 0; bit < 8; ++bit)
+            crc = crc >> 1 ^ (crc & 1 ? 0xEDB88320u : 0);
+    }
+    return ~crc;
+}
+
+static int body(const struct cal_record* r, char* text, size_t size) {
+    return snprintf(text, size,
+                    "format=1\nsensor=%s\ndate=%s\noffset_mdegc=%d\ngain_ppm=%d\n",
+                    r->sensor, r->date, r->offset_mdegc, r->gain_ppm);
+}
+
+// 옆에 새 파일을 다 쓰고 나서 이름을 바꾼다. 쓰다 죽어도 옛 파일이 남는다
+int save_cal(const char* path, const struct cal_record* r) {
+    char text[256], temp[256];
+    const int length = body(r, text, sizeof text);
+    snprintf(temp, sizeof temp, "%s.new", path);
+    FILE* f = fopen(temp, "w");
+    if (!f)
+        return -1;
+    fprintf(f, "%scrc=%08X\n", text, (unsigned)crc32(text, (size_t)length));
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0 || fclose(f) != 0)
+        return -1;
+    return rename(temp, path);
+}
+
+// 0: 온전하다, -1: 파일이 없다, -2: 꼴이 다르다, -3: CRC가 다르다,
+// -4: 값이 터무니없다
+int load_cal(const char* path, struct cal_record* r) {
+    FILE* f = fopen(path, "r");
+    if (!f)
+        return -1;
+    char text[256], check[256];
+    const size_t length = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[length] = '\0';
+    unsigned crc = 0;
+    int format = 0;
+    const char* tail = strstr(text, "crc=");
+    if (!tail || sscanf(tail, "crc=%8X", &crc) != 1 ||
+        sscanf(text, "format=%d sensor=%31s date=%15s offset_mdegc=%d gain_ppm=%d",
+               &format, r->sensor, r->date, &r->offset_mdegc, &r->gain_ppm) != 5 ||
+        format != 1)
+        return -2;
+    if (crc32(text, (size_t)(tail - text)) != crc)
+        return -3;
+    if (r->gain_ppm < 900000 || r->gain_ppm > 1100000 || r->offset_mdegc < -5000 ||
+        r->offset_mdegc > 5000 || body(r, check, sizeof check) != tail - text)
+        return -4;
+    return 0;
+}
+
+int main(void) {
+    printf("crc32 of \"123456789\" = %08X\n", (unsigned)crc32("123456789", 9));
+    char dir[64], path[96];
+    snprintf(dir, sizeof dir, "/tmp/na-cal-%ld", (long)getpid());
+    snprintf(path, sizeof path, "%s/tmp102.cal", dir);
+    mkdir(dir, 0700);
+
+    struct cal_record r = {"tmp102-0x48", "2026-12-05", -312, 1001200}, back = {0};
+    printf("load before saving: %d\n", load_cal(path, &back));
+    printf("save: %d\n", save_cal(path, &r));
+    printf("load: %d\n", load_cal(path, &back));
+    printf("  %s %s offset %d gain %d\n", back.sensor, back.date, back.offset_mdegc,
+           back.gain_ppm);
+
+    FILE* f = fopen(path, "r+");        // 숫자 하나를 고쳐 본다: -312를 -912로
+    fseek(f, 58, SEEK_SET);
+    fputc('9', f);
+    fclose(f);
+    printf("after changing one digit: %d\n", load_cal(path, &back));
+
+    r.gain_ppm = 2000000;               // CRC는 맞지만 값이 터무니없는 파일
+    printf("save a wild gain: %d\n", save_cal(path, &r));
+    printf("load: %d\n", load_cal(path, &back));
+    remove(path);
+    rmdir(dir);
+}
+```
+
+```text
+crc32 of "123456789" = CBF43926
+load before saving: -1
+save: 0
+load: 0
+  tmp102-0x48 2026-12-05 offset -312 gain 1001200
+after changing one digit: -3
+save a wild gain: 0
+load: -4
+```
+
+- **사람이 읽는 꼴로 적는다**: `이름=값`을 한 줄에 하나씩 적습니다. 값의 이름에 단위가 들어 있습니다. 편집기로 열어 볼 수 있습니다
+- **검사값을 마지막 줄에 붙인다**: 앞의 줄들 전체에서 셈한 CRC-32입니다. 한 글자라도 바뀌면 값이 달라집니다. 첫 줄은 그 셈이 맞게 옮겨졌는지를 알려진 값으로 확인한 것입니다
+- **없는 파일은 -1이다**: 보정한 적이 없는 장치입니다. 틀린 것과는 다른 사정이므로 다른 값으로 알립니다
+- **숫자 하나를 고치면 -3이다**: -312를 -912로 바꿨더니 검사값이 맞지 않습니다. 고친 값은 꼴로는 멀쩡해서, 검사값이 없었다면 그대로 쓰였을 것입니다
+- **검사값이 맞아도 값을 본다**: 기울기 2.0은 검사값까지 제대로 붙어 저장됐지만 읽을 때 -4로 걸립니다. 검사값은 "적은 그대로인가"만 알려 주고 "맞는 값인가"는 알려 주지 않습니다
+
+## 무엇을 적나
+
+| 적을 것 | 까닭 |
+|---|---|
+| 형식의 번호 | 나중에 필드를 바꿔도 옛 파일을 가려 읽는다 |
+| 어느 센서의 것인지 | 센서를 갈았는데 옛 보정값을 쓰는 일을 막는다 |
+| 언제, 무엇으로 보정했는지 | 다시 보정할 때를 알고, 기준을 되짚는다 |
+| 값과 그 단위 | 이름에 단위를 적는다 |
+| 검사값 | 깨졌는지를 안다 |
+
+- **센서를 가릴 것을 적는다**: 칩이 고유한 번호를 내주면 그것을, 아니면 버스와 주소를 적습니다. 읽을 때 지금 달린 센서와 견줍니다
+- **보정한 온도를 적는다**: 영점은 그 온도의 것입니다([「온도에 따른 흔들림」](#/read/sbc-measure/cal-temp))
+- **기준의 불확도도 적어 둘 만하다**: 보정한 값의 불확도를 셈할 때 필요합니다([「불확도 적는 법」](#/read/sbc-measure/err-uncertainty))
+
+## 깨지지 않게 쓴다
+
+- **옆에 새 파일을 쓰고 이름을 바꾼다**: `save_cal`은 `.new`에 다 쓴 다음 `rename`으로 바꿉니다. 이름을 바꾸는 것은 한 번에 일어나서, 읽는 쪽은 옛 파일이나 새 파일 가운데 하나를 온전히 봅니다
+- **같은 파일 시스템 안이어야 한다**: 이름 바꾸기는 다른 파일 시스템으로는 건너가지 못합니다. 임시 파일을 `/tmp`가 아니라 원래 파일의 옆에 두는 까닭입니다
+- **`fsync`로 디스크까지 보낸다**: 바꾸기 전에 새 파일의 내용이 저장 장치에 닿게 합니다. 전원이 나가도 빈 파일이 남지 않습니다
+- **폴더도 `fsync`해야 이름이 남는다**: 파일을 `fsync`해도 폴더에 적힌 이름까지 저장 장치에 닿았다는 보장은 없습니다. 꼭 남아야 하면 폴더를 열어 한 번 더 합니다. 보기에는 넣지 않았습니다
+- **자주 쓰지 않는다**: 보정값은 보정할 때에만 씁니다. SD 카드에 쉴 새 없이 쓰는 것은 다른 이야기입니다([「줄여서 보관하기」](#/read/sbc-measure/log-downsample))
+
+## 어디에 두고, 못 읽으면 어떻게 하나
+
+- **보드에 딸린 값은 보드에 둔다**: 센서 보드에 EEPROM이 있으면 거기에 적어 두는 편이 낫습니다. SD 카드를 바꿔도 보정값이 센서를 따라갑니다(「I2C」의 [「EEPROM」](#/read/i2c-dev/dv-eeprom))
+- **파일이면 프로그램과 따로 둔다**: 프로그램을 새로 깔 때 지워지지 않는 자리에 둡니다
+- **못 읽으면 "보정 없음"으로 돌고 그 사실을 알린다**: 영점 0과 기울기 1로 계속 재되, 값마다 보정되지 않았다는 표시를 붙입니다([「값, 단위, 시각, 품질을 함께 적기」](#/read/sbc-measure/log-format))
+- **조용히 넘어가지 않는다**: 읽기에 실패했는데 0과 1로 조용히 도는 것이 가장 나쁩니다. 값은 그럴듯하게 나오고 아무도 모릅니다
+- **깨진 파일을 지우지 않는다**: 이름을 바꿔 남겨 둡니다. 무엇이 틀렸는지 사람이 볼 수 있어야 합니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 64비트 ARM의 리눅스(에뮬레이터)에서도 같은 출력을 봤습니다. 파일은 `/tmp` 아래의 임시 폴더에 쓰고 지웁니다. CRC-32는 "123456789"의 값이 널리 알려진 CBF43926과 같게 나오는 것으로 확인했습니다. `rename`이 있던 파일을 한 번에 바꾸고 다른 파일 시스템으로는 건너가지 못한다는 것, `fsync`가 하는 일과 폴더의 이름은 따로 `fsync`해야 한다는 것은 리눅스 매뉴얼에서 읽었습니다. 전원을 끊어 가며 시험해 보지는 않았습니다. 파일을 둘 자리(프로그램과 따로)는 어느 폴더인지 정하지 않고 적었습니다.
+{/* 확인 필요: 라즈베리파이의 SD 카드에서 쓰는 도중에 전원을 끊어, 옛 파일이나 새 파일 가운데 하나가 온전히 남는지 볼 것. 보정 파일을 둘 폴더(/var/lib 아래 따위)를 FHS 문서로 확인해 적을 것 */}
+</Note>
+
+## 정리
+
+- 보정값에는 형식의 번호, 어느 센서의 것인지, 날짜, 단위가 붙은 값, 검사값을 함께 적는다
+- 검사값은 깨진 것을 잡고, 값의 범위 검사는 틀린 것을 잡는다. 둘 다 한다
+- 새 파일을 옆에 쓰고 이름을 바꾼다. 못 읽었으면 알리고, 조용히 넘어가지 않는다
+
+## 참고 문서
+
+- [리눅스 매뉴얼: rename(2)](https://man7.org/linux/man-pages/man2/rename.2.html)
+- [리눅스 매뉴얼: fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html)

@@ -1,0 +1,144 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'ISP를 거치지 않은 센서의 원본 받기: Raw 역할의 스트림, 보드마다 다른 포맷, 풀 때 필요한 값들';
+export const terms = ['controls::SensorBlackLevels', 'controls::ColourCorrectionMatrix'];
+
+지금까지 받은 프레임은 모두 ISP가 색을 입히고 다듬은 그림이었습니다. 그 앞 단계, 센서가 낸 숫자 그대로가 원본(raw)입니다. 베이어 원본이 어떻게 생겼고 어떻게 푸는지는 「V4L2」의 [「베이어 원본」](#/read/v4l2/px-bayer)에서 봤습니다. 이 쪽은 libcamera에서 원본 스트림을 청하는 법과, 그것을 풀 때 필요한 값을 어디서 얻는지를 봅니다.
+
+## 원본 스트림을 구성한다
+
+```cpp pkg=libcamera nocheck frag
+#include <iostream>
+#include <map>
+#include <memory>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+struct BayerInfo {
+    const char *order;
+    int bits;
+    bool packed;
+};
+
+/* 자주 보는 원본 포맷 몇 가지. 센서와 보드에 따라 다른 것이 올 수 있다 */
+static const std::map<PixelFormat, BayerInfo> bayer_table = {
+    {formats::SRGGB10_CSI2P, {"RGGB", 10, true}},
+    {formats::SBGGR10_CSI2P, {"BGGR", 10, true}},
+    {formats::SRGGB12_CSI2P, {"RGGB", 12, true}},
+    {formats::SBGGR12_CSI2P, {"BGGR", 12, true}},
+    {formats::SRGGB10, {"RGGB", 10, false}},
+    {formats::SBGGR10, {"BGGR", 10, false}},
+    {formats::SRGGB12, {"RGGB", 12, false}},
+    {formats::SBGGR12, {"BGGR", 12, false}},
+    {formats::SRGGB16, {"RGGB", 16, false}},
+    {formats::SBGGR16, {"BGGR", 16, false}},
+};
+
+/* 원본 스트림 하나와 화면용 스트림 하나를 구성한다 */
+std::unique_ptr<CameraConfiguration> configure_raw(Camera *camera)
+{
+    std::unique_ptr<CameraConfiguration> config = camera->generateConfiguration(
+        {StreamRole::Raw, StreamRole::Viewfinder});
+    if (!config || config->size() < 2)
+        return nullptr;
+
+    StreamConfiguration &raw = config->at(0);
+    raw.size = Size(2028, 1520);    /* 받고 싶은 센서 모드의 크기(보기) */
+
+    if (config->validate() == CameraConfiguration::Invalid)
+        return nullptr;
+
+    std::cout << "원본: " << raw.toString() << ", 한 줄 " << raw.stride
+              << "바이트, 한 장 " << raw.frameSize << "바이트\n";
+    auto it = bayer_table.find(raw.pixelFormat);
+    if (it != bayer_table.end())
+        std::cout << "  " << it->second.order << " " << it->second.bits
+                  << "비트, " << (it->second.packed ? "묶음" : "2바이트씩") << "\n";
+    else
+        std::cout << "  표에 없는 포맷이다\n";
+
+    if (camera->configure(config.get()) < 0)
+        return nullptr;
+    return config;
+}
+```
+
+- **역할이 Raw다**: `StreamRole::Raw`로 청한 스트림이 ISP를 거치지 않은 원본입니다. 화면용 스트림과 함께 청하면 같은 한 장을 원본과 다듬은 그림 둘로 받습니다([「스트림 역할」](#/read/libcamera/cf-roles))
+- **원본의 크기가 센서 모드를 고른다**: 원본은 센서가 내는 그대로라 아무 크기나 될 수 없습니다. 적어 준 크기에 가장 가까운 센서 모드가 골라지고, 다른 스트림은 그 모드의 그림에서 만들어집니다([「센서 모드」](#/read/libcamera/cf-sensor-mode))
+- **포맷은 validate가 정한 것을 읽는다**: 색 거르개의 배열, 비트 수, 묶었는지는 센서와 보드가 정합니다. `validate` 뒤의 `pixelFormat`을 읽어 그에 맞게 풉니다([「validate가 고쳐 주는 것」](#/read/libcamera/cf-validate))
+- **표에 없으면 멈춘다**: 위의 표는 흔한 것 몇 가지뿐입니다. 모르는 포맷을 아는 포맷인 양 풀면 그럴듯한 쓰레기가 나옵니다. 포맷의 이름을 찍고 끝내는 편이 낫습니다
+
+## 보드마다 오는 꼴이 다르다
+
+| 꼴 | 한 픽셀 | 어디서 |
+| --- | --- | --- |
+| 묶은 것(`..._CSI2P`) | 10비트면 4픽셀에 5바이트 | 라즈베리파이 4와 그 앞 |
+| 2바이트씩 | 16비트 칸 하나 | 모든 보드 |
+| PiSP의 압축 포맷 | 8픽셀에 8바이트 | 라즈베리파이 5 |
+
+- **5에는 묶은 것이 없다**: 라즈베리파이 5는 묶은 원본을 내지 않습니다. 묶은 것을 청하면 그 자리에 압축된 포맷이 옵니다
+- **압축된 것은 그대로 못 읽는다**: PiSP의 압축 포맷은 이웃한 픽셀의 차이를 적는 방식이라, 푸는 코드를 거쳐야 값이 나옵니다. 푸는 코드는 rpicam-apps의 소스에 있습니다
+- **풀기 쉬운 것을 청한다**: `pixelFormat`에 `formats::SRGGB16`처럼 묶지 않은 포맷을 적어 청하면 2바이트씩 담긴 원본을 받습니다. 배열의 순서는 `validate`가 센서의 것으로 고쳐 줍니다. 버퍼가 커지지만 읽는 코드가 단순해집니다
+- **묶은 것을 푸는 법**: 4픽셀을 5바이트에서 꺼내는 코드는 「V4L2」의 [「베이어 원본」](#/read/v4l2/px-bayer)에 있습니다. 줄의 시작은 여기서도 stride로 찾습니다([「평면과 stride」](#/read/libcamera/bf-planes))
+
+## 풀 때 필요한 값
+
+```cpp pkg=libcamera nocheck frag
+#include <iostream>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+/* 원본을 색으로 풀 때 필요한 값들. 끝난 요청에서 부른다 */
+void raw_numbers(Request *request)
+{
+    const ControlList &md = request->metadata();
+    if (const auto black = md.get(controls::SensorBlackLevels))
+        std::cout << "블랙 레벨(16비트로 늘린 값): " << (*black)[0] << " "
+                  << (*black)[1] << " " << (*black)[2] << " " << (*black)[3]
+                  << "\n";
+    if (const auto gains = md.get(controls::ColourGains))
+        std::cout << "빨강 게인 " << (*gains)[0] << ", 파랑 게인 " << (*gains)[1]
+                  << "\n";
+    if (const auto ccm = md.get(controls::ColourCorrectionMatrix))
+        std::cout << "색 보정 행렬의 첫 줄: " << (*ccm)[0] << " " << (*ccm)[1]
+                  << " " << (*ccm)[2] << "\n";
+}
+```
+
+- **블랙 레벨**: 빛이 없을 때 센서가 내는 바닥값입니다. `SensorBlackLevels`가 빨강, 빨강 줄의 초록, 파랑 줄의 초록, 파랑의 순서로 넷을 줍니다. 값은 16비트 범위(0에서 65535)로 적혀 있어서, 10비트 원본에 쓰려면 64로 나눕니다
+- **화이트 밸런스의 게인**: `ColourGains`는 그 프레임에서 빨강과 파랑에 곱해진 수입니다. 원본에는 아직 곱해지지 않았으니, 색을 만들 때 직접 곱합니다([「화이트 밸런스」](#/read/libcamera/ct-awb))
+- **색 보정 행렬**: `ColourCorrectionMatrix`는 3×3 행렬을 줄 순서로 늘어놓은 아홉 수입니다. 화이트 밸런스를 맞춘 카메라의 RGB를 sRGB로 옮깁니다. 감마를 입히기 전에 곱합니다
+- **요청마다 읽는다**: 이 값들은 프레임마다 달라질 수 있습니다. 원본 버퍼와 같은 요청의 메타데이터에서 읽어 함께 묶어 둡니다([「메타데이터 읽기」](#/read/libcamera/ct-metadata))
+- **배열의 순서는 포맷의 이름에 있다**: `SRGGB10`의 RGGB가 2×2의 순서입니다. 그림을 뒤집도록 구성하면 센서가 읽는 방향이 바뀌어 순서도 달라질 수 있으니, 미리 정해 두지 말고 `validate` 뒤의 포맷에서 읽습니다
+
+## 원본과 다듬은 그림을 함께
+
+- **같은 요청이 같은 한 장이다**: 요청 하나에 원본 버퍼와 화면용 버퍼를 함께 담으면 둘은 같은 순간의 같은 노출입니다. 다듬은 그림으로 구도와 초점을 보고, 원본을 저장하는 식으로 씁니다([「스트림 둘 이상」](#/read/libcamera/cf-multi))
+- **자동 노출과 화이트 밸런스는 계속 돈다**: 원본을 받는 동안에도 알고리즘은 돌고, 그 결과가 메타데이터에 실립니다. 원본에는 노출과 아날로그 게인까지만 반영되어 있고, 화이트 밸런스와 색 보정은 반영되어 있지 않습니다([「IPA: 노출, 화이트 밸런스, 초점 알고리즘」](#/read/libcamera/sk-ipa))
+- **버퍼가 크다**: 12메가픽셀 센서의 원본을 2바이트씩 받으면 한 장이 약 25MB입니다. 버퍼 몇 개만으로도 카메라용 메모리를 다 쓸 수 있으니 `bufferCount`를 작게 잡습니다([「FrameBufferAllocator」](#/read/libcamera/bf-allocator))
+
+## 언제 원본을 받나
+
+- **센서의 값이 필요할 때**: 밝기를 재거나, 별처럼 어두운 것을 여러 장 겹치거나, 자기 방식으로 색을 만들 때입니다. ISP가 한 잡음 줄이기와 선명하게 하기가 방해가 되는 일들입니다
+- **나중에 현상할 사진**: 원본과 위의 값들을 한 파일에 담은 것이 DNG입니다([「DNG」](#/read/libcamera/rw-dng))
+- **그 밖에는 ISP의 그림이 낫다**: 원본에서 볼 만한 그림을 만드는 일은 ISP가 하드웨어로 하던 것을 CPU로 다시 하는 일입니다. 느리고, 품질을 따라가기도 어렵습니다
+- **명령으로 먼저**: 원본이 어떻게 생겼는지 보려면 `rpicam-raw`로 받아 보는 것이 빠릅니다([「rpicam-raw」](#/read/libcamera/ap-raw))
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 컴파일만 했습니다. 컨트롤의 뜻(블랙 레벨의 순서와 16비트 범위, 색 보정 행렬의 순서와 자리)은 libcamera의 컨트롤 문서에서 확인했습니다. 라즈베리파이 5가 묶은 원본을 내지 않고 그 자리에 압축 포맷을 준다는 것은 Picamera2 저장소의 토론에 있는 개발자의 설명에서, 압축 포맷이 8픽셀을 8바이트에 담고 푸는 코드가 rpicam-apps에 있다는 것은 커널 문서에서 확인했습니다. 25MB는 4056 × 3040 × 2바이트를 어림한 것입니다. 묶지 않은 포맷을 적어 청하는 방법과 뒤집으면 배열의 순서가 바뀐다는 것은 확인하지 못하고 적었습니다. {/* 확인 필요: 파이 4와 5에서 configure_raw가 찍는 줄(포맷, stride, frameSize)을 적을 것. pixelFormat에 SRGGB16을 적어 청하면 정말 묶지 않은 원본이 오는지, 5에서 2바이트 원본의 값이 16비트로 늘어나 오는지(블랙 레벨이 4096 근처인지), 원본만 구성해도 되는지, 뒤집기를 구성하면 포맷의 이름이 바뀌는지 볼 것. raw_numbers가 찍는 값도 한 번 적을 것 */}
+</Note>
+
+## 정리
+
+- `StreamRole::Raw`로 구성한 스트림이 센서의 원본이고, 그 크기가 센서 모드를 고른다
+- 원본의 꼴은 보드마다 달라서 `validate` 뒤의 포맷을 읽어야 하고, 라즈베리파이 5에서는 묶은 것 대신 압축 포맷이 온다
+- 블랙 레벨, 화이트 밸런스의 게인, 색 보정 행렬은 같은 요청의 메타데이터에서 읽는다
+
+## 참고 문서
+
+- [libcamera: controls 이름공간(컨트롤 목록)](https://docs.libcamera.org/master/public-api/namespacelibcamera_1_1controls.html)
+- [libcamera: StreamRole](https://docs.libcamera.org/master/public-api/namespacelibcamera.html)
+- [커널 문서: Raspberry Pi PiSP compressed 8-bit Bayer formats](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-srggb8-pisp-comp.html)
+- [Picamera2 토론: Knowing what formats are supported for a camera](https://github.com/raspberrypi/picamera2/discussions/1335)

@@ -1,0 +1,146 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'JSON의 문법: 값의 여섯 종류, 따옴표와 쉼표와 수의 규칙, JSON이 아닌 것, cJSON이 봐주는 것';
+export const terms = [];
+
+JSON은 값을 글자로 적는 꼴입니다. 사람이 읽을 수 있고 거의 모든 언어에 읽고 쓰는 라이브러리가 있어서, 프로그램끼리 값을 주고받을 때 널리 씁니다. 이 책은 C에서 cJSON이라는 라이브러리로 JSON을 다룹니다. 먼저 무엇이 JSON이고 무엇이 아닌지를 봅니다.
+
+## 값의 종류
+
+| 종류 | 보기 |
+|---|---|
+| 객체 | `{"temp": 21.5, "ok": true}` |
+| 배열 | `[1, 2, 3]` |
+| 문자열 | `"hello"` |
+| 수 | `-12.5e3` |
+| 참과 거짓 | `true`, `false` |
+| 없음 | `null` |
+
+## 규칙
+
+- **객체는 이름과 값의 짝을 중괄호에 넣는다**: 이름과 값 사이에 `:`를, 짝과 짝 사이에 `,`를 둡니다. 이름은 큰따옴표로 감싼 문자열입니다
+- **배열은 값을 대괄호에 넣는다**: 값과 값 사이에 `,`를 둡니다. 종류가 달라도 됩니다
+- **문자열은 큰따옴표만 쓴다**: 작은따옴표는 안 됩니다. 안에 든 큰따옴표, 역빗금, 제어 글자는 역빗금을 붙여 적습니다([「이스케이프」](#/read/cjson/sg-escape))
+- **수는 십진수다**: 앞에 0을 붙이지 않고, `+`를 붙이지 않고, 16진수가 없습니다. 소수점의 앞과 뒤에 숫자가 있어야 합니다. `e`로 지수를 적습니다
+- **`true`, `false`, `null`은 소문자다**
+- **마지막 값 뒤에 쉼표를 두지 않는다**: `[1, 2, ]`는 JSON이 아닙니다
+- **주석이 없다**
+- **빈칸은 값 사이에 마음대로 둔다**: 빈칸, 탭, 줄 바꿈 둘(LF, CR)의 넷입니다
+- **맨 위에 어떤 값이든 올 수 있다**: `42`만 적어도 JSON입니다. 예전 규격은 객체나 배열이어야 한다고 했습니다([「표준 문서」](#/read/cjson/js-spec))
+
+## 돌려 보기
+
+글을 cJSON에 읽혀 봅니다. 왼쪽이 `cJSON_Parse`이고, 오른쪽이 값 뒤에 다른 글자가 없는지까지 보게 한 것입니다.
+
+```c nocheck pkg=libcjson
+#include <cjson/cJSON.h>
+#include <stdio.h>
+
+/* 글 하나를 두 가지로 읽어 본다: 그냥, 그리고 끝까지 JSON 인지 확인하며 */
+static void try_parse(const char *label, const char *text)
+{
+    cJSON *loose = cJSON_Parse(text);
+    cJSON *strict = cJSON_ParseWithOpts(text, NULL, true);
+
+    printf("  %-26s %-9s %s\n", label, loose != NULL ? "accepted" : "refused",
+           strict != NULL ? "accepted" : "refused");
+    cJSON_Delete(loose);
+    cJSON_Delete(strict);
+}
+
+int main(void)
+{
+    printf("%-28s %-9s %s\n", "text", "Parse", "ParseWithOpts(strict)");
+    printf("JSON:\n");
+    try_parse("object", "{\"temp\": 21.5, \"ok\": true}");
+    try_parse("array", "[1, 2, 3]");
+    try_parse("string alone", "\"hello\"");
+    try_parse("number alone", "-12.5e3");
+    try_parse("null alone", "null");
+    try_parse("spaces and newlines", " \n\t[ 1 ,\n 2 ]\n");
+
+    printf("not JSON, and refused:\n");
+    try_parse("single quotes", "{'temp': 21.5}");
+    try_parse("bare key", "{temp: 21.5}");
+    try_parse("trailing comma", "[1, 2, ]");
+    try_parse("comment", "// note\n[1]");
+    try_parse("plus sign", "+1");
+    try_parse("no digit before the dot", ".5");
+    try_parse("NaN", "NaN");
+    try_parse("True with a capital", "True");
+    try_parse("hex escape", "\"\\x41\"");
+    try_parse("empty text", "");
+
+    printf("not JSON, but cJSON lets it through:\n");
+    try_parse("leading zero", "0123");
+    try_parse("nothing after the dot", "1.");
+    try_parse("raw tab inside a string", "\"a\tb\"");
+    try_parse("text after the value", "[1] and more");
+    try_parse("two values", "{\"a\":1}{\"b\":2}");
+    try_parse("hex number", "0x10");
+    return 0;
+}
+```
+
+```text
+text                         Parse     ParseWithOpts(strict)
+JSON:
+  object                     accepted  accepted
+  array                      accepted  accepted
+  string alone               accepted  accepted
+  number alone               accepted  accepted
+  null alone                 accepted  accepted
+  spaces and newlines        accepted  accepted
+not JSON, and refused:
+  single quotes              refused   refused
+  bare key                   refused   refused
+  trailing comma             refused   refused
+  comment                    refused   refused
+  plus sign                  refused   refused
+  no digit before the dot    refused   refused
+  NaN                        refused   refused
+  True with a capital        refused   refused
+  hex escape                 refused   refused
+  empty text                 refused   refused
+not JSON, but cJSON lets it through:
+  leading zero               accepted  accepted
+  nothing after the dot      accepted  accepted
+  raw tab inside a string    accepted  accepted
+  text after the value       accepted  refused
+  two values                 accepted  refused
+  hex number                 accepted  refused
+```
+
+- **읽지 못하면 `NULL`이 돌아온다**: 가운데 묶음이 그것입니다. JavaScript에서 되던 작은따옴표, 따옴표 없는 이름, 마지막 쉼표, 주석이 모두 거절됩니다([「cJSON_Parse」](#/read/cjson/ps-parse))
+- **cJSON이 봐주는 것이 있다**: 아래 묶음입니다. 앞에 0이 붙은 수, 점으로 끝나는 수, 문자열 안의 날 탭은 JSON이 아닌데도 읽혔습니다
+- **`cJSON_Parse`는 값 하나를 읽으면 멈춘다**: 뒤에 무엇이 더 있어도 모릅니다. `0x10`이 받아들여진 것도 0만 읽고 멈춘 것입니다. `cJSON_ParseWithOpts`의 셋째 인자를 참으로 주면 끝까지 봅니다([「오류 위치」](#/read/cjson/ps-error))
+- **받아 주었다고 JSON인 것은 아니다**: 규격은 파서가 JSON이 아닌 것을 더 받아도 된다고 적습니다. 그 글을 다른 프로그램에 넘기면 거기서는 거절될 수 있습니다
+
+## 다른 파서와
+
+| 글 | cJSON 1.7.17 | 파이썬 json | jq 1.7.1 |
+|---|---|---|---|
+| `0123` | 받는다 | 거절한다 | 받는다 |
+| `+1` | 거절한다 | 거절한다 | 받는다 |
+| `NaN` | 거절한다 | 받는다 | 받는다 |
+| 문자열 안의 날 탭 | 받는다 | 거절한다 | 거절한다 |
+| `{"a":1}{"b":2}` | 앞의 것만 읽는다 | 거절한다 | 둘로 읽는다 |
+
+- **봐주는 곳이 파서마다 다르다**: 그래서 내보낼 때에는 규격에 있는 것만 적습니다. 내 파서가 받아 준다는 데에 기대지 않습니다
+- **cJSON으로 만든 것은 규격대로 나온다**: 손으로 적은 설정 파일이나 `snprintf`로 만든 글에서 어긋납니다([「이스케이프」](#/read/cjson/sg-escape))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, 그 배포판의 cJSON 꾸러미(1.7.17)로 지어 돌렸습니다. 다른 파서의 칸은 같은 글을 파이썬 3.13의 `json.loads`와 jq 1.7.1(`jq -c .`)에 넣어 본 것입니다. 문법의 규칙과 파서가 더 받아도 된다는 말(9절)은 RFC 8259에서 읽었습니다. cJSON의 다른 판에서는 봐주는 곳이 다를 수 있습니다.
+{/* 확인 필요: 라즈베리파이 OS 의 cJSON 꾸러미 판에서 같은 표가 나오는지 볼 것. 맥의 게이트는 cJSON 이 없어 이 보기를 돌리지 않는다 */}
+</Note>
+
+## 정리
+
+- JSON의 값은 객체, 배열, 문자열, 수, 참과 거짓, 없음의 여섯 가지다
+- 큰따옴표만 쓰고, 마지막 쉼표와 주석이 없고, 수는 앞에 0을 붙이지 않는 십진수다
+- cJSON은 JSON이 아닌 것을 몇 가지 받아 준다. 내보낼 때에는 규격대로만 적는다
+
+## 참고 문서
+
+- [RFC 8259: The JavaScript Object Notation (JSON) Data Interchange Format](https://www.rfc-editor.org/rfc/rfc8259.txt)
+- [cJSON 1.7.17: README](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)

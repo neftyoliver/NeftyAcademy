@@ -1,0 +1,144 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'CS 하나는 드라이버 하나의 것: 누가 쥐었는지 보기, 드라이버에 넘겨주고 되찾기, 어느 쪽에 맡길까';
+export const terms = [];
+
+이 책은 내내 `/dev/spidevB.C`를 열어 장치와 직접 말했습니다. 그 장치 파일을 만들어 주는 spidev도 커널의 드라이버 하나입니다. 같은 자리에 다른 드라이버가 앉으면 장치 파일은 사라지고, 장치는 화면이나 센서나 저장 장치 같은 모습으로 나타납니다. 이 쪽은 그 자리바꿈을 봅니다.
+
+## CS 하나에 드라이버 하나
+
+- **커널은 버스의 CS마다 장치 하나를 둔다**: 이름이 `spi0.0`, `spi0.1` 같은 꼴입니다. 버스 번호와 CS 번호입니다([「켜기와 장치 이름」](#/read/spidev/pi-enable))
+- **장치마다 드라이버가 하나 붙는다**: spidev가 붙으면 `/dev/spidev0.0`이 생깁니다. ADC의 드라이버가 붙으면 그 대신 IIO 장치가 생깁니다
+- **둘이 함께 붙지는 못한다**: I2C에서는 드라이버가 쥔 주소에도 억지로 말을 걸 길이 있었습니다. SPI에는 없습니다. 드라이버가 쥔 CS에는 장치 파일 자체가 없습니다(「I2C」의 [「Device or resource busy」](#/read/i2c-dev/kd-busy))
+- **`dtparam=spi=on`은 두 CS에 spidev를 붙여 둔다**: 그래서 켜자마자 `/dev/spidev0.0`과 `/dev/spidev0.1`이 보입니다
+
+## 누가 쥐었나
+
+```c
+// SPI 버스의 CS마다 커널의 어느 드라이버가 쥐고 있는지 sysfs에서 알아본다
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// root는 보통 "/sys"다. 시험할 때는 흉내 낸 디렉터리를 준다
+static void who_holds(const char* root, int bus, int cs) {
+    char device[128], link[160], target[256];
+    snprintf(device, sizeof device, "%s/bus/spi/devices/spi%d.%d", root, bus, cs);
+    printf("spi%d.%d: ", bus, cs);
+    if (access(device, F_OK) != 0) {
+        printf("no such device\n");
+        return;
+    }
+    snprintf(link, sizeof link, "%s/driver", device);
+    const ssize_t n = readlink(link, target, sizeof target - 1);
+    if (n < 0) {
+        printf("no driver bound\n");
+        return;
+    }
+    target[n] = '\0';
+    const char* name = strrchr(target, '/');    // 링크의 끝 토막이 드라이버의 이름
+    name = name ? name + 1 : target;
+    if (strcmp(name, "spidev") == 0)
+        printf("spidev, open /dev/spidev%d.%d\n", bus, cs);
+    else
+        printf("held by %s, no /dev/spidev%d.%d\n", name, bus, cs);
+}
+
+int main(void) {
+    // 흉내 낸 sysfs: spi0.0은 ADC 드라이버가, spi0.1은 spidev가 쥐었다
+    char root[64], path[160], held[160], user[160];
+    snprintf(root, sizeof root, "/tmp/fake-sysfs-%ld", (long)getpid());
+    if (mkdir(root, 0700) != 0)
+        return 1;
+    const char* const dirs[] = {"bus", "bus/spi", "bus/spi/devices",
+                                "bus/spi/devices/spi0.0", "bus/spi/devices/spi0.1",
+                                "bus/spi/devices/spi1.0"};
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; ++i) {
+        snprintf(path, sizeof path, "%s/%s", root, dirs[i]);
+        mkdir(path, 0700);
+    }
+    snprintf(held, sizeof held, "%s/bus/spi/devices/spi0.0/driver", root);
+    snprintf(user, sizeof user, "%s/bus/spi/devices/spi0.1/driver", root);
+    if (symlink("../../../../bus/spi/drivers/mcp320x", held) != 0 ||
+        symlink("../../../../bus/spi/drivers/spidev", user) != 0)
+        return 1;
+
+    who_holds(root, 0, 0);
+    who_holds(root, 0, 1);
+    who_holds(root, 1, 0);
+    who_holds(root, 1, 1);
+
+    unlink(held);
+    unlink(user);
+    for (size_t i = sizeof dirs / sizeof dirs[0]; i-- > 0;) {
+        snprintf(path, sizeof path, "%s/%s", root, dirs[i]);
+        rmdir(path);
+    }
+    rmdir(root);
+}
+```
+
+```text
+spi0.0: held by mcp320x, no /dev/spidev0.0
+spi0.1: spidev, open /dev/spidev0.1
+spi1.0: no driver bound
+spi1.1: no such device
+```
+
+- **`/sys/bus/spi/devices/` 아래를 본다**: 장치마다 디렉터리가 있고, 그 안의 `driver`가 붙은 드라이버를 가리키는 링크입니다. 손으로는 `ls -l /sys/bus/spi/devices/spi0.0/driver`입니다
+- **보기는 흉내 낸 디렉터리에서 돌린 것이다**: `spi0.0`에는 MCP3008의 드라이버(mcp320x)가, `spi0.1`에는 spidev가 붙어 있고, `spi1.0`은 드라이버가 없는 꼴로 꾸몄습니다
+- **`/dev/spidev0.0`이 안 보일 때 먼저 볼 곳이다**: SPI가 꺼진 것인지, 다른 드라이버가 쥔 것인지가 여기서 갈립니다
+
+## 드라이버에 넘겨주기
+
+```text
+dtoverlay=mcp3008,spi0-0-present
+```
+
+- **오버레이가 자리를 바꾼다**: 위의 줄은 `spi0.0`에 MCP3008의 드라이버를 붙입니다. 그 CS의 spidev는 꺼집니다(「라즈베리파이 시작하기」의 [「dtoverlay로 기능 켜기」](#/read/sbc-start/cfg-overlays))
+- **이 책에서 본 장치들에도 있다**: 화면의 `fbtft`와 `mipi-dbi-spi`, 플래시의 `jedec-spi-nor`가 그런 오버레이입니다([「커널의 패널 드라이버에 맡기기」](#/read/spidev/dp-kernel))
+- **spidev만 끄는 매개변수도 있다**: SPI1과 SPI2를 켜는 오버레이에는 `cs0_spidev=off` 같은 것이 있어, 장치 파일을 만들지 않고 CS만 살려 둡니다
+
+## 되찾기
+
+```text
+echo spi0.0 | sudo tee /sys/bus/spi/drivers/mcp320x/unbind
+echo spidev | sudo tee /sys/bus/spi/devices/spi0.0/driver_override
+echo spi0.0 | sudo tee /sys/bus/spi/drivers/spidev/bind
+```
+
+- **돌아가는 중에도 바꿀 수 있다**: 첫 줄이 붙어 있던 드라이버를 떼고, 나머지 두 줄이 spidev를 붙입니다. 뒤의 두 줄은 커널 문서에 실린 방법입니다
+- **다시 켜면 처음으로 돌아간다**: 오래 쓸 것이면 `config.txt`에서 오버레이를 뺍니다
+- **장치 트리에 "spidev"라고 적지 않는다**: 예전에는 그렇게 적어 spidev를 붙였지만 지금의 커널은 받지 않습니다. 직접 장치 트리를 쓸 때 걸리는 자리입니다
+
+## 어느 쪽에 맡길까
+
+| 따질 것 | spidev로 직접 | 커널 드라이버 |
+|---|---|---|
+| 준비 | 장치 파일만 있으면 된다 | 오버레이나 장치 트리가 있어야 한다 |
+| 다른 프로그램 | 내 프로그램만 안다 | 여느 장치처럼 누구나 쓴다 |
+| 박자 | 프로그램이 깨어나는 만큼 | 커널 안에서 인터럽트와 타이머로 |
+| 없는 칩 | 데이터시트만 있으면 된다 | 드라이버가 있어야 한다 |
+
+- **있는 드라이버는 쓰는 편이 낫다**: 화면, 저장 장치, 네트워크처럼 리눅스의 다른 부분과 이어져야 하는 것은 특히 그렇습니다(「IIO」의 [「사용자 공간 드라이버와 커널 드라이버」](#/read/iio/wy-userspace))
+- **직접 말하는 것은 배우고 시험하는 데 좋다**: 드라이버가 없는 칩, 약속을 뜯어보려는 칩, 내 프로그램 하나만 쓰는 칩에 맞습니다
+- **이 책에서 배운 것은 어느 쪽에서도 쓴다**: 드라이버가 하는 일도 결국 같은 바이트를 같은 순서로 보내는 것입니다. 안 될 때 선 위를 읽을 줄 알면 드라이버의 탈도 찾습니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 임시 디렉터리에 흉내 낸 sysfs를 만들어 읽은 것입니다. 진짜 `/sys`에서는 돌려 보지 못했습니다. `driver_override`와 `bind`로 spidev를 붙이는 방법, "spidev"라는 이름으로 장치를 적는 것을 더는 받지 않는다는 것은 커널 문서 "SPI userspace API"에서 확인했고, 그때 찍는 오류 문구는 커널 6.12의 spidev.c에 있습니다. 커널 문서는 sysfs로 드라이버를 붙이고 뗄 수 있다고만 적고 떼는 명령은 싣지 않았습니다. 첫 줄의 `unbind`는 리눅스의 드라이버 모델에 두루 있는 파일을 쓴 것입니다. MCP3008의 드라이버 이름 mcp320x는 같은 판의 drivers/iio/adc/mcp320x.c에서, 오버레이의 이름과 매개변수(`mcp3008`의 `spi0-0-present`, `cs0_spidev`)는 오버레이 문서에서 봤습니다. `dtparam=spi=on`이 두 CS에 spidev를 붙인다는 것은 「켜기와 장치 이름」에서 본 대로입니다. {/* 확인 필요: 라즈베리파이에서 /sys/bus/spi/devices 아래 장치마다의 driver 링크가 이 쪽의 설명과 같은지, mcp3008 오버레이를 켜면 /dev/spidev0.0이 사라지고 IIO 장치가 생기는지, 세 줄로 spidev를 되붙일 수 있는지 볼 것 */}
+</Note>
+
+## 정리
+
+- CS 하나에는 드라이버 하나만 붙고, spidev가 붙어 있을 때만 `/dev/spidevB.C`가 있다
+- 누가 쥐었는지는 `/sys/bus/spi/devices/spiB.C/driver`가 알려 준다
+- 오버레이로 드라이버에 넘겨주고, `unbind`와 `driver_override`로 되찾는다
+
+## 참고 문서
+
+- [커널 문서: SPI userspace API(장치가 생기는 조건, driver_override와 bind)](https://docs.kernel.org/spi/spidev.html)
+- [리눅스 커널 6.12: drivers/spi/spidev.c(받는 장치의 목록과 거절하는 경우)](https://github.com/torvalds/linux/blob/v6.12/drivers/spi/spidev.c)
+- [리눅스 커널 6.12: drivers/iio/adc/mcp320x.c(MCP3008 드라이버의 이름)](https://github.com/torvalds/linux/blob/v6.12/drivers/iio/adc/mcp320x.c)
+- [Raspberry Pi 펌웨어: 오버레이 README(mcp3008, cs0_spidev)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

@@ -1,0 +1,212 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '붙어 있는지 알리기: mosquitto_will_set, 붙을 때와 끌 때 할 일, 다른 ID로 다시 붙을 때의 탈';
+export const terms = [];
+
+기기가 지금 붙어 있는지를 토픽 하나로 알립니다. 붙으면 `online`을, 끊기면 `offline`을 보관으로 둡니다. 끊긴 기기는 스스로 말할 수 없으니 `offline`은 브로커가 대신 내 주어야 하고, 그것이 유언입니다. 원리는 [「유언」](#/read/mosquitto/mq-will)에 있습니다. 여기서는 C로 짜고, 표시가 틀어지는 경우를 봅니다.
+
+## C로 짜기
+
+```c nocheck pkg=libmosquitto
+#define _POSIX_C_SOURCE 200809L
+#include <mosquitto.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+
+#define STATUS "home/node7/status"
+
+/* 붙을 때마다 불린다. 다시 붙었을 때에도 "online" 을 다시 적는다 */
+static void node_on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)obj;
+    if (rc == 0) {
+        mosquitto_publish(mosq, NULL, STATUS, 6, "online", 1, true);
+    }
+}
+
+static void node_on_publish(struct mosquitto *mosq, void *obj, int mid)
+{
+    (void)mosq;
+    (void)mid;
+    (*(int *)obj)++;
+}
+
+static void watcher_on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)obj;
+    if (rc == 0) {
+        mosquitto_subscribe(mosq, NULL, "home/+/status", 1);
+    }
+}
+
+static void watcher_on_message(struct mosquitto *mosq, void *obj,
+                               const struct mosquitto_message *message)
+{
+    (void)mosq;
+    if (message->payloadlen == 0) {
+        return;                             /* 보관된 것을 지우는 발행 */
+    }
+    printf("    %s%s %.*s (retain %d)\n", (const char *)obj, message->topic,
+           message->payloadlen, (const char *)message->payload,
+           message->retain);
+}
+
+static struct mosquitto *watcher_open(const char *id, char *label)
+{
+    struct mosquitto *mosq = mosquitto_new(id, true, label);
+
+    mosquitto_connect_callback_set(mosq, watcher_on_connect);
+    mosquitto_message_callback_set(mosq, watcher_on_message);
+    mosquitto_connect(mosq, "localhost", 1883, 60);
+    return mosq;
+}
+
+static void pump(struct mosquitto *a, struct mosquitto *b, int rounds)
+{
+    for (int i = 0; i < rounds; i++) {
+        mosquitto_loop(a, 10, 1);
+        mosquitto_loop(b, 10, 1);
+    }
+}
+
+int main(void)
+{
+    int published = 0;
+    struct mosquitto *node, *watcher, *late;
+
+    mosquitto_lib_init();
+    watcher = watcher_open("ds-status-watcher", "");
+    pump(watcher, watcher, 10);
+
+    node = mosquitto_new("ds-status-node7", true, &published);
+    mosquitto_connect_callback_set(node, node_on_connect);
+    mosquitto_publish_callback_set(node, node_on_publish);
+    /* 유언: 연결하기 전에 맡긴다. 같은 토픽에, 보관으로 */
+    mosquitto_will_set(node, STATUS, 7, "offline", 1, true);
+
+    printf("1. the node connects:\n");
+    mosquitto_connect(node, "localhost", 1883, 60);
+    pump(node, watcher, 20);
+
+    printf("2. the link breaks:\n");
+    shutdown(mosquitto_socket(node), SHUT_RDWR);
+    pump(node, watcher, 20);
+
+    printf("3. the node connects again:\n");
+    mosquitto_reconnect(node);
+    pump(node, watcher, 20);
+
+    printf("4. the node disconnects without a word:\n");
+    mosquitto_disconnect(node);
+    pump(node, watcher, 20);
+    late = watcher_open("ds-status-late", "a late watcher reads: ");
+    pump(late, watcher, 20);
+    mosquitto_disconnect(late);
+    mosquitto_destroy(late);
+
+    printf("5. the node connects again, then leaves properly:\n");
+    mosquitto_reconnect(node);
+    pump(node, watcher, 20);
+    int target = published + 1;
+    mosquitto_publish(node, NULL, STATUS, 7, "offline", 1, true);
+    while (published < target) {            /* 브로커가 받을 때까지 */
+        mosquitto_loop(node, 10, 1);
+    }
+    mosquitto_disconnect(node);
+    pump(node, watcher, 20);
+
+    mosquitto_publish(watcher, NULL, STATUS, 0, NULL, 1, true);  /* 뒷정리 */
+    pump(watcher, watcher, 10);
+    mosquitto_disconnect(watcher);
+    mosquitto_destroy(node);
+    mosquitto_destroy(watcher);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+1. the node connects:
+    home/node7/status online (retain 0)
+2. the link breaks:
+    home/node7/status offline (retain 0)
+3. the node connects again:
+    home/node7/status online (retain 0)
+4. the node disconnects without a word:
+    a late watcher reads: home/node7/status online (retain 1)
+5. the node connects again, then leaves properly:
+    home/node7/status online (retain 0)
+    home/node7/status offline (retain 0)
+```
+
+- **`mosquitto_will_set(mosq, 토픽, 길이, 내용, QoS, 보관)`을 연결하기 전에 부른다**: 유언은 연결할 때 브로커에 맡겨집니다. 붙은 뒤에 바꾸면 다음 연결부터 듣습니다. `mosquitto_will_clear`로 없앱니다
+- **연결 콜백에서 `online`을 보관으로 발행한다**: 다시 붙을 때에도 불리므로 3번에서 표시가 되돌아옵니다
+- **선이 끊기면 브로커가 유언을 낸다**: 2번입니다
+- **인사하고 끊으면 유언은 나가지 않는다**: 4번입니다. 표시는 `online`으로 남고, 늦게 온 쪽은 그것을 읽습니다
+- **그래서 끌 때에는 스스로 `offline`을 낸다**: 5번입니다. 발행 콜백으로 브로커가 받은 것을 확인한 뒤에 끊습니다([「메시지 ID와 완료 콜백」](#/read/mosquitto/pb-mid))
+
+## 다른 ID로 다시 붙으면
+
+기기가 멈췄다가 다시 켜지는 것을 흉내 냅니다. 먼저 붙어 있던 것을 `kill -STOP`으로 얼리고, 한 번은 다른 ID로, 한 번은 같은 ID로 새로 붙습니다.
+
+```sh
+mosquitto_sub -i node7-boot1 -k 5 -t ds/none --will-topic home/node7/status \
+    --will-payload offline --will-retain --will-qos 1 &
+mosquitto_pub -t home/node7/status -m online -r -q 1
+kill -STOP %1
+mosquitto_sub -i node7-boot2 -k 5 -t ds/none --will-topic home/node7/status \
+    --will-payload offline --will-retain --will-qos 1 &
+mosquitto_pub -t home/node7/status -m online -r -q 1
+```
+
+```text
+09:03:20 home/node7/status online (retain 0)
+09:03:23 home/node7/status online (retain 0)
+09:03:32 home/node7/status offline (retain 0)
+```
+
+둘째를 `node7-boot1`이라는 같은 ID로 붙였을 때에는 이렇습니다.
+
+```text
+09:03:45 home/node7/status online (retain 0)
+09:03:47 home/node7/status offline (retain 0)
+09:03:47 home/node7/status online (retain 0)
+```
+
+- **다른 ID이면 묵은 유언이 새 표시를 덮는다**: 브로커에게 둘은 다른 클라이언트입니다. 얼린 쪽이 keep-alive로 끊길 때 그 유언이 나갑니다. 새 기기는 붙어 있는데 표시는 `offline`으로 남았습니다
+- **같은 ID이면 차례가 맞는다**: 브로커가 먼저 있던 연결을 끊으면서 그 유언을 곧바로 내고, 그 뒤에 새 `online`이 옵니다
+- **클라이언트 ID를 고정한다**: 켤 때마다 난수로 짓지 않습니다([「클라이언트 만들기」](#/read/mosquitto/cl-new))
+- **`offline`이 잠깐 지나갈 수 있다**: 지켜보는 쪽은 곧바로 알림을 울리지 않고 몇 초를 기다립니다
+
+## 표시가 말해 주지 않는 것
+
+- **`online`은 연결이 살아 있다는 뜻일 뿐이다**: `mosquitto_loop_start`로 돌린 프로그램의 주 스레드를 14초 멈춰 보았는데 표시는 `online` 그대로였습니다. 루프 스레드가 keep-alive를 이어 가기 때문입니다
+- **일하고 있는지는 따로 본다**: 측정값이 마지막으로 온 때를 봅니다. 한참 오지 않았으면 표시가 `online`이어도 믿지 않습니다
+- **`offline`은 늦게 온다**: 선이 뽑히면 keep-alive가 지나야 브로커가 압니다. 위에서는 5초로 두었는데 10초쯤 걸렸습니다([「세션과 keep-alive」](#/read/mosquitto/mq-session))
+- **한 번도 붙지 않은 기기는 토픽이 없다**: 지켜보는 쪽은 "모름"을 셋째 상태로 둡니다
+- **없앤 기기의 표시는 남는다**: 빈 내용을 보관으로 발행해 지웁니다([「보관 메시지」](#/read/mosquitto/mq-retain))
+
+## 남들이 쓰는 꼴
+
+- **Homie는 인사하고 끊은 것과 죽은 것을 가른다**: `$state`에 `ready`, `disconnected`, `sleeping`, `lost` 들을 두고, 유언은 `lost`입니다
+- **Home Assistant는 저도 표시를 낸다**: 기본값으로 `homeassistant/status`에 `online`과 `offline`을 냅니다. 기기는 이것을 보고 Home Assistant가 다시 켜진 것을 압니다([「Home Assistant 자동 발견」](#/read/mosquitto/bg-ha))
+- **Tasmota는 `tele/기기/LWT`에 `Online`과 `Offline`을 둔다**: 토픽의 이름부터 유언(last will and testament)입니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 여러 번 돌렸고 찍힌 것이 같았습니다. 2번의 끊김은 프로그램이 제 소켓을 `shutdown`으로 닫아 만든 것입니다. 셸의 실험은 실제로는 스크립트로 돌렸고 사이사이에 `sleep`이 있었습니다. `mosquitto_sub`은 발행하지 못하므로 `online`은 따로 `mosquitto_pub`으로 냈습니다. 지켜본 쪽은 `mosquitto_sub -t 'home/+/status' -F '@H:@M:@S %t %p (retain %r)'`입니다. 같은 ID로 붙을 때 먼저 있던 연결의 유언이 나가는 것은 3.1.1 클라이언트로 본 것입니다. 붙은 뒤에 부른 `mosquitto_will_set`이 다음 연결부터 듣는 것과 주 스레드를 멈춘 것은 따로 돌려 보았습니다. Homie, Home Assistant, Tasmota의 것은 저마다의 문서에서 읽었고 돌려 보지 않았습니다.
+{/* 확인 필요: 실제로 전원을 뽑거나 Wi-Fi 를 끊어서 offline 이 오는 데 걸리는 시간을 재 볼 것. MQTT 5 클라이언트로 같은 ID 실험을 해 볼 것 */}
+</Note>
+
+## 정리
+
+- 연결하기 전에 유언을 맡기고, 붙을 때마다 `online`을, 끌 때에는 스스로 `offline`을 보관으로 낸다
+- 클라이언트 ID를 고정한다. 다른 ID로 다시 붙으면 묵은 유언이 새 표시를 덮는다
+- `online`은 연결이 살아 있다는 뜻일 뿐이다. 일하고 있는지는 메시지가 마지막으로 온 때로 본다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mosquitto.h(mosquitto_will_set)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Homie: An MQTT Convention for IoT/M2M(5.0.0)](https://homieiot.github.io/specification/)
+- [Home Assistant: MQTT](https://www.home-assistant.io/integrations/mqtt/)
+- [Tasmota: Home Assistant](https://tasmota.github.io/docs/Home-Assistant/)

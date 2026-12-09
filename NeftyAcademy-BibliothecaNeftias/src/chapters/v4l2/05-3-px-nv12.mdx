@@ -1,0 +1,83 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '밝기 평면 뒤에 Cb·Cr을 엇갈려 담는 NV12, 세 평면의 YUV420, 크기는 가로×세로×1.5';
+export const terms = [];
+
+NV12와 YUV420은 4:2:0 포맷입니다. 가로 둘, 세로 둘, 네 픽셀이 색차 한 쌍을 나눠 써서 픽셀당 1.5바이트입니다. 하드웨어 코덱과 ISP가 즐겨 쓰는 포맷이라, 라즈베리파이 카메라나 인코더 앞뒤에서 자주 만납니다.
+
+## 평면으로 담는다
+
+- **NV12**: 먼저 밝기만 모은 Y 평면(가로×세로)이 오고, 그 뒤에 Cb와 Cr을 번갈아 담은 평면(가로×세로÷2)이 옵니다. FourCC는 `NV12`입니다
+- **NV21**: 뒤 평면이 Cr, Cb 차례입니다. 안드로이드 카메라에서 흔합니다
+- **YUV420(I420)**: Y 평면, Cb 평면, Cr 평면이 따로 있습니다. FourCC는 `YU12`이고, Cr이 먼저인 것은 `YV12`(`YVU420`)입니다
+- **크기**: 채움이 없으면 가로×세로×3÷2바이트입니다. 640×480이면 460,800바이트로 YUYV의 4분의 3입니다
+- **M이 붙으면 여러 평면**: `NV12M`처럼 M이 붙은 포맷은 평면마다 따로 버퍼가 있습니다. 이때는 `_MPLANE` 버퍼 형과 평면별 bytesperline을 씁니다([「평면 하나와 여러 개」](#/read/v4l2/fm-planes))
+
+## 픽셀 하나 읽기
+
+가로 4, 세로 2인 NV12 프레임입니다. Y 평면 8바이트 뒤에 Cb·Cr 평면 4바이트가 옵니다. 세로 2줄이 색차 한 줄을 함께 쓰므로 색차 평면은 한 줄뿐입니다.
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+/* NV12: Y 평면 뒤에 CbCr 평면. 두 평면 모두 한 줄이 stride 바이트 */
+static void nv12_at(const uint8_t *buf, int stride, int height, int x, int y,
+                    int *Y, int *Cb, int *Cr)
+{
+    const uint8_t *uv = buf + stride * height;          /* 색차 평면의 시작 */
+    *Y = buf[y * stride + x];
+    *Cb = uv[(y / 2) * stride + (x / 2) * 2];
+    *Cr = uv[(y / 2) * stride + (x / 2) * 2 + 1];
+}
+
+int main(void)
+{
+    enum { W = 4, H = 2 };
+    const uint8_t buf[W * H * 3 / 2] = {
+        /* Y 평면: 줄 0, 줄 1 */
+        81, 81, 41, 41,
+        81, 81, 41, 41,
+        /* CbCr 평면: 왼쪽 2x2는 빨강, 오른쪽 2x2는 파랑 */
+        90, 240, 240, 110,
+    };
+    printf("크기: %d바이트\n", (int)sizeof buf);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int Y, Cb, Cr;
+            nv12_at(buf, W, H, x, y, &Y, &Cb, &Cr);
+            printf("(%d,%d) Y'=%3d Cb=%3d Cr=%3d\n", x, y, Y, Cb, Cr);
+        }
+    return 0;
+}
+```
+
+```text
+크기: 12바이트
+(0,0) Y'= 81 Cb= 90 Cr=240
+(1,0) Y'= 81 Cb= 90 Cr=240
+(2,0) Y'= 41 Cb=240 Cr=110
+(3,0) Y'= 41 Cb=240 Cr=110
+(0,1) Y'= 81 Cb= 90 Cr=240
+(1,1) Y'= 81 Cb= 90 Cr=240
+(2,1) Y'= 41 Cb=240 Cr=110
+(3,1) Y'= 41 Cb=240 Cr=110
+```
+
+- **네 픽셀이 한 쌍을 쓴다**: 왼쪽 위 2×2가 모두 같은 Cb와 Cr을 읽었습니다
+- **색차 평면의 자리**: Y 평면 끝, 곧 `bytesperline × 세로`에서 시작합니다. 단일 평면 NV12에서는 드라이버가 두 평면 사이에 다른 틈을 두지 않습니다
+- **밝기만 쓰려면 앞 평면만**: 흑백 처리나 움직임 찾기라면 Y 평면만 읽으면 되니 YUYV보다 편합니다
+
+<Note>
+출력은 맥의 Apple clang과 우분투 24.04의 GCC 14로 돌린 것으로 둘이 같습니다. 평면의 차례와 FourCC는 커널 문서의 Planar YUV 포맷 표를 따랐습니다.
+</Note>
+
+## 정리
+
+- NV12는 Y 평면 뒤에 Cb와 Cr을 번갈아 담은 평면이 오는 4:2:0 포맷이고, YUV420은 세 평면이 따로 있다
+- 크기는 가로×세로×1.5바이트이고, 픽셀 (x, y)의 색차는 `(y / 2)`줄 `(x / 2) × 2`자리에서 읽는다
+- M이 붙은 포맷은 평면마다 버퍼가 따로라서 `_MPLANE` 버퍼 형을 쓴다
+
+## 참고 문서
+
+- [V4L2: Planar YUV formats](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-yuv-planar.html)

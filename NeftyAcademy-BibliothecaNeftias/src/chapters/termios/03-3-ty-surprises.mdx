@@ -1,0 +1,177 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '256가지 값을 보내며 하나씩 끄기: 줄 모으기, 신호, 흐름 제어, CR 바꾸기, 출력 가공이 먹는 바이트';
+export const terms = [];
+
+센서나 마이크로컨트롤러와 주고받는 것은 대개 아무 값이나 들어 있는 바이트입니다. 그런 데이터는 줄 규율이 아무것도 건드리지 않아야 온전히 오갑니다. 이 쪽은 0x00부터 0xFF까지를 한 번씩 보내면서, 무엇을 꺼야 256개가 다 닿는지를 셉니다.
+
+## 256가지 값을 보내 보면
+
+```c nocheck
+// 0x00부터 0xFF까지 한 번씩 보내고, 설정을 하나씩 끄면서 몇 개가 그대로 닿는지 센다
+#define _XOPEN_SOURCE 700
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <termios.h>
+#include <unistd.h>
+
+// fd에서 더 올 것이 없을 때까지 읽어, 값마다 몇 번 왔는지 센다
+static int drain(int fd, int seen[256]) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    unsigned char buf[512];
+    int total = 0;
+    while (poll(&p, 1, 200) > 0) {
+        const ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0)
+            break;
+        for (ssize_t i = 0; i < n; ++i)
+            ++seen[buf[i]];
+        total += (int)n;
+    }
+    return total;
+}
+
+static void report(const char* what, int total, const int seen[256]) {
+    int missing = 0;
+    printf("%-22s %3d bytes", what, total);
+    for (int v = 0; v < 256; ++v)
+        missing += seen[v] == 0;
+    if (missing == 0) {
+        printf(", every value arrived\n");
+    } else if (missing > 12) {
+        printf(", %d values never arrived\n", missing);
+    } else {
+        printf(", never arrived:");
+        for (int v = 0; v < 256; ++v)
+            if (seen[v] == 0)
+                printf(" %02X", (unsigned)v);
+        printf("\n");
+    }
+}
+
+// 새 가짜 터미널을 열어 깃발을 끄고 256가지 값을 보내 본다. inward이면 건너편에서
+// 포트로, 아니면 포트에서 건너편으로 보낸다
+static void pass(const char* what, bool inward, tcflag_t iflag_off,
+                 tcflag_t oflag_off, tcflag_t lflag_off) {
+    const int far = posix_openpt(O_RDWR | O_NOCTTY);
+    if (far < 0 || grantpt(far) < 0 || unlockpt(far) < 0)
+        exit(1);
+    const int port = open(ptsname(far), O_RDWR | O_NOCTTY);
+    struct termios t;
+    if (port < 0 || tcgetattr(port, &t) < 0)
+        exit(1);
+    t.c_iflag &= ~iflag_off;
+    t.c_oflag &= ~oflag_off;
+    t.c_lflag &= ~(lflag_off | ECHO);       // 되찍기는 늘 꺼 둔다
+    if (tcsetattr(port, TCSANOW, &t) < 0)
+        exit(1);
+
+    unsigned char all[256];
+    for (int v = 0; v < 256; ++v)
+        all[v] = (unsigned char)v;
+    if (write(inward ? far : port, all, sizeof all) != sizeof all)
+        exit(1);
+    int seen[256] = {0};
+    const int total = drain(inward ? port : far, seen);
+    report(what, total, seen);
+    close(port);
+    close(far);
+}
+
+int main(void) {
+    printf("coming in\n");
+    pass("  as opened", true, 0, 0, 0);
+    pass("  ICANON off", true, 0, 0, ICANON);
+    pass("  and ISIG off", true, 0, 0, ICANON | ISIG);
+    pass("  and IXON off", true, IXON, 0, ICANON | ISIG);
+    pass("  and ICRNL off", true, IXON | ICRNL, 0, ICANON | ISIG);
+    pass("  and IEXTEN off", true, IXON | ICRNL, 0, ICANON | ISIG | IEXTEN);
+    printf("going out\n");
+    pass("  as opened", false, 0, 0, 0);
+    pass("  OPOST off", false, 0, OPOST, 0);
+}
+```
+
+```text
+coming in
+  as opened              0 bytes, 256 values never arrived
+  ICANON off           227 bytes, 29 values never arrived
+  and ISIG off         254 bytes, never arrived: 0D 11 13
+  and IXON off         256 bytes, never arrived: 0D
+  and ICRNL off        256 bytes, every value arrived
+  and IEXTEN off       256 bytes, every value arrived
+going out
+  as opened            257 bytes, every value arrived
+  OPOST off            256 bytes, every value arrived
+```
+
+- **연 그대로는 한 바이트도 읽히지 않는다**: 캐노니컬 모드라 줄이 끝나야 읽히는데, 줄이 끝난 뒤에 온 신호 글자(0x1A, 0x1C)가 모아 둔 것을 비워 버렸습니다. 그 뒤의 값들은 줄 끝이 오지 않아 끝내 읽히지 않습니다
+- **`ICANON`을 꺼도 29개가 빠진다**: 0x03, 0x1A, 0x1C는 신호를 내는 글자입니다. 신호를 낼 때 기다리던 글자를 비우므로, 0x1C가 오는 순간 그 앞의 0x00부터 0x1B까지가 함께 사라졌습니다
+- **`ISIG`를 끄면 셋이 남는다**: 0x11과 0x13은 흐름 제어가 먹었습니다. 0x0D는 0x0A로 바뀌어 왔으므로 0x0A가 두 번 읽혔습니다
+- **`IXON`과 `ICRNL`까지 끄면 다 온다**: 256바이트가 보낸 그대로 읽힙니다
+- **나갈 때에도 바뀐다**: `OPOST`가 켜져 있으면 0x0A 앞에 0x0D가 붙어 257바이트가 나갑니다. 끄면 256바이트입니다
+
+## 꺼야 하는 것
+
+| 깃발 | 자리 | 켜져 있으면 |
+|---|---|---|
+| `ICANON` | `c_lflag` | 줄 끝이 올 때까지 읽히지 않는다 |
+| `ECHO` | `c_lflag` | 받은 것을 건너편으로 되돌려 보낸다 |
+| `ISIG` | `c_lflag` | 0x03, 0x1A, 0x1C가 사라지고 기다리던 글자가 비워진다 |
+| `IEXTEN` | `c_lflag` | 특수 글자가 몇 가지 더 먹힌다 |
+| `IXON` | `c_iflag` | 0x11과 0x13이 사라지고, 0x13 뒤로는 보내기가 멈춘다 |
+| `ICRNL` | `c_iflag` | 0x0D가 0x0A로 바뀐다 |
+| `OPOST` | `c_oflag` | 0x0A를 보내면 0x0D 0x0A가 나간다 |
+
+- **신호 글자가 가장 고약하다**: 한 바이트가 사라지는 데서 그치지 않고 그 앞에 와 있던 것까지 지웁니다. 메시지가 가끔 통째로 사라진다면 그 안에 0x03이 있었는지 봅니다
+- **0x13은 통신을 세운다**: 데이터에 0x13이 한 번 섞이면 그 뒤로 내가 보내는 것이 나가지 않습니다. 0x11이 올 때까지입니다([「흐름 제어」](#/read/termios/ua-flow))
+- **`IEXTEN`도 끈다**: 리눅스에서는 `ICANON`을 끈 뒤로 차이가 없었습니다. 같은 보기를 맥에서 돌리면 0x0F와 0x16이 `IEXTEN`을 끌 때까지 빠집니다
+- **처음에 꺼져 있는 것도 끈다**: `INLCR`(NL을 CR로), `IGNCR`(CR을 버림), `ISTRIP`(여덟째 비트를 지움) 같은 깃발은 앞서 쓴 프로그램이 켜 놓았을 수 있습니다
+
+## 한꺼번에 끄기
+
+```c frag
+#include <termios.h>
+
+// 줄 규율이 아무것도 건드리지 않게 한다. cfmakeraw가 끄는 것과 같은 목록이다
+bool make_raw(int fd) {
+    struct termios t;
+    if (tcgetattr(fd, &t) < 0)
+        return false;
+    t.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR |
+                             ICRNL | IXON);
+    t.c_oflag &= ~(tcflag_t)OPOST;
+    t.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    t.c_cflag &= ~(tcflag_t)(CSIZE | PARENB);
+    t.c_cflag |= CS8;                       // 여덟 비트를 그대로, 패리티 없이
+    return tcsetattr(fd, TCSANOW, &t) == 0;
+}
+```
+
+- **읽고, 고치고, 쓴다**: 지금의 설정을 읽어 와서 필요한 비트만 바꾸고 다시 적습니다([「tcgetattr와 tcsetattr」](#/read/termios/tm-getset))
+- **같은 일을 하는 함수가 있다**: `cfmakeraw`가 위의 다섯 줄을 한 번에 합니다([「cfmakeraw」](#/read/termios/tm-raw))
+- **글자 크기도 함께 정한다**: `CS8`이 아니면 여덟째 비트가 오가지 않습니다([「c_cflag, c_iflag, c_oflag, c_lflag」](#/read/termios/tm-flags))
+
+## 끄고 나서도 남는 일
+
+- **메시지의 경계는 없다**: 날것으로 읽으면 바이트가 오는 대로 넘어옵니다. 어디가 한 메시지인지는 프로그램이 가려야 합니다([「조각나서 들어온다」](#/read/termios/rd-partial))
+- **얼마나 기다릴지를 정한다**: 줄 단위가 아니게 되면 `read`가 언제 돌아올지를 `VMIN`과 `VTIME`이 정합니다([「VMIN과 VTIME」](#/read/termios/rd-vmin-vtime))
+- **설정은 포트에 남는다**: 프로그램이 끝나도 포트의 설정은 그대로이고, 다음에 여는 프로그램이 물려받습니다. 남이 맞춰 놓았으리라 믿지 않고 열 때마다 스스로 정합니다([「stty」](#/read/termios/tl-stty))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 clang에서 가짜 터미널로 돌렸습니다. 진짜 UART 포트가 아니지만, 바이트를 먹고 바꾸는 것은 포트의 종류와 상관없는 줄 규율입니다. 맥에서는 결과가 달라서 리눅스의 것만 실었습니다. 맥에서는 `ISIG`를 끈 줄부터 0x0F와 0x16이 더 빠졌고, `IEXTEN`을 끈 마지막 줄에서야 256개가 다 왔습니다. 신호를 낼 때 대기 줄을 비운다는 것(`NOFLSH`로 막을 수 있다), 깃발의 뜻, `cfmakeraw`가 끄는 목록은 리눅스 설명서의 termios(3)에서 읽었습니다. 설정이 포트에 남는다는 것은 커널 6.12의 tty_io.c에서 읽은 것으로, UART와 USB 시리얼 포트는 마지막으로 닫을 때 설정을 적어 두었다가 다음에 열 때 되살립니다. `make_raw`는 컴파일만 했고, 같은 목록을 쓴 가짜 터미널 시험에서 0x0D와 0x0A가 그대로 읽히는 것을 앞서 확인했습니다. {/* 확인 필요: 진짜 UART 둘을 이어 한쪽에서 256가지 값을 보내고 같은 순서로 깃발을 꺼 가며 세어 볼 것. 프로그램이 끝난 뒤 다시 열었을 때 설정이 정말 남아 있는지(stty -F로 보기), 콘솔이 쓰던 포트에서는 어떤지도 */}
+</Note>
+
+## 정리
+
+- 연 그대로의 포트는 줄 모으기, 신호, 흐름 제어, CR 바꾸기 때문에 이진 데이터를 온전히 넘기지 못한다
+- `ICANON`, `ECHO`, `ISIG`, `IEXTEN`, `IXON`, `ICRNL`, `OPOST`를 끄면 256가지 값이 그대로 오간다
+- 신호 글자는 앞에 와 있던 바이트까지 지우고, 0x13은 보내기를 멈추게 한다
+
+## 참고 문서
+
+- [리눅스 설명서: termios(3)(깃발의 뜻, NOFLSH, Raw mode)](https://man7.org/linux/man-pages/man3/termios.3.html)
+- [리눅스 커널 6.12: drivers/tty/n_tty.c(특수 글자의 처리)](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/n_tty.c)
+- [리눅스 커널 6.12: drivers/tty/tty_io.c(설정을 적어 두었다가 되살리기)](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/tty_io.c)

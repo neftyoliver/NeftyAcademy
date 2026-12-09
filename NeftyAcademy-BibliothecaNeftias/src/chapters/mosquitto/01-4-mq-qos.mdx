@@ -1,0 +1,162 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'QoS 0, 1, 2: 많아야 한 번, 적어도 한 번, 딱 한 번, 주고받는 패킷, 패킷을 잃었을 때, 구간마다';
+export const terms = [];
+
+메시지를 보낼 때 "얼마나 꼭 닿아야 하는가"를 세 단계로 고릅니다. 이것을 QoS라고 하고 0, 1, 2가 있습니다. 숫자가 클수록 주고받는 패킷이 늘고, 그 대신 잃거나 겹치는 일이 줄어듭니다. 패킷 하나를 잃었을 때 세 단계가 어떻게 다른지부터 봅니다.
+
+## 패킷을 잃으면
+
+```c
+// 세 가지 QoS에서, 패킷 하나를 잃었을 때 받는 쪽에 몇 번 전해지는지 본다
+#include <stdio.h>
+
+struct link {
+    int lose;           // 몇째 패킷을 잃을까(1부터). 0이면 잃지 않는다
+    int sent;
+};
+
+// 패킷을 보낸다. 잃으면 0, 닿으면 1
+static int send_packet(struct link* l, const char* from, const char* packet) {
+    const int lost = ++l->sent == l->lose;
+    printf("  %-8s %s%s\n", from, packet, lost ? "   <- lost" : "");
+    return !lost;
+}
+
+// 받는 쪽에 전해진 횟수를 돌려준다
+int deliver(int qos, int lose) {
+    struct link l = {lose, 0};
+    int delivered = 0, receiver_knows_id = 0;
+    printf("QoS %d, packet %d lost\n", qos, lose);
+    if (qos == 0)
+        return send_packet(&l, "sender", "PUBLISH");    // 닿았는지 알 길이 없다
+
+    for (int attempt = 0;; ++attempt) {         // 답이 올 때까지 다시 보낸다
+        if (!send_packet(&l, "sender", attempt ? "PUBLISH dup" : "PUBLISH"))
+            continue;
+        if (qos == 1) {
+            ++delivered;                        // 받을 때마다 전한다
+            if (send_packet(&l, "receiver", "PUBACK"))
+                return delivered;
+        } else {
+            if (!receiver_knows_id) {           // 이미 받은 번호면 안 전한다
+                receiver_knows_id = 1;
+                ++delivered;
+            }
+            if (send_packet(&l, "receiver", "PUBREC"))
+                break;
+        }
+    }
+    while (!(send_packet(&l, "sender", "PUBREL") &&
+             send_packet(&l, "receiver", "PUBCOMP")))
+        ;                                       // PUBREL도 답이 올 때까지
+    return delivered;
+}
+
+int main(void) {
+    printf("  delivered %d time(s)\n", deliver(0, 1));
+    printf("  delivered %d time(s)\n", deliver(1, 2));
+    printf("  delivered %d time(s)\n", deliver(2, 2));
+}
+```
+
+```text
+QoS 0, packet 1 lost
+  sender   PUBLISH   <- lost
+  delivered 0 time(s)
+QoS 1, packet 2 lost
+  sender   PUBLISH
+  receiver PUBACK   <- lost
+  sender   PUBLISH dup
+  receiver PUBACK
+  delivered 2 time(s)
+QoS 2, packet 2 lost
+  sender   PUBLISH
+  receiver PUBREC   <- lost
+  sender   PUBLISH dup
+  receiver PUBREC
+  sender   PUBREL
+  receiver PUBCOMP
+  delivered 1 time(s)
+```
+
+- **QoS 0은 보내고 잊는다**: 답을 기다리지 않습니다. 가다가 잃으면 0번 전해지고, 보낸 쪽은 모릅니다. 많아야 한 번입니다
+- **QoS 1은 답이 올 때까지 다시 보낸다**: 받는 쪽은 받았다는 답(PUBACK)을 보냅니다. 그 답을 잃으면 보낸 쪽은 못 받은 줄 알고 다시 보냅니다. 받는 쪽에는 두 번 전해집니다. 적어도 한 번입니다
+- **QoS 2는 번호를 기억해 겹침을 막는다**: 받는 쪽이 받은 번호를 기억하고 있다가, 같은 번호가 다시 오면 답만 하고 전하지 않습니다. 기억을 지워도 된다는 신호(PUBREL)와 그 답(PUBCOMP)이 더 오갑니다. 딱 한 번입니다
+- **다시 보낸 것에는 표시가 붙는다**: 보기의 `PUBLISH dup`입니다. 다시 보내는 것임을 알리는 비트입니다
+
+## 실제로 오가는 것
+
+```sh
+mosquitto_pub -h localhost -t q/test -m hi -q 1 -d -i pub1
+mosquitto_pub -h localhost -t q/test -m hi -q 2 -d -i pub2
+```
+
+```text
+Client pub1 sending CONNECT
+Client pub1 received CONNACK (0)
+Client pub1 sending PUBLISH (d0, q1, r0, m1, 'q/test', ... (2 bytes))
+Client pub1 received PUBACK (Mid: 1, RC:0)
+Client pub1 sending DISCONNECT
+
+Client pub2 sending CONNECT
+Client pub2 received CONNACK (0)
+Client pub2 sending PUBLISH (d0, q2, r0, m1, 'q/test', ... (2 bytes))
+Client pub2 received PUBREC (Mid: 1)
+Client pub2 sending PUBREL (m1)
+Client pub2 received PUBCOMP (Mid: 1, RC:0)
+Client pub2 sending DISCONNECT
+```
+
+- **`-d`가 오가는 패킷을 찍어 준다**: `-q`가 QoS이고 `-i`는 클라이언트의 이름입니다
+- **괄호 안을 읽는다**: `d0`은 다시 보낸 것이 아니라는 것, `q1`은 QoS 1, `r0`은 보관하지 않는다는 것, `m1`은 메시지의 번호입니다
+- **QoS 1은 한 번 오가고, QoS 2는 두 번 오간다**: PUBLISH와 PUBACK, 그리고 PUBLISH, PUBREC, PUBREL, PUBCOMP입니다
+- **번호가 답을 짝짓는다**: 답에는 같은 번호(Mid)가 실려 옵니다. QoS 0에는 번호가 없습니다
+
+## 구간마다 따로다
+
+```sh
+mosquitto_sub -h localhost -t q/test -q 1 -d -i sub1 &
+mosquitto_pub -h localhost -t q/test -m two -q 2 -i pub2
+```
+
+```text
+Client sub1 sending SUBSCRIBE (Mid: 1, Topic: q/test, QoS: 1, Options: 0x00)
+Client sub1 received SUBACK
+Subscribed (mid: 1): 1
+Client sub1 received PUBLISH (d0, q1, r0, m1, 'q/test', ... (3 bytes))
+Client sub1 sending PUBACK (m1, rc0)
+two
+```
+
+- **QoS는 발행자와 브로커 사이, 브로커와 구독자 사이에 따로 걸린다**: 끝에서 끝까지의 약속이 아닙니다
+- **구독할 때 "많아야 이 단계까지"를 말한다**: 구독자가 QoS 1로 구독했습니다. `Subscribed (mid: 1): 1`의 끝 숫자가 브로커가 허락한 단계입니다
+- **전해질 때에는 둘 가운데 낮은 쪽이다**: QoS 2로 발행된 메시지가 QoS 1로 구독한 쪽에는 `q1`로 왔습니다. 발행자가 딱 한 번을 골라도 구독자가 QoS 0으로 받으면 잃을 수 있습니다
+
+## 조심할 곳
+
+| QoS | 잃을 수 있나 | 겹칠 수 있나 | 오가는 패킷 |
+|---|---|---|---|
+| 0 | 그렇다 | 아니다 | 1 |
+| 1 | 아니다 | 그렇다 | 2 |
+| 2 | 아니다 | 아니다 | 4 |
+
+- **다시 보내는 것은 다시 연결했을 때다**: 규격이 꼭 다시 보내라고 하는 것은 세션을 이어서 다시 연결했을 때뿐입니다. 연결이 살아 있는 동안에는 TCP가 잃은 것을 메워 줍니다. 세션을 버리고 연결하면 QoS 1과 2도 다시 가지 않습니다([「세션과 keep-alive」](#/read/mosquitto/mq-session))
+- **QoS 1을 받는 쪽은 겹쳐도 되게 짠다**: 같은 메시지가 두 번 와도 결과가 같아야 합니다. "켜라"는 두 번 와도 되지만 "하나 올려라"는 안 됩니다
+- **"딱 한 번"은 브로커까지다**: 구독자의 프로그램이 받아서 처리하다 죽은 것까지 막아 주지는 않습니다
+- **어느 것을 고를지는 뒤에서**: ([「QoS 고르기」](#/read/mosquitto/pb-qos))
+
+<Note>
+위의 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 주고받는 차례를 흉내 낸 것이고 MQTT를 쓰지 않습니다. 아래의 명령들은 우분투 24.04에서 Mosquitto 2.0.18의 브로커를 같은 컴퓨터에 띄워 놓고 실제로 돌렸고, 화면은 그때 나온 것입니다. 세 단계의 뜻과 주고받는 패킷의 차례, 받는 쪽이 같은 번호를 다시 전하지 않는다는 것, 다시 보내야 하는 것은 세션을 이어 다시 연결했을 때뿐이라는 것, 전해지는 QoS가 발행과 구독 가운데 낮은 쪽이라는 것은 MQTT 3.1.1 규격의 3.3절, 3.8절, 4.3절, 4.4절에서 읽었습니다. 실제 통신에서 패킷을 잃게 해 다시 보내는 것을 보지는 못했습니다.
+{/* 확인 필요: 브로커와의 연결을 도중에 끊어(방화벽이나 선을 뽑아) 다시 연결한 뒤 PUBLISH 가 dup 표시와 함께 다시 가는 것을 실제로 볼 것 */}
+</Note>
+
+## 정리
+
+- QoS 0은 많아야 한 번, 1은 적어도 한 번, 2는 딱 한 번이다
+- QoS 1은 답을 잃으면 겹치고, QoS 2는 받는 쪽이 번호를 기억해 겹침을 막는다
+- QoS는 구간마다 따로 걸리고, 전해질 때에는 발행과 구독 가운데 낮은 쪽이 된다
+
+## 참고 문서
+
+- [OASIS: MQTT Version 3.1.1(4.3절: Quality of Service levels and protocol flows)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)

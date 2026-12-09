@@ -1,0 +1,110 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '세 전압의 장치들, 보내는 쪽과 받는 쪽 짝짓기, 너무 높은 전압이 입력에 하는 일, 다리를 고르는 표';
+export const terms = [];
+
+앞 쪽에서는 같은 식구끼리 이을 때의 여유를 셈했습니다. 그런데 한 프로젝트 안에는 전압이 다른 식구가 섞이기 마련입니다. 라즈베리파이는 3.3V로, 아두이노 우노는 5V로 돌고, 5V로만 도는 센서 모듈도 흔합니다. 전원이 낮은 칩들은 1.8V로 입출력하기도 합니다. 이 쪽에서는 이들을 짝지어 보고, 어디가 어떻게 어긋나는지 가립니다.
+
+## 누가 어떤 전압으로 도는가
+
+| 장치 | 입출력 전압 | 조심할 것 |
+| --- | --- | --- |
+| 라즈베리파이의 GPIO | 3.3V | 5V를 견디지 못한다 |
+| 아두이노 우노 | 5V | 문턱이 전원의 30%와 60% |
+| 초음파 센서 HC-SR04 | 5V | 에코 출력이 5V다 |
+| 74LVC 계열 논리 칩 | 1.65~5.5V | 입력이 5.5V까지 견딘다 |
+| 1.8V로 입출력하는 칩 | 1.8V | 3.3V도 너무 높다 |
+
+- **입출력 전압은 보드의 전원 전압과 다를 수 있다**: 라즈베리파이는 5V를 받지만 핀은 3.3V입니다. 모듈도 5V를 받아 안에서 3.3V로 낮춰 쓰는 것이 있으니, 핀이 내는 전압은 모듈의 설명서나 회로도로 확인합니다
+- **HC-SR04는 이미 한 번 낮췄다**: libgpiod 책의 초음파 센서는 5V 에코를 분배기로 낮춰 받았습니다([「초음파 거리 센서」](#/read/libgpiod/pj-ultrasonic)). 그 회로가 왜 그렇게 생겼는지가 다음 장입니다
+
+## 짝지어 보기
+
+보내는 쪽의 VOH·VOL과 받는 쪽의 VIH·VIL을 견주고, 보내는 쪽의 전원이 받는 쪽의 전원보다 0.3V 넘게 높으면 위험하다고 칩니다.
+
+```python
+# 보내는 쪽: VOH, VOL, 전원
+tx = {"5V": (4.44, 0.5, 5.0),
+      "3.3V": (2.4, 0.4, 3.3),
+      "1.8V": (1.35, 0.45, 1.8)}
+# 받는 쪽: VIH, VIL, 전원
+rx = {"5V CMOS": (3.5, 1.5, 5.0),
+      "5V TTL": (2.0, 0.8, 5.0),
+      "3.3V": (2.0, 0.8, 3.3),
+      "1.8V": (1.17, 0.63, 1.8)}
+
+def judge(t, r):
+    oh, ol, vt = t
+    ih, il, vr = r
+    hi, lo = oh - ih, il - ol
+    if vt > vr + 0.3:
+        return "전압이 너무 높다"
+    if hi < 0:
+        return f"HIGH 여유 {hi:.2f}V"
+    if lo < 0:
+        return f"LOW 여유 {lo:.2f}V"
+    m = min(hi, lo)
+    return f"된다, 여유 {m:.2f}V"
+
+for a in tx:
+    for b in rx:
+        j = judge(tx[a], rx[b])
+        print(f"{a:4s} → {b:7s} {j}")
+```
+
+```text
+5V   → 5V CMOS 된다, 여유 0.94V
+5V   → 5V TTL  된다, 여유 0.30V
+5V   → 3.3V    전압이 너무 높다
+5V   → 1.8V    전압이 너무 높다
+3.3V → 5V CMOS HIGH 여유 -1.10V
+3.3V → 5V TTL  된다, 여유 0.40V
+3.3V → 3.3V    된다, 여유 0.40V
+3.3V → 1.8V    전압이 너무 높다
+1.8V → 5V CMOS HIGH 여유 -2.15V
+1.8V → 5V TTL  HIGH 여유 -0.65V
+1.8V → 3.3V    HIGH 여유 -0.65V
+1.8V → 1.8V    된다, 여유 0.18V
+```
+
+- **5V를 3.3V 핀에 넣으면 안 된다**: 문턱으로만 보면 넉넉하지만, 전압이 받는 칩의 전원보다 1.7V 높습니다. 낮춰서 넣어야 합니다([「저항 분배기로 낮추기」](#/read/analog-digital/lv-divider))
+- **3.3V로는 5V CMOS 입력에 모자란다**: 보장값 2.4V는 VIH 3.5V에 1.1V가 모자랍니다. 가볍게 쓰는 출력이 3.3V 가까이 나와도 3.5V에는 닿지 않습니다. 문턱이 3.0V인 아두이노는 실제 값으로는 넘기도 하고 보장값으로는 넘지 못합니다. 될 때도 있고 안 될 때도 있는 연결입니다([「3.3V로 5V 입력 몰기」](#/read/analog-digital/lv-up))
+- **5V TTL 입력은 3.3V로도 된다**: VIH가 2.0V인 입력은 전원이 5V여도 3.3V 신호를 HIGH로 읽습니다. 74HCT, 74AHCT처럼 이름에 T가 붙은 5V 칩들이 이런 입력을 가졌고, 3.3V에서 5V로 올리는 다리로 쓰입니다
+- **1.8V는 오를 때도 내릴 때도 다리가 필요하다**: 1.8V의 VOH 1.35V는 3.3V 칩의 VIH 2.0V에 못 미치고, 3.3V는 1.8V 칩에게 너무 높습니다([「레벨 시프터 IC」](#/read/analog-digital/lv-ic))
+
+## 너무 높은 전압이 입력에 하는 일
+
+- **입력에는 보호 다이오드가 있다**: 많은 CMOS 입력에는 핀에서 전원 쪽으로, 또 GND 쪽으로 다이오드가 달려 있습니다. 정전기를 흘려보내려고 둔 것입니다. 입력이 전원보다 다이오드 하나의 전압만큼 높아지면 이 다이오드가 켜져서, 전류가 핀에서 칩의 전원으로 흘러듭니다
+- **흘러든 전류가 하는 일**: 전류가 크면 다이오드나 핀이 망가집니다. 작아도 칩의 전원을 밀어 올리거나, 꺼져 있는 칩을 신호선으로 켜려 듭니다. 이 전류를 저항으로 줄여 일부러 쓰는 방법과 그 한계는 [「다이오드 클램프와 직렬 저항」](#/read/analog-digital/lv-clamp)에서 셈합니다
+- **한계는 절대 최대 정격에 있다**: 데이터시트의 Absolute Maximum Ratings 표에 입력 전압의 한계가 적혀 있고, 흔히 "전원 + 0.3V"나 "전원 + 0.5V"의 꼴입니다. 위의 셈은 0.3V를 썼습니다
+- **견디는 입력도 있다**: 74LVC 계열은 전원이 3.3V여도 입력이 5.5V까지 견딥니다. 전원 쪽 다이오드가 없는 입력입니다. 5V 신호를 이런 칩에 넣고 그 출력을 라즈베리파이로 보내면 5V를 3.3V로 내린 셈이 됩니다
+
+## 다리를 고르는 표
+
+| 방향 | 어긋나는 것 | 볼 쪽 |
+| --- | --- | --- |
+| 5V → 3.3V, 한 방향 | 너무 높다 | [「저항 분배기로 낮추기」](#/read/analog-digital/lv-divider) |
+| 3.3V → 5V, 한 방향 | HIGH가 모자라다 | [「3.3V로 5V 입력 몰기」](#/read/analog-digital/lv-up) |
+| 양방향(I2C처럼) | 둘 다 | [「MOSFET 양방향 레벨 시프터」](#/read/analog-digital/lv-mosfet) |
+| 1.8V ↔ 3.3V, 빠른 신호 | 둘 다 | [「레벨 시프터 IC」](#/read/analog-digital/lv-ic) |
+| GND까지 떼어야 할 때 | 접지가 다르다 | [「옵토커플러로 떼어 놓기」](#/read/analog-digital/lv-opto) |
+
+- **먼저 방향을 센다**: 신호가 한쪽으로만 가는지, 같은 선으로 오가는지가 고르는 첫 기준입니다. UART의 TX와 RX는 선마다 한 방향이고, I2C의 SDA는 한 선으로 오갑니다
+- **다음은 속도다**: 분배기와 MOSFET 다리는 저항과 선의 커패시턴스가 속도를 정합니다. 수 MHz가 넘는 SPI 같은 신호에는 IC가 낫습니다
+
+<Note>
+짝짓기의 숫자는 앞 쪽과 같은 TI와 JEDEC의 대푯값입니다. "전원 + 0.3V"는 흔한 절대 최대 정격의 꼴을 빌린 것이고 칩마다 다릅니다. 74LVC의 입력이 5.5V까지 견딘다는 것은 TI의 SN74LVC1G04 데이터시트에서 확인했습니다. 라즈베리파이의 SoC 입력에 보호 다이오드가 어떻게 달려 있는지는 공개된 문서에서 확인하지 못했습니다. 다만 5V를 넣으면 안 된다는 것은 여러 문서가 같게 말합니다.
+</Note>
+
+## 정리
+
+- 5V를 3.3V 핀에 넣으면 문턱은 맞아도 전압이 너무 높다. 3.3V로 5V CMOS 입력을 몰면 HIGH가 모자란다
+- VIH가 2.0V인 5V TTL 입력(74HCT, 74AHCT)은 3.3V로도 몰 수 있고, 74LVC의 입력은 3.3V로 돌면서 5.5V를 견딘다
+- 다리는 방향(한쪽인가, 오가는가)과 속도로 고른다. 접지까지 떼어야 하면 옵토커플러다
+
+## 참고 문서
+
+- [element14: Raspberry Pi GPIO Expansion(GPIO의 전압이 3.3V이고 5V를 견디지 못한다는 것)](https://community.element14.com/products/devtools/technicallibrary/w/documents/9650/raspberry-pi-gpio-expansion---low-level-peripherals)
+- [SparkFun: Preassembled 40-pin Pi Wedge Hookup Guide(라즈베리파이가 3.3V 논리이고 5V 장치에는 레벨 시프터를 쓰라는 것)](https://learn.sparkfun.com/tutorials/preassembled-40-pin-pi-wedge-hookup-guide/logic-levels-and-power)
+- [Texas Instruments: SN74LVC1G04(입력이 5.5V까지 견뎌 낮은 전원 쪽으로 내릴 수 있다는 것, 전원별 VIH와 VIL)](https://www.ti.com/product/SN74LVC1G04)
+- [Texas Instruments: Logic Guide(5V TTL 문턱의 계열 AHCT, HCT, ACT와 5V CMOS 계열 HC, AHC, AC)](https://www.ti.com/lit/sdyu001)

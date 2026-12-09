@@ -1,0 +1,165 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '재는 방식 정하기: 세 가지 모드, 겹쳐 재는 횟수, 거르개와 쉬는 시간, 쓰는 순서';
+export const terms = [];
+
+켜진 직후의 BME280은 잠들어 있고, 아무것도 재지 않습니다. 재게 하려면 설정 레지스터 셋에 값을 써야 합니다. 습도의 `ctrl_hum`(0xF2), 온도와 기압과 모드의 `ctrl_meas`(0xF4), 거르개와 쉬는 시간의 `config`(0xF5)입니다. 이 쪽은 그 칸들의 뜻과, 써 넣는 순서를 봅니다.
+
+## 세 가지 모드
+
+| `mode` 칸 | 이름 | 하는 일 |
+| --- | --- | --- |
+| 00 | sleep | 재지 않는다. 전류를 가장 적게 쓴다 |
+| 01, 10 | forced | 한 번 재고 스스로 sleep으로 돌아간다 |
+| 11 | normal | 재고, 정한 시간만큼 쉬기를 되풀이한다 |
+
+- **forced는 시킬 때마다 한 번이다**: 다음 값을 얻으려면 `ctrl_meas`에 forced를 다시 써야 합니다. 프로그램이 재는 때를 정합니다
+- **normal은 칩이 알아서 돈다**: 프로그램은 읽기만 하면 됩니다. 언제 읽어도 가장 최근에 끝난 측정값이 나옵니다
+- **잠든 동안의 전류**: 0.1µA쯤입니다. 가끔만 재는 장치라면 forced가 전지를 아낍니다
+
+## 겹쳐 재기
+
+| 칸의 값 | 뜻 |
+| --- | --- |
+| 000 | 재지 않는다 |
+| 001, 010, 011, 100 | 1번, 2번, 4번, 8번 |
+| 101과 그 위 | 16번 |
+
+- **칸이 셋이다**: `ctrl_meas`의 `osrs_t`가 온도, `osrs_p`가 기압, `ctrl_hum`의 `osrs_h`가 습도입니다. 따로따로 정합니다
+- **여러 번 재어 고르게 한다**: 겹치는 횟수를 늘리면 값의 잡음이 줄고, 재는 시간과 전류가 늡니다
+- **0이면 건너뛴다**: 그 값은 재지 않고, 읽으면 온도와 기압은 0x80000, 습도는 0x8000이 나옵니다. 필요 없는 값을 건너뛰면 시간이 줍니다
+- **온도는 건너뛰지 않는다**: 기압과 습도를 계산하는 식이 온도를 씁니다([「보상식 계산」](#/read/i2c-dev/sn-compensate))
+
+## 거르개와 쉬는 시간
+
+- **거르개(`filter`)**: 앞의 값들과 섞어 갑작스러운 변화를 눅이는 장치입니다. 문이 쾅 닫힐 때의 기압 변화 같은 것을 걸러 냅니다. 칸의 값 0이 끔이고 1, 2, 3, 4가 계수 2, 4, 8, 16입니다. 계수가 클수록 느리게 따라갑니다
+- **온도와 기압에만 걸린다**: 습도에는 거르개가 없습니다
+- **쉬는 시간(`t_sb`)**: normal 모드에서 한 번 재고 다음 번까지 쉬는 시간입니다. 칸의 값 0부터 7이 0.5, 62.5, 125, 250, 500, 1000, 10, 20ms입니다. 차례대로 커지지 않는다는 것에 주의합니다
+- **forced에서는 쉬는 시간이 뜻이 없다**: 한 번 재면 잠들기 때문입니다
+
+## 값을 짓는다
+
+```c
+// 설정 레지스터 셋에 쓸 값을 칸에서 짓고, 한 번 재는 데 걸리는 시간을 셈한다
+#include <stdint.h>
+#include <stdio.h>
+
+// 겹쳐 재는 횟수의 칸에 넣는 값: 0은 재지 않음, 1~5가 1, 2, 4, 8, 16번
+enum { SKIP = 0, X1 = 1, X2 = 2, X4 = 3, X8 = 4, X16 = 5 };
+enum { MODE_SLEEP = 0, MODE_FORCED = 1, MODE_NORMAL = 3 };
+
+struct settings {
+    unsigned osrs_t, osrs_p, osrs_h;    // 온도, 기압, 습도를 겹쳐 재는 횟수의 칸
+    unsigned mode;
+    unsigned standby;    // config의 t_sb 칸(쉬는 시간)
+    unsigned filter;     // config의 filter 칸
+};
+
+static uint8_t ctrl_hum(struct settings s) { return (uint8_t)(s.osrs_h & 7); }
+static uint8_t ctrl_meas(struct settings s) {
+    return (uint8_t)((s.osrs_t & 7) << 5 | (s.osrs_p & 7) << 2 | (s.mode & 3));
+}
+static uint8_t config(struct settings s) {
+    return (uint8_t)((s.standby & 7) << 5 | (s.filter & 7) << 2);
+}
+
+// 칸의 값을 실제 횟수로: 0, 1, 2, 4, 8, 16
+static int times(unsigned code) {
+    if (code == 0)
+        return 0;
+    return 1 << (code > 5 ? 4 : code - 1);
+}
+
+// 한 번 재는 데 걸리는 가장 긴 시간(ms). 데이터시트의 식
+static double measure_ms_max(struct settings s) {
+    double ms = 1.25;
+    if (s.osrs_t)
+        ms += 2.3 * times(s.osrs_t);
+    if (s.osrs_p)
+        ms += 2.3 * times(s.osrs_p) + 0.575;
+    if (s.osrs_h)
+        ms += 2.3 * times(s.osrs_h) + 0.575;
+    return ms;
+}
+
+static void show(const char* name, struct settings s) {
+    printf("%s\n", name);
+    printf("  ctrl_hum 0x%02X, ctrl_meas 0x%02X, config 0x%02X, ", ctrl_hum(s),
+           ctrl_meas(s), config(s));
+    printf("재는 시간 %.1fms까지\n", measure_ms_max(s));
+}
+
+int main(void) {
+    show("한 번씩 시켜서 재기(모두 1번씩)",
+         (struct settings){X1, X1, X1, MODE_FORCED, 0, 0});
+    show("스스로 되풀이해 재기(모두 1번씩, 1초 쉬고)",
+         (struct settings){X1, X1, X1, MODE_NORMAL, 5, 0});
+    show("기압을 곱게(기압 16번, 온도 2번, 거르개 16)",
+         (struct settings){X2, X16, X1, MODE_NORMAL, 0, 4});
+}
+```
+
+```text
+한 번씩 시켜서 재기(모두 1번씩)
+  ctrl_hum 0x01, ctrl_meas 0x25, config 0x00, 재는 시간 9.3ms까지
+스스로 되풀이해 재기(모두 1번씩, 1초 쉬고)
+  ctrl_hum 0x01, ctrl_meas 0x27, config 0xA0, 재는 시간 9.3ms까지
+기압을 곱게(기압 16번, 온도 2번, 거르개 16)
+  ctrl_hum 0x01, ctrl_meas 0x57, config 0x10, 재는 시간 46.1ms까지
+```
+
+- **0x25**: 온도 001, 기압 001, 모드 01을 이어 붙인 `001 001 01`입니다. 이 장이 쓸 값입니다
+- **0x27**: 모드만 11로 바뀐 것입니다. `config`의 0xA0은 쉬는 시간 101(1000ms)을 위 세 비트에 넣은 값입니다
+- **0x57과 0x10**: 온도 010(2번), 기압 101(16번), 모드 11이고, `config`는 거르개 100(계수 16)에 쉬는 시간 000(0.5ms)입니다. 데이터시트가 실내에서 높이의 변화를 따라갈 때 쓰라고 적은 설정입니다
+- **`ctrl_hum`은 셋 다 0x01**: 습도를 1번 잽니다
+
+## 재는 데 걸리는 시간
+
+- **식이 있다**: 가장 길게는 `1.25 + 2.3×온도 횟수 + (2.3×기압 횟수 + 0.575) + (2.3×습도 횟수 + 0.575)` ms입니다. 건너뛰는 값의 괄호는 통째로 빠집니다
+- **모두 1번이면 9.3ms**: forced로 시킨 뒤 이만큼 기다리면 값이 나와 있습니다
+- **16번 겹치면 46ms**: 셋째 설정은 한 번 재는 데만 46ms까지 걸립니다. 쉬는 시간 0.5ms를 더해도 한 바퀴가 그쯤이라, 1초에 스무 번 남짓 새 값이 나옵니다(데이터시트는 보통 값으로 25번이라고 적습니다)
+- **normal의 한 바퀴**: 재는 시간에 쉬는 시간을 더한 것입니다. 둘째 설정은 1초 남짓마다 새 값이 나옵니다
+
+## 쓰는 순서
+
+```c nocheck frag
+#include <stddef.h>
+#include <stdint.h>
+
+int reg_write(int fd, int address, uint8_t reg, const uint8_t* data, size_t len);
+
+// 잠든 칩에 설정을 쓰고 한 번 재게 시킨다
+int start_forced(int fd, int address) {
+    const uint8_t config = 0x00, hum = 0x01, meas = 0x25;
+    if (reg_write(fd, address, 0xF5, &config, 1) < 0)    // 잠든 동안에 쓴다
+        return -1;
+    if (reg_write(fd, address, 0xF2, &hum, 1) < 0)       // 아직 적용되지 않는다
+        return -1;
+    return reg_write(fd, address, 0xF4, &meas, 1);       // 이때 함께 적용된다
+}
+```
+
+- **`ctrl_hum`이 먼저, `ctrl_meas`가 나중**: `ctrl_hum`에 쓴 값은 그 뒤에 `ctrl_meas`를 써야 적용됩니다. 순서를 바꾸면 습도 설정이 한 박자 늦게 들어갑니다
+- **`config`는 잠든 동안에**: normal 모드로 도는 중에 `config`에 쓴 것은 무시될 수 있다고 데이터시트가 적습니다. 잠든 동안에 쓴 것은 무시되지 않습니다
+- **모드는 맨 끝에**: 모드가 든 `ctrl_meas`를 마지막에 쓰면 두 조건이 함께 지켜집니다
+- **한 전송으로 묶으려면 번호와 값을 짝지어**: 이 칩은 쓰기에서 번호가 저절로 넘어가지 않습니다. 여러 레지스터를 한 전송으로 쓰려면 `F5 00 F2 01 F4 25`처럼 번호와 값을 번갈아 보냅니다([「여러 바이트와 자동 증가」](#/read/i2c-dev/rg-multi))
+
+## 어느 쪽을 고르나
+
+- **가끔 재면 forced**: 데이터시트가 날씨 관측에 권하는 설정은 forced에 모두 1번, 거르개 끔, 1분에 한 번입니다. 이때 평균 전류가 0.16µA라고 적습니다
+- **빠르게 따라가야 하면 normal**: 위의 셋째 설정이 그것이고, 전류는 633µA로 적혀 있습니다
+- **이 장은 forced를 쓴다**: 1초에 한 번 재는 데는 forced로 넉넉하고, 재는 때를 프로그램이 정하므로 읽은 값이 언제의 것인지가 분명합니다([「주기적으로 재기」](#/read/i2c-dev/sn-loop))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 둘째 코드는 조각이라 컴파일만 했습니다. 모드의 표, 겹쳐 재는 횟수의 표와 건너뛴 값, 거르개의 계수와 습도에는 없다는 것, 쉬는 시간의 표, 재는 시간의 식, `ctrl_hum`과 `config`의 쓰는 조건, 잠든 동안의 전류, 두 가지 권장 설정과 그 전류는 Bosch의 BME280 데이터시트 1.6판에서 확인했습니다. "모드를 맨 끝에 쓴다"는 순서는 그 두 조건에서 제가 끌어낸 것입니다. {/* 확인 필요: BME280 모듈에서 start_forced를 돌린 뒤 10ms 지나 0xF7~0xFE를 읽어 0x80000이 아닌 값이 나오는지 볼 것. ctrl_hum을 ctrl_meas보다 나중에 쓰면 습도가 한 번 늦게 바뀌는지도 */}
+</Note>
+
+## 정리
+
+- 모드는 sleep, forced, normal의 셋이고, forced는 시킬 때마다 한 번 재고 잠든다
+- 온도, 기압, 습도를 몇 번 겹쳐 잴지 따로 정하고, 그에 따라 재는 시간이 정해진다(모두 1번이면 9.3ms까지)
+- `config`는 잠든 동안에, `ctrl_hum`은 `ctrl_meas`보다 먼저 쓴다
+
+## 참고 문서
+
+- [Bosch Sensortec: BME280 데이터시트 1.6판(센서의 모드, 재는 시간, 권장 설정, ctrl_hum과 ctrl_meas와 config)](https://cdn.sparkfun.com/assets/5/3/0/f/7/BME280_Datasheet.pdf)

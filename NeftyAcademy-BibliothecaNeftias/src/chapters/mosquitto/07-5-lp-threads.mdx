@@ -1,0 +1,229 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '여러 스레드에서 한 클라이언트 쓰기: 불러도 되는 것, 내가 지킬 것, mosquitto_threaded_set';
+export const terms = [];
+
+루프를 스레드에 맡기는 순간 프로그램은 스레드가 둘 이상이 됩니다. 일꾼 스레드들이 저마다 발행하고, 콜백은 루프의 스레드에서 불립니다. libmosquitto의 함수들은 여러 스레드에서 불러도 되게 만들어져 있습니다. 지켜야 하는 것은 내 쪽의 것입니다. 콜백과 다른 스레드가 함께 만지는 내 변수입니다.
+
+## 넷이서 한 클라이언트로
+
+```c nocheck pkg=libmosquitto flags=-pthread
+#define _POSIX_C_SOURCE 200809L
+#include <mosquitto.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+#define WORKERS 4
+#define PER_WORKER 250
+
+struct app {
+    struct mosquitto *mosq;
+    atomic_bool ready;
+    atomic_int acknowledged;
+
+    pthread_mutex_t lock;       /* 아래의 셋을 지킨다 */
+    int received[WORKERS];
+    int last_seen[WORKERS];
+    int out_of_order;
+};
+
+struct job {
+    struct app *app;
+    int worker;
+};
+
+static void on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)obj;
+    if (rc == 0) {
+        mosquitto_subscribe(mosq, NULL, "demo/threads/+", 1);
+    }
+}
+
+static void on_subscribe(struct mosquitto *mosq, void *obj, int mid,
+                         int qos_count, const int *granted_qos)
+{
+    (void)mosq;
+    (void)mid;
+    (void)qos_count;
+    (void)granted_qos;
+    atomic_store(&((struct app *)obj)->ready, true);
+}
+
+static void on_publish(struct mosquitto *mosq, void *obj, int mid)
+{
+    (void)mosq;
+    (void)mid;
+    atomic_fetch_add(&((struct app *)obj)->acknowledged, 1);
+}
+
+/* 루프의 스레드에서 불린다. main 과 함께 보는 것은 잠그고 만진다 */
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message)
+{
+    struct app *app = obj;
+    char text[16] = {0};
+    int worker = message->topic[sizeof "demo/threads/" - 1] - '0';
+
+    (void)mosq;
+    if (worker < 0 || worker >= WORKERS || message->payloadlen <= 0
+        || (size_t)message->payloadlen >= sizeof text) {
+        return;
+    }
+    for (int i = 0; i < message->payloadlen; i++) {
+        text[i] = ((const char *)message->payload)[i];
+    }
+    int number = atoi(text);
+
+    pthread_mutex_lock(&app->lock);
+    app->received[worker]++;
+    if (number != app->last_seen[worker] + 1) {
+        app->out_of_order++;
+    }
+    app->last_seen[worker] = number;
+    pthread_mutex_unlock(&app->lock);
+}
+
+/* 일꾼: 제 토픽에 1 부터 차례로 발행한다 */
+static void *work(void *arg)
+{
+    struct job *job = arg;
+    char topic[32];
+
+    snprintf(topic, sizeof topic, "demo/threads/%d", job->worker);
+    for (int n = 1; n <= PER_WORKER; n++) {
+        char text[16];
+        int length = snprintf(text, sizeof text, "%d", n);
+
+        mosquitto_publish(job->app->mosq, NULL, topic, length, text, 1, false);
+    }
+    return NULL;
+}
+
+static void sleep_ms(long ms)
+{
+    nanosleep(&(struct timespec){.tv_nsec = ms * 1000000L}, NULL);
+}
+
+int main(void)
+{
+    static struct app app;
+    const int total = WORKERS * PER_WORKER;
+
+    pthread_mutex_init(&app.lock, NULL);
+    mosquitto_lib_init();
+    app.mosq = mosquitto_new("lp-threads", true, &app);
+    mosquitto_connect_callback_set(app.mosq, on_connect);
+    mosquitto_subscribe_callback_set(app.mosq, on_subscribe);
+    mosquitto_publish_callback_set(app.mosq, on_publish);
+    mosquitto_message_callback_set(app.mosq, on_message);
+    mosquitto_loop_start(app.mosq);
+    mosquitto_connect_async(app.mosq, "localhost", 1883, 60);
+    for (int i = 0; i < 500 && !atomic_load(&app.ready); i++) {
+        sleep_ms(10);
+    }
+
+    pthread_t threads[WORKERS];
+    struct job jobs[WORKERS];
+    for (int i = 0; i < WORKERS; i++) {
+        jobs[i] = (struct job){.app = &app, .worker = i};
+        pthread_create(&threads[i], NULL, work, &jobs[i]);
+    }
+    for (int i = 0; i < WORKERS; i++) {
+        pthread_join(threads[i], NULL);
+    }
+    printf("%d workers published %d each\n", WORKERS, PER_WORKER);
+
+    int received = 0;
+    for (int i = 0; i < 1000 && received < total; i++) {
+        sleep_ms(10);
+        pthread_mutex_lock(&app.lock);
+        received = 0;
+        for (int w = 0; w < WORKERS; w++) {
+            received += app.received[w];
+        }
+        pthread_mutex_unlock(&app.lock);
+    }
+
+    mosquitto_disconnect(app.mosq);
+    mosquitto_loop_stop(app.mosq, false);
+
+    printf("acknowledged: %d\n", atomic_load(&app.acknowledged));
+    for (int w = 0; w < WORKERS; w++) {
+        printf("worker %d: received %d, last %d\n", w, app.received[w],
+               app.last_seen[w]);
+    }
+    printf("out of order: %d\n", app.out_of_order);
+
+    mosquitto_destroy(app.mosq);
+    mosquitto_lib_cleanup();
+    pthread_mutex_destroy(&app.lock);
+    return 0;
+}
+```
+
+```text
+4 workers published 250 each
+acknowledged: 1000
+worker 0: received 250, last 250
+worker 1: received 250, last 250
+worker 2: received 250, last 250
+worker 3: received 250, last 250
+out of order: 0
+```
+
+- **일꾼 넷이 같은 `struct mosquitto`로 발행했다**: 저마다 250개씩, 모두 1000개입니다. 잠그지 않고 `mosquitto_publish`를 불렀고, PUBACK이 1000개 왔습니다
+- **하나도 빠지거나 겹치지 않았다**: 같은 클라이언트가 구독해서 세어 보니 일꾼마다 250개를 받았습니다
+- **한 일꾼이 보낸 것끼리는 차례가 지켜졌다**: 받은 수가 앞의 수보다 1 크지 않은 때를 셌는데 0입니다. 다른 일꾼의 것과는 섞여 옵니다
+- **콜백은 루프의 스레드 하나에서만 불린다**: 그래서 메시지 콜백끼리는 겹쳐 돌지 않습니다. 겹치는 것은 콜백과 `main`, 콜백과 일꾼입니다
+- **함께 보는 것은 뮤텍스로 지켰다**: `received`와 `last_seen`은 콜백이 쓰고 `main`이 읽습니다. 양쪽 모두 잠그고 만집니다
+- **수 하나는 `atomic`으로 충분하다**: `ready`와 `acknowledged`가 그렇습니다
+
+## 불러도 되는 것
+
+| 함수 | 여러 스레드에서 |
+|---|---|
+| `mosquitto_publish`, `mosquitto_subscribe`, `mosquitto_unsubscribe` | 된다 |
+| `mosquitto_disconnect` | 된다 |
+| `mosquitto_lib_init` | 안 된다. 스레드를 만들기 전에 한 번 |
+| `mosquitto_loop`와 그 갈래 | 한 스레드에서만 돌린다 |
+| `mosquitto_destroy` | 다른 스레드가 쓰고 있지 않을 때에만 |
+
+- **헤더가 스레드에 안전하다고 적는다**: `mosquitto_lib_init`만 빼고입니다. 라이브러리가 스레드 지원 없이 지어졌다면 그렇지 않다고도 적는데, 배포판의 꾸러미는 스레드 지원이 들어 있습니다
+- **루프는 한 스레드의 것이다**: `mosquitto_loop_start`를 불렀다면 내 쪽에서 `mosquitto_loop`를 또 부르지 않습니다
+- **없애기 전에 모두 멈춘다**: 일꾼을 다 거두고, 끊고, `mosquitto_loop_stop`으로 루프의 스레드를 거둔 뒤에 `mosquitto_destroy`를 부릅니다. 보기의 끝이 그 차례입니다([「loop_start」](#/read/mosquitto/lp-start))
+
+## 내가 지킬 것
+
+- **콜백에 건넨 포인터가 가리키는 것**: `mosquitto_new`의 셋째 인자로 준 구조체는 콜백과 다른 스레드가 함께 봅니다. 필드마다 누가 쓰고 누가 읽는지 정해 둡니다
+- **콜백에서 받은 메시지를 넘길 때**: 베껴서 줄에 넣고, 줄은 뮤텍스로 지킵니다. 꺼내는 스레드를 깨우려면 조건 변수를 함께 씁니다([「메시지 콜백」](#/read/mosquitto/sb-message))
+- **콜백에서 잠그고 오래 있지 않는다**: 콜백이 뮤텍스를 기다리는 동안 루프가 멈춥니다. 잠근 채로 느린 일을 하는 스레드가 있으면 네트워크까지 느려집니다
+- **콜백 안에서 잠근 채로 라이브러리를 부를 때 조심한다**: 다른 스레드가 그 뮤텍스를 기다리는 콜백을 기다리게 되면 서로 물립니다. 잠그는 구간에서는 내 것만 만지고, 풀고 나서 발행합니다
+- **스레드 검사기로 돌려 본다**: `-fsanitize=thread`로 지으면 잠그지 않고 함께 만진 곳을 알려 줍니다. 보기는 경고 없이 돌았습니다
+
+## `mosquitto_threaded_set`
+
+- **내가 만든 스레드에서 `mosquitto_loop`를 돌릴 때 부른다**: `mosquitto_loop_start`를 쓰지 않고, 직접 만든 스레드가 루프를 돌리고 다른 스레드가 발행하는 꼴입니다. `mosquitto_threaded_set(mosq, true)`로 스레드를 쓴다고 알려 줍니다
+- **알리지 않으면 깨진다고 헤더가 적는다**: 라이브러리는 스레드가 하나일 때 일을 줄이는 지름길을 씁니다. 발행한 자리에서 바로 소켓에 쓰는 것이 그 하나입니다. 두 스레드가 그렇게 하면 겹칩니다
+- **`mosquitto_loop_start`는 스스로 알린다**: 따로 부를 것이 없습니다
+- **한 스레드에서 다 한다면 부르지 않는다**: [「loop를 직접 돌리기」](#/read/mosquitto/lp-manual)의 꼴에서는 필요 없습니다
+
+<Note>
+보기는 우분투 24.04(x86-64)에서 GCC 14와 clang 18로 지어, 같은 컴퓨터의 Mosquitto 2.0.18 브로커에 대고 아홉 번쯤 돌렸고 출력이 같았습니다. GCC의 스레드 검사기로 세 번 돌려 경고가 없었습니다. 처음에는 C11의 `threads.h`로 짰는데, 그 판은 스레드 검사기 아래에서 검사기 자체가 죽어서(`thrd_create`를 검사기가 알아보지 못하는 것으로 보입니다) POSIX 스레드로 바꿨습니다. 검사기 없이는 두 판의 출력이 같았습니다. 스레드에 안전하다는 것과 `mosquitto_threaded_set`의 뜻은 헤더(mosquitto.h)의 주석에서 읽었습니다. 발행한 자리에서 바로 쓰는 지름길은 소스(lib/packet_mosq.c)에서 읽었습니다. 표의 `mosquitto_destroy`와 `mosquitto_loop`의 줄은 헤더에 그대로 있는 말이 아니라 얼개에서 따져 적은 것입니다. `mosquitto_threaded_set` 없이 두 스레드로 돌려 깨뜨려 보지는 않았습니다.
+{/* 확인 필요: 한 일꾼의 차례가 지켜지는 것은 1000개를 아홉 번 돌려 본 것일 뿐 보장으로 읽은 것이 아니다. 발행이 훨씬 많을 때와 QoS 0, 2 에서도 볼 것. 라즈베리파이(코어 넷)에서 돌려 볼 것 */}
+</Note>
+
+## 정리
+
+- `mosquitto_publish`를 비롯한 함수들은 여러 스레드에서 불러도 된다. `mosquitto_lib_init`만 스레드를 만들기 전에 부른다
+- 콜백은 루프의 스레드에서 불린다. 콜백과 다른 스레드가 함께 만지는 내 변수는 뮤텍스나 `atomic`으로 지킨다
+- 내가 만든 스레드로 루프를 돌린다면 `mosquitto_threaded_set(mosq, true)`를 부른다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mosquitto.h(Threads, mosquitto_threaded_set)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Mosquitto 2.0.18: lib/packet_mosq.c(packet__queue)](https://github.com/eclipse/mosquitto/blob/v2.0.18/lib/packet_mosq.c)
+- [Mosquitto 2.0.18: lib/thread_mosq.c](https://github.com/eclipse/mosquitto/blob/v2.0.18/lib/thread_mosq.c)

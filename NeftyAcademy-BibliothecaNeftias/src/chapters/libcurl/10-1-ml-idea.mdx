@@ -1,0 +1,120 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '한 스레드에서 여러 전송을 함께 돌리는 multi, perform과 poll의 고리, info_read, PRIVATE';
+export const terms = ['curl_multi_perform', 'curl_multi_info_read', 'curl_multi_add_handle'];
+
+easy의 perform은 전송 하나가 끝날 때까지 막습니다. 1초 걸리는 요청 셋을 차례로 보내면 3초가 걸립니다. multi 인터페이스는 easy 핸들 여럿을 한 스레드에서 함께 돌립니다. 기다리는 시간이 겹치므로 셋을 1초쯤에 끝낼 수 있습니다. 시험 서버의 `/slow?s=1`은 1초 쉬었다가 답합니다.
+
+## 셋을 한꺼번에
+
+```c pkg=libcurl httpd
+#define _POSIX_C_SOURCE 200809L /* clock_gettime */
+#include <stdio.h>
+#include <time.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+static double now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURLM *m = curl_multi_init();
+    if (!m)
+        return 1;
+
+    /* 1초씩 걸리는 전송 셋을 multi에 넣는다 */
+    CURL *h[3];
+    for (int i = 0; i < 3; i++) {
+        h[i] = curl_easy_init();
+        if (!h[i])
+            return 1;
+        curl_easy_setopt(h[i], CURLOPT_URL, "http://127.0.0.1:8765/slow?s=1");
+        curl_easy_setopt(h[i], CURLOPT_WRITEFUNCTION, discard);
+        /* 몇 번째 전송인지 핸들에 붙여 둔다 */
+        curl_easy_setopt(h[i], CURLOPT_PRIVATE, (void *)(long)i);
+        curl_multi_add_handle(m, h[i]);
+    }
+
+    double start = now();
+    int running = 1;
+    CURLcode result[3];
+    while (running) {
+        /* 할 수 있는 만큼 하고 바로 돌아온다 */
+        CURLMcode mc = curl_multi_perform(m, &running);
+        /* 할 일이 생길 때까지(많아야 1초) 잔다 */
+        if (mc == CURLM_OK && running)
+            mc = curl_multi_poll(m, NULL, 0, 1000, NULL);
+        if (mc != CURLM_OK) {
+            fprintf(stderr, "%s\n", curl_multi_strerror(mc));
+            break;
+        }
+        CURLMsg *msg;
+        int left;
+        while ((msg = curl_multi_info_read(m, &left)))     /* 끝난 전송을 줍는다 */
+            if (msg->msg == CURLMSG_DONE) {
+                void *p;
+                curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &p);
+                result[(long)p] = msg->data.result;
+            }
+    }
+    double wall = now() - start;
+
+    for (int i = 0; i < 3; i++) {
+        printf("전송 %d: 결과 %d\n", i, (int)result[i]);
+        curl_multi_remove_handle(m, h[i]);
+        curl_easy_cleanup(h[i]);
+    }
+    printf("셋이 1.8초 안에 다 끝남: %s\n", wall < 1.8 ? "예" : "아니오");
+
+    curl_multi_cleanup(m);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+전송 0: 결과 0
+전송 1: 결과 0
+전송 2: 결과 0
+셋이 1.8초 안에 다 끝남: 예
+```
+
+- **easy 핸들을 multi에 넣는다**: 옵션은 easy 핸들에 거는 그대로이고, perform 대신 `curl_multi_add_handle`로 넣습니다. 넣은 핸들로는 easy의 perform을 부르지 않습니다
+- **perform과 poll이 고리를 이룬다**: `curl_multi_perform`은 지금 할 수 있는 일만 하고 바로 돌아오며, 아직 도는 전송의 수를 running에 적습니다. `curl_multi_poll`은 소켓에 일이 생기거나 시간이 될 때까지 잡니다(7.66.0부터)
+- **끝난 것은 info_read로 줍는다**: `CURLMSG_DONE`이 오면 그 전송의 결과가 `data.result`에 있습니다. 끝나는 차례는 그때그때 다르니, `CURLOPT_PRIVATE`로 붙여 둔 번호로 어느 전송인지 가립니다
+- **오류는 둘로 나뉜다**: multi 함수의 실패는 `CURLMcode`(설명은 `curl_multi_strerror`)이고, 각 전송의 실패는 info_read로 받는 `CURLcode`입니다
+- **정리하는 차례**: 핸들을 multi에서 빼고(`curl_multi_remove_handle`), easy를 정리한 뒤, 마지막에 multi를 정리합니다
+
+## 언제 multi를 쓰나
+
+- **여러 서버나 여러 파일을 함께 받을 때**: 스레드를 늘리지 않고도 기다림을 겹칩니다. 작은 기기에서 스레드보다 가볍습니다
+- **기다리는 동안 다른 일을 할 때**: poll의 시간제한을 짧게 두고, 돌아올 때마다 버튼이나 센서를 봅니다. 다른 스레드가 깨우게 할 수도 있습니다([「curl_multi_poll」](#/read/libcurl/ml-poll))
+- **이미 이벤트 루프가 있을 때**: GUI나 서버 프로그램처럼 루프를 이미 가진 프로그램은 libcurl의 소켓을 그 루프에 넣습니다([「multi_socket과 이벤트 루프」](#/read/libcurl/ml-socket))
+- **multi 안에서는 저절로 나눈다**: 같은 multi의 핸들들은 연결 캐시와 DNS 캐시를 함께 씁니다. 연결 캐시의 크기는 `CURLMOPT_MAXCONNECTS`로 정합니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 걸린 시간은 돌릴 때마다 달라서 "1.8초 안"처럼 넉넉한 기준만 찍었고, 셋을 차례로 받으면 3초가 넘습니다. multi 함수들의 약속은 libcurl 8.7.1의 설명서(libcurl-multi, curl_multi_perform, curl_multi_poll, curl_multi_info_read)를 따랐습니다.
+</Note>
+
+## 정리
+
+- multi는 easy 핸들 여럿을 한 스레드에서 함께 돌린다. `curl_multi_add_handle`로 넣고 perform 대신 고리를 돈다
+- 고리는 `curl_multi_perform`(할 만큼 하고 돌아옴)과 `curl_multi_poll`(일이 생길 때까지 잠)이고, 끝난 전송은 `curl_multi_info_read`로 줍는다
+- 끝나는 차례는 정해져 있지 않으니 PRIVATE로 가리고, 빼고 정리하고 multi를 마지막에 정리한다
+
+## 참고 문서
+
+- [libcurl-multi(멀티 인터페이스 안내)](https://curl.se/libcurl/c/libcurl-multi.html)
+- [curl_multi_perform](https://curl.se/libcurl/c/curl_multi_perform.html)
+- [curl_multi_info_read](https://curl.se/libcurl/c/curl_multi_info_read.html)

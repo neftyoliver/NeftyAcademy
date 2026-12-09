@@ -1,0 +1,81 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '받기와 보내기의 속도에 끝 두기, 평균을 맞추는 방식이라 조금 빠를 수 있다, 함께 쓰는 망을 위해';
+export const terms = ['CURLOPT_MAX_SEND_SPEED_LARGE', 'CURLOPT_MAX_RECV_SPEED_LARGE'];
+
+라즈베리파이가 큰 펌웨어를 받는 동안 같은 망의 카메라 영상이 끊긴다면, 받는 속도를 조금 늦추는 편이 낫습니다. `CURLOPT_MAX_RECV_SPEED_LARGE`와 `CURLOPT_MAX_SEND_SPEED_LARGE`로 초당 바이트의 끝을 둡니다.
+
+## 늦추기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+static double seconds(CURL *h)
+{
+    curl_off_t us = 0;
+    curl_easy_getinfo(h, CURLINFO_TOTAL_TIME_T, &us);
+    return us / 1e6;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/big?n=200000");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+
+    CURLcode rc = curl_easy_perform(h);
+    printf("제한 없이: 결과 %d, 0.5초 안에 끝남: %s\n", (int)rc,
+           seconds(h) < 0.5 ? "예" : "아니오");
+
+    /* 20만 바이트를 초당 10만 바이트로: 2초쯤 */
+    curl_easy_setopt(h, CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)100000);
+    rc = curl_easy_perform(h);
+    printf("초당 10만 바이트: 결과 %d, 1.5초 넘게 걸림: %s\n", (int)rc,
+           seconds(h) > 1.5 ? "예" : "아니오");
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+제한 없이: 결과 0, 0.5초 안에 끝남: 예
+초당 10만 바이트: 결과 0, 1.5초 넘게 걸림: 예
+```
+
+- **끝은 초당 바이트로 준다**: `curl_off_t`로 넘깁니다. 0이면 제한이 없습니다
+- **정확한 속도계가 아니다**: libcurl은 받다가 멈추기를 되풀이해 평균을 끝 아래로 맞춥니다. 같은 조건으로 명령줄 curl(`--limit-rate 100000`)을 몇 번 돌려 보니 1.66~1.98초가 걸렸고, 평균은 초당 10만~12만 바이트였습니다. 처음 몰려 들어오는 몫 때문에 끝보다 조금 빨라질 수 있으니, 정확한 시간을 기대하는 검사에는 쓰지 않습니다
+- **버퍼보다 작은 끝은 처음에 더 빠르다**: 끝을 `CURLOPT_BUFFERSIZE`(기본 16KB)보다 작게 주면 처음 한 번은 버퍼만큼 한꺼번에 받습니다
+- **file://에는 듣지 않는다**: 이 옵션은 망을 타는 전송에만 걸립니다
+
+## 언제 쓰나
+
+- **함께 쓰는 망을 아낀다**: 업데이트처럼 급하지 않은 큰 전송은 늦춰서 다른 기기의 몫을 남깁니다
+- **요금제 망에서는 양을 먼저 본다**: LTE 모뎀처럼 쓴 만큼 내는 망이라면 속도보다 받는 양을 줄이는 편이 중요합니다. 꼭 필요한 것만 받고, 같은 것은 다시 받지 않게 둡니다([「이어 받기」](#/read/libcurl/rb-resume))
+- **보내기도 같다**: 센서 기록을 한꺼번에 올릴 때 `CURLOPT_MAX_SEND_SPEED_LARGE`로 올리는 속도를 늦춥니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 걸리는 시간이 돌릴 때마다 달라서 예제는 "1.5초 넘게"처럼 넉넉한 기준만 찍었고, 걸린 시간과 평균 속도의 범위는 명령줄 curl로 따로 재었습니다. 옵션의 약속은 libcurl 8.7.1의 설명서(CURLOPT_MAX_RECV_SPEED_LARGE)를 따랐습니다.
+</Note>
+
+## 정리
+
+- `CURLOPT_MAX_RECV_SPEED_LARGE`와 `CURLOPT_MAX_SEND_SPEED_LARGE`로 초당 바이트의 끝을 둔다. 0은 제한 없음이다
+- 평균을 맞추는 방식이라 끝보다 조금 빠를 수도 있다. file://에는 듣지 않는다
+- 함께 쓰는 망에서 급하지 않은 큰 전송을 늦출 때 쓴다
+
+## 참고 문서
+
+- [CURLOPT_MAX_RECV_SPEED_LARGE](https://curl.se/libcurl/c/CURLOPT_MAX_RECV_SPEED_LARGE.html)
+- [CURLOPT_MAX_SEND_SPEED_LARGE](https://curl.se/libcurl/c/CURLOPT_MAX_SEND_SPEED_LARGE.html)

@@ -1,0 +1,89 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '단위를 틀린 두 사고의 셈: 에어캐나다 143편과 화성 기후 궤도선, 작은 프로그램에서 틀리는 자리';
+export const terms = [];
+
+단위를 틀린 프로그램은 멈추지 않습니다. 숫자는 멀쩡하게 나오고, 그 숫자를 받은 쪽이 틀린 일을 합니다. 잘 알려진 두 사고의 셈을 그대로 따라 해 보고, 작은 프로그램에서는 같은 일이 어디서 나는지를 봅니다.
+
+## 두 사고의 셈
+
+```c
+// 두 사고의 셈을 그대로 따라 해 본다
+#include <stdio.h>
+
+int main(void) {
+    // 1983년 에어캐나다 143편: 리터를 킬로그램으로 바꾸려고 1.77을 곱했다.
+    // 1.77은 리터를 파운드로 바꾸는 수였다
+    const double litres = 7682, needed_kg = 22300, factor = 1.77, lb_per_kg = 2.2;
+    const double believed_kg = litres * factor;
+    const double add_litres = (needed_kg - believed_kg) / factor;
+    printf("believed on board  %6.0f kg\n", believed_kg);
+    printf("ordered            %6.0f L\n", add_litres);
+    const double real_kg = litres * factor / lb_per_kg;
+    const double real_add_litres = (needed_kg - real_kg) / (factor / lb_per_kg);
+    printf("really on board    %6.0f kg\n", real_kg);
+    printf("should have added  %6.0f L\n", real_add_litres);
+    const double left_with = (litres + add_litres) * factor / lb_per_kg;
+    printf("took off with      %6.0f kg, %.0f%% of what was needed\n", left_with,
+           100 * left_with / needed_kg);
+
+    // 1999년 화성 기후 궤도선: 파운드힘 초로 적힌 값을 뉴턴 초로 읽었다
+    const double newton_per_lbf = 4.45, file_value = 1;
+    printf("file %.0f, read as %.0f N s, meant %.2f N s: %.2f times too small\n",
+           file_value, file_value, file_value * newton_per_lbf, newton_per_lbf);
+}
+```
+
+```text
+believed on board   13597 kg
+ordered              4917 L
+really on board      6181 kg
+should have added   20036 L
+took off with       10136 kg, 45% of what was needed
+file 1, read as 1 N s, meant 4.45 N s: 4.45 times too small
+```
+
+- **1983년, 에어캐나다 143편**: 연료가 떨어져 엔진이 모두 꺼진 채 캐나다 김리의 옛 공군 기지에 내렸습니다. 연료계가 고장 나 있어 탱크에 자를 넣어 리터를 재고 손으로 셈했습니다
+- **1.77은 리터를 파운드로 바꾸는 수였다**: 그 비행기는 연료를 킬로그램으로 세는 기종이었습니다. 7,682리터에 1.77을 곱한 13,597을 모두 킬로그램으로 믿었습니다. 실제로는 파운드였고, 킬로그램으로는 그 2.2분의 1입니다
+- **같은 수로 다시 나눠서 더 틀어졌다**: 모자라는 양을 리터로 바꿀 때에도 1.77로 나눴습니다. 4,917리터를 넣었고, 넣어야 했던 것은 2만 리터 남짓이었습니다. 필요한 연료의 45%로 떠났습니다
+- **1999년, 화성 기후 궤도선**: 화성 궤도에 들어가다 잃었습니다. 지상의 프로그램 하나가 추진기의 힘을 적은 파일을 파운드힘 초로 내놓았고, 그 파일을 읽는 쪽은 뉴턴 초로 약속되어 있었습니다
+- **4.45배가 아홉 달 동안 쌓였다**: 추진기를 쏠 때마다 궤도가 바뀌는 양을 4.45분의 1로 셈했습니다. 처음 지나기로 한 높이는 226km였고, 잃은 뒤에 다시 셈한 높이는 57km였습니다. 버틸 수 있는 가장 낮은 높이로 본 것은 80km였습니다
+
+## 두 사고가 닮은 점
+
+- **숫자만 건너갔다**: 종이와 파일에는 숫자만 있고 단위는 사람의 머리와 문서에 있었습니다
+- **익숙한 수가 그대로 쓰였다**: 1.77은 다른 기종에서 늘 쓰던 수였습니다. 궤도선 쪽에서도 앞선 탐사선에서 쓰던 방식이 넘어오며 단위를 바꾸는 줄이 빠졌습니다
+- **결과가 그럴듯했다**: 13,597은 연료의 양으로 이상하지 않은 수였습니다. 4.45배 틀린 값도 한 번 한 번은 작았습니다
+- **확인할 기회가 있었다**: 143편은 다음 공항에서 같은 셈을 한 번 더 했고 같은 수를 썼습니다. 궤도선은 도착 한 주 전부터 지나갈 높이가 150~170km로 낮게 셈되었지만, 궤도를 고칠 마지막 기회를 쓰지 않았습니다
+- **조사 보고서는 단위 하나만 탓하지 않았다**: 두 보고서 모두 훈련, 문서, 인계, 확인 절차를 함께 적었습니다. 단위는 그 틈으로 빠져나간 것입니다
+
+## 작은 프로그램에서 나는 자리
+
+| 자리 | 틀리는 꼴 | 배수 |
+|---|---|---|
+| 기다리는 시간 | ms를 받는 함수에 초를 넣는다 | 1000 |
+| 커널의 온도 파일 | 천분의 1도를 도로 읽는다 | 1000 |
+| 기압 | hPa와 Pa를 섞는다 | 100 |
+| 각도 | 도를 받는 함수에 라디안을 넣는다 | 57.3 |
+| 온도 | 섭씨를 켈빈 자리에 넣는다 | 273.15를 더하지 않음 |
+
+- **배수가 크면 금방 들킨다**: 23450도라는 온도는 누가 봐도 틀렸습니다
+- **배수가 작으면 오래 간다**: 라디안과 도, 섭씨와 켈빈은 값이 그럴듯한 범위에 들어올 수 있습니다. 4.45배가 그랬습니다
+- **경계에서 난다**: 파일, 통신, 함수의 인자처럼 숫자가 한 곳에서 다른 곳으로 건너가는 자리입니다. 그 자리에서 단위를 숫자와 함께 보내는 것이 이 책의 나머지입니다([「변수 이름에 단위 적기」](#/read/sbc-measure/un-naming), [「값, 단위, 시각, 품질을 함께 적기」](#/read/sbc-measure/log-format))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 143편의 숫자(7,682리터, 1.77, 13,597, 22,300kg, 2.2)는 캐나다 조사위원회의 최종 보고서 41~42쪽에서 읽었습니다. 보고서는 소수점 아래를 버려 4,916리터와 6,180kg으로 적었고, 보기는 반올림해서 1씩 다릅니다. 1.77이 리터를 파운드로 바꾸는 수였다는 것, 다음 공항에서 같은 셈을 되풀이했다는 것도 같은 보고서(28쪽, 43쪽)입니다. 보고서는 54만 자 가운데 앞의 20만 자만 읽었습니다. 궤도선의 사정(지상 프로그램의 파일, 파운드힘 초와 뉴턴 초, 4.45, 226km와 57km와 80km, 한 주 전의 150~170km, 다섯째 궤도 수정을 하지 않았다는 것)은 NASA 사고조사위원회의 1차 보고서에서 읽었습니다. "앞선 탐사선에서 쓰던 방식이 넘어오며 단위를 바꾸는 줄이 빠졌다"는 것은 보고서가 아니라 검색 결과에 인용된 다른 글에서 본 것입니다. 아래 표의 배수는 셈한 것입니다.
+{/* 확인 필요: 143편 보고서의 뒤쪽 34만 자(결론과 권고)를 읽지 못했다. 궤도선에서 단위를 바꾸는 줄이 빠진 경위는 1차 자료로 확인하지 못했으니, 확인이 안 되면 그 문장을 뺄 것 */}
+</Note>
+
+## 정리
+
+- 단위를 틀린 프로그램은 멈추지 않고 그럴듯한 숫자를 낸다
+- 두 사고 모두 숫자만 건너가고 단위는 문서와 머릿속에 남아 있었다
+- 틀리는 자리는 숫자가 건너가는 경계다. 배수가 작을수록 오래 숨는다
+
+## 참고 문서
+
+- [Final Report of the Board of Inquiry: Air Canada Boeing 767 C-GAUN(미국 연방항공청이 올려 둔 PDF)](https://www.faa.gov/sites/faa.gov/files/2024-12/AirCanada143_C-GAUN.pdf)
+- [FAA Lessons Learned: Air Canada Flight 143](https://www.faa.gov/lessonslearned/transportairplane/accidents/CGAUN)
+- [Mars Climate Orbiter Mishap Investigation Board Phase I Report(1999)](https://llis.nasa.gov/llis_lib/pdf/1009464main1_0641-mr.pdf)

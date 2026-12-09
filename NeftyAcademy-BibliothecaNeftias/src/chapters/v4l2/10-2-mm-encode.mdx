@@ -1,0 +1,123 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '하드웨어 H.264 인코더: 포맷을 정하는 순서, 비트레이트와 키 프레임 컨트롤, 끝까지 짜내기';
+export const terms = ['VIDIOC_ENCODER_CMD', 'V4L2_ENC_CMD_STOP', 'V4L2_CID_MPEG_VIDEO_BITRATE', 'V4L2_CID_MPEG_VIDEO_H264_I_PERIOD', 'V4L2_BUF_FLAG_LAST', 'V4L2_PIX_FMT_H264'];
+
+하드웨어 인코더는 M2M 장치입니다. 날 프레임을 넣는 큐에 넣으면 H.264 비트스트림이 받는 큐로 나옵니다. 코덱이 무엇을 계산하는지는 몰라도 됩니다. 알아야 하는 것은 정하는 순서와, 끝낼 때 남은 것을 짜내는 법입니다. 여기서 다루는 것은 장치가 스스로 스트림의 머리를 만드는 상태 있는(stateful) 인코더입니다.
+
+## 준비하는 순서
+
+1. 받는 큐의 포맷을 정한다: 무엇으로 압축할지(`V4L2_PIX_FMT_H264`)
+2. 넣는 큐의 포맷을 정한다: 날 프레임의 포맷과 크기
+3. 컨트롤을 정한다: 비트레이트, 키 프레임 간격, 프로파일
+4. 두 큐에 버퍼를 요청하고 스트리밍을 켠다
+
+- **압축 포맷부터**: 어떤 코덱이냐에 따라 받을 수 있는 날 포맷과 크기가 달라집니다. 그래서 받는 큐를 먼저 정하고 넣는 큐를 정합니다
+- **크기는 넣는 큐에서**: 영상의 너비와 높이는 날 프레임 쪽에 줍니다. 드라이버가 받는 큐의 크기를 거기에 맞춥니다
+- **고쳐진 값을 읽는다**: 캡처와 마찬가지로 드라이버는 줄 맞춤과 `sizeimage`를 고쳐서 돌려줍니다. 날 프레임을 버퍼에 채울 때 돌아온 `bytesperline`을 따릅니다([「VIDIOC_S_FMT와 협상」](#/read/v4l2/fm-set))
+
+```c nocheck
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
+
+/* 여러 평면 API를 쓰는 H.264 인코더를 준비한다. 성공하면 0 */
+int encoder_setup(int fd, unsigned w, unsigned h, int bitrate, int gop)
+{
+    /* 1. 받는 큐: H.264 */
+    struct v4l2_format cap = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE};
+    cap.fmt.pix_mp.width = w;
+    cap.fmt.pix_mp.height = h;
+    cap.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
+    cap.fmt.pix_mp.num_planes = 1;
+    cap.fmt.pix_mp.plane_fmt[0].sizeimage = 512 * 1024;     /* 넉넉히 */
+    if (ioctl(fd, VIDIOC_S_FMT, &cap) < 0)
+        return -1;
+
+    /* 2. 넣는 큐: 날 프레임 */
+    struct v4l2_format out = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE};
+    out.fmt.pix_mp.width = w;
+    out.fmt.pix_mp.height = h;
+    out.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_YUV420;
+    out.fmt.pix_mp.num_planes = 1;
+    if (ioctl(fd, VIDIOC_S_FMT, &out) < 0)
+        return -1;
+
+    /* 3. 컨트롤: 비트레이트와 키 프레임 간격을 한 번에 */
+    struct v4l2_ext_control c[2] = {
+        {.id = V4L2_CID_MPEG_VIDEO_BITRATE, .value = bitrate},
+        {.id = V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, .value = gop},
+    };
+    struct v4l2_ext_controls set = {
+        .which = V4L2_CTRL_WHICH_CUR_VAL,
+        .count = 2,
+        .controls = c,
+    };
+    return ioctl(fd, VIDIOC_S_EXT_CTRLS, &set);
+}
+```
+
+## 컨트롤
+
+| 컨트롤 | 뜻 |
+| --- | --- |
+| `V4L2_CID_MPEG_VIDEO_BITRATE` | 목표 비트레이트, 초당 비트 |
+| `V4L2_CID_MPEG_VIDEO_H264_I_PERIOD` | 키 프레임 사이의 프레임 수 |
+| `V4L2_CID_MPEG_VIDEO_H264_PROFILE` | 프로파일(메뉴) |
+| `V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER` | 키 프레임마다 SPS와 PPS를 다시 싣기 |
+| `V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME` | 다음 프레임을 키 프레임으로(버튼) |
+
+- **장치마다 가진 것이 다르다**: 컨트롤을 훑어 보고 있는 것만 씁니다([「컨트롤 열거」](#/read/v4l2/ct-enum))
+- **키 프레임 간격**: 30fps에서 30이면 1초마다입니다. 스트리밍에서는 보는 쪽이 중간에 들어와도 그 안에 그림이 나옵니다. 길게 잡으면 같은 화질에 비트가 덜 듭니다
+- **머리를 되풀이 싣기**: 스트림을 중간부터 받는 쪽은 SPS와 PPS가 있어야 풀 수 있습니다. 네트워크로 보낼 때는 켜 둡니다
+- **프레임 속도도 알려 준다**: 인코더는 비트레이트를 프레임 속도로 나눠 한 장에 쓸 비트를 셈합니다. 넣는 큐에 `VIDIOC_S_PARM`으로 프레임 간격을 줍니다([「프레임 속도」](#/read/v4l2/fm-fps))
+- **이름의 MPEG**: 코덱 컨트롤은 옛 이름 때문에 MPEG이 붙어 있지만 H.264와 HEVC에도 씁니다
+
+## 돌리기
+
+- **넣기**: 날 프레임을 넣는 큐의 버퍼에 채우고 `bytesused`와 `timestamp`를 적어 `VIDIOC_QBUF`합니다. timestamp는 나오는 쪽에 옮겨져 프레임의 시각이 됩니다([「M2M 장치의 두 큐」](#/read/v4l2/mm-idea))
+- **꺼내기**: 받는 큐에서 꺼낸 버퍼의 `bytesused`만큼이 압축된 한 장입니다. 키 프레임에는 `V4L2_BUF_FLAG_KEYFRAME`이 서 있습니다
+- **그대로 쓰면 파일이 된다**: 나오는 것은 시작 코드로 나뉜 H.264 바이트 스트림입니다. 차례로 이어 쓰면 `.h264` 파일이고, ffplay나 VLC가 그대로 엽니다. MP4에 담으려면 따로 감싸야 합니다
+- **카메라에서 바로**: 카메라의 버퍼를 dmabuf로 넣는 큐에 넘기면 날 프레임을 복사하지 않습니다([「다른 장치에 넘기기」](#/read/v4l2/dm-import))
+
+## 끝까지 짜내기
+
+인코더는 프레임 몇 장을 속에 쥐고 있습니다. 넣기를 멈추고 바로 닫으면 마지막 몇 장이 사라집니다.
+
+```c nocheck
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
+
+/* 더 넣을 것이 없다고 알린다. 그 뒤로 받는 큐를 LAST 표시가 나올 때까지 꺼낸다 */
+int encoder_stop(int fd)
+{
+    struct v4l2_encoder_cmd cmd = {.cmd = V4L2_ENC_CMD_STOP};
+    return ioctl(fd, VIDIOC_ENCODER_CMD, &cmd);
+}
+
+/* 꺼낸 버퍼가 마지막인가 */
+int is_last(const struct v4l2_buffer *b)
+{
+    return (b->flags & V4L2_BUF_FLAG_LAST) != 0;
+}
+```
+
+- **STOP을 보내고 계속 꺼낸다**: `V4L2_ENC_CMD_STOP`은 "더 넣지 않겠다"는 알림입니다. 인코더는 쥐고 있던 것을 모두 내보내고, 마지막 버퍼에 `V4L2_BUF_FLAG_LAST`를 세웁니다
+- **마지막 버퍼는 비어 있을 수 있다**: `bytesused`가 0인 버퍼에 표시만 서서 오기도 합니다
+- **그 뒤의 DQBUF는 EPIPE**: LAST를 꺼낸 뒤에 또 꺼내려 하면 `EPIPE`가 납니다. 다시 압축하려면 `V4L2_ENC_CMD_START`를 보내거나 받는 큐를 껐다 켭니다
+
+<Note>
+두 코드는 리눅스(우분투 22.04 aarch64, GCC 11)에서 컴파일만 했고, 하드웨어 인코더가 없어 돌려 보지 못했습니다. 순서와 끝내는 법은 커널 문서의 Memory-to-Memory Stateful Video Encoder Interface를, 컨트롤의 뜻은 Codec Control Reference를 따랐습니다. 날 포맷 YUV420과 512KB는 보기로 고른 값입니다. {/* 확인 필요: 라즈베리파이 4의 인코더 노드에서 돌려, 받는 날 포맷·줄 맞춤·가진 컨트롤을 적고, 나온 .h264를 ffplay로 열어 볼 것. STOP 뒤의 LAST와 EPIPE도 볼 것 */}
+</Note>
+
+## 정리
+
+- 인코더는 받는 큐에 압축 포맷, 넣는 큐에 날 포맷과 크기를 차례로 정하고, 비트레이트와 키 프레임 간격을 컨트롤로 준다
+- 받는 큐에서 꺼낸 버퍼를 이어 쓰면 H.264 바이트 스트림이 된다
+- 끝낼 때는 `V4L2_ENC_CMD_STOP`을 보내고 `V4L2_BUF_FLAG_LAST`가 나올 때까지 꺼내야 마지막 프레임을 잃지 않는다
+
+## 참고 문서
+
+- [V4L2: Memory-to-Memory Stateful Video Encoder Interface](https://docs.kernel.org/userspace-api/media/v4l/dev-encoder.html)
+- [V4L2: Codec Control Reference](https://docs.kernel.org/userspace-api/media/v4l/ext-ctrls-codec.html)
+- [V4L2: ioctl VIDIOC_ENCODER_CMD, VIDIOC_TRY_ENCODER_CMD](https://docs.kernel.org/userspace-api/media/v4l/vidioc-encoder-cmd.html)

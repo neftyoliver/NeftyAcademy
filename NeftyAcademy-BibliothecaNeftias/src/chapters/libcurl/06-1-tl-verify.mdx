@@ -1,0 +1,155 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'HTTPS의 두 약속, VERIFYPEER와 VERIFYHOST, 60번 오류, 확인을 끄면 생기는 일, 시험용 CA와 TLS 서버';
+export const terms = ['CURLOPT_SSL_VERIFYHOST', 'CURLOPT_SSL_VERIFYPEER'];
+
+HTTPS는 두 가지를 약속합니다. 오가는 것을 남이 엿볼 수 없다는 것과, 상대가 정말 그 이름의 주인이라는 것입니다. 뒤의 약속을 지키는 일이 인증서 확인이고, libcurl은 기본으로 확인을 켜 둡니다. 이 장은 직접 만든 CA와 TLS 서버로 확인이 통과하고 실패하는 모습을 봅니다.
+
+## 시험용 CA와 TLS 서버
+
+[「헤더 읽기」](#/read/libcurl/rc-headers)의 `testsrv.py`가 있는 폴더에서 CA 하나와, 그 CA가 서명한 서버 인증서와 클라이언트 인증서를 만듭니다.
+
+```sh
+# CA: 이 장에서만 믿을 인증 기관
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout ca.key -out ca.pem -days 3650 -subj "/CN=test CA"
+
+# 서버 인증서: 127.0.0.1이라는 이름(주소)의 주인
+printf 'subjectAltName=IP:127.0.0.1\n' > server.ext
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout server.key -out server.csr -subj "/CN=127.0.0.1"
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+    -out server.pem -days 825 -extfile server.ext
+
+# 클라이언트 인증서: 기기 pi-01
+printf 'extendedKeyUsage=clientAuth\n' > client.ext
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout client.key -out client.csr -subj "/CN=pi-01"
+openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+    -out client.pem -days 825 -extfile client.ext
+```
+
+그리고 아래 대본을 `tlssrv.py`로 저장해 같은 폴더에서 `python3 tlssrv.py`로 띄웁니다. 경로마다 하는 일은 `testsrv.py`와 같고, 8766은 서버 인증서만, 8767은 클라이언트 인증서까지 요구합니다.
+
+```python
+#!/usr/bin/env python3
+"""TLS 시험 서버: testsrv.py와 인증서 파일 곁에 두고 python3 tlssrv.py
+
+8766  서버 인증서만 보인다      https://127.0.0.1:8766/hello.txt
+8767  손님 인증서도 요구한다    https://127.0.0.1:8767/hello.txt
+경로마다 하는 일은 testsrv.py와 같다. ca.pem, server.pem, server.key가 필요하다.
+"""
+import os
+import ssl
+import threading
+
+from testsrv import Handler, Server
+
+os.chdir(os.path.dirname(os.path.abspath(__file__)))    # 인증서는 이 폴더에서
+
+
+def serve(port, need_client):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain("server.pem", "server.key")
+    if need_client:
+        ctx.load_verify_locations("ca.pem")             # 이 CA가 서명한 손님만
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2    # 맥의 LibreSSL 3.3과 맞춘다
+    srv = Server(("127.0.0.1", port), Handler)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    threading.Thread(target=serve, args=(8767, True), daemon=True).start()
+    serve(8766, False)
+```
+
+- **이름은 SAN에 적는다**: 요즘의 확인은 인증서의 CN이 아니라 Subject Alternative Name을 봅니다. 이 서버 인증서에는 `IP:127.0.0.1` 하나만 적었습니다
+- **개인 키는 지킨다**: `ca.key`가 있으면 무엇이든 서명할 수 있습니다. 시험이 끝나면 지우고, 이 CA를 시스템에 믿게 하지 않습니다
+
+## 확인하기
+
+```c pkg=libcurl httpsd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+static char err[CURL_ERROR_SIZE];
+
+static void get(CURL *h, const char *url, const char *what)
+{
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    CURLcode rc = curl_easy_perform(h);
+    printf("%s: %d\n  %s\n", what, (int)rc, rc ? err : "성공");
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    curl_easy_setopt(h, CURLOPT_ERRORBUFFER, err);
+
+    get(h, "https://127.0.0.1:8766/hello.txt", "1. 시스템의 CA 묶음만으로");
+
+    curl_easy_setopt(h, CURLOPT_CAINFO, "ca.pem");
+    get(h, "https://127.0.0.1:8766/hello.txt", "2. 시험 CA를 믿게 하고");
+
+    get(h, "https://localhost:8766/hello.txt", "3. 인증서에 없는 이름으로");
+
+    /* 확인을 끄면 무엇이든 믿는다. 시험 말고는 쓰지 않는다 */
+    curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
+    get(h, "https://localhost:8766/hello.txt", "4. 확인을 모두 끄고");
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+1. 시스템의 CA 묶음만으로: 60
+  SSL certificate problem: unable to get local issuer certificate
+2. 시험 CA를 믿게 하고: 0
+  성공
+3. 인증서에 없는 이름으로: 60
+  SSL: no alternative certificate subject name matches target host name 'localhost'
+4. 확인을 모두 끄고: 0
+  성공
+```
+
+- **확인은 두 겹이다**: `CURLOPT_SSL_VERIFYPEER`(기본 1)는 인증서의 서명을 따라가 믿는 CA에 닿는지 보고, `CURLOPT_SSL_VERIFYHOST`(기본 2)는 인증서의 이름이 URL의 호스트와 맞는지 봅니다
+- **믿는 CA에 닿지 않으면 60이다**: 시스템의 CA 묶음에는 방금 만든 CA가 없어서 첫 요청이 `CURLE_PEER_FAILED_VERIFICATION`으로 끝났습니다. `CURLOPT_CAINFO`로 시험 CA를 주자 통과했습니다([「CA 묶음」](#/read/libcurl/tl-ca))
+- **이름이 다르면 같은 CA라도 60이다**: `localhost`는 127.0.0.1과 같은 곳이지만 인증서에 적힌 이름이 아닙니다. 확인은 연결된 곳이 아니라 URL에 적은 이름으로 합니다
+- **확인을 끄면 누구와 이야기하는지 모른다**: 넷째 요청은 이름이 틀렸는데도 통과했습니다. 암호화는 되지만, 길 중간에서 가로챈 누군가와 암호화된 대화를 나누는 것일 수 있습니다. 인증서 문제를 확인을 꺼서 풀지 않습니다
+
+## 기기에서 흔한 실패
+
+- **시계가 틀리다**: 인증서에는 유효 기간이 있어서, 시계가 1970년이나 지난달에 머물러 있으면 멀쩡한 인증서도 60으로 떨어집니다. RTC가 없는 라즈베리파이(4 이전, 배터리를 달지 않은 5)는 부팅 직후 망에서 시간을 받기 전까지 시계가 틀립니다. 시간 맞추기(systemd-timesyncd)가 끝난 뒤에 전송을 시작합니다
+- **CA 묶음이 낡았다**: 오래 업데이트하지 않은 기기는 새로 생긴 CA를 모릅니다. 데비안 계열에서는 `ca-certificates` 꾸러미가 묶음을 가져옵니다
+- **오류 글은 TLS 라이브러리마다 다를 수 있다**: 위의 두 글은 맥의 LibreSSL과 우분투의 OpenSSL 3에서 같았지만, 다른 백엔드라면 다르게 씁니다([「TLS 백엔드」](#/read/libcurl/tl-backends))
+
+<Note>
+출력은 맥의 libcurl 8.7.1(LibreSSL 3.3.6)과 위의 TLS 서버(파이썬 3.15, OpenSSL 4.1)로 돌린 것이고, 우분투 24.04의 libcurl 8.5.0(OpenSSL 3.0)에서도 같은 결과가 나왔습니다. 인증서는 맥의 OpenSSL 4.1로 위의 명령 그대로 만들었고, 우분투의 OpenSSL 3.0에서도 같은 명령이 됐습니다. 8767을 TLS 1.2로 묶은 것은 맥의 LibreSSL 3.3이 OpenSSL 4.1의 TLS 1.3 클라이언트 인증서 요청을 읽지 못해서입니다. 확인 옵션의 기본값은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- libcurl은 기본으로 VERIFYPEER(믿는 CA에 닿는가)와 VERIFYHOST(이름이 맞는가)를 모두 켠다. 어긋나면 60이다
+- 확인은 URL의 이름으로 한다. 같은 곳이라도 인증서에 없는 이름이면 실패한다
+- 확인을 끄면 상대가 누구인지 모르게 된다. 기기에서는 시계와 낡은 CA 묶음이 흔한 원인이다
+
+## 참고 문서
+
+- [CURLOPT_SSL_VERIFYPEER](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYPEER.html)
+- [CURLOPT_SSL_VERIFYHOST](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYHOST.html)
+- [curl: SSL 인증서 확인(sslcerts)](https://curl.se/docs/sslcerts.html)

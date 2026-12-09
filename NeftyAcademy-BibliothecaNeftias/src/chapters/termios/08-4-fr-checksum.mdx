@@ -1,0 +1,149 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '깨진 메시지를 알아채는 값: 더하기와 XOR이 놓치는 것, CRC가 잡는 것, 변종 가리기, 붙이는 자리';
+export const terms = [];
+
+선 위에서는 비트가 뒤집히고 바이트가 빠집니다. 틀이 경계를 정해 준다면, 검사 값은 그 안이 보낸 그대로인지를 알려 줍니다. 보내는 쪽이 내용에서 값을 셈해 붙이고, 받는 쪽이 같은 셈을 해서 견줍니다. 셈하는 법에 따라 알아채는 깨짐이 다릅니다.
+
+## 네 가지를 견주기
+
+```c
+// 네 가지 검사 값을 셈하고, 어떤 깨짐을 알아채는지 견준다
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint8_t sum8(const uint8_t* p, size_t n) {
+    uint8_t s = 0;
+    while (n--)
+        s = (uint8_t)(s + *p++);
+    return s;
+}
+
+static uint8_t xor8(const uint8_t* p, size_t n) {
+    uint8_t x = 0;
+    while (n--)
+        x ^= *p++;
+    return x;
+}
+
+// CRC-8: 다항식 0x07, 처음 값 0, 높은 비트부터
+static uint8_t crc8(const uint8_t* p, size_t n) {
+    uint8_t crc = 0;
+    while (n--) {
+        crc ^= *p++;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (uint8_t)(crc & 0x80 ? (crc << 1) ^ 0x07 : crc << 1);
+    }
+    return crc;
+}
+
+// CRC-16/MODBUS: 다항식 0x8005를 뒤집은 0xA001, 처음 값 0xFFFF, 낮은 비트부터
+static uint16_t crc16_modbus(const uint8_t* p, size_t n) {
+    uint16_t crc = 0xFFFF;
+    while (n--) {
+        crc ^= *p++;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (uint16_t)(crc & 1 ? (crc >> 1) ^ 0xA001 : crc >> 1);
+    }
+    return crc;
+}
+
+static void compare(const char* what, const uint8_t* good, size_t good_len,
+                    const uint8_t* bad, size_t bad_len) {
+    printf("%-28s sum %-6s xor %-6s crc8 %-6s crc16 %s\n", what,
+           sum8(good, good_len) != sum8(bad, bad_len) ? "caught" : "MISSED",
+           xor8(good, good_len) != xor8(bad, bad_len) ? "caught" : "MISSED",
+           crc8(good, good_len) != crc8(bad, bad_len) ? "caught" : "MISSED",
+           crc16_modbus(good, good_len) != crc16_modbus(bad, bad_len) ? "caught"
+                                                                      : "MISSED");
+}
+
+int main(void) {
+    const uint8_t digits[] = "123456789";
+    printf("\"123456789\" gives sum %02X, xor %02X, crc8 %02X, crc16 %04X\n",
+           sum8(digits, 9), xor8(digits, 9), crc8(digits, 9),
+           crc16_modbus(digits, 9));
+
+    const uint8_t good[8] = {0x01, 0x03, 0x10, 0x20, 0x00, 0x7F, 0x80, 0x55};
+    uint8_t bad[9];
+
+    memcpy(bad, good, 8);
+    bad[3] ^= 0x04;                         // 비트 하나가 뒤집혔다
+    compare("one bit flipped", good, 8, bad, 8);
+
+    memcpy(bad, good, 8);
+    bad[2] = good[3];                       // 이웃한 두 바이트가 자리를 바꿨다
+    bad[3] = good[2];
+    compare("two bytes swapped", good, 8, bad, 8);
+
+    memcpy(bad, good, 8);
+    bad[1] ^= 0x10;                         // 두 바이트의 같은 자리 비트가 뒤집혔다
+    bad[6] ^= 0x10;
+    compare("same bit in two bytes", good, 8, bad, 8);
+
+    memcpy(bad, good, 4);
+    bad[4] = 0x00;                          // 0x00 하나가 끼어들었다
+    memcpy(bad + 5, good + 4, 4);
+    compare("a zero byte slipped in", good, 8, bad, 9);
+}
+```
+
+```text
+"123456789" gives sum DD, xor 31, crc8 F4, crc16 4B37
+one bit flipped              sum caught xor caught crc8 caught crc16 caught
+two bytes swapped            sum MISSED xor MISSED crc8 caught crc16 caught
+same bit in two bytes        sum caught xor MISSED crc8 caught crc16 caught
+a zero byte slipped in       sum MISSED xor MISSED crc8 caught crc16 caught
+```
+
+- **비트 하나가 뒤집힌 것은 넷 다 잡는다**: 가장 흔한 깨짐이고, 어떤 검사 값이든 있기만 하면 잡습니다
+- **더하기와 XOR은 순서를 모른다**: 두 바이트가 자리를 바꿔도 합은 같습니다. 0x00이 하나 끼어들어도 같습니다. 둘째와 넷째 줄에서 둘 다 놓쳤습니다
+- **XOR은 같은 자리의 비트 둘을 놓친다**: 두 바이트에서 같은 자리의 비트가 뒤집히면 서로 지워집니다. 선의 잡음이 일정한 간격으로 들어올 때 이런 일이 생깁니다
+- **CRC는 넷 다 잡았다**: 바이트의 자리에 따라 값이 달라지도록 섞기 때문입니다
+
+## 더하기와 XOR
+
+- **셈이 가장 싸다**: 바이트마다 한 번 더하거나 XOR하면 됩니다. 작은 마이크로컨트롤러에서도 부담이 없습니다
+- **NMEA가 XOR을 쓴다**: `$`와 `*` 사이의 글자를 모두 XOR한 값을 16진수 두 자리로 붙입니다([「GPS: NMEA 읽기」](#/read/termios/dv-gps))
+- **모두 0인 메시지를 조심한다**: 선이 끊겨 0x00만 읽힐 때, 합도 0이고 검사 값 자리도 0이라 맞는 메시지처럼 보입니다. 합을 뒤집어 붙이거나 처음 값을 0이 아닌 것으로 두면 막을 수 있습니다
+
+## CRC
+
+- **내용을 긴 수로 보고 나눈 나머지다**: 나누는 수를 다항식이라고 부릅니다. 나머지가 검사 값입니다. 보기의 두 함수는 비트 하나씩 나누는 가장 느리고 가장 짧은 꼴입니다
+- **폭만큼 이어진 깨짐은 반드시 잡는다**: 16비트 CRC는 16비트 안쪽으로 몰린 깨짐을 모두 알아챕니다. 그보다 넓게 흩어진 깨짐은 65536번에 한 번쯤 놓칩니다
+- **이름이 같아도 변종이 많다**: 다항식, 처음 값, 비트를 뒤집는지, 끝에 무엇을 XOR하는지가 저마다 다릅니다. "CRC-16"이라는 말만으로는 무엇인지 알 수 없습니다
+
+| 이름 | 다항식과 처음 값 | 뒤집기 | "123456789"의 값 |
+|---|---|---|---|
+| CRC-8/SMBUS | 0x07, 0x00 | 안 한다 | 0xF4 |
+| CRC-16/MODBUS | 0x8005, 0xFFFF | 한다 | 0x4B37 |
+| CRC-16/XMODEM | 0x1021, 0x0000 | 안 한다 | 0x31C3 |
+| CRC-16/IBM-3740 | 0x1021, 0xFFFF | 안 한다 | 0x29B1 |
+
+- **"123456789"로 맞춰 본다**: 이 아홉 글자의 CRC가 변종마다 알려져 있습니다. 내 함수가 이 값을 내면 그 변종이 맞습니다. 보기의 첫 줄이 표의 위 두 줄과 같습니다
+- **장치의 데이터시트가 말하는 변종을 찾는다**: 예로 든 틀의 CRC를 여러 변종으로 셈해 보고 맞는 것을 고르기도 합니다
+- **바이트 순서도 약속이다**: 16비트 CRC를 낮은 바이트부터 보내는지 높은 바이트부터 보내는지가 약속마다 다릅니다. Modbus RTU는 낮은 바이트가 먼저입니다([「Modbus RTU」](#/read/termios/dv-modbus))
+- **빨리 하려면 표를 쓴다**: 256칸짜리 표를 미리 만들어 두면 바이트마다 한 번의 찾기로 끝납니다. 라즈베리파이에서는 비트 하나씩 하는 꼴도 시리얼의 속도에는 넉넉합니다
+
+## 무엇을 어디에 붙일까
+
+- **틀의 맨 끝에 붙인다**: 길이와 내용을 다 덮게 합니다. 길이가 깨진 것도 잡혀야 하기 때문입니다([「길이 접두」](#/read/termios/fr-length))
+- **짧은 메시지에는 8비트, 긴 메시지에는 16비트**: 수십 바이트를 넘거나 잘못 받아들이면 안 되는 명령이라면 16비트 CRC를 씁니다
+- **틀리면 버린다**: 고쳐 쓰려 하지 않습니다. 버리고, 필요하면 다시 청합니다([「요청과 응답, 재시도」](#/read/termios/pr-request))
+- **패리티와는 겹치지 않는다**: 패리티는 글자 하나의 비트 하나를 잡고, 검사 값은 메시지 전체를 봅니다. 검사 값이 있으면 패리티는 없어도 됩니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 네 가지 깨짐은 설명하려고 고른 것이고, 선에서 실제로 생기는 깨짐의 비율을 나타내지 않습니다. 표의 다항식, 처음 값, 뒤집기, 검사 값은 CRC RevEng의 목록에서 읽었고, 보기의 `crc8`과 `crc16_modbus`가 낸 0xF4와 0x4B37이 그 목록의 값과 같습니다. "폭만큼 이어진 깨짐은 반드시 잡는다"와 "65536번에 한 번"은 CRC의 잘 알려진 성질을 적은 것이고 제가 증명하거나 재어 본 것이 아닙니다. NMEA와 Modbus의 이야기는 뒤의 쪽에서 자료와 함께 다룹니다. {/* 확인 필요: Modbus RTU 장치가 보낸 진짜 틀의 CRC를 crc16_modbus로 셈해 맞는지, 바이트 순서가 낮은 바이트 먼저인지 볼 것. 모두 0인 메시지가 실제로 맞는 것처럼 받아들여지는 약속이 있는지도 */}
+</Note>
+
+## 정리
+
+- 더하기와 XOR은 싸지만 바이트의 순서가 바뀌거나 0이 끼어드는 것을 놓친다
+- CRC는 자리에 따라 값이 달라지게 섞어 그런 깨짐까지 잡고, 변종은 "123456789"의 값으로 가린다
+- 검사 값은 길이와 내용을 다 덮도록 틀의 끝에 붙이고, 틀리면 버린다
+
+## 참고 문서
+
+- [CRC RevEng: Catalogue of parametrised CRC algorithms, 16비트(MODBUS, XMODEM, IBM-3740)](https://reveng.sourceforge.io/crc-catalogue/16.htm)
+- [CRC RevEng: Catalogue of parametrised CRC algorithms, 8비트(SMBUS)](https://reveng.sourceforge.io/crc-catalogue/1-15.htm)

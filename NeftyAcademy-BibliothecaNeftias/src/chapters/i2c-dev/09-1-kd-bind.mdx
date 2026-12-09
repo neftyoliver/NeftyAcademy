@@ -1,0 +1,75 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장치를 커널의 드라이버에 맡긴다는 것: 달라지는 점, 커널에 알려 주는 법, 붙었는지 보는 법';
+export const terms = [];
+
+지금까지는 프로그램이 `/dev/i2c-N`을 열어 장치와 직접 말했습니다. 프로그램이 드라이버 노릇을 한 것입니다. 그런데 흔한 칩은 커널 안에 이미 드라이버가 있고, 거기에 맡기면 프로그램은 I2C를 몰라도 됩니다. 이 쪽은 맡긴다는 것이 무엇이고, 언제 그렇게 하는지를 봅니다.
+
+## 맡기면 달라지는 것
+
+- **값이 파일로 나온다**: BME280이라면 보정 계수를 읽고 보상식을 계산하는 일까지 드라이버가 하고, 섭씨와 기압과 습도를 파일로 내놓습니다. 7장에서 한 일을 통째로 대신합니다
+- **다른 틀과 이어진다**: RTC는 시스템의 시계가 되고, 확장기의 핀은 GPIO 칩이 되고, 멀티플렉서의 채널은 버스가 됩니다. 이미 있는 도구와 라이브러리를 그대로 씁니다
+- **여러 프로그램이 함께 쓴다**: 장치 하나를 여러 프로그램이 읽어도 드라이버가 차례를 세웁니다
+- **그 대신 드라이버가 내놓는 것만 쓴다**: 드라이버가 다루지 않는 모드나 레지스터는 쓸 수 없습니다
+
+## 커널은 스스로 찾지 못한다
+
+- **I2C에는 "꽂혔다"는 알림이 없다**: USB와 달리, 어느 버스에 무슨 장치가 달렸는지 하드웨어가 알려 주지 않습니다. 커널 문서도 "소프트웨어가 알고 있어야 한다"고 적습니다
+- **그래서 알려 준다**: "몇 번 버스의 어느 주소에 무슨 칩"을 커널에 알려 주면, 그 이름을 아는 드라이버가 붙습니다
+- **켤 때부터라면 오버레이**: 라즈베리파이에서는 `config.txt`의 `dtoverlay` 한 줄입니다(「라즈베리파이 시작하기」의 [「dtoverlay로 기능 켜기」](#/read/sbc-start/cfg-overlays))
+- **잠깐 해 보려면 new_device**: 다시 켜지 않고 그 자리에서 붙였다 뗍니다([「new_device로 붙여 보기」](#/read/i2c-dev/kd-new-device))
+- **틀리게 알려 주면 틀린 대로 한다**: 주소에 다른 칩이 있어도 커널은 모릅니다. 칩의 ID를 확인하는 드라이버도 있지만, 경고만 내고 나아가는 것도 있습니다
+
+## 8장의 칩들
+
+| 칩 | 오버레이 | 나타나는 곳 |
+| --- | --- | --- |
+| BME280 | `i2c-sensor,bme280` | IIO 장치 |
+| ADS1115 | `ads1115` | IIO 장치 |
+| DS3231 | `i2c-rtc,ds3231` | 시계 장치(`/dev/rtcN`) |
+| MCP23017 | `mcp23017` | GPIO 칩 |
+| PCF8574 | `pcf857x,pcf8574` | GPIO 칩 |
+| TCA9548A | `i2c-mux,pca9548` | 새 버스 여덟 개 |
+| SSD1306 | `ssd1306` | 화면 장치 |
+
+- **주소가 기본값과 다르면 인자를 준다**: `dtoverlay=i2c-sensor,bme280,addr=0x77`처럼 적습니다
+- **EEPROM은 오버레이가 따로 없다**: 24 계열은 new_device로 붙입니다
+- **IIO로 나온 값의 단위**: 온도는 천분의 1도(`in_temp_input`), 기압은 킬로파스칼(`in_pressure_input`), 습도는 천분의 1퍼센트(`in_humidityrelative_input`)입니다. 읽는 법은 「IIO」의 [「온도, 습도, 기압」](#/read/iio/en-temp)에 있습니다
+
+## 붙었는지 보기
+
+```sh
+i2cdetect -y 1                               # 그 주소가 UU면 드라이버가 쥔 것
+ls /sys/bus/i2c/devices/                     # 1-0076 같은 이름이 장치 하나
+cat /sys/bus/i2c/devices/1-0076/name         # 커널이 아는 칩의 이름
+ls -l /sys/bus/i2c/devices/1-0076/driver     # 붙은 드라이버로 가는 링크
+```
+
+- **이름의 꼴**: `1-0076`은 1번 버스의 주소 0x76입니다. 주소는 16진수 네 자리로 적습니다
+- **`driver` 링크가 있어야 붙은 것이다**: 장치의 항목은 있는데 이 링크가 없으면, 커널이 장치는 알지만 맡을 드라이버가 없는 것입니다. 드라이버 모듈이 없거나 이름이 틀렸습니다
+- **커널의 말을 본다**: `dmesg`에 드라이버가 붙으면서 남긴 줄이 있습니다. 칩이 대답하지 않아 실패한 것도 여기에 남습니다
+
+## 맡길까, 직접 할까
+
+- **드라이버가 있고 그것으로 충분하면 맡긴다**: 코드가 줄고, 남들이 오래 써서 다듬어진 것을 씁니다
+- **직접 하는 때**: 드라이버가 없는 칩, 드라이버가 내놓지 않는 기능, 오버레이를 고칠 수 없는 환경, 그리고 칩이 어떻게 움직이는지 알고 싶을 때입니다
+- **섞지 않는다**: 한 장치는 한쪽만 다룹니다. 드라이버가 쥔 장치에 프로그램이 따로 말을 걸면 서로의 설정을 덮어씁니다([「Device or resource busy」](#/read/i2c-dev/kd-busy))
+- **이 갈림을 더 자세히**: 「IIO」의 [「사용자 공간 드라이버와 커널 드라이버」](#/read/iio/wy-userspace)에서 다룹니다
+
+<Note>
+이 쪽에는 돌려 본 코드가 없습니다. 명령들은 라즈베리파이에서 쳐 보지 못했고, 경로의 꼴은 커널 문서에서 가져왔습니다. I2C 장치는 하드웨어가 알려 주지 않아 소프트웨어가 알고 있어야 한다는 것은 커널 문서 "How to instantiate I2C devices"에서, 장치 항목의 이름(`7-0071` 같은 꼴)과 그 안의 `name`, `driver`는 커널 문서 "Linux I2C Sysfs"의 보기에서 확인했습니다. 표의 오버레이 이름과 `addr` 인자는 라즈베리파이 펌웨어의 오버레이 README에서, IIO 파일의 단위는 커널의 sysfs-bus-iio 문서에서 보았습니다. BME280의 드라이버가 내놓는 값의 종류와, 모르는 칩 ID에 경고("bad chip id")만 남기고 나아간다는 것은 커널 6.12의 bmp280-core.c에서 읽었습니다. {/* 확인 필요: 라즈베리파이에서 dtoverlay=i2c-sensor,bme280 뒤에 i2cdetect가 76을 UU로 보이는지, /sys/bus/i2c/devices/1-0076/driver 링크와 iio:deviceN의 in_temp_input 이 생기는지 볼 것. bme280이라고 알려 준 자리에 BMP280(ID 0x58)이 있을 때 dmesg에 bad chip id 경고가 남고 습도 값이 어떻게 나오는지 볼 것. TCA9548A에 pca9548이 맞는지도 */}
+</Note>
+
+## 정리
+
+- 커널에 맡기면 드라이버가 전송과 계산을 하고, 값이 파일이나 다른 장치의 꼴로 나온다
+- I2C 장치는 커널이 스스로 찾지 못하므로, 오버레이나 new_device로 "어느 버스의 어느 주소에 무슨 칩"을 알려 준다
+- 붙었는지는 `i2cdetect`의 `UU`와 장치 항목의 `driver` 링크로 보고, 한 장치를 드라이버와 프로그램이 함께 다루지 않는다
+
+## 참고 문서
+
+- [커널 문서: How to instantiate I2C devices(장치를 알려 주는 네 가지 방법)](https://docs.kernel.org/i2c/instantiating-devices.html)
+- [커널 문서: Linux I2C Sysfs(장치 항목의 이름과 내용)](https://docs.kernel.org/i2c/i2c-sysfs.html)
+- [Raspberry Pi 펌웨어: 오버레이 README(i2c-sensor, i2c-rtc, i2c-mux, ads1115, mcp23017, pcf857x, ssd1306)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)
+- [리눅스 커널 6.12: Documentation/ABI/testing/sysfs-bus-iio(in_temp_input 등의 단위)](https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-bus-iio)
+- [리눅스 커널 6.12: drivers/iio/pressure/bmp280-core.c(내놓는 값, 칩 ID를 다루는 방식)](https://github.com/torvalds/linux/blob/v6.12/drivers/iio/pressure/bmp280-core.c)

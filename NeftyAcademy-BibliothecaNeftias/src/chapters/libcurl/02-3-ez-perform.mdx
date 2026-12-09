@@ -1,0 +1,82 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'perform은 끝날 때까지 막는다, 몸통은 표준 출력으로, 같은 핸들로 다시 돌리기, 404도 성공';
+export const terms = ['~curl_easy_perform'];
+
+옵션을 다 걸었으면 `curl_easy_perform`으로 전송을 돌립니다. 연결하고, 요청을 보내고, 응답을 받는 일이 이 함수 하나 안에서 끝납니다.
+
+## 돌리기
+
+```c pkg=libcurl
+#define _POSIX_C_SOURCE 200809L /* getcwd */
+#include <stdio.h>
+#include <unistd.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    /* 받을 파일을 하나 만든다 */
+    FILE *f = fopen("hello.txt", "w");
+    if (!f)
+        return 1;
+    fputs("안녕, libcurl\n", f);
+    fclose(f);
+    char cwd[512], url[600];
+    if (!getcwd(cwd, sizeof cwd))
+        return 1;
+    snprintf(url, sizeof url, "file://%s/hello.txt", cwd);
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, url);
+
+    CURLcode rc = curl_easy_perform(h);     /* 끝날 때까지 돌아오지 않는다 */
+    printf("결과 %d: %s\n", (int)rc, curl_easy_strerror(rc));
+    rc = curl_easy_perform(h);              /* 같은 핸들로 한 번 더 */
+    printf("결과 %d: %s\n", (int)rc, curl_easy_strerror(rc));
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+안녕, libcurl
+결과 0: No error
+안녕, libcurl
+결과 0: No error
+```
+
+- **perform은 끝날 때까지 막는다**: 전송이 끝나거나 실패해야 돌아옵니다. 기다리는 동안 다른 일도 해야 한다면 multi 인터페이스를 씁니다([「여러 전송 한꺼번에」](#/read/libcurl/ml-idea))
+- **받은 몸통은 표준 출력으로 간다**: 받은 것을 어디에 둘지 알려 주지 않으면 libcurl이 `fwrite`로 표준 출력에 씁니다. 메모리나 파일로 받는 것은 다음 장입니다([「쓰기 콜백」](#/read/libcurl/rc-write))
+- **같은 핸들로 다시 돌린다**: 옵션이 남아 있으므로 같은 전송이 한 번 더 됩니다. 사이에 setopt로 URL만 바꿔 다른 것을 받을 수도 있습니다. HTTP라면 libcurl이 열어 둔 연결을 다시 써서 더 빠릅니다([「핸들 재사용」](#/read/libcurl/ru-handle))
+
+## 기다림에 끝 두기
+
+- **전체 시간에는 기본으로 끝이 없다**: `CURLOPT_TIMEOUT`의 기본값은 0이고, 0은 끝없이 기다린다는 뜻입니다. 연결 단계에만 기본 300초의 끝이 있습니다
+- **작은 기기의 프로그램은 끝을 정한다**: 네트워크가 끊긴 채로 perform 안에 멈춰 있으면 프로그램 전체가 멈춥니다. 시간제한을 거는 법은 뒤에서 봅니다([「시간제한」](#/read/libcurl/rb-timeout))
+
+## 무엇을 돌려주나
+
+- **0이면 전송이 끝까지 갔다**: `CURLE_OK`입니다. 0이 아니면 어디서 실패했는지 알려 주는 번호입니다([「오류」](#/read/libcurl/ez-errors))
+- **404도 0이다**: HTTP 서버가 404로 답했어도 답을 받았으므로 전송은 성공입니다. 상태 코드를 따로 보거나, 400 이상을 실패로 치게 하는 옵션을 겁니다([「상태 코드」](#/read/libcurl/rc-status))
+- **같은 핸들로 두 곳에서 동시에 부르지 않는다**: perform이 돌아온 뒤에 다시 부릅니다. 나란히 돌리려면 핸들을 여럿 씁니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1에서 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 결과가 나왔습니다. 시간제한의 기본값과 perform의 약속은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- `curl_easy_perform`은 전송이 끝나거나 실패할 때까지 돌아오지 않는다. 받은 몸통은 기본으로 표준 출력에 쓰인다
+- 같은 핸들로 몇 번이고 다시 돌릴 수 있고, 연결도 다시 쓴다. 전체 시간에는 기본으로 끝이 없으니 시간제한을 둔다
+- 돌려준 값이 0이면 전송이 끝까지 간 것이다. HTTP의 404도 0이다
+
+## 참고 문서
+
+- [curl_easy_perform](https://curl.se/libcurl/c/curl_easy_perform.html)
+- [CURLOPT_TIMEOUT](https://curl.se/libcurl/c/CURLOPT_TIMEOUT.html)
+- [CURLOPT_CONNECTTIMEOUT](https://curl.se/libcurl/c/CURLOPT_CONNECTTIMEOUT.html)

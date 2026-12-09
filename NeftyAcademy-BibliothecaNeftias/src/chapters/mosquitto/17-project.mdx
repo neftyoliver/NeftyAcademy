@@ -1,0 +1,291 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '온습도 노드 하나를 끝까지: 살아 있음 표시, 보관하는 상태, 간격을 바꾸는 명령, 끊김과 끝내기';
+export const terms = [];
+
+이 책에서 본 것을 프로그램 하나에 모읍니다. 온도와 습도를 주기적으로 재서 발행하는 노드입니다. 살아 있는지를 알리고, 값을 보관으로 내고, 간격을 바꾸라는 명령을 받고, 브로커가 없어도 죽지 않습니다. 센서는 흉내 낸 것입니다.
+
+```c nocheck pkg=libmosquitto flags=-pthread
+#define _POSIX_C_SOURCE 200809L
+#include <inttypes.h>
+#include <mosquitto.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* 쓰는 법: thnode [이름] [브로커] [간격 초] [횟수]
+   횟수가 0 이면 끝없이 돈다. 인자 없이 돌리면 1초마다 세 번 재고 끝난다 */
+
+static const char *node_id = "node7";
+static char topic_state[64], topic_status[64], topic_cmd[64], topic_reply[64];
+static atomic_bool connected;
+static atomic_int interval_s = 1;
+static atomic_int acked;
+static volatile sig_atomic_t stop;
+
+/* ---- 센서: 여기를 실제 센서를 읽는 코드로 바꾼다 ---- */
+
+static bool read_sensor(int n, double *temp, double *rh)
+{
+    *temp = 21.5 + 0.1 * (n % 5);
+    *rh = 40.2 - 0.3 * (n % 3);
+    return true;                /* 재지 못했으면 false */
+}
+
+/* ---- MQTT 콜백: 루프 스레드에서 불린다 ---- */
+
+static void on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)obj;
+    if (rc != 0) {
+        printf("%s: refused, %s\n", node_id, mosquitto_connack_string(rc));
+        return;
+    }
+    printf("%s: connected\n", node_id);
+    mosquitto_subscribe(mosq, NULL, topic_cmd, 1);
+    mosquitto_publish(mosq, NULL, topic_status, 6, "online", 1, true);
+    atomic_store(&connected, true);
+}
+
+static void on_disconnect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)mosq;
+    (void)obj;
+    atomic_store(&connected, false);
+    if (rc != 0) {
+        printf("%s: connection lost, the library will retry\n", node_id);
+    }
+}
+
+static void on_publish(struct mosquitto *mosq, void *obj, int mid)
+{
+    (void)mosq;
+    (void)obj;
+    (void)mid;
+    atomic_fetch_add(&acked, 1);
+}
+
+/* home/<이름>/cmd/interval 에 "<요청 번호> <초>" 가 온다 */
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message)
+{
+    static char last_request[32];
+    static char reply[64];
+    char text[48] = "";
+    char request[32] = "";
+    int seconds = 0;
+
+    (void)obj;
+    if (message->payloadlen <= 0 || (size_t)message->payloadlen >= sizeof text) {
+        return;
+    }
+    memcpy(text, message->payload, (size_t)message->payloadlen);
+    if (sscanf(text, "%31s %d", request, &seconds) < 1) {
+        return;
+    }
+    if (strcmp(request, last_request) != 0) {       /* 같은 요청은 다시 안 한다 */
+        if (seconds >= 1 && seconds <= 3600) {
+            atomic_store(&interval_s, seconds);
+            snprintf(reply, sizeof reply, "%s ok %d", request, seconds);
+        } else {
+            snprintf(reply, sizeof reply, "%s error range-1-3600", request);
+        }
+        snprintf(last_request, sizeof last_request, "%s", request);
+        printf("%s: command %s\n", node_id, reply);
+    }
+    mosquitto_publish(mosq, NULL, topic_reply, (int)strlen(reply), reply, 1,
+                      false);
+}
+
+/* ---- 본체 ---- */
+
+static void on_signal(int number)
+{
+    (void)number;
+    stop = 1;
+}
+
+static void sleep_ms(long ms)
+{
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+
+    nanosleep(&ts, NULL);
+}
+
+static bool name_is_safe(const char *name)
+{
+    size_t length = strlen(name);
+
+    return length > 0 && length <= 24
+           && strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-") == length;
+}
+
+int main(int argc, char **argv)
+{
+    const char *host = argc > 2 ? argv[2] : "localhost";
+    const char *cafile = getenv("MQTT_CAFILE");
+    int count = argc > 4 ? atoi(argv[4]) : 3;
+    struct sigaction action = {.sa_handler = on_signal};
+    struct timespec clock;
+    char payload[128];
+
+    setvbuf(stdout, NULL, _IOLBF, 0);       /* 파일로 돌려도 줄마다 적힌다 */
+    if (argc > 1) {
+        node_id = argv[1];
+    }
+    if (argc > 3) {
+        atomic_store(&interval_s, atoi(argv[3]));
+    }
+    if (!name_is_safe(node_id) || atomic_load(&interval_s) < 1) {
+        fprintf(stderr, "usage: thnode [name] [broker] [seconds] [count]\n");
+        return 2;
+    }
+    snprintf(topic_state, sizeof topic_state, "home/%s/state/climate", node_id);
+    snprintf(topic_status, sizeof topic_status, "home/%s/status", node_id);
+    snprintf(topic_cmd, sizeof topic_cmd, "home/%s/cmd/interval", node_id);
+    snprintf(topic_reply, sizeof topic_reply, "home/%s/reply", node_id);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+
+    mosquitto_lib_init();
+    struct mosquitto *mosq = mosquitto_new(node_id, true, NULL);
+    mosquitto_connect_callback_set(mosq, on_connect);
+    mosquitto_disconnect_callback_set(mosq, on_disconnect);
+    mosquitto_publish_callback_set(mosq, on_publish);
+    mosquitto_message_callback_set(mosq, on_message);
+    mosquitto_will_set(mosq, topic_status, 7, "offline", 1, true);
+    mosquitto_reconnect_delay_set(mosq, 2, 30, false);
+    if (cafile != NULL                      /* TLS: 환경 변수로 파일을 준다 */
+        && mosquitto_tls_set(mosq, cafile, NULL, getenv("MQTT_CERT"),
+                             getenv("MQTT_KEY"), NULL) != MOSQ_ERR_SUCCESS) {
+        fprintf(stderr, "%s: bad TLS files\n", node_id);
+        return 1;
+    }
+    mosquitto_loop_start(mosq);             /* 루프를 먼저, 연결은 그다음에 */
+    mosquitto_connect_async(mosq, host, cafile != NULL ? 8883 : 1883, 60);
+    for (int i = 0; i < 50 && !atomic_load(&connected) && !stop; i++) {
+        sleep_ms(100);                      /* 처음 한 번은 5초까지 기다린다 */
+    }
+
+    for (int n = 0; !stop && (count == 0 || n < count); n++) {
+        double temp, rh;
+
+        if (!read_sensor(n, &temp, &rh)) {
+            printf("%s: sensor failed, nothing published\n", node_id);
+        } else if (!atomic_load(&connected)) {
+            printf("%s: not connected, reading %d dropped\n", node_id, n);
+        } else {
+            clock_gettime(CLOCK_REALTIME, &clock);
+            snprintf(payload, sizeof payload,
+                     "{\"v\":1,\"seq\":%d,\"ts\":%" PRId64
+                     ",\"temp\":%.1f,\"rh\":%.1f}",
+                     n, (int64_t)clock.tv_sec * 1000 + clock.tv_nsec / 1000000,
+                     temp, rh);
+            mosquitto_publish(mosq, NULL, topic_state, (int)strlen(payload),
+                              payload, 1, true);
+            printf("%s: published seq %d temp %.1f rh %.1f\n", node_id, n, temp,
+                   rh);
+        }
+        for (int waited = 0; !stop && waited < atomic_load(&interval_s) * 10;
+             waited++) {
+            sleep_ms(100);                  /* 신호와 바뀐 간격을 곧 알아챈다 */
+        }
+    }
+
+    /* 끝낼 때: 스스로 offline 을 내고, 브로커가 받은 뒤에 끊는다 */
+    printf("%s: leaving\n", node_id);
+    if (atomic_load(&connected)) {
+        int before = atomic_load(&acked);
+        int mid = 0;
+
+        mosquitto_publish(mosq, &mid, topic_status, 7, "offline", 1, true);
+        for (int i = 0; i < 20 && atomic_load(&acked) <= before; i++) {
+            sleep_ms(100);
+        }
+    }
+    mosquitto_disconnect(mosq);
+    mosquitto_loop_stop(mosq, false);
+    mosquitto_destroy(mosq);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+node7: connected
+node7: published seq 0 temp 21.5 rh 40.2
+node7: published seq 1 temp 21.6 rh 39.9
+node7: published seq 2 temp 21.7 rh 39.6
+node7: leaving
+```
+
+## 뼈대
+
+- **루프는 `mosquitto_loop_start`에 맡긴다**: 주 스레드는 재고 자는 일만 합니다. 루프를 먼저 띄우고 `mosquitto_connect_async`를 부르면 브로커가 없어도 라이브러리가 되풀이해 붙습니다([「loop_start」](#/read/mosquitto/lp-start), [「자동 재연결」](#/read/mosquitto/rc-auto))
+- **콜백은 루프 스레드에서 불린다**: 두 스레드가 함께 보는 값은 `atomic_bool`과 `atomic_int`로 두었습니다([「스레드 안전성」](#/read/mosquitto/lp-threads))
+- **토픽은 처음에 한 번 만든다**: 이름을 검사한 뒤에 `home/이름/...` 넷을 만듭니다([「이름 규칙」](#/read/mosquitto/ds-naming))
+- **유언은 연결하기 전에, `online`과 구독은 연결 콜백에서**: 다시 붙을 때마다 되풀이됩니다([「온라인 표시」](#/read/mosquitto/ds-status), [「다시 구독」](#/read/mosquitto/rc-resubscribe))
+
+## 값 내기
+
+- **상태는 보관으로, QoS 1로 낸다**: 늦게 붙은 쪽이 마지막 값을 곧바로 받습니다([「상태와 이벤트 나누기」](#/read/mosquitto/ds-state))
+- **같은 때에 잰 둘을 한 JSON에 넣는다**: 판과 세는 수와 시각도 넣습니다([「JSON」](#/read/mosquitto/pl-json), [「버전과 스키마」](#/read/mosquitto/pl-schema), [「시각 넣기」](#/read/mosquitto/pl-time))
+- **붙어 있지 않으면 내지 않는다**: 끊긴 동안 발행하면 라이브러리에 쌓였다가 한꺼번에 나갑니다. 상태는 묵은 값이 쓸모없으니 버립니다([「끊긴 동안 쌓아 두기」](#/read/mosquitto/rc-offline))
+- **재지 못했으면 내지 않는다**: `read_sensor`가 거짓을 돌려주면 건너뜁니다. 이 함수를 실제 센서의 것으로 바꿉니다(「I2C」의 [「주기적으로 재기」](#/read/i2c-dev/sn-loop))
+
+## 돌려 보기
+
+끝없이 돌게 띄우고, 간격을 바꾸는 명령 둘을 보낸 뒤에 `SIGTERM`으로 끝냈습니다. 지켜본 쪽에 찍힌 것입니다.
+
+```sh
+./thnode node7 localhost 2 0 &
+mosquitto_sub -t 'home/node7/#' -F '%t %p' &
+mosquitto_pub -t home/node7/cmd/interval -m 'ctl1-1 1' -q 1
+mosquitto_pub -t home/node7/cmd/interval -m 'ctl1-2 0' -q 1
+kill -TERM %1
+```
+
+```text
+home/node7/status online
+home/node7/state/climate {"v":1,"seq":0,"ts":...,"temp":21.5,"rh":40.2}
+home/node7/state/climate {"v":1,"seq":1,"ts":...,"temp":21.6,"rh":39.9}
+home/node7/state/climate {"v":1,"seq":2,"ts":...,"temp":21.7,"rh":39.6}
+home/node7/cmd/interval ctl1-1 1
+home/node7/reply ctl1-1 ok 1
+home/node7/cmd/interval ctl1-2 0
+home/node7/reply ctl1-2 error range-1-3600
+home/node7/state/climate {"v":1,"seq":3,"ts":...,"temp":21.8,"rh":40.2}
+home/node7/state/climate {"v":1,"seq":4,"ts":...,"temp":21.9,"rh":39.9}
+home/node7/state/climate {"v":1,"seq":5,"ts":...,"temp":21.5,"rh":39.6}
+home/node7/status offline
+```
+
+- **명령은 요청 번호와 값을 싣고, 답은 같은 번호로 온다**: 범위를 벗어난 값은 오류로 답합니다. 같은 번호가 또 오면 하지 않고 답만 다시 보냅니다([「명령과 응답」](#/read/mosquitto/ds-command))
+- **끌 때에는 스스로 `offline`을 내고 받았다는 답을 기다린 뒤에 끊는다**: 마지막 줄입니다
+- **`kill -KILL`로 죽이면 브로커가 유언을 낸다**: 그때에도 `offline`이 왔습니다
+- **브로커 없이 띄우면 재던 것을 버리며 기다린다**: 브로커를 끄고 띄웠더니 `not connected, reading 0 dropped`를 찍다가, 브로커를 켜자 붙어서 내기 시작했습니다
+- **TLS는 환경 변수로 켠다**: `MQTT_CAFILE`을 주면 8883으로 붙어 서버를 확인합니다([「서버 인증서 확인」](#/read/mosquitto/ts-server))
+
+## 더 할 것
+
+- **브로커에 권한을 건다**: [「보안 점검표」](#/read/mosquitto/security)의 ACL이 이 노드의 토픽 넷에 그대로 맞습니다
+- **서비스로 띄운다**: `setvbuf`를 불러 두어서 출력을 로그로 돌려도 줄마다 적힙니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18로 지어 같은 컴퓨터의 Mosquitto 2.0.18에 대고 돌렸습니다. 인자 없이 돌린 것이 맨 위의 출력입니다. `-fsanitize=thread`로 지은 것도 경고 없이 돌았습니다. "돌려 보기"의 `ts` 값은 `...`으로 가렸고, 사이사이에 `sleep`을 두고 돌렸습니다. 죽였을 때, 브로커가 없을 때, TLS(8883, 서버 인증서만 확인)는 따로 돌려 본 것입니다. 클라이언트 인증서를 주는 길은 돌려 보지 않았습니다. 센서는 정해진 수를 돌려주는 흉내이고, 라즈베리파이에서 실제 센서와 함께 돌린 것이 아닙니다. 이 노드가 끝나면 브로커에 보관된 상태와 `offline`이 남습니다.
+{/* 확인 필요: 라즈베리파이에서 실제 센서(BME280 등)를 붙여 며칠 돌려 볼 것. systemd 서비스로 띄워 볼 것. 클라이언트 인증서로 붙는 길과 ACL 을 함께 돌려 볼 것 */}
+</Note>
+
+## 정리
+
+- 루프 스레드에 연결을 맡기고, 주 스레드는 재서 붙어 있을 때에만 보관으로 낸다
+- 연결 콜백에서 `online`과 구독을, 끝낼 때 `offline`을 낸다. 죽으면 유언이 대신한다
+- 명령은 범위를 확인하고 같은 번호로 답한다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mosquitto.h](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Debian Manpages: mosquitto_sub(1)](https://manpages.debian.org/trixie/mosquitto-clients/mosquitto_sub.1.en.html)

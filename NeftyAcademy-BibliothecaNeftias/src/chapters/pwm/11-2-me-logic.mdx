@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '로직 분석기로 PWM 재기: 주기마다 숫자로, 찍는 간격이 곧 눈금, sigrok의 pwm 해독기, 여러 선 함께';
+export const terms = [];
+
+오실로스코프는 한 화면을 보여 주고, 로직 분석기는 긴 시간을 적어 두었다가 주기마다 숫자를 내줍니다. 전압의 높이는 버리지만 "몇째 주기가 달랐는가"와 "두 선 가운데 어느 쪽이 먼저였는가"는 이쪽이 쉽습니다(「오실로스코프 읽기」의 [「로직 분석기를 쓸 때」](#/read/scope/bs-logic)).
+
+## 주기마다 재기
+
+```c
+// 로직 분석기가 적은 샘플에서 주기마다 주기와 켜진 폭을 재고, 달라진 곳을 표시한다
+#include <stdint.h>
+#include <stdio.h>
+
+enum { MAX = 6000 };
+
+// 재려는 신호: 1kHz의 25%에서 25kHz의 40%로 가면서 켜진 시간부터 적은 경우
+static const struct {
+    int cycles;
+    long period_ns, high_ns;
+} signal[] = {{3, 1000000, 250000}, {2, 1000000, 16000}, {6, 40000, 16000}};
+
+// 시각 t_ns에 선이 높은가
+static int level(long t_ns) {
+    for (int s = 0; s < 3; ++s)
+        for (int c = 0; c < signal[s].cycles; ++c) {
+            if (t_ns < signal[s].high_ns)
+                return t_ns >= 0;
+            if (t_ns < signal[s].period_ns)
+                return 0;
+            t_ns -= signal[s].period_ns;
+        }
+    return 0;
+}
+
+// step_ns마다 한 번 찍는다. 첫 샘플은 신호가 시작하기 2.5칸 앞이다
+int capture(uint8_t* samples, long step_ns) {
+    int count = 0;
+    for (long t = -5 * step_ns / 2; t < 5300000 && count < MAX; t += step_ns)
+        samples[count++] = (uint8_t)level(t);
+    return count;
+}
+
+// 오르는 변에서 다음 오르는 변까지가 한 주기, 그 안의 내리는 변까지가 켜진 폭
+void measure(const uint8_t* samples, int count, long step_ns, int from_cycle) {
+    int rise = -1, fall = -1, cycle = 0;
+    double last_period = 0, last_width = 0;
+    for (int i = 1; i < count; ++i) {
+        if (samples[i] && !samples[i - 1]) {
+            if (rise >= 0 && ++cycle >= from_cycle) {
+                const double us = (double)step_ns / 1000;
+                const double period = (i - rise) * us, width = (fall - rise) * us;
+                const int changed = cycle > from_cycle &&
+                                    (period != last_period || width != last_width);
+                printf("  %2d  %7.0f us  %5.0f us  %5.1f%%%s\n", cycle, period,
+                       width, 100 * width / period, changed ? "  <- changed" : "");
+                last_period = period;
+                last_width = width;
+            }
+            rise = i;
+        } else if (!samples[i] && samples[i - 1]) {
+            fall = i;
+        }
+    }
+}
+
+int main(void) {
+    static uint8_t samples[MAX];
+    printf("1 MS/s: every cycle\n");
+    measure(samples, capture(samples, 1000), 1000, 1);
+    printf("100 kS/s: the same signal from cycle 6\n");
+    measure(samples, capture(samples, 10000), 10000, 6);
+}
+```
+
+```text
+1 MS/s: every cycle
+   1     1000 us    250 us   25.0%
+   2     1000 us    250 us   25.0%
+   3     1000 us    250 us   25.0%
+   4     1000 us     16 us    1.6%  <- changed
+   5     1000 us     16 us    1.6%
+   6       40 us     16 us   40.0%  <- changed
+   7       40 us     16 us   40.0%
+   8       40 us     16 us   40.0%
+   9       40 us     16 us   40.0%
+  10       40 us     16 us   40.0%
+100 kS/s: the same signal from cycle 6
+   6       40 us     20 us   50.0%
+   7       40 us     20 us   50.0%
+   8       40 us     20 us   50.0%
+   9       40 us     20 us   50.0%
+  10       40 us     20 us   50.0%
+```
+
+- **분석기가 하는 일을 흉내 냈다**: 일정한 간격으로 선의 높낮이를 적고, 오르는 변에서 다음 오르는 변까지를 주기로, 그 안의 내리는 변까지를 켜진 폭으로 잽니다. sigrok의 `pwm` 해독기도 이 차례로 잽니다
+- **신호는 앞에서 본 그 경우다**: 1kHz의 25%에서 25kHz의 40%로 가면서 켜진 시간부터 적었습니다([「period와 duty_cycle」](#/read/pwm/sy-period))
+- **넷째와 다섯째가 중간 상태다**: 주기는 1ms 그대로인데 폭이 16µs라 1.6%입니다. 화면을 넘겨 가며 찾지 않아도 달라진 줄이 바로 나옵니다. 보기에는 둘을 넣었지만, 실제로 몇 주기인지는 이렇게 세어 봐야 압니다
+- **읽는 눈금은 찍는 간격이다**: 1MS/s에서는 1µs입니다. 100kS/s에서는 10µs라 16µs가 20µs로 읽히고, 40%가 50%로 나옵니다
+- **마지막 주기는 재지 못한다**: 다음 오르는 변이 와야 주기가 끝납니다. 신호에는 25kHz를 여섯 주기 넣었는데 줄은 다섯입니다
+
+## 샘플링 속도 고르기
+
+- **주기 안에 샘플이 100개면 듀티를 1%까지 읽는다**: 25kHz의 팬 신호에는 2.5MS/s가 넘어야 합니다. 24MS/s로 찍으면 한 주기에 960개라 0.1%까지 읽습니다
+- **서보는 폭의 눈금으로 따진다**: 1MS/s면 1µs입니다. 1µs에 0.1도인 서보라면 0.1도까지 가립니다
+- **속도와 길이를 맞바꾼다**: 샘플의 수는 속도에 시간을 곱한 것입니다. 1MS/s로 10초면 1,000만 개이고, 그 안에 서보의 주기가 500번 들어 있습니다
+- **하드웨어의 눈금은 보이지 않는다**: 24MS/s의 간격은 42ns쯤으로, 라즈베리파이 PWM의 한 칸인 20ns보다 굵습니다. 한 칸의 어긋남은 이 분석기로 가릴 수 없습니다([「분해능과 주파수의 맞바꿈」](#/read/pwm/pw-resolution))
+- **흔들림을 보려면 길게 받는다**: 소프트웨어 PWM의 폭이 얼마나 퍼지는지는 수천 주기를 받아 가장 짧은 것과 긴 것을 고르면 나옵니다([「소프트웨어 PWM을 써도 되는 경우」](#/read/pwm/ex-soft))
+
+## sigrok으로 풀기
+
+```text
+sigrok-cli -d fx2lafw --config samplerate=1m --time 2s -o pwm.sr
+sigrok-cli -i pwm.sr -P pwm:data=D0
+sigrok-cli -i pwm.sr -P pwm:data=D0 -A pwm=duty-cycle
+sigrok-cli -i pwm.sr -P pwm:data=D0:polarity=active-low
+sigrok-cli -i pwm.sr -P timing:data=D0:edge=any
+```
+
+- **첫 줄이 받는 명령이다**: 받는 법은 「I2C」에서 다뤘습니다(「I2C」의 [「로직 분석기로 보기」](#/read/i2c-dev/tr-analyzer))
+- **`pwm` 해독기는 주기마다 듀티와 주기를 낸다**: 채널의 이름은 `data`입니다
+- **`-A`로 하나만 고른다**: 주석의 이름은 `duty-cycle`과 `period`입니다. 개발 중인 판에는 `frequency`가 더 있습니다
+- **`polarity`는 주기가 시작하는 변을 정한다**: 처음 값인 `active-high`는 오르는 변에서, `active-low`는 내리는 변에서 주기를 셉니다. 뒤집어 낸 신호에는 뒤쪽을 씁니다([「enable과 polarity」](#/read/pwm/sy-enable))
+- **`timing` 해독기는 변과 변 사이의 시간을 낸다**: 켜진 폭과 꺼진 폭이 번갈아 나옵니다. 듀티가 아니라 폭이 궁금한 서보에 맞습니다([「50Hz와 1~2ms」](#/read/pwm/sv-signal))
+- **화면으로는 PulseView다**: 같은 해독기를 파형 아래에 나란히 그려 줍니다
+
+## 여러 선을 함께
+
+- **`-P`를 선마다 하나씩 적는다**: `-P pwm:data=D0 -P pwm:data=D1`처럼 적으면 두 선을 따로 풉니다
+- **RGB의 세 채널**: 세 선의 듀티가 같은 때에 함께 바뀌는지를 봅니다([「RGB LED」](#/read/pwm/led-rgb))
+- **H 브리지의 두 입력**: 방향을 바꾸는 순간 두 입력이 어떤 차례로 움직였는지를 봅니다([「방향과 제동」](#/read/pwm/mt-direction))
+- **팬의 제어선과 회전수 선**: 듀티를 바꾼 뒤 회전수의 펄스가 얼마 만에 따라오는지를 한 기록에서 봅니다([「회전수 읽기」](#/read/pwm/fn-tach))
+- **PCA9685의 채널들**: 커널 6.12의 드라이버는 sysfs로 켠 채널을 모두 주기의 첫 칸에서 켭니다. 여러 선을 함께 받으면 오르는 변이 나란한지로 확인됩니다([「PCA9685」](#/read/pwm/ex-pca9685))
+
+## 물릴 때 조심할 것
+
+- **GND부터 잇는다**: 분석기의 GND를 보드의 GND에 잇고 나서 신호선을 뭅니다
+- **라즈베리파이의 핀 쪽에 문다**: 흔한 싼 분석기는 5.25V까지만 견딥니다. 12V 팬의 전원선이나 모터의 단자에는 물리지 않습니다
+- **팬의 회전수 선은 끌어올린 전압을 본다**: 3.3V로 끌어올렸다면 그대로 물려도 됩니다([「회전수 읽기」](#/read/pwm/fn-tach))
+- **높이와 변의 모양은 못 본다**: 윗변이 3.3V에 못 미치는지, 변이 울리는지는 오실로스코프로 봅니다([「오실로스코프로 보기」](#/read/pwm/me-scope))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 샘플은 분석기가 찍은 것이 아니라 프로그램이 만든 것이고, 중간 상태의 두 주기도 제가 넣은 것입니다. `pwm` 해독기가 오르는 변에서 다음 오르는 변까지를 재고 듀티와 주기를 낸다는 것, 채널 `data`와 옵션 `polarity`, 주석의 이름은 libsigrokdecode 0.5.3의 decoders/pwm/pd.py에서 읽었습니다. `frequency` 주석은 0.5.3에는 없고 저장소의 최신 코드에만 있습니다. `timing` 해독기의 채널과 `edge` 옵션은 같은 판의 decoders/timing/pd.py에서 읽었습니다. `-A`의 꼴과 `-P`를 여러 번 적는 것, `D0` 같은 채널 이름은 sigrok 위키의 sigrok-cli 쪽에 실린 보기(`-A i2c=data-read:data-write`, `-P uart:tx=D0:rx=D1 -P timing:data=D2`)에서 옮겼습니다. 24MS/s와 5.25V는 「오실로스코프 읽기」에 적은 싼 분석기의 사양입니다. PCA9685의 드라이버가 켜지는 때를 0으로 두는 것은 리눅스 커널 6.12의 pwm-pca9685.c에서 읽었습니다(`usage_power`가 켜진 때에만 어긋나게 두는데, sysfs에는 그것을 켜는 길이 없습니다). 분석기를 실제로 물려 받아 보지는 못했습니다.
+{/* 확인 필요: fx2lafw 분석기로 라즈베리파이의 PWM을 받아 sigrok-cli -P pwm 이 찍는 실제 출력의 꼴을 보고, -A pwm=duty-cycle 과 timing:edge=any 가 적은 대로 듣는지, 라즈베리파이 OS에 깔리는 sigrok이 몇 판인지(0.5.3이면 frequency 주석이 없다) 확인할 것 */}
+</Note>
+
+## 정리
+
+- 로직 분석기는 주기마다 주기와 켜진 폭을 숫자로 내주므로, 달라진 주기를 세고 찾기 쉽다
+- 읽는 눈금은 찍는 간격이다. 주기 안에 샘플이 100개는 들어가야 듀티를 1%까지 읽는다
+- 높이와 변의 모양은 못 보므로 오실로스코프와 나눠 쓴다
+
+## 참고 문서
+
+- [libsigrokdecode 0.5.3: decoders/pwm/pd.py(채널, 옵션, 주석)](https://github.com/sigrokproject/libsigrokdecode/blob/libsigrokdecode-0.5.3/decoders/pwm/pd.py)
+- [libsigrokdecode 0.5.3: decoders/timing/pd.py](https://github.com/sigrokproject/libsigrokdecode/blob/libsigrokdecode-0.5.3/decoders/timing/pd.py)
+- [리눅스 커널 6.12: drivers/pwm/pwm-pca9685.c](https://github.com/torvalds/linux/blob/v6.12/drivers/pwm/pwm-pca9685.c)
+- [sigrok 위키: Sigrok-cli(-A와 -P의 보기)](https://sigrok.org/wiki/Sigrok-cli)
+- [sigrok 블로그: New protocol decoder: PWM](https://sigrok.org/blog/node/49)

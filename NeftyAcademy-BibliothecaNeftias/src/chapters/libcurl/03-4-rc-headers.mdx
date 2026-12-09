@@ -1,0 +1,271 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '헤더 콜백은 줄마다 한 번, 상태 줄과 빈 줄도 들어온다, curl_easy_header로 이름으로 꺼내기, 시험 서버';
+export const terms = ['curl_easy_header', 'CURLOPT_HEADERFUNCTION'];
+
+응답의 헤더에는 몸통의 종류와 길이, 쿠키, 캐시의 약속 같은 것이 들어 있습니다. libcurl은 헤더를 두 가지로 보여 줍니다. 받는 대로 한 줄씩 넘겨주는 헤더 콜백과, 다 받은 뒤 이름으로 꺼내는 `curl_easy_header`입니다.
+
+## 시험 서버
+
+이 쪽부터는 HTTP 서버가 있어야 예제가 돕니다. 이 쪽 끝의 「시험 서버의 대본」을 `testsrv.py`로 저장하고 띄워 둡니다. 파이썬 3만 있으면 되고, 다른 기기에서는 들어올 수 없게 127.0.0.1에서만 받습니다.
+
+```sh
+python3 testsrv.py
+```
+
+- **결과가 늘 같게 해 두었다**: Date 헤더를 고정하고 Server 헤더를 `testsrv`로 두어, 이 책의 출력과 똑같이 나옵니다. 진짜 서버의 Date는 그때그때의 시각입니다
+- **경로마다 하는 일이 다르다**: `/hello.txt`는 16바이트의 글을, `/status/404`는 그 상태를, `/echo`는 받은 요청을 그대로 돌려줍니다. 목록은 대본의 맨 위에 있습니다
+
+## 헤더 콜백
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+/* 헤더 한 줄마다 불린다. 줄 끝의 CRLF까지 들어 있고 0으로 끝나지 않는다 */
+static size_t on_header(char *buf, size_t size, size_t nitems, void *userdata)
+{
+    size_t n = size * nitems;
+    int *count = userdata;
+    size_t len = n;
+    while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n'))
+        len--;
+    (*count)++;
+    if (len == 0)
+        printf("[%zu] (빈 줄: 헤더 끝)\n", n);
+    else
+        printf("[%zu] %.*s\n", n, (int)len, buf);
+    return n;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+
+    int count = 0;
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/hello.txt");
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, on_header);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &count);
+    CURLcode rc = curl_easy_perform(h);         /* 몸통은 표준 출력으로 */
+    if (rc != CURLE_OK) {
+        fprintf(stderr, "%s\n", curl_easy_strerror(rc));
+        return 1;
+    }
+    printf("헤더 콜백 %d번\n", count);
+
+    /* 이름으로 하나 꺼내기(7.83.0부터) */
+    struct curl_header *hd;
+    CURLHcode hc = curl_easy_header(h, "content-length", 0, CURLH_HEADER, -1, &hd);
+    if (hc == CURLHE_OK)
+        printf("%s = %s\n", hd->name, hd->value);
+    hc = curl_easy_header(h, "X-Missing", 0, CURLH_HEADER, -1, &hd);
+    if (hc == CURLHE_MISSING)
+        printf("X-Missing은 없다\n");
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+[17] HTTP/1.1 200 OK
+[17] Server: testsrv
+[37] Date: Sun, 29 Nov 2026 00:00:00 GMT
+[26] Content-Type: text/plain
+[20] Content-Length: 16
+[2] (빈 줄: 헤더 끝)
+안녕, libcurl
+헤더 콜백 6번
+Content-Length = 16
+X-Missing은 없다
+```
+
+- **콜백은 줄마다 한 번 불린다**: 온전한 한 줄씩 넘어오고, 줄 끝의 CRLF까지 들어 있습니다. 대괄호 안의 수가 CRLF를 넣은 바이트 수입니다. 쓰기 콜백처럼 0으로 끝나지 않습니다
+- **상태 줄과 빈 줄도 한 줄이다**: 맨 앞의 `HTTP/1.1 200 OK`와 헤더가 끝났음을 알리는 빈 줄도 콜백으로 옵니다. 빈 줄이 오면 그다음부터 몸통입니다
+- **응답마다 다 들어온다**: 리다이렉트를 따라가거나 인증을 거치면 앞선 응답들의 헤더도 차례로 옵니다. 마지막 응답의 것만 원하면 상태 줄이 올 때마다 모아 둔 것을 비웁니다
+- **받은 만큼 돌려준다**: 쓰기 콜백과 같이, 다른 수를 돌려주면 23으로 멈춥니다
+
+## 이름으로 꺼내기
+
+- **이름은 대소문자를 가리지 않는다**: `content-length`로 물어도 서버가 보낸 대로 `Content-Length`라는 이름이 돌아왔습니다. 값은 앞뒤 빈칸과 줄바꿈을 떼고 0으로 끝납니다
+- **돌려받은 것은 핸들의 것이다**: 다음 `curl_easy_header`가 그 구조체를 덮어쓰고, 핸들을 정리하면 사라집니다. 오래 둘 값은 복사합니다
+- **같은 이름이 여럿이면 index로 고른다**: Set-Cookie처럼 여러 번 오는 헤더는 `amount`가 1보다 크고, index 0, 1, 2로 하나씩 꺼냅니다. request의 -1은 마지막 요청을 뜻합니다
+- **상태 줄은 꺼낼 수 없다**: 상태 줄은 헤더로 치지 않습니다. 상태 코드는 getinfo의 RESPONSE_CODE로 봅니다([「상태 코드」](#/read/libcurl/rc-status))
+- **판을 본다**: 7.83.0에 들어와 7.84.0부터 정식입니다. 북웜의 7.88에는 있습니다
+
+## 시험 서버의 대본
+
+```python
+#!/usr/bin/env python3
+"""libcurl 책의 시험 서버: python3 testsrv.py [포트]  (기본 8765, 127.0.0.1만)
+
+GET  /hello.txt        "안녕, libcurl\\n" (text/plain, 16바이트)
+GET  /status/NNN       상태 NNN, 몸통 "NNN\\n"
+GET  /redirect/N       302로 N번 돌린 뒤 /redirect/0 에서 200 "done\\n"
+GET  /headers          받은 요청 헤더를 한 줄씩 돌려준다
+GET  /json             {"sensor": "room", "temp": 21.5}
+GET  /big?n=N          N바이트(0, 1, ..., 255, 0, ...). Range: bytes=K- 면 206
+GET  /slow?s=S         S초 쉬었다가 "slow\\n"
+GET  /flaky?id=X&n=N   X마다 처음 N번은 503(Retry-After: 1), 그 뒤로 200
+GET  /cookies/set?a=b  Set-Cookie: a=b 를 붙여 답한다
+GET  /cookies          받은 Cookie 헤더를 돌려준다(없으면 -)
+GET  /auth             Basic nefty:test 면 200, 아니면 401
+*    /echo             메서드, 경로, Content-Type, 몸통을 그대로 돌려준다
+POST /form             multipart의 부분마다 이름, 파일 이름, 바이트 수
+결과가 늘 같도록 Date 헤더는 고정하고 Server 헤더는 testsrv 로 둔다.
+"""
+import base64
+import email.parser
+import email.policy
+import json
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl, urlsplit
+
+HELLO = "안녕, libcurl\n".encode()
+AUTH = "Basic " + base64.b64encode(b"nefty:test").decode()
+BIN = "application/octet-stream"
+FLAKY = {}                                  # /flaky 의 id마다 받은 횟수
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"           # 연결을 이어 쓸 수 있게
+
+    def version_string(self):
+        return "testsrv"
+
+    def date_time_string(self, timestamp=None):
+        return "Sun, 29 Nov 2026 00:00:00 GMT"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body, ctype="text/plain; charset=utf-8", extra=()):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def read_body(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            data = b""
+            while True:
+                line = self.rfile.readline()
+                size = int(line.split(b";")[0].strip(), 16)
+                if size == 0:
+                    while self.rfile.readline().strip():
+                        pass                # 트레일러는 버린다
+                    return data
+                data += self.rfile.read(size)
+                self.rfile.readline()
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def route(self):
+        data = self.read_body()             # 연결을 이어 쓰려면 몸통을 다 읽는다
+        u = urlsplit(self.path)
+        q = dict(parse_qsl(u.query))
+        p = u.path
+        if p == "/hello.txt":
+            return self.reply(200, HELLO, "text/plain")
+        if p.startswith("/status/"):
+            code = int(p.split("/")[2])
+            return self.reply(code, f"{code}\n".encode())
+        if p.startswith("/redirect/"):
+            n = int(p.split("/")[2])
+            if n == 0:
+                return self.reply(200, b"done\n")
+            to = [("Location", f"/redirect/{n - 1}")]
+            return self.reply(302, b"", extra=to)
+        if p == "/headers":
+            lines = "".join(f"{k}: {v}\n" for k, v in self.headers.items())
+            return self.reply(200, lines.encode())
+        if p == "/json":
+            body = json.dumps({"sensor": "room", "temp": 21.5}).encode()
+            return self.reply(200, body, "application/json")
+        if p == "/big":
+            n = int(q.get("n", "100000"))
+            body = bytes(i % 256 for i in range(n))
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes=") and rng.endswith("-"):
+                k = int(rng[6:-1])
+                part = [("Content-Range", f"bytes {k}-{n - 1}/{n}")]
+                return self.reply(206, body[k:], BIN, extra=part)
+            return self.reply(200, body, BIN)
+        if p == "/slow":
+            time.sleep(float(q.get("s", "2")))
+            return self.reply(200, b"slow\n")
+        if p == "/flaky":
+            key = q.get("id", "")
+            FLAKY[key] = FLAKY.get(key, 0) + 1
+            if FLAKY[key] <= int(q.get("n", "2")):
+                return self.reply(503, b"busy\n", extra=[("Retry-After", "1")])
+            return self.reply(200, b"ok\n")
+        if p == "/cookies/set":
+            sets = [("Set-Cookie", f"{k}={v}; Path=/") for k, v in q.items()]
+            return self.reply(200, b"set\n", extra=sets)
+        if p == "/cookies":
+            got = self.headers.get("Cookie") or "-"
+            return self.reply(200, got.encode() + b"\n")
+        if p == "/auth":
+            if self.headers.get("Authorization") == AUTH:
+                return self.reply(200, b"welcome\n")
+            ask = [("WWW-Authenticate", 'Basic realm="test"')]
+            return self.reply(401, b"who?\n", extra=ask)
+        if p == "/echo":
+            ctype = self.headers.get("Content-Type") or "-"
+            head = f"{self.command} {self.path}\nContent-Type: {ctype}\n\n"
+            return self.reply(200, head.encode() + data)
+        if p == "/form" and self.command == "POST":
+            ctype = self.headers.get("Content-Type", "")
+            raw = f"Content-Type: {ctype}\r\n\r\n".encode() + data
+            msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(raw)
+            lines = []
+            for part in msg.iter_parts():
+                name = part.get_param("name", header="content-disposition")
+                size = len(part.get_payload(decode=True) or b"")
+                lines.append(f"{name} {part.get_filename() or '-'} {size}\n")
+            return self.reply(200, "".join(lines).encode())
+        return self.reply(404, b"not found\n")
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = route
+
+
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)  # 먼저 끊긴 것은 조용히
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+    Server(("127.0.0.1", port), Handler).serve_forever()
+```
+
+- **표준 라이브러리만 쓴다**: `http.server`의 `ThreadingHTTPServer` 위에 경로마다 답을 정했습니다. 연결을 이어 쓸 수 있게 HTTP/1.1로 답하고, 늘 Content-Length를 붙입니다
+- **장난감이다**: 시험용이라 보안도 성능도 생각하지 않았습니다. 다른 기기에서 들어오지 못하게 127.0.0.1에만 묶어 두었습니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 이 시험 서버(파이썬 3.15)로 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14, 파이썬 3.13에서도 같은 결과가 나왔습니다. 헤더 콜백과 curl_easy_header의 약속은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- 헤더 콜백은 상태 줄과 빈 줄을 포함해 줄마다 한 번 불리고, 줄 끝의 CRLF까지 받는다. 응답이 여럿이면 모두 들어온다
+- `curl_easy_header`는 이름(대소문자 무관)으로 값을 꺼낸다. 돌려받은 구조체는 핸들의 것이고 다음 호출이 덮어쓴다
+- 이 쪽부터의 예제는 `python3 testsrv.py`로 띄운 시험 서버를 쓴다
+
+## 참고 문서
+
+- [CURLOPT_HEADERFUNCTION](https://curl.se/libcurl/c/CURLOPT_HEADERFUNCTION.html)
+- [curl_easy_header](https://curl.se/libcurl/c/curl_easy_header.html)
+- [파이썬 문서: http.server](https://docs.python.org/3/library/http.server.html)

@@ -72,7 +72,7 @@ void save(const Data& data)
 | 힙 메모리 | `std::unique_ptr`, `std::vector`, `std::string` |
 | 파일 | `std::ofstream`, 또는 `std::unique_ptr<FILE, 닫는 함수>` |
 | 뮤텍스 잠금 | `std::lock_guard`, `std::scoped_lock` |
-| 파일 디스크립터, GPIO 줄, 소켓 | 직접 만든 작은 클래스 |
+| 파일 기술자, GPIO 줄, 소켓 | 직접 만든 작은 클래스 |
 
 이 원칙이 RAII이고, C++에 `finally`가 없는 까닭입니다. 정리할 것을 모두 객체가 쥐고 있으면 예외가 어디서 나든 새는 것이 없습니다. `try`/`catch`는 오류를 **처리**할 곳에만 쓰고, **정리**에는 쓰지 않습니다.
 

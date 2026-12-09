@@ -1,0 +1,89 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'curl_multi_poll은 할 일이 없어도 잔다, curl_multi_wakeup으로 깨우기, 내 소켓도 함께 기다리기';
+export const terms = ['curl_multi_poll', 'curl_multi_wakeup'];
+
+[「여러 전송 한꺼번에」](#/read/libcurl/ml-idea)의 고리에서 잠을 맡은 것이 `curl_multi_poll`입니다. 이 함수는 libcurl의 소켓에 일이 생기거나, 시간이 다 되거나, 누가 깨울 때 돌아옵니다. 다른 스레드에서 "새 전송을 넣었다"거나 "그만 끝내자"고 알릴 때 깨우기를 씁니다.
+
+## 잠과 깨우기
+
+```c pkg=libcurl flags=-pthread
+#define _POSIX_C_SOURCE 200809L /* nanosleep, clock_gettime */
+#include <pthread.h>
+#include <stdio.h>
+#include <time.h>
+#include <curl/curl.h>
+
+static double now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* 다른 스레드가 0.3초 뒤에 multi를 깨운다 */
+static void *waker(void *arg)
+{
+    struct timespec ts = {0, 300000000L};
+    nanosleep(&ts, NULL);
+    curl_multi_wakeup(arg);
+    return NULL;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURLM *m = curl_multi_init();
+    if (!m)
+        return 1;
+
+    /* 1. 할 일이 없으면 poll은 시간이 다 될 때까지 잔다 */
+    double t = now();
+    curl_multi_poll(m, NULL, 0, 500, NULL);
+    printf("빈 multi에서 0.5초를 기다림: %s\n",
+           now() - t >= 0.45 ? "예" : "아니오");
+
+    /* 2. 다른 스레드가 깨우면 바로 돌아온다 */
+    pthread_t th;
+    pthread_create(&th, NULL, waker, m);
+    t = now();
+    curl_multi_poll(m, NULL, 0, 10000, NULL);       /* 10초를 기다릴 셈이었지만 */
+    double waited = now() - t;
+    pthread_join(th, NULL);
+    printf("깨워서 1초 안에 돌아옴: %s\n", waited < 1.0 ? "예" : "아니오");
+
+    curl_multi_cleanup(m);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+빈 multi에서 0.5초를 기다림: 예
+깨워서 1초 안에 돌아옴: 예
+```
+
+- **할 일이 없어도 잔다**: 지켜볼 소켓이 하나도 없어도 poll은 시간제한만큼 잡니다. 옛 `curl_multi_wait`은 이럴 때 바로 돌아와서, 고리가 쉬지 않고 도는 일이 있었습니다
+- **깨우기는 다른 스레드에서 해도 된다**: `curl_multi_wakeup`은 그 multi를 쓰는 스레드가 아닌 곳에서 불러도 되는 몇 안 되는 함수입니다. 자고 있던 poll이 바로 돌아옵니다(7.68.0부터)
+- **깨운 다음에 할 일은 내가 정한다**: 보통은 공유하는 큐에 넣어 둔 새 요청을 multi에 넣거나, 끝내자는 깃발을 봅니다. multi에 핸들을 넣고 빼는 일은 multi를 돌리는 스레드에서 합니다
+
+## 내 소켓도 함께 기다리기
+
+- **extra_fds에 내 것을 넣는다**: poll의 둘째, 셋째 인자에 `struct curl_waitfd` 배열을 주면, libcurl의 소켓과 함께 내 파일 기술자(시리얼 포트, 파이프 등)도 기다립니다. 돌아온 뒤 `revents`로 무엇이 준비됐는지 봅니다
+- **numfds로 몇 개에 일이 있었는지 안다**: 마지막 인자에 int의 주소를 주면 일이 생긴 기술자의 수가 들어옵니다
+- **루프가 더 커지면 multi_socket으로**: 지켜볼 것이 많거나 GUI 루프 같은 다른 루프가 있다면, libcurl이 소켓을 알려 주는 방식이 낫습니다([「multi_socket과 이벤트 루프」](#/read/libcurl/ml-socket))
+
+<Note>
+출력은 맥의 libcurl 8.7.1에서 돌린 것입니다. 걸린 시간은 돌릴 때마다 달라서 넉넉한 기준만 찍었습니다. curl_multi_poll이 할 일이 없어도 자는 것과 curl_multi_wakeup의 약속, 판은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- `curl_multi_poll`은 소켓에 일이 생기거나, 시간이 되거나, 깨울 때 돌아온다. 할 일이 없어도 시간만큼 잔다
+- 다른 스레드는 `curl_multi_wakeup`으로 자는 poll을 바로 깨울 수 있다. 핸들을 넣고 빼는 일은 multi의 스레드가 한다
+- 내 파일 기술자는 extra_fds로 함께 기다리고, 더 큰 루프에는 multi_socket을 쓴다
+
+## 참고 문서
+
+- [curl_multi_poll](https://curl.se/libcurl/c/curl_multi_poll.html)
+- [curl_multi_wakeup](https://curl.se/libcurl/c/curl_multi_wakeup.html)

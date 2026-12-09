@@ -1,0 +1,155 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '메시지에 시각 넣기: 밀리초 정수와 RFC 3339, 받는 쪽이 나이를 따지는 법, 시계를 믿을 수 없을 때';
+export const terms = [];
+
+MQTT는 메시지에 시각을 싣지 않습니다. 받는 쪽이 아는 것은 도착한 때뿐입니다. 도착한 때와 일어난 때는 다를 수 있습니다. 끊긴 동안 쌓였다가 오는 것도, 브로커에 보관되었다가 오는 것도 있기 때문입니다([「끊긴 동안 쌓아 두기」](#/read/mosquitto/rc-offline), [「상태와 이벤트 나누기」](#/read/mosquitto/ds-state)). 일어난 때가 중요하면 내용에 넣습니다.
+
+```c nocheck pkg=libcjson
+#define _POSIX_C_SOURCE 200809L
+#include <cjson/cJSON.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+/* 1970-01-01T00:00:00Z 부터의 밀리초. 벽시계에서 읽는다 */
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 시계가 맞춰지지 않은 기기는 1970년 근처에서 센다 */
+static bool clock_looks_set(int64_t ms)
+{
+    return ms > INT64_C(1735689600000);         /* 2025-01-01T00:00:00Z */
+}
+
+/* 사람이 읽을 꼴: RFC 3339, 늘 UTC */
+static void format_rfc3339(char *text, size_t size, int64_t ms)
+{
+    time_t seconds = (time_t)(ms / 1000);
+    struct tm parts;
+    char date[32];
+
+    gmtime_r(&seconds, &parts);
+    strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &parts);
+    snprintf(text, size, "%s.%03dZ", date, (int)(ms % 1000));
+}
+
+/* 받는 쪽: 메시지의 ts 를 내 시계와 견준다 */
+static void judge(const char *text, int64_t now, int64_t limit_ms)
+{
+    cJSON *object = cJSON_ParseWithLength(text, strlen(text));
+    const cJSON *ts = cJSON_GetObjectItemCaseSensitive(object, "ts");
+
+    printf("  %s\n      ", text);
+    if (!cJSON_IsNumber(ts)) {
+        printf("no usable ts: stamp it with the arrival time\n");
+    } else {
+        /* valueint 는 int 라서 밀리초를 담지 못한다. valuedouble 을 쓴다 */
+        int64_t sent = (int64_t)ts->valuedouble;
+        int64_t age = now - sent;
+
+        if (!clock_looks_set(sent)) {
+            printf("the sender's clock was never set\n");
+        } else if (age < -5000) {
+            printf("%.1f s in the future: a clock is wrong\n",
+                   (double)-age / 1000.0);
+        } else if (age > limit_ms) {
+            printf("%.1f s old: too old to act on\n", (double)age / 1000.0);
+        } else {
+            printf("%.1f s old: fresh\n", (double)age / 1000.0);
+        }
+    }
+    cJSON_Delete(object);
+}
+
+int main(void)
+{
+    const int64_t instant = INT64_C(1796461600123);
+    char text[40];
+
+    printf("one instant, three ways:\n");
+    printf("  seconds       %" PRId64 "\n", instant / 1000);
+    printf("  milliseconds  %" PRId64 "\n", instant);
+    format_rfc3339(text, sizeof text, instant);
+    printf("  RFC 3339      %s\n", text);
+    printf("this machine's clock looks set: %s\n",
+           clock_looks_set(now_ms()) ? "yes" : "no");
+
+    printf("a receiver at that instant, acting only on the last 30 s:\n");
+    judge("{\"ts\":1796461598123,\"cmd\":\"open\"}", instant, 30000);
+    judge("{\"ts\":1796461505123,\"cmd\":\"open\"}", instant, 30000);
+    judge("{\"ts\":1796465200123,\"cmd\":\"open\"}", instant, 30000);
+    judge("{\"ts\":86400,\"cmd\":\"open\"}", instant, 30000);
+    judge("{\"cmd\":\"open\"}", instant, 30000);
+    judge("{\"ts\":\"2026-12-05T09:06:38Z\",\"cmd\":\"open\"}", instant, 30000);
+    return 0;
+}
+```
+
+```text
+one instant, three ways:
+  seconds       1796461600
+  milliseconds  1796461600123
+  RFC 3339      2026-12-05T09:06:40.123Z
+this machine's clock looks set: yes
+a receiver at that instant, acting only on the last 30 s:
+  {"ts":1796461598123,"cmd":"open"}
+      2.0 s old: fresh
+  {"ts":1796461505123,"cmd":"open"}
+      95.0 s old: too old to act on
+  {"ts":1796465200123,"cmd":"open"}
+      3600.0 s in the future: a clock is wrong
+  {"ts":86400,"cmd":"open"}
+      the sender's clock was never set
+  {"cmd":"open"}
+      no usable ts: stamp it with the arrival time
+  {"ts":"2026-12-05T09:06:38Z","cmd":"open"}
+      no usable ts: stamp it with the arrival time
+```
+
+## 꼴
+
+- **유닉스 시각을 밀리초 정수로 넣는다**: 1970년 1월 1일 0시(UTC)부터 센 수입니다. 작고, 빼면 나이가 나오고, 시간대가 없습니다. 초로 충분하면 초로 넣습니다
+- **사람이 읽을 곳에는 RFC 3339로 적는다**: `2026-12-05T09:06:40.123Z`입니다. 끝의 `Z`가 UTC라는 표시입니다. 로그나 화면에 씁니다
+- **지역 시각을 넣지 않는다**: 시간대와 서머타임이 끼어들면 받는 쪽이 풀 길이 없습니다. 규격도 UTC를 권합니다
+- **cJSON에서는 `valuedouble`로 꺼낸다**: `valueint`는 `int`라서 밀리초를 담지 못합니다. 밀리초는 `double`에 온전히 담기지만 나노초는 아닙니다([「JSON」](#/read/mosquitto/pl-json))
+- **한 시스템에서는 한 가지 꼴만 쓴다**: 마지막 줄처럼 글자열이 섞여 오면 수를 기다리던 쪽은 쓰지 못합니다
+
+## 받는 쪽
+
+- **나이를 따진다**: 받은 `ts`를 내 시계에서 뺍니다. 명령은 기한이 지났으면 하지 않습니다. 한 시간 전의 "문 열어라"가 지금 실행되는 것을 막습니다([「명령과 응답」](#/read/mosquitto/ds-command))
+- **미래에서 온 것은 시계가 틀린 것이다**: 몇 초의 어긋남은 흔하므로 보기는 5초까지 봐줍니다
+- **맞춰지지 않은 시계를 알아본다**: 그런 기기는 1970년 근처의 수를 보냅니다. 보기는 2025년보다 앞이면 믿지 않습니다
+- **`ts`가 없거나 못 믿으면 도착한 때를 쓴다**: 없는 것보다 낫습니다. `mosquitto_sub`의 `%I`가 도착한 때입니다
+- **내 시계도 맞아야 한다**: 나이는 두 시계의 차이입니다. 양쪽이 망의 시각에 맞춰져 있을 때에만 뜻이 있습니다
+
+## 기기 쪽
+
+- **잰 때를 넣는다**: 보내는 때가 아닙니다. 쌓아 두었다가 나중에 보내는 값은 잰 순간에 시각을 찍어 둡니다
+- **시계가 맞춰졌는지 보고 넣는다**: 배터리로 가는 시계가 없는 보드는 켜진 뒤 망에서 시각을 받을 때까지 틀린 시각을 가집니다. 그동안에는 `ts`를 빼는 쪽이 틀린 것을 넣는 것보다 낫습니다
+- **간격은 단조 시계로 잰다**: 벽시계는 맞춰지는 순간에 뛰거나 뒤로 갑니다(「측정값 다루기」의 [「단조 시계와 벽시계」](#/read/sbc-measure/tm-clock))
+- **세는 수를 함께 넣는다**: `seq`는 시계 없이도 차례와 빠진 것을 알려 줍니다. 기기가 다시 켜지면 0부터 세므로, 그때를 가릴 수 있게 켜진 뒤의 초를 함께 넣기도 합니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 지어 돌렸습니다. 찍히는 것이 늘 같도록 받는 쪽의 "지금"을 고정된 값으로 주었고, 이 컴퓨터의 시계는 맞춰졌는지만 보았습니다. RFC 3339의 꼴과 UTC를 권한다는 것은 그 문서에서 읽었습니다. MQTT 3.1.1에도 5에도 시각을 싣는 자리가 없다는 것은 두 규격의 PUBLISH 설명과 프로퍼티 목록을 보고 적었습니다. 30초와 5초, 2025년이라는 값은 보기의 것입니다. 기기 쪽의 권고는 제 생각이고, 시각이 맞춰졌는지를 운영체제에 묻는 법은 여기서 다루지 않았습니다.
+{/* 확인 필요: 라즈베리파이가 켜진 직후에 CLOCK_REALTIME 이 어떤 값인지, 시각이 맞춰졌는지를 프로그램에서 아는 법(timedatectl, adjtimex)을 실제 보드에서 볼 것 */}
+</Note>
+
+## 정리
+
+- 일어난 때가 중요하면 내용에 넣는다. 유닉스 시각의 밀리초 정수가 다루기 쉽다
+- 받는 쪽은 나이를 따지고, 미래의 것과 1970년의 것을 알아본다
+- 기기는 잰 때를 넣고, 시계가 맞춰지기 전에는 넣지 않는다. 세는 수를 함께 넣는다
+
+## 참고 문서
+
+- [RFC 3339: Date and Time on the Internet: Timestamps](https://www.rfc-editor.org/rfc/rfc3339.txt)
+- [OASIS: MQTT Version 5.0](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)

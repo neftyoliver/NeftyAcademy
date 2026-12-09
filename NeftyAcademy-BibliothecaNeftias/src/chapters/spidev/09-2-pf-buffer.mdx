@@ -1,0 +1,118 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'spidev의 4096바이트 한도: 걸리는 자리, 한 묶음에 드는 전송의 수, 읽고 늘리는 법, 나눠 보내기';
+export const terms = [];
+
+spidev는 한 번에 4096바이트까지만 주고받습니다. 이 책의 여러 쪽이 이 수에 부딪혔습니다. 화면 한 장은 서른여덟 번으로 나눴고, ADC는 서른두 번씩 묶었고, LED 줄은 322개에서 멈췄습니다. 이 쪽은 그 한도가 어디서 오고 어떻게 다루는지를 모읍니다.
+
+## 한도가 걸리는 자리
+
+- **커널 안의 버퍼 둘이다**: 장치 파일을 열 때 spidev가 보내는 버퍼와 받는 버퍼를 하나씩 잡습니다. 크기가 `bufsiz`이고 처음 값이 4096입니다
+- **`read`와 `write`**: 길이가 `bufsiz`를 넘으면 `EMSGSIZE`로 실패합니다([「read와 write」](#/read/spidev/ap-rw))
+- **`SPI_IOC_MESSAGE`**: 묶음 안의 전송들이 보내는 양의 합과 받는 양의 합을 따로 셉니다. 어느 쪽이든 `bufsiz`를 넘으면 `EMSGSIZE`입니다
+- **전송마다 자리를 올려 잡는다**: 세 바이트짜리 전송도 버퍼에서는 128바이트를 차지합니다. DMA가 요구하는 정렬에 맞추려는 것입니다([「DMA」](#/read/spidev/pf-dma))
+- **잘라서 보내 주지 않는다**: 넘는 요청은 통째로 거절됩니다. 나누는 것은 프로그램의 일입니다
+
+## 셈
+
+```c
+// spidev의 버퍼 한도를 읽고, 한 묶음에 드는 전송의 수와 나눠 보내는 횟수를 센다
+#include <stdio.h>
+
+// 모듈의 매개변수 파일에서 읽는다. 없으면 커널의 처음 값 4096
+static unsigned spidev_bufsiz(void) {
+    unsigned value = 4096;
+    FILE* f = fopen("/sys/module/spidev/parameters/bufsiz", "r");
+    if (f) {
+        if (fscanf(f, "%u", &value) != 1)
+            value = 4096;
+        fclose(f);
+    }
+    return value;
+}
+
+// 커널은 전송마다 버퍼의 자리를 align의 배수로 올려 잡는다
+static unsigned transfers_that_fit(unsigned bufsiz, unsigned size, unsigned align) {
+    const unsigned rounded = (size + align - 1) / align * align;
+    return bufsiz / rounded;
+}
+
+int main(void) {
+    const unsigned bufsiz = spidev_bufsiz();
+    printf("bufsiz %u\n", bufsiz);
+    printf("transfers per message\n");
+    printf("  bytes each  align 128  align 64  align 32\n");
+    const unsigned sizes[] = {1, 3, 100, 129, 1000, 4096};
+    for (int i = 0; i < 6; ++i)
+        printf("  %10u  %9u  %8u  %8u\n", sizes[i],
+               transfers_that_fit(bufsiz, sizes[i], 128),
+               transfers_that_fit(bufsiz, sizes[i], 64),
+               transfers_that_fit(bufsiz, sizes[i], 32));
+    printf("calls for a 153600-byte frame\n");
+    const unsigned limits[] = {4096, 65536, 262144};
+    for (int i = 0; i < 3; ++i)
+        printf("  bufsiz %6u: %u\n", limits[i],
+               (153600 + limits[i] - 1) / limits[i]);
+}
+```
+
+```text
+bufsiz 4096
+transfers per message
+  bytes each  align 128  align 64  align 32
+           1         32        64       128
+           3         32        64       128
+         100         32        32        32
+         129         16        21        25
+        1000          4         4         4
+        4096          1         1         1
+calls for a 153600-byte frame
+  bufsiz   4096: 38
+  bufsiz  65536: 3
+  bufsiz 262144: 1
+```
+
+- **`spidev_bufsiz`**: 지금의 한도는 `/sys/module/spidev/parameters/bufsiz`에서 읽습니다. 4096이라고 믿고 짜는 것보다 읽어서 쓰는 편이 낫습니다. 위의 출력은 그 파일이 없는 컴퓨터에서 돌린 것이라 처음 값이 나왔습니다
+- **올려 잡는 단위는 커널마다 다르다**: 64비트 ARM 커널에서는 128, ARMv7용 32비트 커널에서는 64입니다. 그래서 세 바이트짜리 전송이 한 묶음에 서른두 개 또는 예순네 개 들어갑니다
+- **129바이트는 256바이트를 차지한다**: 경계를 조금 넘으면 들어가는 수가 반으로 줍니다
+- **큰 전송 하나는 그대로다**: 4096바이트 전송 하나는 정렬과 상관없이 들어갑니다
+
+## 한도 늘리기
+
+```text
+spidev.bufsiz=65536
+```
+
+- **모듈의 매개변수다**: 값은 모듈이 올라올 때 정해지고, 돌아가는 중에는 읽기만 됩니다
+- **커널 명령줄에 적는다**: 위의 한 토막을 `/boot/firmware/cmdline.txt`의 한 줄 끝에 띄어 덧붙이고 다시 켭니다
+- **메모리가 그만큼 든다**: 장치 파일을 여는 프로그램마다 그 크기의 버퍼를 둘씩 잡습니다
+- **늘려도 컨트롤러의 한도는 남는다**: 한 번의 전송이 얼마나 길 수 있는지는 SPI 컨트롤러의 드라이버에도 달려 있습니다
+
+## 나눠도 되는 것과 안 되는 것
+
+| 장치 | 나눠 보내면 | 까닭 |
+|---|---|---|
+| ST7789 화면 | 된다 | 바이트의 경계에서 CS가 올라가도 이어 받는다 |
+| 플래시 읽기 | 된다 | 다음 번지부터 다시 읽으면 된다 |
+| APA102 | 된다 | 클럭을 세지 시간을 재지 않는다 |
+| WS2812 | 안 된다 | 사이의 틈을 끝으로 읽는다 |
+| SD카드의 블록 | 안 된다 | 명령부터 데이터까지 CS가 낮아야 한다 |
+
+- **한 대화여야 하는 장치가 한도를 정한다**: 그런 장치에서는 한 번에 보낼 양이 `bufsiz` 안에 들어야 합니다([「칩 선택」](#/read/spidev/bs-cs))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 두 곳 모두 spidev 모듈이 없어 `bufsiz`는 처음 값으로 나왔습니다. `bufsiz`가 4096인 모듈 매개변수이고 읽기만 된다는 것, 여는 때 버퍼 둘을 잡는다는 것, 보내는 합과 받는 합을 따로 세고 전송마다 ARCH_DMA_MINALIGN으로 올린다는 것, `EMSGSIZE`는 커널 6.12의 spidev.c에서 읽었습니다. 정렬의 값은 같은 판의 arch/arm64/include/asm/cache.h(128)와 arch/arm/include/asm/cache.h, arch/arm/mm/Kconfig(ARMv7이면 64, 그 밖에는 32)에 있습니다. 매개변수 파일의 경로는 플래시 도구 flashrom의 linux_spi.c가 읽는 경로와 같습니다. 명령줄에 `spidev.bufsiz=`를 적는 방법은 커널의 모듈 매개변수 규칙을 따른 것이고, 라즈베리파이에서 해 보지 못했습니다. 표의 "된다"와 "안 된다"는 앞 쪽들에서 각 장치의 문서로 따진 것입니다. {/* 확인 필요: 라즈베리파이 OS에서 cat /sys/module/spidev/parameters/bufsiz 가 4096을 내는지, cmdline.txt에 spidev.bufsiz=65536을 넣고 다시 켜면 값이 바뀌는지 볼 것(spidev가 모듈이 아니라 커널에 들어 있어도 되는지 포함). 4097바이트 전송이 EMSGSIZE로 실패하는지, 64비트 커널에서 세 바이트 전송 33개가 실패하는지도 */}
+</Note>
+
+## 정리
+
+- spidev는 보내는 버퍼와 받는 버퍼를 `bufsiz`(처음 값 4096) 크기로 하나씩 두고, 넘는 요청을 `EMSGSIZE`로 거절한다
+- 묶음 안의 전송은 저마다 128바이트(64비트 ARM) 단위로 자리를 차지한다
+- 한도는 매개변수 파일에서 읽고, 늘리려면 커널 명령줄에 `spidev.bufsiz=`를 적는다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: drivers/spi/spidev.c(bufsiz, 묶음의 한도를 세는 법)](https://github.com/torvalds/linux/blob/v6.12/drivers/spi/spidev.c)
+- [리눅스 커널 6.12: arch/arm64/include/asm/cache.h(ARCH_DMA_MINALIGN)](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/include/asm/cache.h)
+- [리눅스 커널 6.12: arch/arm/mm/Kconfig(32비트 ARM의 캐시 줄 크기)](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mm/Kconfig)
+- [flashrom: linux_spi.c, 안드로이드 소스의 사본(bufsiz를 읽는 경로)](https://android.googlesource.com/platform/external/flashrom/+/b9bf8b05/linux_spi.c)

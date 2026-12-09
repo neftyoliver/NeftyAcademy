@@ -1,0 +1,139 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'CURLOPT_PROXY와 환경 변수, HTTP·SOCKS 프록시, https의 CONNECT 터널, NOPROXY';
+export const terms = ['CURLOPT_PROXY', 'CURLOPT_NOPROXY', 'CURLINFO_HTTP_CONNECTCODE'];
+
+학교나 회사의 망에서는 바깥으로 나가는 요청이 프록시를 거쳐야 하는 일이 많습니다. 프록시는 기기 대신 서버에 요청을 전해 주는 중간 서버입니다. libcurl은 옵션 하나나 환경 변수로 프록시를 씁니다.
+
+## 프록시의 종류
+
+- **HTTP 프록시**: `http://프록시:포트`. 스킴을 적지 않아도 이것입니다. 평문 http 요청은 요청 줄에 주소 전체를 실어 프록시에 보냅니다
+- **https 주소는 터널로**: 프록시에 `CONNECT 호스트:443`으로 터널을 열게 하고, 그 안에서 TLS를 서버와 직접 맺습니다. 프록시는 내용을 볼 수 없습니다
+- **HTTPS 프록시**: `https://프록시`면 기기와 프록시 사이도 TLS로 감쌉니다
+- **SOCKS**: `socks5://`는 기기가 이름을 풀고, `socks5h://`는 프록시가 풉니다. 기기에서 DNS가 안 되는 망이면 h를 붙입니다. `socks4://`와 `socks4a://`도 같은 관계입니다
+- **포트는 꼭 적는다**: 적지 않으면 1080을 씁니다. 프록시마다 포트가 제각각이라 짐작하지 않습니다
+
+## 시험 서버로 보기
+
+시험 서버를 프록시 자리에 두면 서버가 받은 요청 줄이 보입니다. `/echo`는 받은 요청 줄을 첫 줄에 돌려줍니다.
+
+```c pkg=libcurl httpd
+#define _POSIX_C_SOURCE 200809L /* setenv, unsetenv */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <curl/curl.h>
+
+struct buf {
+    char s[256];
+    size_t n;
+};
+
+static size_t keep(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    struct buf *b = userdata;
+    size_t n = size * nmemb;
+    size_t room = sizeof b->s - 1 - b->n;
+    size_t k = n < room ? n : room;
+    memcpy(b->s + b->n, ptr, k);
+    b->n += k;
+    b->s[b->n] = '\0';
+    return n;
+}
+
+static void go(CURL *h, const char *label, const char *url)
+{
+    struct buf b = {.n = 0};
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, &b);
+    CURLcode rc = curl_easy_perform(h);
+    if (rc == CURLE_OK) {
+        b.s[strcspn(b.s, "\n")] = '\0';     /* 첫 줄만 */
+        printf("%s: %s\n", label, b.s);
+        return;
+    }
+    long tunnel = 0;
+    curl_easy_getinfo(h, CURLINFO_HTTP_CONNECTCODE, &tunnel);
+    printf("%s: 결과 %d", label, (int)rc);
+    if (tunnel)
+        printf(", CONNECT에 받은 답 %ld", tunnel);
+    printf("\n");
+}
+
+int main(void)
+{
+    const char *vars[] = {"http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+                          "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"};
+    for (size_t i = 0; i < sizeof vars / sizeof vars[0]; i++)
+        unsetenv(vars[i]);                  /* 깨끗한 데서 시작 */
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, keep);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 5L);
+
+    /* 시험 서버를 프록시로 둔다 */
+    curl_easy_setopt(h, CURLOPT_PROXY, "http://127.0.0.1:8765");
+    go(h, "프록시를 거침", "http://sensor.invalid/echo");
+    go(h, "https는 터널", "https://sensor.invalid/");
+
+    curl_easy_setopt(h, CURLOPT_NOPROXY, "127.0.0.1");
+    go(h, "NOPROXY에 든 곳", "http://127.0.0.1:8765/echo");
+
+    /* 옵션을 비우면 환경 변수를 본다 */
+    curl_easy_setopt(h, CURLOPT_PROXY, NULL);
+    curl_easy_setopt(h, CURLOPT_NOPROXY, NULL);
+    setenv("HTTP_PROXY", "http://127.0.0.1:8765", 1);
+    go(h, "HTTP_PROXY만 둠", "http://sensor.invalid/echo");
+    setenv("http_proxy", "http://127.0.0.1:8765", 1);
+    go(h, "http_proxy를 둠", "http://sensor.invalid/echo");
+
+    curl_easy_setopt(h, CURLOPT_PROXY, "http://proxy.invalid:3128");
+    go(h, "프록시 이름이 틀림", "http://sensor.invalid/echo");
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+프록시를 거침: GET http://sensor.invalid/echo
+https는 터널: 결과 56, CONNECT에 받은 답 501
+NOPROXY에 든 곳: GET /echo
+HTTP_PROXY만 둠: 결과 6
+http_proxy를 둠: GET http://sensor.invalid/echo
+프록시 이름이 틀림: 결과 5
+```
+
+- **요청 줄이 달라진다**: 프록시로 간 요청은 `GET http://sensor.invalid/echo`처럼 주소 전체를 싣고, 바로 간 요청은 `GET /echo`입니다. `sensor.invalid`는 풀리지 않는 이름인데도 성공했습니다. 이름은 프록시가 맡을 일이라 기기는 풀지 않았습니다
+- **https는 CONNECT**: 시험 서버는 CONNECT를 몰라 501로 답했고, 터널을 못 열어 56으로 끝났습니다. 프록시가 무엇이라 답했는지는 CURLINFO_HTTP_CONNECTCODE로 봅니다
+- **NOPROXY**: 쉼표로 나눈 이름 목록입니다. 그 이름과 그 아래 도메인은 프록시를 건너뛰고, `*`는 모두를 건너뜁니다. 7.86.0부터 `192.168.0.0/16` 같은 꼴도 됩니다
+- **http_proxy만은 소문자**: 옵션이 없으면 `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`를 봅니다. 다른 것은 대문자도 보지만 `HTTP_PROXY`는 보지 않습니다. CGI에서는 요청 헤더 `Proxy:`가 `HTTP_PROXY`로 들어오기 때문에, 바깥사람이 프록시를 바꿔치기할 수 있어서입니다
+- **옵션이 이긴다**: CURLOPT_PROXY와 CURLOPT_NOPROXY가 환경 변수보다 앞섭니다. CURLOPT_PROXY에 `""`을 주면 환경 변수가 있어도 프록시를 쓰지 않습니다
+- **프록시 이름 실패는 5**: CURLE_COULDNT_RESOLVE_PROXY입니다. 서버 이름 실패(6)와 갈라서 기록합니다
+
+## 그 밖에
+
+- **인증**: `CURLOPT_PROXYUSERPWD`나 `http://이름:암호@프록시:포트`로 줍니다. 암호는 코드에 박지 말고 설정 파일에서 읽습니다
+- **HTTPS 프록시의 인증서**: 기기와 프록시 사이의 TLS는 `CURLOPT_PROXY_CAINFO`처럼 `PROXY_`가 붙은 옵션으로 따로 정합니다
+- **서비스는 셸의 환경을 모른다**: 셸에서 export한 `http_proxy`는 systemd 서비스에 보이지 않습니다. 서비스 파일의 `Environment=`로 주거나 프로그램 설정으로 받습니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 시험 서버는 진짜 프록시가 아니라 받은 요청 줄을 돌려줄 뿐입니다. 진짜 프록시였다면 `sensor.invalid`를 풀지 못해 오류로 답했을 것입니다.
+</Note>
+
+## 정리
+
+- 프록시는 CURLOPT_PROXY나 환경 변수로 정하고, 앞의 스킴으로 HTTP, HTTPS, SOCKS를 고른다
+- http 요청은 주소 전체를 실어 보내고, https는 CONNECT 터널 안에서 서버와 TLS를 맺는다
+- NOPROXY로 건너뛸 곳을 정하고, `http_proxy`는 소문자만 읽힌다는 것과 서비스의 환경을 챙긴다
+
+## 참고 문서
+
+- [CURLOPT_PROXY](https://curl.se/libcurl/c/CURLOPT_PROXY.html)
+- [CURLOPT_NOPROXY](https://curl.se/libcurl/c/CURLOPT_NOPROXY.html)
+- [CURLINFO_HTTP_CONNECTCODE](https://curl.se/libcurl/c/CURLINFO_HTTP_CONNECTCODE.html)
+- [httpoxy](https://httpoxy.org/)

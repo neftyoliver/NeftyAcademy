@@ -1,0 +1,59 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '옛 raspistill, raspivid, picamera가 무엇으로 바뀌었나. 옛 글을 바꿔 읽는 법';
+export const terms = [];
+
+라즈베리파이 카메라에 대한 글은 십 년 넘게 쌓여 있고, 그 가운데 많은 것이 지금은 돌지 않는 옛 방식으로 적혀 있습니다. 검색해서 나온 명령이 "없는 명령"이라고 나오는 까닭은 대개 이것입니다. 무엇이 무엇으로 바뀌었는지 알면 옛 글도 쓸모가 있습니다.
+
+## 무엇이 바뀌었나
+
+| 옛 스택 | 지금 |
+| --- | --- |
+| `raspistill` | `rpicam-still` |
+| `raspivid` | `rpicam-vid` |
+| `raspiyuv`, `raspividyuv` | `rpicam-still -e yuv420`, `rpicam-vid --codec yuv420` |
+| 파이썬의 `picamera` | `picamera2` |
+| C로 짤 때의 MMAL | libcamera의 C++ API |
+
+- **옛 스택은 펌웨어 안에 있었다**: 센서를 다루고 그림을 다듬는 일을 GPU의 닫힌 펌웨어가 다 했고, 프로그램은 MMAL이라는 인터페이스로 그 결과를 받았습니다. 무엇을 하는지 들여다볼 수도, 새 센서를 더할 수도 없었습니다
+- **지금은 리눅스의 표준 길로**: 센서는 커널의 V4L2 드라이버가 다루고, 알고리즘은 공개된 libcamera가 돌립니다. 다른 회사의 센서를 더할 수 있고, 알고리즘을 읽고 고칠 수 있습니다([「센서, ISP, 파이프라인 핸들러」](#/read/libcamera/sk-pipeline))
+- **이름이 한 번 더 바뀌었다**: 처음 옮겨 왔을 때의 명령은 `libcamera-still`, `libcamera-vid`였고, 북웜부터 `rpicam-still`, `rpicam-vid`가 되었습니다. 옵션은 거의 같습니다([「rpicam-hello」](#/read/libcamera/ap-hello))
+
+## 옛 글을 읽을 때
+
+- **명령 이름을 바꿔 읽는다**: `raspistill -o a.jpg`는 `rpicam-still -o a.jpg`입니다. 자주 쓰는 옵션(`-o`, `-t`, `--width`, `--height`)은 그대로 통합니다
+- **옵션이 다른 것이 있다**: 옛 `-ss`(셔터)는 `--shutter`, `-ISO`는 없어졌고 `--gain`으로 줍니다. 낯선 옵션은 `--help`에서 찾습니다([「자주 쓰는 옵션」](#/read/libcamera/ap-options))
+- **"카메라를 켜라"는 단계는 필요 없다**: 옛 글의 `raspi-config`에서 카메라를 켜는 단계는 옛 스택의 것입니다. 지금은 공식 모듈이면 꽂고 부팅하면 잡힙니다([「인식 확인」](#/read/libcamera/hw-detect))
+- **picamera의 코드는 그대로 돌지 않는다**: `picamera2`는 이름만 비슷하고 쓰는 법이 다릅니다. 옛 코드는 새로 옮겨야 합니다([「Picamera2」](#/read/libcamera/oh-picamera2))
+- **OpenCV의 VideoCapture(0)**: 옛 스택에서는 CSI 카메라가 V4L2 장치처럼 열렸습니다. 지금은 그대로는 열리지 않아, libcamera로 받아 넘기거나 호환 층을 거칩니다([「OpenCV로 넘기기」](#/read/libcamera/ot-opencv), [「V4L2 호환 층」](#/read/libcamera/oh-v4l2))
+
+## 없어진 기능
+
+옛 명령에 있었지만 rpicam-apps에는 없는 것들입니다.
+
+- **그림 효과와 색 효과**: 스케치, 만화 같은 효과는 없습니다. 일부는 후처리 단계로 대신합니다([「후처리 단계」](#/read/libcamera/ap-post))
+- **글자 넣기**: 옛 `-a` 옵션은 없고, 후처리의 `annotate_cv` 단계가 대신합니다
+- **90도와 270도 돌리기**: 0도와 180도만 됩니다
+- **`--ISO`**: 게인을 직접 줍니다
+- **연달아 찍기**: `rpicam-still`에 없고, `rpicam-vid`로 MJPEG을 찍으며 프레임마다 파일을 나눕니다([「rpicam-vid」](#/read/libcamera/ap-vid))
+- **입체, 흔들림 보정, 시연 모드**: 없습니다
+
+## 옛 스택을 아직 쓸 수 있나
+
+- **새 보드와 새 카메라에서는 안 된다**: 옛 스택은 닫힌 펌웨어가 아는 센서만 다뤘습니다. 그 뒤에 나온 카메라 모듈과 라즈베리파이 5는 옛 스택으로 쓸 수 없습니다
+- **새로 짜는 것은 libcamera로**: 옛 OS를 일부러 깔아 옛 스택을 살리는 길은 막다른 길입니다
+
+<Note>
+명령의 이름이 북웜부터 `rpicam-`으로 바뀐 것과 rpicam-apps에 없는 기능의 목록은 Raspberry Pi 문서의 Camera software 쪽에서 확인했습니다. 옛 명령과 지금 명령의 짝, 옛 옵션(`-ss`, `-a`)과의 짝은 두 스택의 문서를 견줘 적은 것이고, 옛 스택을 돌려 확인한 것은 아닙니다. {/* 확인 필요: 옛 옵션과의 짝(-ss, -ISO, -a)을 raspistill의 옛 문서에서 다시 확인할 것. 지금의 raspi-config에 카메라 항목이 남아 있는지, 5에서 옛 스택이 안 된다는 것도 공식 문서의 문장으로 확인할 것 */}
+</Note>
+
+## 정리
+
+- 옛 `raspistill`, `raspivid`, `picamera`는 `rpicam-still`, `rpicam-vid`, `picamera2`로 바뀌었고, 그 사이에 `libcamera-`로 시작하던 때가 있었다
+- 옛 스택은 닫힌 펌웨어였고, 지금은 커널의 V4L2 드라이버와 공개된 libcamera가 그 일을 한다
+- 옛 글은 명령 이름을 바꿔 읽되, 없어진 옵션과 옮겨야 하는 파이썬 코드가 있다는 것을 안다
+
+## 참고 문서
+
+- [Raspberry Pi 문서: Camera software](https://www.raspberrypi.com/documentation/computers/camera_software.html)
+- [rpicam-apps 저장소](https://github.com/raspberrypi/rpicam-apps)

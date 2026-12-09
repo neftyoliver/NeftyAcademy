@@ -1,0 +1,226 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'W25Q 계열 플래시 메모리: 식별과 읽기, 쓰기 전의 허락과 지우기, 쪽의 경계, 기다리기, 도구와 커널';
+export const terms = [];
+
+SPI 플래시 메모리는 [「명령 바이트와 응답」](#/read/spidev/pt-command)에서 본 꼴 그대로 말하는 장치입니다. 읽기는 명령과 번지를 보내고 받기만 하면 됩니다. 쓰기에는 규칙이 넷 붙습니다. 이 쪽은 Winbond의 W25Q128JV(16MB)를 놓고 봅니다.
+
+## 배선
+
+| 칩의 핀 | 번호 | 잇는 곳 |
+|---|---|---|
+| /CS | 1 | GPIO 8(핀 24) |
+| DO | 2 | GPIO 9, MISO(핀 21) |
+| /WP | 3 | 3.3V |
+| GND | 4 | GND |
+| DI | 5 | GPIO 10, MOSI(핀 19) |
+| CLK | 6 | GPIO 11(핀 23) |
+| /HOLD | 7 | 3.3V |
+| VCC | 8 | 3.3V |
+
+- **전원은 3.3V**: 이 칩은 2.7V에서 3.6V로 돕니다. 5V에 잇지 않습니다
+- **/WP와 /HOLD**: 낮으면 쓰기를 막거나 대화를 멈추는 입력입니다. 쓰지 않으면 3.3V에 둡니다
+- **모드는 0이나 3**: 데이터시트가 둘 다 된다고 적습니다
+
+## 쓰기의 규칙
+
+```c
+// 플래시 메모리의 쓰기 규칙을 작은 모형으로 본다
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { PAGE = 256, SECTOR = 4096 };
+
+struct flash {
+    uint8_t cells[SECTOR];                  // 섹터 하나
+    int write_enabled;                      // 0x06을 받으면 1, 쓰거나 지우면 0
+};
+
+// 0x02: 1을 0으로 바꿀 수만 있고, 쪽의 끝을 넘으면 그 쪽의 처음으로 돈다
+static void flash_program(struct flash* f, unsigned address, const uint8_t* data,
+                          unsigned len) {
+    if (!f->write_enabled)
+        return;                             // 허락이 없으면 버린다
+    const unsigned page = address / PAGE * PAGE;
+    for (unsigned i = 0; i < len; ++i)
+        f->cells[page + (address + i) % PAGE] &= data[i];
+    f->write_enabled = 0;
+}
+
+// 0x20: 섹터 전체를 FF로 되돌린다
+static void flash_erase(struct flash* f) {
+    if (!f->write_enabled)
+        return;
+    memset(f->cells, 0xFF, sizeof f->cells);
+    f->write_enabled = 0;
+}
+
+static void show(const struct flash* f, const char* what, unsigned address) {
+    printf("%-26s %03X:", what, address);
+    for (unsigned i = 0; i < 4; ++i)
+        printf(" %02X", f->cells[address + i]);
+    printf("\n");
+}
+
+int main(void) {
+    struct flash f = {0};
+    memset(f.cells, 0xA5, sizeof f.cells);  // 앞서 쓰던 내용
+    show(&f, "old contents", 0x000);
+
+    flash_program(&f, 0x000, (uint8_t[]){0x12, 0x34}, 2);
+    show(&f, "program, not enabled", 0x000);
+
+    f.write_enabled = 1;
+    flash_program(&f, 0x000, (uint8_t[]){0x12, 0x34}, 2);
+    show(&f, "program 12 34, not erased", 0x000);
+
+    f.write_enabled = 1;
+    flash_erase(&f);
+    show(&f, "erase", 0x000);
+
+    f.write_enabled = 1;
+    flash_program(&f, 0x000, (uint8_t[]){0x12, 0x34}, 2);
+    show(&f, "program 12 34", 0x000);
+
+    f.write_enabled = 1;
+    flash_program(&f, 0x1FE, (uint8_t[]){0xAA, 0xBB, 0xCC, 0xDD}, 4);
+    show(&f, "4 bytes at 1FE", 0x1FC);
+    show(&f, "  start of that page", 0x100);
+    show(&f, "  start of the next page", 0x200);
+}
+```
+
+```text
+old contents               000: A5 A5 A5 A5
+program, not enabled       000: A5 A5 A5 A5
+program 12 34, not erased  000: 00 24 A5 A5
+erase                      000: FF FF FF FF
+program 12 34              000: 12 34 FF FF
+4 bytes at 1FE             1FC: FF FF AA BB
+  start of that page       100: CC DD FF FF
+  start of the next page   200: FF FF FF FF
+```
+
+- **허락을 먼저 받는다**: 명령 0x06을 보내야 다음 쓰기나 지우기 하나가 받아들여집니다. 허락은 그 하나가 끝나면 사라집니다. 둘째 줄은 허락 없이 쓴 것이라 아무것도 바뀌지 않았습니다
+- **쓰기는 1을 0으로 바꿀 뿐이다**: 셋째 줄은 지우지 않은 자리에 쓴 것입니다. 0xA5와 0x12에서 둘 다 1인 비트만 남아 0x00이 됐습니다. 오류는 나지 않습니다
+- **0을 1로 되돌리는 것은 지우기뿐이다**: 지우면 0xFF가 됩니다. 가장 작은 단위가 4KB 섹터라, 한 바이트를 고치려 해도 섹터를 통째로 지우고 다시 씁니다
+- **쓰기는 쪽 안에서 돈다**: 한 번에 쓰는 범위는 256바이트짜리 쪽 하나입니다. 0x1FE에서 네 바이트를 쓰면 둘은 그 쪽의 끝에, 둘은 다음 쪽이 아니라 같은 쪽의 처음에 들어갑니다
+
+## 코드
+
+```c nocheck frag
+// W25Q 계열 플래시: 식별, 읽기, 섹터 지우기, 쪽 쓰기
+#include <linux/spi/spidev.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <threads.h>
+
+static int spi_transfer(int fd, const uint8_t* tx, uint8_t* rx, size_t len) {
+    struct spi_ioc_transfer t = {
+        .tx_buf = (uintptr_t)tx,
+        .rx_buf = (uintptr_t)rx,
+        .len = (uint32_t)len,
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0 ? -1 : 0;
+}
+
+// 0x9F: 만든 곳 한 바이트와 장치 번호 두 바이트
+int flash_id(int fd, uint8_t id[3]) {
+    const uint8_t tx[4] = {0x9F};
+    uint8_t rx[4];
+    if (spi_transfer(fd, tx, rx, 4) < 0)
+        return -1;
+    memcpy(id, rx + 1, 3);
+    return 0;
+}
+
+// 0x03: address부터 len바이트를 읽는다. len은 4096까지
+int flash_read(int fd, uint32_t address, uint8_t* data, size_t len) {
+    const uint8_t command[4] = {0x03, (uint8_t)(address >> 16),
+                                (uint8_t)(address >> 8), (uint8_t)address};
+    struct spi_ioc_transfer t[2] = {
+        {.tx_buf = (uintptr_t)command, .len = 4},
+        {.rx_buf = (uintptr_t)data, .len = (uint32_t)len},
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(2), t) < 0 ? -1 : 0;
+}
+
+// 0x06으로 허락을 받고, 명령을 보내고, 0x05로 바쁨 비트가 내려가기를 기다린다
+static int flash_write_command(int fd, const uint8_t* bytes, size_t len) {
+    const uint8_t enable = 0x06;
+    const struct timespec ms = {.tv_nsec = 1'000'000};
+    if (spi_transfer(fd, &enable, nullptr, 1) < 0 ||
+        spi_transfer(fd, bytes, nullptr, len) < 0)
+        return -1;
+    for (int tries = 0; tries < 1000; ++tries) {
+        const uint8_t tx[2] = {0x05};
+        uint8_t rx[2];
+        if (spi_transfer(fd, tx, rx, 2) < 0)
+            return -1;
+        if (!(rx[1] & 0x01))
+            return 0;
+        thrd_sleep(&ms, nullptr);
+    }
+    return -1;                              // 1초가 지나도 끝나지 않았다
+}
+
+// 0x20: address가 든 4KB 섹터를 지운다
+int flash_erase_sector(int fd, uint32_t address) {
+    const uint8_t command[4] = {0x20, (uint8_t)(address >> 16),
+                                (uint8_t)(address >> 8), (uint8_t)address};
+    return flash_write_command(fd, command, 4);
+}
+
+// 0x02: 지워 둔 자리에 len바이트를 쓴다. 쪽의 끝을 넘지 못한다
+int flash_program(int fd, uint32_t address, const uint8_t* data, size_t len) {
+    uint8_t bytes[4 + 256] = {0x02, (uint8_t)(address >> 16),
+                              (uint8_t)(address >> 8), (uint8_t)address};
+    if (len > 256 - address % 256)
+        return -1;
+    memcpy(bytes + 4, data, len);
+    return flash_write_command(fd, bytes, 4 + len);
+}
+```
+
+- **`flash_id`**: 0x9F에 세 바이트가 옵니다. 이 칩은 EF 40 18입니다. 0xEF가 Winbond이고, 0x18은 2의 24제곱, 곧 16MB와 맞습니다. 00 00 00이나 FF FF FF가 오면 배선부터 봅니다
+- **`flash_read`**: 명령 0x03과 번지 세 바이트를 보낸 뒤 받기만 합니다. 번지는 칩이 알아서 올립니다([「연속 읽기」](#/read/spidev/pt-burst))
+- **명령은 CS가 올라갈 때 실행된다**: 허락, 쓰기, 지우기가 저마다 한 대화여야 합니다. 그래서 `spi_transfer`를 따로 부릅니다
+- **끝나기를 기다린다**: 쓰기와 지우기는 CS가 올라간 뒤에 칩 안에서 이어집니다. 그동안 칩은 상태를 묻는 0x05 말고는 듣지 않습니다. 상태의 비트 0이 0이 될 때까지 묻습니다
+- **쪽을 넘는 쓰기는 나눈다**: `flash_program`은 쪽의 끝을 넘으면 거절합니다. 긴 데이터는 부르는 쪽에서 쪽마다 잘라 넘깁니다
+
+## 걸리는 시간과 수명
+
+| 일 | 보통 | 길면 |
+|---|---|---|
+| 쪽 하나 쓰기 | 0.4ms | 3ms |
+| 4KB 섹터 지우기 | 45ms | 400ms |
+| 64KB 블록 지우기 | 150ms | 2초 |
+| 칩 전체 지우기 | 40초 | 200초 |
+
+- **읽기는 빠르고 쓰기는 느리다**: 16MB를 다 쓰려면 쪽이 65,536개라, 보통의 시간으로도 26초가 칩 안에서 듭니다
+- **섹터마다 10만 번**: 데이터시트가 맡아 주는 지우고 쓰는 횟수입니다. 같은 자리를 초마다 고치면 하루 남짓에 닿습니다
+- **0x03은 50MHz까지**: 그보다 빠른 클럭에는 0x0B를 씁니다. 번지 뒤에 바이트 하나를 흘려보내는 명령입니다([「더미 바이트」](#/read/spidev/pt-dummy))
+
+## 도구와 커널
+
+- **flashrom**: 플래시를 통째로 읽고 쓰는 도구입니다. `flashrom -p linux_spi:dev=/dev/spidev0.0`처럼 spidev 장치를 넘기고, `spispeed`로 클럭을 kHz로 정합니다
+- **커널에 맡기면 MTD 장치가 된다**: `dtoverlay=jedec-spi-nor`가 있습니다. 그러면 플래시는 `/dev/mtd0` 같은 장치로 나타나고, 그 CS의 spidev 장치는 없어집니다([「커널 드라이버와의 관계」](#/read/spidev/kernel-drivers))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 칩이 아니라 규칙 넷만 넣은 모형입니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 컴파일만 했습니다. 명령의 번호, 허락(WEL)이 쓰기나 지우기 뒤에 풀린다는 것, 쓰기가 쪽 안에서 돈다는 것, 명령이 CS가 올라갈 때 실행된다는 것, 바쁜 동안에는 상태 읽기만 받는다는 것, JEDEC ID, 모드, 전압, 시간과 횟수는 Winbond의 W25Q128JV 데이터시트(F판)에서 확인했습니다. 빠른 읽기 0x0B가 번지 뒤에 클럭 여덟 개를 흘려보낸다는 것도 같은 문서에 있어, 「더미 바이트」에서 본뜬 동작이 실제 칩과 맞습니다. "1을 0으로만"은 데이터시트의 "지운 자리(FFh)에 쓴다"는 말을 풀어 쓴 것입니다. flashrom의 매개변수는 그 도구의 linux_spi.c와 매뉴얼에서, 오버레이는 오버레이 문서에서 봤습니다. /WP와 /HOLD를 3.3V에 두라는 것은 두 핀이 낮을 때 동작한다는 설명에서 끌어낸 것이고, 판에 따라 이 두 기능이 꺼져 있기도 합니다. {/* 확인 필요: W25Q 칩에서 flash_id가 EF 40 18(또는 그 용량의 값)을 돌려주는지, 지우지 않고 쓰면 정말 AND가 되는지, 쪽의 끝을 넘겨 쓰면 같은 쪽의 처음에 들어가는지 볼 것. flashrom이 같은 칩을 알아보는지와 jedec-spi-nor 오버레이로 /dev/mtd0이 생기는지도 */}
+</Note>
+
+## 정리
+
+- 읽기는 0x03과 번지 세 바이트 뒤에 받기만 하면 되고, 번지는 칩이 올린다
+- 쓰기는 허락(0x06)을 받고, 지운 자리에, 쪽 하나 안에서 하고, 끝날 때까지 상태를 물으며 기다린다
+- 쓰기는 1을 0으로 바꿀 뿐이라, 고치려면 4KB 섹터를 지우고 다시 쓴다
+
+## 참고 문서
+
+- [Winbond: W25Q128JV 데이터시트 F판(명령, 상태 레지스터, 시간과 횟수)](https://cdn.sparkfun.com/assets/7/2/4/9/e/w25q128jv.pdf)
+- [데비안 소스: flashrom의 linux_spi.c(dev와 spispeed 매개변수)](https://sources.debian.org/src/flashrom/0.9.9%2Br1954-1/linux_spi.c)
+- [데비안 매뉴얼: flashrom(8)(linux_spi와 linux_mtd)](https://dyn.manpages.debian.org/testing/flashrom/flashrom.8)
+- [Raspberry Pi 펌웨어: 오버레이 README(jedec-spi-nor)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

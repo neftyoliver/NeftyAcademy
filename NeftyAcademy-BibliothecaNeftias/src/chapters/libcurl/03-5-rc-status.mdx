@@ -1,0 +1,103 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'perform은 상태 코드를 보지 않는다, RESPONSE_CODE로 가르기, FAILONERROR의 빈틈, 다시 할 만한 상태';
+export const terms = ['CURLOPT_FAILONERROR'];
+
+HTTP 서버는 응답의 첫 줄에 세 자리 상태 코드를 적어 보냅니다. libcurl에게 전송의 성공은 "답을 끝까지 받았다"는 뜻이라서, 404나 503도 perform의 결과는 0입니다. 요청이 뜻대로 됐는지는 상태 코드로 따로 가립니다. 예제는 [「헤더 읽기」](#/read/libcurl/rc-headers)의 시험 서버를 씁니다.
+
+## perform과 상태 코드
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;                    /* 몸통은 버린다 */
+}
+
+static void get(CURL *h, const char *path, long fail)
+{
+    char url[128];
+    snprintf(url, sizeof url, "http://127.0.0.1:8765%s", path);
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_FAILONERROR, fail);
+    CURLcode rc = curl_easy_perform(h);
+    long code = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    printf("%-12s FAILONERROR %ld: perform %2d, 상태 %ld\n",
+           path, fail, (int)rc, code);
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+
+    const char *paths[] = {
+        "/status/200", "/redirect/1", "/status/404", "/status/503",
+    };
+    for (long fail = 0; fail <= 1; fail++)
+        for (int i = 0; i < 4; i++)
+            get(h, paths[i], fail);
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+/status/200  FAILONERROR 0: perform  0, 상태 200
+/redirect/1  FAILONERROR 0: perform  0, 상태 302
+/status/404  FAILONERROR 0: perform  0, 상태 404
+/status/503  FAILONERROR 0: perform  0, 상태 503
+/status/200  FAILONERROR 1: perform  0, 상태 200
+/redirect/1  FAILONERROR 1: perform  0, 상태 302
+/status/404  FAILONERROR 1: perform 22, 상태 404
+/status/503  FAILONERROR 1: perform 22, 상태 503
+```
+
+- **perform은 상태 코드를 보지 않는다**: 302, 404, 503 모두 0입니다. 상태 코드는 `CURLINFO_RESPONSE_CODE`로 묻습니다
+- **리다이렉트는 따라가지 않는다**: 302를 받고 그대로 끝났습니다. 따라가게 하는 것은 [「리다이렉트」](#/read/libcurl/rb-redirect)에서 봅니다
+- **FAILONERROR는 400 이상을 22로 바꾼다**: 3xx는 그대로 둡니다. 오류를 알아차리면 몸통을 넘기지 않고 연결을 닫습니다. 시험 서버에서 `curl --fail`의 받은 양이 0바이트였고, 다음 요청은 새 연결을 맺었습니다
+
+## 상태 코드의 다섯 갈래
+
+| 갈래 | 뜻 | 흔한 코드 |
+| --- | --- | --- |
+| 1xx | 정보 | 100(libcurl이 알아서 다룬다) |
+| 2xx | 성공 | 200, 201, 204 |
+| 3xx | 다른 곳으로 | 301, 302, 304 |
+| 4xx | 요청이 틀렸다 | 400, 401, 403, 404, 429 |
+| 5xx | 서버가 실패했다 | 500, 502, 503 |
+
+- **2xx만 성공으로 친다**: 200만 보면 201(만들었다)이나 204(돌려줄 몸통이 없다)를 실패로 오해합니다. `code / 100 == 2`로 가르는 편이 낫습니다
+- **4xx는 다시 해도 같다**: 요청을 고치지 않는 한 결과가 바뀌지 않습니다. 예외는 429(너무 잦다)와 408(요청이 늦었다)로, 기다렸다 다시 할 만합니다
+- **5xx는 기다렸다 다시 해 볼 만하다**: 503과 429에는 얼마나 기다릴지 적은 Retry-After 헤더가 올 수 있습니다([「재시도와 백오프」](#/read/libcurl/rb-retry))
+
+## FAILONERROR를 쓸 때와 쓰지 않을 때
+
+- **편하지만 빈틈이 있다**: 설명서는 인증이 끼면(401, 407) 실패가 빠져나갈 수 있다고 적어 둡니다
+- **오류의 몸통이 필요하면 끈다**: API 서버는 4xx 응답의 몸통에 까닭을 JSON으로 적어 보내는 일이 많습니다. FAILONERROR를 끄고 몸통을 받은 뒤 상태 코드로 가르면 그 까닭을 기록에 남길 수 있습니다
+- **연결이 닫히는 값**: 오류마다 연결을 새로 맺으므로, 4xx가 잦은 프로그램이라면 끄는 편이 연결을 아낍니다([「keep-alive」](#/read/libcurl/ru-keepalive))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 결과가 나왔습니다. FAILONERROR의 약속과 빈틈은 libcurl 8.7.1의 설명서를, 상태 코드의 뜻과 Retry-After는 HTTP 명세(RFC 9110)를 따랐습니다.
+</Note>
+
+## 정리
+
+- perform의 0은 답을 끝까지 받았다는 뜻일 뿐이다. 상태 코드는 RESPONSE_CODE로 따로 가르고, 2xx 전체를 성공으로 친다
+- FAILONERROR는 400 이상을 22로 바꾸고 몸통 없이 연결을 닫는다. 인증이 끼면 빈틈이 있다
+- 4xx는 대개 다시 해도 같고, 5xx와 429는 기다렸다 다시 해 볼 만하다
+
+## 참고 문서
+
+- [CURLOPT_FAILONERROR](https://curl.se/libcurl/c/CURLOPT_FAILONERROR.html)
+- [CURLINFO_RESPONSE_CODE](https://curl.se/libcurl/c/CURLINFO_RESPONSE_CODE.html)
+- [RFC 9110: HTTP Semantics(상태 코드)](https://www.rfc-editor.org/rfc/rfc9110#name-status-codes)

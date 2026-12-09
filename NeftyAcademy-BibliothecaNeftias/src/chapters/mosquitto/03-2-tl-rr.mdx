@@ -1,0 +1,132 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'mosquitto_rr로 묻고 답 받기: 응답 토픽을 싣는 MQTT 5의 길, 3.1.1의 길, 상관 데이터, 시간 제한';
+export const terms = [];
+
+MQTT는 내보내고 받는 것이지 묻고 답하는 것이 아닙니다. 그래도 "지금 값이 얼마냐"고 물어야 할 때가 있습니다. 그때에는 토픽 둘로 흉내 냅니다. 한 토픽으로 묻고, 다른 토픽으로 답을 받습니다. `mosquitto_rr`은 그 한 번의 왕복을 해 주는 도구입니다. 요청을 발행하고, 답이 올 토픽을 구독해 기다렸다가, 답 하나를 찍고 끝납니다.
+
+## 한 번 묻기
+
+```sh
+mosquitto_rr -t cmd/node7/uptime -e reply/ui1 -m '?' -W 3
+```
+
+```text
+32335.04
+```
+
+- **`-t`가 요청을 보낼 토픽, `-e`가 답을 받을 토픽이다**: `-m`은 요청의 내용입니다. `mosquitto_pub`처럼 `-n`, `-f`, `-s`도 됩니다
+- **답 하나를 받으면 찍고 끝난다**: 끝낸 값은 0입니다. `-v`를 주면 `reply/ui1 32335.04`처럼 토픽도 찍힙니다
+- **`-W 3`은 3초까지만 기다린다**: 답이 없으면 `Timed out`을 내고 27로 끝납니다. 빼면 답이 올 때까지 끝나지 않으니 늘 붙입니다
+- **답하는 쪽이 있어야 한다**: 위의 값은 아래의 스크립트가 답한 것입니다. 브로커가 답해 주는 것이 아닙니다
+
+## 답하는 쪽
+
+```sh
+#!/bin/sh
+# cmd/node7/uptime 에 요청이 오면, 요청이 알려 준 토픽으로 답한다
+mosquitto_sub -V 5 -t cmd/node7/uptime -F '%R' | while read -r reply; do
+    mosquitto_pub -t "$reply" -m "$(cut -d' ' -f1 /proc/uptime)"
+done
+```
+
+- **`%R`이 요청에 실려 온 응답 토픽이다**: `mosquitto_rr`은 `-e`로 받은 토픽을 요청의 프로퍼티에 넣어 보냅니다. 답하는 쪽은 그것을 꺼내 그 토픽으로 발행합니다
+- **답하는 쪽은 누가 묻는지 몰라도 된다**: 묻는 쪽마다 제 응답 토픽을 실어 보내니, 답하는 쪽의 코드에는 토픽이 박혀 있지 않습니다
+- **`-V 5`가 있어야 `%R`이 채워진다**: 프로퍼티는 MQTT 5의 것입니다. 3.1.1로 구독하면 프로퍼티가 떨어진 채로 옵니다([「프로퍼티」](#/read/mosquitto/v5-props))
+
+요청이 어떻게 생겼는지 구독해서 찍어 보았습니다.
+
+```sh
+mosquitto_sub -V 5 -t cmd/node7/uptime \
+    -F 'topic=%t payload=[%p] reply-to=%R corr=%D'
+```
+
+```text
+topic=cmd/node7/uptime payload=[?] reply-to=reply/ui1 corr=
+```
+
+## 오가는 차례
+
+```text
+sending CONNECT
+received CONNACK (0)
+sending SUBSCRIBE (Mid: 1, Topic: reply/ui1, QoS: 0, Options: 0x00)
+received SUBACK
+sending PUBLISH (d0, q0, r0, m2, 'cmd/node7/uptime', ... (1 bytes))
+received PUBLISH (d0, q0, r0, m0, 'reply/ui1', ... (8 bytes))
+```
+
+- **구독이 먼저다**: 응답 토픽을 구독하고, SUBACK을 받은 뒤에 요청을 발행합니다. 거꾸로 하면 답이 구독보다 먼저 와서 놓칠 수 있습니다. 내 프로그램에서 요청과 응답을 짤 때에도 이 차례를 지킵니다([「명령과 응답」](#/read/mosquitto/ds-command))
+- **위는 `-d`를 주고 돌린 화면이다**: 앞에 붙는 클라이언트 이름은 뺐습니다
+
+## 3.1.1에서는
+
+```sh
+#!/bin/sh
+# 3.1.1: 답할 토픽을 요청이 알려 주지 못하니, 정해 둔 토픽으로 답한다
+mosquitto_sub -t cmd/node7/uptime | while read -r _; do
+    mosquitto_pub -t reply/node7/uptime -m "$(cut -d' ' -f1 /proc/uptime)"
+done
+```
+
+```sh
+mosquitto_rr -V 311 -t cmd/node7/uptime -e reply/node7/uptime -m '?' -W 3
+```
+
+```text
+32482.49
+```
+
+- **`mosquitto_rr`의 기본은 MQTT 5다**: `mosquitto_pub`과 `mosquitto_sub`의 기본이 3.1.1인 것과 다릅니다. `-V 311`을 주면 3.1.1로 붙습니다
+- **3.1.1의 요청에는 응답 토픽을 실을 자리가 없다**: 그래서 답할 토픽을 양쪽이 미리 약속합니다. 위에서는 `reply/node7/uptime`으로 정했습니다
+- **약속 없이 하면 답이 오지 않는다**: 앞의 MQTT 5용 스크립트에 `-V 311`로 물었더니, 답하는 쪽은 빈 토픽에 발행하려다 오류를 냈고 묻는 쪽은 `Timed out`으로 끝났습니다
+- **약속한 토픽을 여럿이 함께 쓰면 남의 답을 받는다**: 묻는 쪽이 둘이면 서로의 답이 섞입니다. 요청의 내용에 묻는 쪽의 이름을 넣고 답할 토픽을 그것으로 짓는 식으로 가릅니다
+
+## 상관 데이터
+
+```sh
+#!/bin/sh
+# 답할 토픽과 상관 데이터를 요청에서 꺼내, 그대로 붙여서 답한다
+mosquitto_sub -V 5 -t cmd/node7/uptime -F '%R %D' | while read -r reply corr; do
+    mosquitto_pub -V 5 -t "$reply" -D publish correlation-data "$corr" \
+        -m "$(cut -d' ' -f1 /proc/uptime)"
+done
+```
+
+```sh
+mosquitto_rr -t cmd/node7/uptime -e reply/ui1 -m '?' -W 3 \
+    -D publish correlation-data req-17 -F 'corr=%D value=%p'
+```
+
+```text
+corr=req-17 value=32482.96
+```
+
+- **상관 데이터는 요청에 붙이는 꼬리표다**: 답하는 쪽이 그대로 돌려주면, 묻는 쪽은 어느 요청의 답인지 압니다. 같은 응답 토픽으로 여러 번 물었을 때 답을 가리는 길입니다
+- **`mosquitto_rr`은 붙여 주지 않는다**: 앞의 화면에서 `corr=`가 비어 있었습니다. `-D publish correlation-data 값`으로 직접 붙입니다
+- **`-D`는 MQTT 5의 프로퍼티를 주는 옵션이다**: 꼴은 `-D 패킷 이름 값`입니다. `%D`가 받은 상관 데이터를 찍습니다
+- **도구는 받은 답의 꼬리표를 견주지 않는다**: `req-17`로 물었는데 답하는 쪽이 `other-99`를 붙여 답하게 해 보았더니, `corr=other-99 value=1.0`을 답으로 찍고 0으로 끝났습니다. 응답 토픽으로 처음 온 것이 답입니다. 견주는 일은 내 프로그램에서 합니다([「요청과 응답」](#/read/mosquitto/v5-request))
+
+## 쓰임과 한계
+
+- **기기가 살아 있는지 찔러 본다**: 답이 오면 0, 안 오면 27로 끝나니 스크립트에서 `if`로 받기 좋습니다
+- **답 하나만 받는다**: 답하는 쪽이 여럿이어도 처음 것만 찍고 끝납니다
+- **응답 토픽에 보관 메시지가 있으면 그것이 답으로 찍힌다**: `reply/ui1`에 `stale`을 보관해 두고 답하는 쪽 없이 물었더니 `stale`이 찍히고 0으로 끝났습니다. `-R`을 주면 보관된 것은 거르고 `Timed out`이 됩니다. 응답 토픽에는 보관으로 발행하지 않습니다
+- **자주 물어야 한다면 묻지 않는 쪽으로 짠다**: 상태는 노드가 바뀔 때마다 보관으로 내보내게 하면, 궁금한 쪽은 구독만 하면 됩니다. MQTT에 더 맞는 길입니다([「상태와 이벤트 나누기」](#/read/mosquitto/ds-state))
+
+<Note>
+명령과 스크립트는 우분투 24.04의 Mosquitto 2.0.18에서, 같은 컴퓨터에 띄운 브로커에 대고 실제로 돌렸습니다. 찍힌 값은 그 컴퓨터가 켜진 뒤로 흐른 초입니다. `mosquitto_rr`이 응답 토픽을 요청에 싣는다는 것은 매뉴얼에 또렷이 적혀 있지 않아서, 요청을 구독해 `%R`로 찍어 보고 적었습니다. 기본이 MQTT 5라는 것과 옵션의 뜻은 mosquitto_rr(1) 매뉴얼(2.0.21)과 2.0.18의 `--help`에서 읽었습니다. 응답 토픽을 요청하는 쪽이 정하고, 상관 데이터를 답하는 쪽이 그대로 돌려주며, 응답 토픽을 먼저 구독한다는 것은 MQTT 5 규격의 4.10절에서 읽었습니다. 꼬리표가 다른 답과 보관된 답의 두 가지는 한 번씩 돌려서 본 것입니다.
+{/* 확인 필요: 답하는 쪽이 둘일 때 어느 답이 찍히는지는 돌려 보지 않았다. 셸로 짠 답하는 쪽은 요청마다 mosquitto_pub 을 새로 띄우므로 라즈베리파이에서 얼마나 느린지 재 볼 것 */}
+</Note>
+
+## 정리
+
+- `mosquitto_rr -t 요청토픽 -e 응답토픽 -m 내용 -W 초`로 한 번 묻고 답 하나를 받는다
+- MQTT 5에서는 응답 토픽이 요청에 실려 가고, 3.1.1에서는 양쪽이 토픽을 미리 약속한다
+- 응답 토픽을 먼저 구독하고 나서 요청을 보낸다. 여러 요청의 답은 상관 데이터로 가린다
+
+## 참고 문서
+
+- [Debian Manpages: mosquitto_rr(1)(2.0.21)](https://manpages.debian.org/trixie/mosquitto-clients/mosquitto_rr.1.en.html)
+- [Debian Manpages: mosquitto_sub(1)(2.0.21)(-F의 서식)](https://manpages.debian.org/trixie/mosquitto-clients/mosquitto_sub.1.en.html)
+- [OASIS: MQTT Version 5.0(4.10절: 요청과 응답)](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)

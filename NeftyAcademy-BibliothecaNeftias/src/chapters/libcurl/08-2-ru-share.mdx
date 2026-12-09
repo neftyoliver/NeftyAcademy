@@ -1,0 +1,91 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '핸들끼리 쿠키, DNS, TLS 세션, 연결 캐시를 나누는 share, 정리하는 차례, 스레드에서 쓸 때의 잠금';
+export const terms = ['CURLSHOPT_SHARE', 'CURLOPT_SHARE', 'curl_share_init'];
+
+핸들마다 따로 쥐고 있는 쿠키, DNS 캐시, TLS 세션, 연결 캐시를 여러 핸들이 함께 쓰게 하는 것이 share 인터페이스입니다. 예를 들어 로그인을 맡은 핸들이 받은 세션 쿠키를 다른 핸들도 그대로 쓰게 할 수 있습니다.
+
+## 나눠 쓰기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static long connects(CURL *h)
+{
+    long n = 0;
+    curl_easy_getinfo(h, CURLINFO_NUM_CONNECTS, &n);
+    return n;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    /* 쿠키와 연결 캐시를 나눠 쓸 share */
+    CURLSH *sh = curl_share_init();
+    if (!sh)
+        return 1;
+    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+
+    CURL *a = curl_easy_init();
+    CURL *b = curl_easy_init();
+    if (!a || !b)
+        return 1;
+    CURL *both[] = {a, b};
+    for (int i = 0; i < 2; i++) {
+        curl_easy_setopt(both[i], CURLOPT_SHARE, sh);
+        curl_easy_setopt(both[i], CURLOPT_COOKIEFILE, "");
+    }
+
+    const char *set = "http://127.0.0.1:8765/cookies/set?session=abc";
+    curl_easy_setopt(a, CURLOPT_URL, set);
+    curl_easy_perform(a);                   /* a가 쿠키를 받는다 */
+    printf("a: 새 연결 %ld\n", connects(a));
+
+    curl_easy_setopt(b, CURLOPT_URL, "http://127.0.0.1:8765/cookies");
+    curl_easy_perform(b);                   /* b가 a의 쿠키를 보낸다 */
+    printf("b: 새 연결 %ld\n", connects(b));
+
+    curl_easy_cleanup(a);
+    curl_easy_cleanup(b);
+    curl_share_cleanup(sh);                 /* 핸들을 모두 정리한 뒤에 */
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+set
+a: 새 연결 1
+session=abc
+b: 새 연결 0
+```
+
+- **무엇을 나눌지 하나씩 고른다**: `CURLSHOPT_SHARE`를 여러 번 불러 쿠키(`CURL_LOCK_DATA_COOKIE`), DNS(`_DNS`), TLS 세션(`_SSL_SESSION`), 연결 캐시(`_CONNECT`, 7.57.0부터) 등을 고릅니다. 고르지 않은 것은 핸들마다 따로입니다
+- **b는 a가 받은 쿠키를 보냈다**: 쿠키 엔진은 핸들마다 COOKIEFILE `""`로 켜 두었습니다. b의 요청에 a의 세션 쿠키가 실려 갔습니다
+- **b는 a의 연결을 썼다**: 연결 캐시를 나누었으므로 b는 새로 연결하지 않았습니다
+- **share는 마지막에 정리한다**: share를 쓰는 핸들을 모두 정리한 뒤에 `curl_share_cleanup`을 부릅니다
+
+## 스레드와 multi에서
+
+- **여러 스레드라면 잠금을 건다**: 핸들들을 서로 다른 스레드에서 동시에 쓰면 share 안의 데이터를 두 스레드가 함께 만질 수 있습니다. `CURLSHOPT_LOCKFUNC`와 `CURLSHOPT_UNLOCKFUNC`로 뮤텍스를 거는 함수를 줍니다([「스레드」](#/read/libcurl/threads))
+- **연결 캐시는 스레드끼리 나누지 못한다**: 설명서는 연결 캐시를 여러 스레드가 동시에 나눠 쓰는 것을 지원하지 않는다고 적어 둡니다. 스레드 사이에서는 쿠키, DNS, TLS 세션까지만 나눕니다
+- **multi 핸들 안의 핸들은 이미 나눈다**: 같은 multi에 넣은 easy 핸들들은 DNS 캐시와 연결 캐시를 저절로 함께 씁니다([「여러 전송 한꺼번에」](#/read/libcurl/ml-idea))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 나눌 수 있는 데이터의 종류, 연결 캐시를 스레드끼리 나누지 못한다는 것, multi 안에서는 저절로 나눈다는 것은 libcurl 8.7.1의 설명서(CURLSHOPT_SHARE, CURLOPT_SHARE)를 따랐습니다.
+</Note>
+
+## 정리
+
+- share는 쿠키, DNS, TLS 세션, 연결 캐시를 핸들끼리 나눈다. 무엇을 나눌지 `CURLSHOPT_SHARE`로 하나씩 고른다
+- 각 핸들에 `CURLOPT_SHARE`로 걸고, 핸들을 모두 정리한 뒤 share를 정리한다
+- 여러 스레드에서 쓰면 잠금 함수를 주고, 연결 캐시는 스레드끼리 나누지 않는다
+
+## 참고 문서
+
+- [curl_share_init](https://curl.se/libcurl/c/curl_share_init.html)
+- [CURLSHOPT_SHARE](https://curl.se/libcurl/c/CURLSHOPT_SHARE.html)
+- [CURLOPT_SHARE](https://curl.se/libcurl/c/CURLOPT_SHARE.html)

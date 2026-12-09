@@ -1,0 +1,107 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'UDP 위의 QUIC으로 도는 HTTP/3, 빌드에 따라 있고 없는 기능, setopt가 돌려주는 값, Alt-Svc';
+export const terms = ['CURLOPT_ALTSVC'];
+
+HTTP/3는 HTTP/2의 생각을 TCP 대신 QUIC 위에 올린 것입니다. QUIC은 UDP 위에서 돌고 TLS 1.3을 안에 품고 있습니다. 요청의 뜻은 HTTP/2와 같지만, 쓰려면 libcurl이 그렇게 빌드되어 있어야 합니다.
+
+## 무엇이 나아지나
+
+- **한 패킷이 늦어도 모두가 멈추지 않는다**: TCP에서는 패킷 하나를 잃으면 그 뒤의 스트림이 모두 기다립니다. QUIC은 스트림마다 따로 기다려서 패킷을 자주 잃는 망에서 덜 멈춥니다
+- **연결이 빨리 선다**: TCP 연결과 TLS 인사를 한데 묶어 첫 요청까지의 왕복이 줄어듭니다
+- **망이 바뀌어도 이어 가게 설계되었다**: 연결을 IP 주소와 포트가 아닌 연결 ID로 가려서, 와이파이에서 LTE로 바뀌어도 같은 연결을 이어 갈 수 있게 했습니다
+
+## libcurl에서
+
+- **CURL_HTTP_VERSION_3**: HTTP/3를 시도하고 안 되면 이전 판으로 내려갑니다(7.66.0)
+- **CURL_HTTP_VERSION_3ONLY**: 내려가지 않습니다. 서버가 HTTP/3를 못 하면 실패합니다(7.88.0)
+- **빌드에 달렸다**: HTTP/3는 QUIC 라이브러리를 붙여 빌드해야 생깁니다. 맥의 libcurl 8.7.1도, 우분투 24.04의 8.5.0도 Features에 HTTP3가 없습니다
+- **없는 판에 청하면**: setopt가 1(CURLE_UNSUPPORTED_PROTOCOL)을 돌려주고 설정은 그대로 남습니다. 돌려준 값을 보지 않으면 HTTP/3로 보낸 줄 알게 됩니다
+- **Alt-Svc로 알아낸다**: 서버는 보통 1.1이나 2의 응답에 `Alt-Svc` 헤더로 "h3도 된다"고 알립니다. CURLOPT_ALTSVC에 파일 이름을 주면 libcurl이 이 알림을 파일에 기억했다가 다음 연결부터 씁니다. 이 알림은 https로 받은 것만 믿습니다
+
+## 시험해 보기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <string.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr;
+    (void)userdata;
+    return size * nmemb;
+}
+
+/* 기능 이름으로 묻는다(feature_names는 7.87.0부터) */
+static int has_feature(const curl_version_info_data *v, const char *name)
+{
+    if (v->age < CURLVERSION_ELEVENTH || !v->feature_names)
+        return 0;
+    for (const char *const *p = v->feature_names; *p; p++)
+        if (strcmp(*p, name) == 0)
+            return 1;
+    return 0;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+    printf("이 libcurl의 HTTP/3: %s\n",
+           has_feature(v, "HTTP3") ? "있음" : "없음");
+
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/hello.txt");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+
+    /* 청한 값이 받아들여졌는지 꼭 본다 */
+    CURLcode s =
+        curl_easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_3);
+    printf("HTTP/3를 청함: %d (%s)\n", (int)s, curl_easy_strerror(s));
+
+    CURLcode rc = curl_easy_perform(h);
+    long used = 0;
+    curl_easy_getinfo(h, CURLINFO_HTTP_VERSION, &used);
+    printf("결과 %d, 받은 판: %s\n", (int)rc,
+           used == CURL_HTTP_VERSION_3 ? "HTTP/3" : "HTTP/3가 아님");
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+이 libcurl의 HTTP/3: 없음
+HTTP/3를 청함: 1 (Unsupported protocol)
+결과 0, 받은 판: HTTP/3가 아님
+```
+
+- **기능부터 본다**: `curl_version_info()`의 `CURL_VERSION_HTTP3`가 없으면 HTTP/3는 없습니다
+- **setopt가 거절했다**: 1을 돌려주고 기본값(2TLS)이 그대로 남아, 전송은 평소처럼 성공했습니다
+- **평문 http에는 HTTP/3가 없다**: HTTP/3는 QUIC 위에서 돌고 QUIC은 늘 TLS 1.3을 씁니다. 그래서 HTTP/3는 https 주소에서만 뜻이 있습니다
+
+## 기기에서는
+
+- **내려갈 길이 꼭 있어야 한다**: UDP를 막거나 늦추는 망이 아직 있습니다. 3ONLY보다 3을 쓰거나, 아예 HTTP/2와 1.1에 맡기는 편이 안전합니다
+- **빌드가 커진다**: QUIC과 HTTP/3 라이브러리가 더 붙습니다. 서버도 HTTP/3를 해야 덕을 봅니다([「빌드 줄이기」](#/read/libcurl/dv-size))
+- **움직이는 기기라면 따져 볼 만하다**: 망이 자주 바뀌고 패킷을 자주 잃는 기기에서는 이점이 큽니다. 한자리에 있는 센서라면 HTTP/2와 1.1로 충분한 경우가 많습니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. HTTP/3가 있는 빌드에서 이 출력이 어떻게 달라지는지는 돌려 보지 못했습니다. 우분투 24.04의 8.5.0에 HTTP3가 없는 것은 `curl -V`로 확인했습니다.
+</Note>
+
+## 정리
+
+- HTTP/3는 UDP 위의 QUIC으로 돌아서 패킷을 잃어도 덜 멈추고, 연결이 빨리 선다
+- libcurl에 HTTP/3가 있는지는 빌드에 달렸으니 `CURL_VERSION_HTTP3`와 setopt가 돌려주는 값을 본다
+- 서버는 Alt-Svc로 HTTP/3를 알리고, 기기에서는 내려갈 길을 남겨 둔다
+
+## 참고 문서
+
+- [CURLOPT_HTTP_VERSION](https://curl.se/libcurl/c/CURLOPT_HTTP_VERSION.html)
+- [CURLOPT_ALTSVC](https://curl.se/libcurl/c/CURLOPT_ALTSVC.html)
+- [RFC 9114: HTTP/3](https://www.rfc-editor.org/rfc/rfc9114)

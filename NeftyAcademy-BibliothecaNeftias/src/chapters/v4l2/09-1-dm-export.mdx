@@ -1,0 +1,104 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'VIDIOC_EXPBUF로 버퍼를 dmabuf 파일 기술자로 내보내기, 누가 받을 수 있는지, 닫아야 풀리는 수명';
+export const terms = ['VIDIOC_EXPBUF', 'v4l2_exportbuffer'];
+
+카메라가 채운 프레임을 인코더나 화면에 넘길 때, 픽셀을 프로그램의 메모리로 옮겼다가 다시 넘기면 프레임마다 복사가 두 번 듭니다. 리눅스에는 장치끼리 버퍼 자체를 건네는 길이 있습니다. 버퍼를 파일 기술자 하나로 나타낸 것이 dmabuf이고, V4L2 장치의 버퍼를 dmabuf로 꺼내는 ioctl이 `VIDIOC_EXPBUF`입니다.
+
+## 내보내기
+
+```c nocheck
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <linux/videodev2.h>
+
+int main(int argc, char **argv)
+{
+    const char *dev = argc > 1 ? argv[1] : "/dev/video0";
+    int fd = open(dev, O_RDWR);
+    if (fd < 0) {
+        perror(dev);
+        return 1;
+    }
+
+    /* 버퍼는 평소처럼 장치가 잡게 한다(MMAP) */
+    struct v4l2_requestbuffers req = {
+        .count = 4,
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        .memory = V4L2_MEMORY_MMAP,
+    };
+    if (ioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
+        perror("VIDIOC_REQBUFS");
+        return 1;
+    }
+
+    int dmabuf[VIDEO_MAX_FRAME];
+    unsigned n = req.count < VIDEO_MAX_FRAME ? req.count : VIDEO_MAX_FRAME;
+    for (unsigned i = 0; i < n; i++) {
+        struct v4l2_exportbuffer ex = {
+            .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            .index = i,
+            .flags = O_CLOEXEC | O_RDWR,
+        };
+        if (ioctl(fd, VIDIOC_EXPBUF, &ex) < 0) {
+            perror("VIDIOC_EXPBUF");            /* 이 드라이버는 못 내보낸다 */
+            return 1;
+        }
+        dmabuf[i] = ex.fd;
+        printf("버퍼 %u → 파일 기술자 %d\n", i, ex.fd);
+    }
+
+    /* 여기서 dmabuf[i]를 다른 장치에 넘겨 쓴다 */
+
+    for (unsigned i = 0; i < n; i++)
+        close(dmabuf[i]);                       /* 닫아야 메모리가 풀린다 */
+    req.count = 0;
+    ioctl(fd, VIDIOC_REQBUFS, &req);
+    close(fd);
+    return 0;
+}
+```
+
+- **REQBUFS 다음에**: 버퍼를 잡은 뒤라면 언제든 내보낼 수 있습니다. 스트리밍을 켜기 전에 한 번씩 내보내 두고, 그 파일 기술자를 버퍼 번호와 짝지어 계속 씁니다
+- **버퍼마다, 평면마다 하나**: 여러 평면 포맷이면 `plane`에 평면 번호를 주어 평면마다 따로 내보냅니다([「평면 하나와 여러 개」](#/read/v4l2/fm-planes))
+- **flags**: `O_CLOEXEC`는 exec 때 닫히게 하고, `O_RDWR`은 받는 쪽이 쓸 수 있게 합니다
+- **캡처는 그대로 한다**: 내보냈다고 캡처하는 방법이 바뀌지는 않습니다. `VIDIOC_QBUF`와 `VIDIOC_DQBUF`는 MMAP 버퍼로 그대로 돌리고, 꺼낸 버퍼의 번호로 그 버퍼의 dmabuf를 찾아 넘깁니다
+- **못 하는 드라이버도 있다**: 지원하는지는 `VIDIOC_REQBUFS`가 돌려주는 `capabilities`로는 알 수 없고, 불러 봐야 압니다. 안 되면 `EINVAL`입니다
+
+## 누가 받나
+
+| 받는 쪽 | 넘기는 법 |
+| --- | --- |
+| 다른 V4L2 장치(인코더, ISP) | `V4L2_MEMORY_DMABUF`로 QBUF |
+| 화면(DRM/KMS) | 파일 기술자를 프레임버퍼로 등록 |
+| GPU(EGL) | dmabuf에서 EGLImage를 만들어 텍스처로 |
+| 다른 프로세스 | 유닉스 소켓으로 파일 기술자를 보냄 |
+
+- **V4L2끼리**: 받는 장치의 큐를 `V4L2_MEMORY_DMABUF`로 잡고 버퍼에 파일 기술자를 실어 넣습니다([「다른 장치에 넘기기」](#/read/v4l2/dm-import))
+- **포맷이 같아야 한다**: 넘기는 것은 메모리일 뿐 변환은 없습니다. 받는 쪽이 같은 픽셀 포맷, 크기, 한 줄의 바이트 수를 받을 수 있어야 합니다
+- **프로세스를 넘는다**: 파일 기술자라서 다른 프로세스에 보낼 수 있습니다. 카메라를 쥔 프로세스와 화면을 그리는 프로세스가 프레임을 복사 없이 나눕니다
+
+## 수명
+
+- **파일 기술자가 버퍼를 붙든다**: 내보낸 파일 기술자가 하나라도 열려 있으면 그 메모리는 풀리지 않습니다. 받는 쪽에 넘긴 뒤에도 내 쪽의 것은 내가 닫습니다
+- **정리 순서**: 스트리밍을 끄고, 받는 쪽이 버퍼를 놓게 하고, 내보낸 파일 기술자를 닫고, 그다음에 `count` 0으로 버퍼를 돌려줍니다
+- **CPU로 들여다보려면**: dmabuf 파일 기술자를 `mmap`해서 읽을 수도 있습니다. 이때는 읽기 전후에 `DMA_BUF_IOCTL_SYNC`를 불러 캐시를 맞춥니다. 보통은 원래 장치의 MMAP 주소로 읽는 것이 간단합니다([「버퍼 요청과 매핑」](#/read/v4l2/bf-reqbufs))
+
+<Note>
+코드는 리눅스(우분투 22.04 aarch64, GCC 11)에서 컴파일만 했고, 장치가 없어 돌린 화면은 싣지 못했습니다. 구조체와 약속은 커널 문서의 VIDIOC_EXPBUF와 Streaming I/O (DMA buffer importing)을 따랐습니다. {/* 확인 필요: 웹캠(uvcvideo)에서 EXPBUF가 되는지 돌려 볼 것. 내보낸 파일 기술자를 닫지 않고 REQBUFS(0)을 부르면 무엇이 나오는지(EBUSY로 알고 있으나 돌려 보지 못함)도 볼 것 */}
+</Note>
+
+## 정리
+
+- `VIDIOC_EXPBUF`는 장치가 잡은 버퍼를 dmabuf 파일 기술자로 내보내고, 버퍼마다 평면마다 하나씩 부른다
+- 그 파일 기술자를 다른 V4L2 장치, 화면, GPU, 다른 프로세스에 넘기면 픽셀을 복사하지 않고 프레임을 건넨다
+- 내보낸 파일 기술자가 열려 있는 동안 메모리는 풀리지 않으니, 정리할 때 닫는다
+
+## 참고 문서
+
+- [V4L2: ioctl VIDIOC_EXPBUF](https://docs.kernel.org/userspace-api/media/v4l/vidioc-expbuf.html)
+- [V4L2: Streaming I/O (DMA buffer importing)](https://docs.kernel.org/userspace-api/media/v4l/dmabuf.html)
+- [커널 문서: Buffer Sharing and Synchronization (dma-buf)](https://docs.kernel.org/driver-api/dma-buf.html)

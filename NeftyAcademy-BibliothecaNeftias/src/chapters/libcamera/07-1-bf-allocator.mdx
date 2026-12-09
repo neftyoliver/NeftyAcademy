@@ -1,0 +1,96 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '스트림마다 프레임 버퍼를 잡아 주는 FrameBufferAllocator, 버퍼가 가진 평면, 잡고 놓는 때';
+export const terms = ['FrameBufferAllocator', 'FrameBuffer', 'FrameBufferAllocator::allocate'];
+
+카메라가 프레임을 채워 넣을 메모리가 프레임 버퍼입니다. libcamera에서 버퍼는 프로그램이 마련해 요청에 담아 넘기는 것이고, 가장 쉬운 마련법이 `FrameBufferAllocator`에게 "이 스트림에 맞는 버퍼를 잡아 달라"고 하는 것입니다.
+
+## 잡기
+
+```cpp pkg=libcamera nocheck
+#include <iostream>
+#include <memory>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+int main()
+{
+    logSetTarget(LoggingTargetNone);
+    auto cm = std::make_unique<CameraManager>();
+    if (cm->start())
+        return 1;
+    if (cm->cameras().empty()) {
+        std::cerr << "카메라가 없다\n";
+        cm->stop();
+        return 1;
+    }
+    {
+        std::shared_ptr<Camera> camera = cm->cameras()[0];
+        if (camera->acquire())
+            return 1;
+        std::unique_ptr<CameraConfiguration> config =
+            camera->generateConfiguration({StreamRole::Viewfinder});
+        if (!config || config->validate() == CameraConfiguration::Invalid ||
+            camera->configure(config.get()))
+            return 1;
+        Stream *stream = config->at(0).stream(); /* configure 뒤에야 있다 */
+
+        FrameBufferAllocator allocator(camera);
+        int n = allocator.allocate(stream);
+        if (n < 0) {
+            std::cerr << "버퍼를 잡지 못했다: " << n << "\n";
+            return 1;
+        }
+        std::cout << "버퍼 " << n << "개\n";
+        const std::unique_ptr<FrameBuffer> &first = allocator.buffers(stream)[0];
+        for (const FrameBuffer::Plane &plane : first->planes())
+            std::cout << "  평면: 파일 기술자 " << plane.fd.get() << ", 오프셋 "
+                      << plane.offset << ", " << plane.length << "바이트\n";
+
+        allocator.free(stream);
+        camera->release();
+    }
+    cm->stop();
+    return 0;
+}
+```
+
+- **구성한 뒤에 잡는다**: 버퍼의 크기는 구성에 달려 있어 `configure` 뒤에 잡습니다. `Stream`도 `configure`가 끝나야 `StreamConfiguration::stream()`으로 꺼낼 수 있습니다
+- **돌려주는 값은 잡은 개수**: 구성의 `bufferCount`만큼 잡고 그 수를 돌려줍니다. 음수면 실패입니다([「크기와 픽셀 포맷」](#/read/libcamera/cf-stream))
+- **스트림마다 한 번**: 스트림이 둘이면 `allocate`를 두 번 부릅니다([「스트림 둘 이상」](#/read/libcamera/cf-multi))
+- **주인은 할당자다**: `buffers(stream)`은 `std::unique_ptr<FrameBuffer>`의 벡터를 참조로 줍니다. 프로그램은 그 안의 포인터를 빌려 요청에 담을 뿐입니다. 할당자가 살아 있는 동안만 버퍼도 살아 있습니다
+
+## 버퍼 안에는
+
+- **픽셀이 아니라 손잡이가 있다**: `FrameBuffer`는 메모리 자체가 아니라 그 메모리를 가리키는 dmabuf 파일 기술자를 들고 있습니다. 픽셀을 읽으려면 프로그램이 매핑해야 합니다([「dmabuf를 매핑해 읽기」](#/read/libcamera/bf-mmap))
+- **평면마다 셋**: `planes()`의 원소마다 파일 기술자, 그 안에서의 시작 자리(`offset`), 길이(`length`)가 있습니다. YUV420이면 평면이 셋입니다([「평면과 stride」](#/read/libcamera/bf-planes))
+- **평면들이 파일 기술자 하나를 나눠 쓸 수 있다**: 세 평면이 한 덩어리 메모리에 이어져 있으면 파일 기술자는 같고 `offset`만 다릅니다
+- **메타데이터는 찍힌 뒤에**: 버퍼의 `metadata()`에는 프레임이 담긴 뒤에 순번, 시각, 상태, 평면마다 실제로 찬 바이트 수가 들어옵니다([「메타데이터 읽기」](#/read/libcamera/ct-metadata))
+
+## 놓기
+
+- **멈춘 뒤에 놓는다**: 카메라가 도는 중에는 놓을 수 없습니다. `stop`한 뒤에 `free(stream)`을 부릅니다
+- **요청보다 오래 산다**: 요청은 버퍼의 포인터만 들고 있습니다. 요청을 먼저 없애고 버퍼를 놓습니다
+- **다시 구성하려면 먼저 놓는다**: 구성을 바꾸면 버퍼의 크기가 달라집니다. 옛 버퍼를 놓고, `configure`하고, 새로 잡습니다
+- **매핑을 먼저 푼다**: 프로그램이 `mmap`해 둔 것이 있으면 `munmap`하고 나서 놓습니다
+
+## 할당자를 안 쓰는 길
+
+- **바깥에서 잡은 메모리**: 화면(DRM)이나 GPU가 잡은 dmabuf를 `FrameBuffer`로 감싸 요청에 담을 수도 있습니다. 카메라가 화면의 버퍼에 바로 그려 넣게 되어 복사가 없습니다([「화면에 띄우기」](#/read/libcamera/ot-preview))
+- **V4L2의 버퍼와 같은 생각이다**: 버퍼를 dmabuf로 주고받는 방식은 「V4L2」의 [「버퍼 내보내기」](#/read/v4l2/dm-export)에서 본 것과 같습니다
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 컴파일하고 돌렸습니다. 카메라가 없는 곳이라 "카메라가 없다"에서 끝났습니다. 함수의 약속은 libcamera의 FrameBufferAllocator와 FrameBuffer 문서를 따랐습니다. {/* 확인 필요: 파이 카메라에서 돌린 화면을 붙일 것(버퍼 수, 평면마다의 파일 기술자·오프셋·길이. 세 평면이 파일 기술자 하나를 나눠 쓰는지) */}
+</Note>
+
+## 정리
+
+- `FrameBufferAllocator::allocate`는 구성이 끝난 스트림에 맞는 버퍼를 잡고 그 개수를 돌려준다
+- 버퍼는 픽셀이 아니라 평면마다의 dmabuf 파일 기술자, 오프셋, 길이를 들고 있다
+- 버퍼의 주인은 할당자이고, 카메라를 멈추고 요청을 없앤 뒤에 놓는다
+
+## 참고 문서
+
+- [libcamera: FrameBufferAllocator 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1FrameBufferAllocator.html)
+- [libcamera: FrameBuffer 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1FrameBuffer.html)

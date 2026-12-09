@@ -1,0 +1,102 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '기본 CA 묶음의 자리, CAINFO는 바꾸고 더하지 않는다, CAPATH, 메모리의 CA, 기기에 넣는 CA';
+export const terms = ['CURLINFO_CAINFO', 'CURLOPT_CAINFO_BLOB', 'CURLOPT_CAINFO'];
+
+인증서 확인은 "믿는 CA의 목록"에서 시작합니다. 이 목록을 CA 묶음이라고 부릅니다. libcurl은 빌드할 때 정해진 묶음을 기본으로 쓰고, 옵션으로 다른 파일이나 폴더, 메모리의 PEM을 줄 수 있습니다. 예제는 [「인증서 확인」](#/read/libcurl/tl-verify)의 TLS 서버와 `ca.pem`을 씁니다.
+
+## 기본 묶음과 메모리의 CA
+
+```c pkg=libcurl httpsd
+#include <stdio.h>
+#include <stdlib.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+/* 파일 하나를 통째로 읽는다(실제 프로그램이라면 CA를 소스에 넣어 둘 수도 있다) */
+static char *slurp(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    rewind(f);
+    char *buf = malloc((size_t)n);
+    if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        buf = NULL;
+    }
+    fclose(f);
+    *len = (size_t)n;
+    return buf;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+
+    /* 이 libcurl이 기본으로 믿는 CA 묶음(7.84.0부터) */
+    char *path = NULL;
+    curl_easy_getinfo(h, CURLINFO_CAINFO, &path);
+    printf("기본 CA 묶음: %s\n", path ? path : "(없음)");
+
+    /* CA를 파일 대신 메모리에서(7.77.0부터) */
+    size_t len = 0;
+    char *pem = slurp("ca.pem", &len);
+    if (!pem)
+        return 1;
+    struct curl_blob blob = {pem, len, CURL_BLOB_COPY};
+    curl_easy_setopt(h, CURLOPT_CAINFO_BLOB, &blob);
+    free(pem);                              /* COPY라서 바로 풀어도 된다 */
+
+    curl_easy_setopt(h, CURLOPT_URL, "https://127.0.0.1:8766/hello.txt");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    CURLcode rc = curl_easy_perform(h);
+    printf("메모리의 CA로: %d %s\n", (int)rc, curl_easy_strerror(rc));
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+기본 CA 묶음: /etc/ssl/cert.pem
+메모리의 CA로: 0 No error
+```
+
+- **기본 묶음은 빌드가 정한다**: 맥의 libcurl은 `/etc/ssl/cert.pem`을, 우분투의 libcurl은 `/etc/ssl/certs/ca-certificates.crt`를 답했습니다. 데비안 계열에서는 `ca-certificates` 꾸러미가 이 파일을 채웁니다
+- **CAINFO_BLOB은 메모리의 PEM을 믿는다**: 파일 시스템에 기대지 않고 CA를 프로그램에 넣어 둘 수 있습니다. `CURL_BLOB_COPY`를 주면 libcurl이 베껴 가므로 바로 풀어도 됩니다
+- **CAINFO는 기본을 바꾼다**: 더하는 것이 아닙니다. 시험 CA를 CAINFO로 준 핸들은 공용 사이트의 인증서를 믿지 않게 됩니다. 둘 다 믿어야 하면 두 PEM을 이어 붙인 파일을 줍니다
+- **CAPATH는 폴더를 준다**: 인증서 하나하나를 해시 이름으로 둔 폴더(`/etc/ssl/certs`처럼)를 가리킵니다. 파일 하나인 CAINFO가 더 흔합니다
+
+## 기기에 CA 넣기
+
+- **시스템 전체가 믿게 하려면**: 데비안 계열에서는 내 CA를 `/usr/local/share/ca-certificates/` 아래에 `.crt`로 두고 `sudo update-ca-certificates`를 돌립니다. 그 기기의 모든 프로그램이 이 CA를 믿게 되니 신중히 합니다
+- **내 서버만 상대한다면 좁게**: 기기가 내 서버 하나와만 이야기한다면, 공용 CA 묶음 대신 내 CA 하나만 믿게 하는 편이 더 좁고 안전합니다. 아무 공용 CA가 내준 가짜 인증서에도 속지 않습니다
+- **CA도 언젠가 바뀐다**: 펌웨어에 넣은 CA가 만료되거나 서버가 다른 CA로 옮기면 기기는 붙지 못합니다. 새 CA를 미리 함께 넣어 두거나, CA를 업데이트할 길을 남겨 둡니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1(LibreSSL 3.3.6)과 TLS 시험 서버로 돌린 것입니다. 우분투 24.04의 libcurl 8.5.0이 답한 기본 묶음은 본문에 적었습니다. CAINFO, CAPATH, CAINFO_BLOB의 약속과 판은 libcurl 8.7.1의 설명서를, update-ca-certificates의 폴더는 데비안의 ca-certificates 설명을 따랐습니다.
+</Note>
+
+## 정리
+
+- 기본 CA 묶음은 빌드가 정하고 `CURLINFO_CAINFO`로 볼 수 있다. 데비안 계열은 `/etc/ssl/certs/ca-certificates.crt`다
+- CAINFO는 기본을 바꾸고, CAINFO_BLOB은 메모리의 PEM을 믿게 한다. 둘 다 믿으려면 이어 붙인다
+- 내 서버만 상대하는 기기는 내 CA만 믿게 좁히고, CA가 바뀔 때를 대비해 둔다
+
+## 참고 문서
+
+- [CURLOPT_CAINFO](https://curl.se/libcurl/c/CURLOPT_CAINFO.html)
+- [CURLOPT_CAINFO_BLOB](https://curl.se/libcurl/c/CURLOPT_CAINFO_BLOB.html)
+- [CURLINFO_CAINFO](https://curl.se/libcurl/c/CURLINFO_CAINFO.html)

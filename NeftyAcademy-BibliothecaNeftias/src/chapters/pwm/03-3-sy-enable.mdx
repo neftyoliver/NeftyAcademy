@@ -1,0 +1,123 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'enable과 polarity: 켜고 끄기, 극성의 두 낱말, 끄는 세 가지 길과 그때 핀에 남는 것';
+export const terms = [];
+
+주기와 켜진 시간을 적어도 `enable`에 1을 적기 전에는 신호가 나오지 않습니다. `polarity`는 켜진 구간이 높은 쪽인지 낮은 쪽인지를 정합니다. 두 파일은 단순하지만, 끄는 길이 여럿이고 길마다 핀에 남는 것이 다릅니다. 이 쪽은 두 파일이 받는 글자와 끄는 세 가지 길을 봅니다.
+
+## 두 파일이 받는 것
+
+```c
+// enable과 polarity가 받는 글자와, 끄는 길마다 남는 상태를 흉내 낸다
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    uint64_t period, duty;
+    bool enabled, inversed;
+} State;
+
+static State now = {.period = 1000000, .duty = 250000};
+
+// enable은 0과 1만 받는다
+static int write_enable(const char* text) {
+    if (strcmp(text, "0") != 0 && strcmp(text, "1") != 0)
+        return -EINVAL;
+    now.enabled = text[0] == '1';
+    return 0;
+}
+
+// polarity는 normal과 inversed, 두 낱말만 받는다
+static int write_polarity(const char* text) {
+    if (strcmp(text, "normal") != 0 && strcmp(text, "inversed") != 0)
+        return -EINVAL;
+    now.inversed = text[0] == 'i';
+    return 0;
+}
+
+// 핀에 나오는 것을 한 주기만 그린다. 꺼져 있으면 무엇이 나올지 약속이 없다
+static void draw(void) {
+    if (!now.enabled) {
+        printf("????????????????\n");
+        return;
+    }
+    for (int i = 0; i < 16; ++i) {
+        const bool active = (uint64_t)i * now.period < now.duty * 16;
+        putchar(active != now.inversed ? '#' : '_');
+    }
+    putchar('\n');
+}
+
+static void run(const char* file, const char* text) {
+    const int r = file[0] == 'e' ? write_enable(text) : write_polarity(text);
+    printf("echo %-8s > %-8s %-6s ", text, file, r ? "EINVAL" : "ok");
+    draw();
+}
+
+int main(void) {
+    run("enable", "1");
+    run("enable", "on");
+    run("polarity", "inverted");
+    run("polarity", "inversed");
+    run("polarity", "normal");
+    now.duty = 0;                       // 켠 채로 켜진 시간을 0으로
+    printf("echo 0        > duty_cycle      ");
+    draw();
+    run("enable", "0");
+}
+```
+
+```text
+echo 1        > enable   ok     ####____________
+echo on       > enable   EINVAL ####____________
+echo inverted > polarity EINVAL ####____________
+echo inversed > polarity ok     ____############
+echo normal   > polarity ok     ####____________
+echo 0        > duty_cycle      ________________
+echo 0        > enable   ok     ????????????????
+```
+
+- **커널의 규칙을 옮겨 적은 것이다**: 주기 1ms에 켜진 시간 0.25ms인 채널을 흉내 내고, 적을 때마다 핀에 나올 한 주기를 그렸습니다
+- **`enable`은 0과 1만 받는다**: `on`이나 `true`는 `EINVAL`입니다
+- **`polarity`의 낱말은 `normal`과 `inversed`다**: `inverted`가 아닙니다. 철자가 틀리면 `EINVAL`입니다
+- **뒤집으면 켜진 구간이 낮아진다**: 넷째 줄입니다. 낮을 때 켜지는 회로, 곧 트랜지스터 한 단으로 뒤집히는 팬의 제어선이나 양극을 같이 쓰는 RGB LED에 맞춥니다([「RGB LED」](#/read/pwm/led-rgb))
+- **끈 채널의 핀은 `?`로 그렸다**: 커널 문서는 꺼진 PWM이 무엇을 내는지에 기대지 말라고 합니다
+
+## 끄는 세 가지 길
+
+| 길 | 핀에 남는 것 | 다시 쓰려면 |
+|---|---|---|
+| `duty_cycle`에 0 | 줄곧 낮다(뒤집었으면 높다) | 켜진 시간만 적는다 |
+| `enable`에 0 | 약속이 없다 | `enable`에 1 |
+| `unexport` | 드라이버가 채널을 놓는다 | export부터 다시 |
+
+- **확실히 낮게 두려면 켠 채로 0을 적는다**: 보기의 여섯째 줄입니다. 커널 문서가 권하는 길입니다
+- **`enable`에 0은 "이 채널을 쉬게 한다"는 뜻이다**: 드라이버가 낮은 쪽으로 두려고 하지만 그러지 못하는 하드웨어도 있습니다
+- **모터와 서보는 꺼지는 쪽이 안전한지 본다**: 핀이 높게 남으면 모터가 돌고, 신호가 끊기면 힘을 푸는 서보도 있습니다. 회로가 "신호 없음"을 어떻게 받는지를 먼저 정합니다([「방향과 제동」](#/read/pwm/mt-direction))
+- **프로그램이 죽어도 신호는 남는다**: 설정은 커널에 있습니다. 죽을 때 끄려면 신호 처리기에서 `duty_cycle`에 0을 적습니다. 그래도 전원이 끊기는 경우는 회로가 맡아야 합니다
+
+## 극성은 드라이버가 받아 줘야 한다
+
+- **모든 칩이 뒤집을 수 있는 것은 아니다**: 커널 문서는 `polarity`에 적는 것이 칩이 지원할 때에만 듣는다고 적습니다
+- **라즈베리파이의 두 드라이버는 받는다**: 4까지의 드라이버와 RP1의 드라이버 모두 극성 비트를 다룹니다
+- **장치 트리가 이미 뒤집어 둔 것도 있다**: 5의 팬은 장치 트리에서 뒤집힌 극성으로 적혀 있습니다. 커널의 드라이버가 쓰는 채널이라 sysfs에서 건드릴 일은 없습니다([「4선 팬」](#/read/pwm/fn-pwm-fan))
+- **뒤집는 대신 셈해도 된다**: 켜진 시간을 "주기 − 바라는 값"으로 적으면 같은 파형입니다. 다만 0%와 100%의 뜻이 바뀌는 것을 프로그램 곳곳에서 챙겨야 합니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 커널의 규칙을 옮겨 적은 모형입니다. 핀에서 나온 파형이 아닙니다. `enable`이 0과 1만 받는다는 것과 `polarity`의 두 낱말은 라즈베리파이 커널 rpi-6.12.y의 drivers/pwm/core.c에서, 꺼진 PWM의 출력에 기대지 말고 켠 채로 켜진 시간을 0으로 두라는 것과 극성이 칩의 지원에 달렸다는 것은 커널 6.12의 PWM 문서에서, 두 드라이버가 극성을 다룬다는 것은 pwm-bcm2835.c와 pwm-rp1.c에서, 5의 팬이 뒤집힌 극성이라는 것은 bcm2712-rpi-5-b.dts에서 읽었습니다.
+{/* 확인 필요: 라즈베리파이에서 enable에 0을 적었을 때와 unexport했을 때 핀이 실제로 어떤 상태가 되는지, 극성을 뒤집은 파형은 보지 못했다. 모터와 서보가 신호 없음에 어떻게 반응하는지는 그 장치의 쪽에서 확인해야 한다 */}
+</Note>
+
+## 정리
+
+- `enable`은 0과 1, `polarity`는 `normal`과 `inversed`만 받는다
+- 확실히 낮게 두려면 끄지 말고 켠 채로 `duty_cycle`에 0을 적는다
+- 설정은 커널에 남으므로 프로그램이 끝나거나 죽을 때 신호를 어떻게 둘지 따로 챙긴다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: Documentation/driver-api/pwm.rst(enable, polarity, 꺼진 PWM의 출력)](https://github.com/torvalds/linux/blob/v6.12/Documentation/driver-api/pwm.rst)
+- [라즈베리파이 커널 rpi-6.12.y: drivers/pwm/core.c(enable_store, polarity_store)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/pwm/core.c)
+- [리눅스 커널 6.12: drivers/pwm/pwm-bcm2835.c(극성과 enable 비트)](https://github.com/torvalds/linux/blob/v6.12/drivers/pwm/pwm-bcm2835.c)

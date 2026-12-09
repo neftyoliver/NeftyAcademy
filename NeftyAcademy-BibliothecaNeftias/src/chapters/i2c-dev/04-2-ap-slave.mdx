@@ -1,0 +1,105 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '주소를 정하는 I2C_SLAVE와 그 뒤의 read, write: 호출 하나가 전송 하나, 이 방법의 한계';
+export const terms = ['I2C_SLAVE', 'I2C_SLAVE_FORCE'];
+
+버스를 열었으면 누구와 말할지 정합니다. `I2C_SLAVE`라는 `ioctl`로 주소를 정해 두면, 그 뒤의 `read`와 `write`가 그 주소의 장치와의 전송이 됩니다. 가장 단순한 방법이고, 이 방법이 어디서 모자란지를 알면 다음 쪽의 `I2C_RDWR`이 왜 있는지가 보입니다.
+
+## 레지스터 하나 읽기
+
+```c nocheck norun
+// 주소를 정하고 read와 write로 레지스터 하나를 읽는다
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <linux/i2c-dev.h>
+
+int main(void) {
+    const int address = 0x76;        // 보기: BME280
+    const uint8_t reg = 0xD0;        // 칩 ID가 든 레지스터
+
+    int fd = open("/dev/i2c-1", O_RDWR);
+    if (fd < 0) {
+        perror("/dev/i2c-1");
+        return 1;
+    }
+
+    // 이 파일 기술자로 하는 read와 write가 갈 주소를 정한다.
+    // 버스에는 아무것도 나가지 않는다
+    if (ioctl(fd, I2C_SLAVE, address) < 0) {
+        perror("I2C_SLAVE");
+        close(fd);
+        return 1;
+    }
+
+    // 전송 하나: S, 주소+쓰기, 레지스터 번호, P
+    if (write(fd, &reg, 1) != 1) {
+        fprintf(stderr, "레지스터 번호 쓰기: %s\n", strerror(errno));
+        close(fd);
+        return 1;
+    }
+
+    // 또 하나의 전송: S, 주소+읽기, 한 바이트, P
+    uint8_t value;
+    if (read(fd, &value, 1) != 1) {
+        fprintf(stderr, "값 읽기: %s\n", strerror(errno));
+        close(fd);
+        return 1;
+    }
+
+    printf("레지스터 0x%02X = 0x%02X\n", reg, value);
+    close(fd);
+}
+```
+
+- **I2C_SLAVE는 기억만 시킨다**: "이 파일 기술자의 상대는 0x76"이라고 커널에 적어 둘 뿐, 버스에는 아무것도 나가지 않습니다. 그 주소에 장치가 없어도 성공합니다
+- **주소는 7비트로 준다**: 선 위의 8비트 값이 아니라 `i2cdetect`의 표에 나온 그 값입니다([「7비트 주소와 충돌」](#/read/i2c-dev/bs-address))
+- **이름은 옛 낱말이다**: 규격은 이제 타깃이라고 부르지만, 이 상수의 이름은 그대로입니다([「두 줄: SDA와 SCL」](#/read/i2c-dev/bs-wires))
+
+## 호출 하나가 전송 하나
+
+| 호출 | 선에 실리는 것 |
+| --- | --- |
+| `write(fd, buf, n)` | S, 주소+쓰기, n바이트, P |
+| `read(fd, buf, n)` | S, 주소+읽기, n바이트(마지막에 NACK), P |
+
+- **write의 버퍼가 그대로 나간다**: 첫 바이트를 레지스터 번호로, 뒤를 데이터로 읽는 것은 장치입니다. 레지스터에 쓰려면 번호와 값을 한 버퍼에 이어 담아 `write` 한 번으로 보냅니다
+- **read는 주소 뒤로 받기만 한다**: 어느 레지스터인지 알릴 길이 없습니다. 장치가 지금 가리키는 자리부터 읽힙니다. 그래서 위의 코드는 번호를 먼저 `write`합니다
+- **돌려주는 값은 바이트 수다**: 다 됐으면 `n`이, 실패하면 -1이 오고 까닭은 `errno`에 있습니다. 장치가 대답하지 않은 것도 여기서 압니다([「오류 값 읽기」](#/read/i2c-dev/ap-errors))
+- **끝마다 정지가 나간다**: 호출 하나가 시작부터 정지까지의 온전한 전송입니다([「시작, 주소, ACK, 정지」](#/read/i2c-dev/bs-frame))
+
+## 이 방법의 한계
+
+- **쓰기와 읽기 사이에 정지가 낀다**: 위의 코드는 선 위에서 전송 둘입니다. 번호를 받고 정지를 보면 그 번호를 잊는 장치는 이렇게 읽을 수 없습니다
+- **사이에 다른 전송이 끼어들 수 있다**: 같은 버스를 쓰는 다른 프로그램이 두 호출 사이에 같은 장치를 건드리면, 엉뚱한 레지스터가 읽힙니다([「/dev/i2c-N 열기」](#/read/i2c-dev/ap-open))
+- **반복 시작을 만들 수 없다**: 커널 문서도 `read`와 `write`로는 읽기와 쓰기를 한 전송에 섞지 못한다고 적고, 그래서 이 방법은 잘 쓰이지 않는다고 덧붙입니다
+- **그래도 되는 장치가 많다**: 흔한 센서와 EEPROM은 정지를 봐도 가리키는 자리를 기억합니다. 프로그램 하나만 버스를 쓴다면 위의 코드로도 읽힙니다. 다만 처음부터 묶어서 보내는 버릇을 들이는 편이 탈이 없습니다([「I2C_RDWR: 반복 시작을 낀 전송」](#/read/i2c-dev/ap-rdwr))
+
+## 드라이버가 쓰는 주소
+
+- **EBUSY로 거절된다**: 그 주소를 커널 드라이버가 이미 쓰고 있으면 `I2C_SLAVE`가 실패하고 `errno`가 `EBUSY`입니다. `i2cdetect`의 `UU`가 바로 이것을 보고 그리는 표시입니다([「i2cdetect」](#/read/i2c-dev/tl-detect))
+- **I2C_SLAVE_FORCE**: 같은 일을 하되 드라이버가 쓰고 있어도 밀고 들어갑니다. 헤더의 주석부터 느낌표가 붙어 있습니다. 드라이버와 프로그램이 서로 모르는 채 같은 장치를 건드리게 되니, 드라이버를 떼어 내는 쪽이 맞습니다([「Device or resource busy」](#/read/i2c-dev/kd-busy))
+
+## 주소를 바꿔 가며
+
+- **다시 부르면 바뀐다**: 한 파일 기술자로 여러 장치를 다루려면 전송 전에 `I2C_SLAVE`를 다시 부릅니다
+- **잊기 쉽다**: 주소를 바꾸는 것을 한 번 빼먹으면 엉뚱한 장치에 씁니다. 장치마다 파일 기술자를 따로 열거나, 전송마다 주소를 적는 `I2C_RDWR`을 쓰면 이 실수가 없습니다
+
+<Note>
+코드는 우분투 24.04의 GCC 14로 컴파일했고, I2C가 없는 곳이라 `/dev/i2c-1`을 여는 데서 끝났습니다. `I2C_SLAVE`의 뜻과 주소를 아래 7비트로 준다는 것, `read`와 `write`가 하는 일과 한계("읽기와 쓰기를 섞은 전송을 할 수 없어 사용자 공간에서 거의 쓰이지 않는다")는 커널 문서의 I2C 장치 인터페이스 쪽에서, `I2C_SLAVE_FORCE`는 `linux/i2c-dev.h`의 주석에서 확인했습니다. `UU`가 `I2C_SLAVE`의 EBUSY에서 나온다는 것은 i2cdetect의 소스에서 확인했습니다. `I2C_SLAVE`가 장치 없이도 성공한다는 것은 직접 보지 못했습니다. {/* 확인 필요: BME280 모듈에서 이 프로그램이 "레지스터 0xD0 = 0x60"을 찍는지 볼 것. 장치가 없는 주소로 I2C_SLAVE가 성공하고 write에서 실패하는지, 그때의 errno가 무엇인지(EREMOTEIO인지 ENXIO인지), 드라이버가 붙은 주소에서 EBUSY가 나는지도 */}
+</Note>
+
+## 정리
+
+- `ioctl(fd, I2C_SLAVE, 주소)`로 상대를 정하면 `write`와 `read`가 그 장치와의 전송이 되고, 호출 하나가 시작부터 정지까지의 전송 하나다
+- 레지스터를 읽으려면 번호를 `write`하고 `read`하는데, 그 사이에 정지가 끼고 다른 전송이 들어올 수 있다
+- 커널 드라이버가 쓰는 주소는 `EBUSY`로 거절되고, `I2C_SLAVE_FORCE`로 밀고 들어가는 것은 권하지 않는다
+
+## 참고 문서
+
+- [커널 문서: Implementing I2C device drivers in userspace(I2C_SLAVE, read와 write의 한계)](https://docs.kernel.org/i2c/dev-interface.html)
+- [커널 문서: The I2C Protocol(단순한 보내기와 받기)](https://docs.kernel.org/i2c/i2c-protocol.html)

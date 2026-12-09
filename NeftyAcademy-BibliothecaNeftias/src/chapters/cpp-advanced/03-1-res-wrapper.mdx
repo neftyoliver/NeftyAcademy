@@ -1,6 +1,6 @@
 import { Note } from 'paragoniahex';
 
-export const summary = '래퍼를 만들 때 정할 다섯 가지, 파일 디스크립터 래퍼, 틀 하나로 여러 자원, 멤버 순서';
+export const summary = '래퍼를 만들 때 정할 다섯 가지, 파일 기술자 래퍼, 틀 하나로 여러 자원, 멤버 순서';
 
 [「소멸자와 RAII」](#/read/cpp-syntax/class-dtor)의 `File`은 소멸자에서 닫고 복사를 막는 데서 멈췄습니다. 실제로 쓰려면 함수가 돌려줄 수 있어야 하고, 컨테이너에 담을 수 있어야 하고, 닫다가 난 오류를 볼 길도 있어야 합니다. 메모리가 아닌 자원을 쥐는 클래스를 끝까지 만들어 봅니다.
 
@@ -16,7 +16,7 @@ export const summary = '래퍼를 만들 때 정할 다섯 가지, 파일 디스
 
 `std::unique_ptr`가 한 선택과 같습니다. 이름도 같게 지으면 읽는 사람이 새로 배울 것이 없습니다.
 
-## 파일 디스크립터 래퍼
+## 파일 기술자 래퍼
 
 ```cpp
 #include <fcntl.h>
@@ -69,7 +69,7 @@ private:
 
 Fd open_read(const char* path) { return Fd(::open(path, O_RDONLY | O_CLOEXEC)); }
 
-long open_count()       // 이 프로세스가 열어 둔 디스크립터의 수
+long open_count()       // 이 프로세스가 열어 둔 파일 기술자의 수
 {
     namespace fs = std::filesystem;
     return std::distance(fs::directory_iterator("/proc/self/fd"), {});
@@ -241,7 +241,7 @@ int main()
 정리는 **선언의 반대 순서**입니다. 얻은 순서대로 선언하면 놓아주는 순서는 저절로 그 반대가 됩니다. 데이터베이스 연결과 그 위에서 만든 질의문처럼 뒤의 자원이 앞의 자원에 기대는 경우에는 이 순서가 곧 정확성입니다. 멤버의 줄을 바꾸는 것만으로 버그가 생기므로, 순서에 뜻이 있으면 위처럼 주석을 답니다.
 
 <Note>
-`std::unique_ptr`에 [삭제자](#/read/cpp-advanced/sp-unique)를 다는 방법은 핸들이 **포인터**일 때만 됩니다. 빈 값이 `nullptr`이어야 해서, `int`인 디스크립터(0도 유효한 번호입니다)에는 쓸 수 없습니다. 위의 틀과 같은 일을 하는 `std::experimental::unique_resource`가 `<experimental/scope>`에 있습니다. 표준 본문이 아니라 라이브러리 기술 명세(Library Fundamentals TS v3)이고, GCC는 13부터 싣고 있으며 Clang 20의 libc++에는 없습니다.
+`std::unique_ptr`에 [삭제자](#/read/cpp-advanced/sp-unique)를 다는 방법은 핸들이 **포인터**일 때만 됩니다. 빈 값이 `nullptr`이어야 해서, `int`인 파일 기술자(0도 유효한 번호입니다)에는 쓸 수 없습니다. 위의 틀과 같은 일을 하는 `std::experimental::unique_resource`가 `<experimental/scope>`에 있습니다. 표준 본문이 아니라 라이브러리 기술 명세(Library Fundamentals TS v3)이고, GCC는 13부터 싣고 있으며 Clang 20의 libc++에는 없습니다.
 </Note>
 
 ## 정리

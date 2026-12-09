@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '이상한 값 알아채기: 범위, 뜀, 굳은 값, 빈틈, 수가 아닌 것, 센서가 내는 약속된 값, 걸린 것 세기';
+export const terms = [];
+
+센서는 고장 나면 조용히 틀린 값을 냅니다. 선이 빠져도, 칩이 얼어붙어도, 프로그램에는 여전히 숫자가 들어옵니다. 그 숫자가 측정값인지 탈의 자국인지는 프로그램이 따져 봐야 압니다. 값이 들어오는 자리에 검사를 한 겹 두고, 걸린 값에 표시를 붙입니다.
+
+## 값마다 검사한다
+
+```c
+// 들어오는 값마다 검사를 거쳐 표시를 붙인다
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+
+enum {
+    BAD_RANGE = 1,      // 있을 수 없는 값
+    BAD_JUMP = 2,       // 있을 수 없는 뜀
+    BAD_STUCK = 4,      // 너무 오래 같은 값
+    BAD_GAP = 8,        // 앞의 값과 시각이 너무 벌어짐
+    BAD_NUMBER = 16,    // 수가 아닌 것
+};
+
+struct limits {
+    double min, max;            // 재는 것이 가질 수 있는 범위
+    double max_per_second;      // 가장 빠른 변화
+    int stuck_after;            // 몇 번 같으면 굳은 것으로 볼까
+    int64_t max_gap_ms;         // 이보다 오래 비면 틈
+};
+
+struct checker {
+    struct limits limits;
+    int seen, same_count;
+    double good_value;          // 검사를 지난 마지막 값. 튄 값과는 견주지 않는다
+    int64_t good_ms;
+};
+
+unsigned check(struct checker* c, int64_t t_ms, double value) {
+    unsigned flags = 0;
+    if (isnan(value) || isinf(value))
+        return BAD_NUMBER;
+    if (value < c->limits.min || value > c->limits.max)
+        flags |= BAD_RANGE;
+    if (c->seen) {
+        const double seconds = (double)(t_ms - c->good_ms) / 1000;
+        if (t_ms - c->good_ms > c->limits.max_gap_ms)
+            flags |= BAD_GAP;
+        else if (fabs(value - c->good_value) > c->limits.max_per_second * seconds)
+            flags |= BAD_JUMP;
+        c->same_count = value == c->good_value ? c->same_count + 1 : 0;
+        if (c->same_count >= c->limits.stuck_after)
+            flags |= BAD_STUCK;
+    }
+    if (!(flags & (BAD_RANGE | BAD_JUMP))) {
+        c->seen = 1;
+        c->good_value = value;
+        c->good_ms = t_ms;
+    }
+    return flags;
+}
+
+static const char* name_of(unsigned flags) {
+    return flags == 0                        ? "ok"
+           : flags & BAD_NUMBER              ? "NUMBER"
+           : flags & BAD_GAP                 ? "GAP"
+           : flags & BAD_STUCK               ? "STUCK"
+           : flags == (BAD_RANGE | BAD_JUMP) ? "RANGE JUMP"
+           : flags & BAD_RANGE               ? "RANGE"
+                                             : "JUMP";
+}
+
+int main(void) {
+    struct checker c = {.limits = {-20, 60, 2.0, 3, 2500}};
+    const struct {
+        int64_t t_ms;
+        double value;
+        const char* what;
+    } in[] = {{0, 23.4, "normal"},
+              {1000, 23.5, "normal"},
+              {2000, 127.9, "top of the scale"},
+              {3000, 23.5, "back again"},
+              {4000, 23.5, "same"},
+              {5000, 23.5, "same for the fourth time"},
+              {6000, 23.5, "still the same"},
+              {12000, 24.0, "after 6 s of nothing"},
+              {13000, NAN, "not a number"},
+              {14000, 24.1, "normal"}};
+    const int total = (int)(sizeof in / sizeof in[0]);
+    int bad = 0;
+    for (int i = 0; i < total; ++i) {
+        const unsigned f = check(&c, in[i].t_ms, in[i].value);
+        bad += f != 0;
+        printf("%6lld ms  %6.1f  %-11s  %s\n", (long long)in[i].t_ms, in[i].value,
+               name_of(f), in[i].what);
+    }
+    printf("%d of %d flagged\n", bad, total);
+}
+```
+
+```text
+     0 ms    23.4  ok           normal
+  1000 ms    23.5  ok           normal
+  2000 ms   127.9  RANGE JUMP   top of the scale
+  3000 ms    23.5  ok           back again
+  4000 ms    23.5  ok           same
+  5000 ms    23.5  STUCK        same for the fourth time
+  6000 ms    23.5  STUCK        still the same
+ 12000 ms    24.0  GAP          after 6 s of nothing
+ 13000 ms     nan  NUMBER       not a number
+ 14000 ms    24.1  ok           normal
+5 of 10 flagged
+```
+
+- **범위**: 방의 온도를 -20도에서 60도 사이로 잡았습니다. 127.9도는 걸립니다. 12비트 온도 센서의 가장 큰 값이라, 재서 나온 것이 아니라 끝에 붙은 것입니다
+- **뜀**: 1초에 2도 넘게 변하면 걸리게 했습니다. 127.9도는 여기에도 걸립니다
+- **걸린 값과는 견주지 않는다**: 다음의 23.5도는 127.9도에서 보면 크게 뛴 것이지만, 검사를 지난 마지막 값인 23.5도와 견주므로 멀쩡합니다. 튄 값 하나 때문에 그다음 값까지 걸리지 않습니다
+- **굳은 값**: 똑같은 값이 네 번 이어지면 걸리게 했습니다. 잡음이 있는 센서가 소수 첫째 자리까지 같은 값을 계속 낸다면 새 값이 오지 않고 있는 것입니다
+- **빈틈**: 2.5초 넘게 값이 없다가 오면 걸립니다. 그 값 자체는 멀쩡할 수 있지만, 사이에 무슨 일이 있었는지 모른다는 표시입니다
+- **수가 아닌 것**: 0으로 나누거나 음수의 제곱근을 구한 결과가 섞여 들어오면 그 뒤의 평균과 거르개가 모두 망가집니다. 가장 먼저 가려냅니다
+
+## 한계를 정하는 법
+
+| 검사 | 한계를 어디서 얻나 |
+|---|---|
+| 범위 | 센서가 낼 수 있는 범위와 재는 것이 가질 수 있는 범위 가운데 좁은 쪽 |
+| 뜀 | 재는 것이 변할 수 있는 가장 빠른 빠르기 |
+| 굳은 값 | 눈금과 잡음. 잡음이 눈금보다 작으면 같은 값이 이어지는 것이 정상이다 |
+| 빈틈 | 재는 주기의 두세 배 |
+
+- **재는 것을 알아야 정한다**: 냉장고 안의 온도와 엔진 곁의 온도는 범위도 빠르기도 다릅니다. 검사의 한계는 센서가 아니라 쓰는 곳에 딸린 수입니다
+- **굳은 값의 검사는 눈금이 굵으면 쓸 수 없다**: 0.5도 눈금의 센서로 방의 온도를 재면 한 시간 내내 같은 값이 정상입니다. 그럴 때에는 날것의 번호가 조금이라도 움직이는지를 봅니다
+- **너무 좁게 잡지 않는다**: 멀쩡한 값이 자꾸 걸리면 표시를 아무도 믿지 않게 됩니다. 처음에는 넉넉히 잡고, 기록을 보며 좁힙니다
+- **통계의 잣대는 그다음이다**: 둘레의 값들과 견주어 동떨어진 값을 고르는 것은 이 검사들을 지난 값에 댑니다([「튀는 값 버리기」](#/read/sbc-measure/flt-outlier))
+
+## 센서가 내는 약속된 값
+
+- **끝에 붙은 값**: 가장 큰 번호나 가장 작은 번호는 "이보다 크다"거나 "이보다 작다"는 뜻일 수 있습니다. 전압으로 바꾸기 전에 번호로 가려냅니다([「ADC: 분해능, 기준 전압, 양자화」](#/read/sbc-measure/raw-adc))
+- **재지 않았다는 값**: BME280은 건너뛴 측정의 자리에 0x80000을 내놓습니다. 식에 넣으면 그럴듯한 수가 나옵니다. 식에 넣기 전에 가려냅니다(「I2C」의 [「보상식 계산」](#/read/i2c-dev/sn-compensate))
+- **아직 재지 않았다는 값**: TMP102는 첫 변환이 끝나기 전에 0도를 냅니다. 진짜 0도와 숫자로는 가릴 수 없어서, 켠 뒤의 첫 값을 버리는 수밖에 없습니다([「데이터시트의 변환식 읽기」](#/read/sbc-measure/raw-datasheet))
+- **모든 비트가 같은 값**: 선이 빠지거나 칩이 대답하지 않으면 0x00이나 0xFF만 읽히는 일이 있습니다. 값으로 바꾸면 범위 안의 수가 될 수도 있으니 날것에서 봅니다(「SPI」의 [「루프백 시험」](#/read/spidev/tr-loopback))
+- **읽기의 실패는 값보다 앞선다**: 읽는 함수가 실패를 돌려줬으면 버퍼에 든 것은 값이 아닙니다. 앞의 값을 다시 내보내지 않습니다
+
+## 걸린 것을 센다
+
+- **검사마다 걸린 횟수를 센다**: 하루에 한 번 걸리던 것이 한 시간에 스무 번이 되면 센서나 배선이 나빠지고 있는 것입니다. 값이 아직 그럴듯할 때 먼저 알 수 있습니다
+- **마지막으로 멀쩡했던 때를 들고 있는다**: "온도 센서가 14분째 값을 못 내고 있다"는 것을 한 줄로 알릴 수 있습니다
+- **센서 둘을 서로 견준다**: 같은 것을 재는 센서가 둘이면 차이가 한계를 넘는지를 봅니다. 어느 쪽이 틀렸는지는 몰라도 하나가 틀렸다는 것은 압니다
+- **값이 없다는 것도 알린다**: 받는 쪽에는 "마지막으로 받은 값"만 남습니다. 얼마나 묵은 값인지를 함께 넘기고, 너무 묵었으면 없는 것으로 다룹니다([「여러 센서의 시간 맞추기」](#/read/sbc-measure/tm-sync))
+- **걸린 값도 적는다**: 표시를 붙여 기록에 남깁니다. 탈이 난 경위는 걸린 값들에 있습니다([「값, 단위, 시각, 품질을 함께 적기」](#/read/sbc-measure/log-format))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 64비트 ARM의 리눅스(에뮬레이터)에서도 같은 출력을 봤습니다. 넣은 값과 한계는 제가 고른 것입니다. 127.9도가 12비트 온도 센서의 가장 큰 값이라는 것과 TMP102가 첫 변환 전에 0도를 낸다는 것은 TI의 데이터시트에서, BME280의 0x80000과 SPI에서 선이 빠졌을 때의 0x00과 0xFF는 앞의 책들에서 확인한 것을 그대로 썼습니다. I2C에서 장치가 대답하지 않을 때에는 읽기 자체가 실패하는 것이 보통이고, 모든 비트가 같은 값이 읽히는지는 버스와 사정에 따라 다릅니다. 검사의 종류와 차례는 이 책이 고른 것입니다.
+{/* 확인 필요: 실제 센서의 선을 빼거나 전원을 흔들어, 어떤 값이 읽히고 이 검사들이 그것을 잡는지 볼 것 */}
+</Note>
+
+## 정리
+
+- 값이 들어오는 자리에서 범위, 뜀, 굳은 값, 빈틈, 수가 아닌 것을 검사해 표시를 붙인다
+- 검사의 한계는 센서가 아니라 재는 것에서 나온다. 센서가 내는 약속된 값은 날것에서 가려낸다
+- 걸린 횟수와 마지막으로 멀쩡했던 때를 세어 두면 센서의 건강이 보인다
+
+## 참고 문서
+
+- [TI: TMP102 데이터시트(가장 큰 값, 켠 직후의 값)](https://www.ti.com/lit/gpn/tmp102)

@@ -1,0 +1,144 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '메시지를 글자로 적을지 바이트로 적을지: 크기와 시간, 읽는 코드, 깨졌을 때, 이진으로 적는 법';
+export const terms = [];
+
+두 장치가 주고받을 말을 새로 정할 때 처음 부딪치는 물음입니다. 온도를 `T=-125`라는 글자로 보낼 것인가, 두 바이트의 수로 보낼 것인가. 어느 쪽이 낫다는 답은 없고, 무엇을 얻고 무엇을 내주는지를 알고 고릅니다.
+
+## 같은 값을 두 가지로
+
+```c
+// 같은 측정값을 글자로도, 이진으로도 적어 본다: 크기와 읽는 코드가 어떻게 달라지나
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    uint8_t sensor;         // 몇 번 센서인가
+    int16_t temp_tenths;    // 0.1도 단위. -12.5도는 -125
+    uint8_t humidity;       // 퍼센트
+} Reading;
+
+// 글자로: "N=3,T=-125,H=40" 뒤에 CR NL
+static size_t text_write(char* out, size_t size, Reading r) {
+    return (size_t)snprintf(out, size, "N=%u,T=%d,H=%u\r\n", (unsigned)r.sensor,
+                            r.temp_tenths, (unsigned)r.humidity);
+}
+
+static bool text_read(const char* line, Reading* r) {
+    unsigned n, h;
+    int t;
+    if (sscanf(line, "N=%u,T=%d,H=%u", &n, &t, &h) != 3)
+        return false;
+    if (n > 255 || t < -32768 || t > 32767 || h > 100)      // 범위는 따로 본다
+        return false;
+    *r = (Reading){(uint8_t)n, (int16_t)t, (uint8_t)h};
+    return true;
+}
+
+// 이진으로: 센서, 온도의 낮은 바이트, 높은 바이트, 습도. 바이트마다 손으로 놓는다
+static size_t binary_write(uint8_t* out, Reading r) {
+    const uint16_t t = (uint16_t)r.temp_tenths;
+    out[0] = r.sensor;
+    out[1] = (uint8_t)(t & 0xFF);
+    out[2] = (uint8_t)(t >> 8);
+    out[3] = r.humidity;
+    return 4;
+}
+
+static Reading binary_read(const uint8_t* in) {
+    const uint16_t t = (uint16_t)(in[1] | in[2] << 8);
+    return (Reading){in[0], (int16_t)t, in[3]};
+}
+
+static void show(const char* what, Reading r) {
+    printf("  %-7s sensor %u, %d tenths of a degree, %u %%\n", what,
+           (unsigned)r.sensor, r.temp_tenths, (unsigned)r.humidity);
+}
+
+int main(void) {
+    const Reading r = {.sensor = 3, .temp_tenths = -125, .humidity = 40};
+    char text[32];
+    uint8_t bin[4];
+    const size_t text_len = text_write(text, sizeof text, r);
+    const size_t bin_len = binary_write(bin, r);
+
+    printf("text:   %2zu bytes, %.1f ms at 9600\n", text_len,
+           (double)text_len * 10 / 9.6);
+    printf("binary: %2zu bytes, %.1f ms at 9600:", bin_len,
+           (double)bin_len * 10 / 9.6);
+    for (size_t i = 0; i < bin_len; ++i)
+        printf(" %02X", bin[i]);
+    printf("\n");
+
+    Reading back = {0};
+    printf("read back\n");
+    if (text_read(text, &back))
+        show("text", back);
+    show("binary", binary_read(bin));
+
+    printf("damaged text  \"N=3,T=-12x,H=40\": %s\n",
+           text_read("N=3,T=-12x,H=40", &back) ? "accepted" : "rejected");
+    bin[2] ^= 0x80;                         // 이진에서 비트 하나가 뒤집히면
+    show("damaged", binary_read(bin));
+    printf("the struct takes %zu bytes in memory, the message %zu\n",
+           sizeof(Reading), bin_len);
+}
+```
+
+```text
+text:   17 bytes, 17.7 ms at 9600
+binary:  4 bytes, 4.2 ms at 9600: 03 83 FF 28
+read back
+  text    sensor 3, -125 tenths of a degree, 40 %
+  binary  sensor 3, -125 tenths of a degree, 40 %
+damaged text  "N=3,T=-12x,H=40": rejected
+  damaged sensor 3, 32643 tenths of a degree, 40 %
+the struct takes 6 bytes in memory, the message 4
+```
+
+- **글자는 네 배 길다**: 같은 값이 17바이트와 4바이트입니다. 9600에서는 17.7ms와 4.2ms입니다. 틀과 검사 값을 붙이면 차이가 조금 줄지만, 값을 많이 보낼수록 벌어집니다
+- **글자는 읽는 코드가 무겁다**: `sscanf`가 글자를 수로 바꾸고, 바꾼 뒤에 범위를 따로 봐야 합니다. 이진은 바이트를 제자리에 놓기만 합니다. 작은 마이크로컨트롤러 쪽에서는 이 차이가 큽니다
+- **글자는 깨진 것이 눈에 띈다**: `-12x`는 수가 아니므로 바로 걸러졌습니다. 이진에서는 비트 하나가 뒤집혀 -12.5도가 3264.3도가 됐고, 값만 봐서는 틀렸는지 알 수 없습니다. 이진에는 검사 값이 꼭 있어야 합니다([「체크섬과 CRC」](#/read/termios/fr-checksum))
+
+## 견주기
+
+| 살필 것 | 글자 | 이진 |
+|---|---|---|
+| 크기와 시간 | 크고 느리다 | 작고 빠르다 |
+| 사람이 읽기 | 터미널 프로그램으로 바로 읽고 친다 | 값으로 찍어 봐야 한다 |
+| 틀 | 줄 끝 글자면 된다 | 길이나 바꿔 적기가 필요하다 |
+| 깨졌을 때 | 형식이 맞지 않아 드러나기 쉽다 | 검사 값 없이는 모른다 |
+
+- **손으로 쳐 볼 수 있다는 것이 크다**: 장치를 만들고 고치는 동안에는 터미널 프로그램으로 명령을 쳐 보고 답을 읽는 일이 가장 많습니다([「minicom, picocom, screen」](#/read/termios/tl-term))
+- **느려도 되는 설정과 진단은 글자로**: 하루에 몇 번 오가는 명령은 크기가 문제 되지 않습니다. AT 명령이 그렇습니다([「AT 명령」](#/read/termios/dv-modem))
+- **빠르게 쏟아지는 측정값은 이진으로**: 초당 수백 번 보내는 값은 크기가 곧 속도입니다
+- **둘을 섞기도 한다**: 평소에는 이진으로 보내고, 따로 글자 명령을 받는 진단 방식을 둡니다
+
+## 이진으로 적을 때
+
+- **바이트마다 손으로 놓는다**: 보기의 `binary_write`는 구조체를 통째로 보내지 않고 바이트를 하나씩 제자리에 넣습니다. 받는 쪽도 하나씩 꺼내 맞춥니다
+- **구조체를 통째로 보내지 않는다**: 컴파일러는 멤버 사이에 빈칸을 넣습니다. 보기의 구조체는 메모리에서 6바이트이고 메시지는 4바이트입니다. 빈칸의 자리는 컴파일러와 칩마다 다를 수 있어, 두 쪽이 다른 모양으로 읽게 됩니다
+- **바이트 순서를 약속에 적는다**: 여러 바이트짜리 수를 낮은 바이트부터 보내는지 높은 바이트부터 보내는지를 정합니다. 보기는 낮은 바이트가 먼저입니다. 손으로 놓으면 두 쪽의 칩이 수를 어떻게 담든 상관없습니다
+- **소수는 정수로 바꿔 보낸다**: 온도를 0.1도 단위의 정수로 보냈습니다. 실수의 바이트를 그대로 보내면 두 쪽의 실수 표현이 같아야 하고, 작은 칩에서는 셈도 비쌉니다
+- **부호를 조심한다**: 음수를 두 바이트로 보낼 때에는 부호 없는 수로 바꿔 쪼개고, 받는 쪽에서 합친 뒤에 부호 있는 수로 되돌립니다
+
+## 글자로 적을 때
+
+- **수의 표기를 좁게 정한다**: 소수점, 지수, 앞의 0, 빈칸을 허락할지 정해 둡니다. 보기는 0.1도 단위의 정수로 적어 소수점을 피했습니다
+- **범위를 따로 본다**: 글자가 수로 바뀌었다고 값이 말이 되는 것은 아닙니다. 습도 300은 형식으로는 맞습니다
+- **줄 끝을 정한다**: CR인지 NL인지 둘 다인지를 약속에 적습니다([「줄 단위」](#/read/termios/fr-line))
+- **그래도 검사 값을 붙인다**: 글자 하나가 다른 숫자로 바뀌면 형식은 맞습니다. NMEA가 줄 끝에 검사 값을 붙이는 까닭입니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고 두 곳의 결과가 같았습니다. 구조체의 크기 6은 이 두 곳에서 그렇다는 것이고, 다른 컴파일러에서는 다를 수 있습니다. 메시지의 모양은 설명하려고 제가 정한 것입니다. 시간은 8N1의 열 비트로 셈했습니다. 견주는 표와 고르는 요령은 일반적인 권고이고, 정해진 규칙이 아닙니다. {/* 확인 필요: 작은 마이크로컨트롤러(8비트 AVR 같은 것)에서 sscanf로 글자를 읽는 것과 바이트를 맞추는 것의 코드 크기와 시간을 재어 볼 것. 그쪽 컴파일러에서 같은 구조체의 크기가 얼마인지도 */}
+</Note>
+
+## 정리
+
+- 글자는 크고 느리지만 사람이 읽고 칠 수 있고, 이진은 작고 빠르지만 검사 값 없이는 깨진 것을 알 수 없다
+- 이진으로 적을 때에는 구조체를 통째로 보내지 않고, 바이트 순서를 정해 바이트마다 손으로 놓는다
+- 글자로 적을 때에는 수의 표기와 줄 끝을 좁게 정하고, 바꾼 값의 범위를 따로 본다
+
+## 참고 문서
+
+- [cppreference: Struct declaration(멤버 사이의 빈칸)](https://en.cppreference.com/w/c/language/struct)

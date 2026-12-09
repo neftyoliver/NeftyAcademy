@@ -1,0 +1,43 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '프레임을 주고받는 네 방법 read, mmap, userptr, dmabuf, 복사와 버퍼의 주인, 무엇을 고를지';
+export const terms = [];
+
+드라이버가 채운 프레임을 프로그램이 받는 방법은 넷입니다. 차이는 누가 버퍼를 가지고 있고, 몇 번 복사하느냐입니다.
+
+## 네 방법
+
+- **read()**: 파일처럼 read로 읽습니다. 커널이 프레임을 프로그램의 버퍼로 복사합니다. 가장 쉽지만 복사가 있고, 타임스탬프와 순번을 받을 수 없습니다. device_caps에 `V4L2_CAP_READWRITE`가 있어야 하고, 지원하지 않는 드라이버가 많습니다
+- **mmap**: 드라이버가 버퍼를 만들고, 프로그램이 그것을 자기 메모리에 매핑합니다. 복사가 없고 가장 널리 됩니다. 처음 배울 때와 대부분의 프로그램에 알맞습니다([「버퍼 요청과 매핑」](#/read/v4l2/bf-reqbufs))
+- **userptr**: 프로그램이 malloc 같은 것으로 만든 메모리를 드라이버에 빌려줍니다. 장치가 그 메모리에 바로 쓸 수 있어야 해서 하드웨어에 따라 안 되거나 느립니다
+- **dmabuf**: 버퍼를 파일 기술자로 주고받습니다. 카메라가 채운 버퍼를 복사 없이 인코더나 GPU, 화면에 넘길 때 씁니다([「버퍼 내보내기」](#/read/v4l2/dm-export))
+
+## 스트리밍의 공통 순서
+
+mmap, userptr, dmabuf는 모두 같은 큐를 씁니다.
+
+- **요청**: `VIDIOC_REQBUFS`로 버퍼 수와 방법(`memory`)을 정합니다
+- **넣고 빼기**: 빈 버퍼를 `VIDIOC_QBUF`로 넣고, 찬 버퍼를 `VIDIOC_DQBUF`로 꺼냅니다([「큐에 넣고 빼기」](#/read/v4l2/bf-queue))
+- **시작과 끝**: `VIDIOC_STREAMON`과 `VIDIOC_STREAMOFF`로 흐름을 켜고 끕니다([「STREAMON과 STREAMOFF」](#/read/v4l2/st-on-off))
+- **할 수 있는지 묻기**: device_caps의 `V4L2_CAP_STREAMING`이 있어야 하고, 어느 방법이 되는지는 REQBUFS를 해 보면 압니다. 안 되는 방법이면 EINVAL로 실패합니다
+
+## 무엇을 고르나
+
+- **처음이라면 mmap**: 이 책의 예제는 mmap을 씁니다([「캡처 루프」](#/read/v4l2/st-loop))
+- **다른 장치로 넘긴다면 dmabuf**: 카메라에서 인코더나 화면으로 바로 보낼 때 CPU가 픽셀을 만지지 않습니다
+- **read는 시험용**: `cat /dev/video0`처럼 쉽게 보려 할 때뿐이고, 실제 프로그램에는 쓰지 않습니다
+
+<Note>
+네 방법의 차이와 조건은 커널 문서의 Input/Output(Read/Write, Streaming I/O의 세 가지)를 따랐습니다.
+</Note>
+
+## 정리
+
+- 프레임을 받는 방법은 read, mmap, userptr, dmabuf이고, 누가 버퍼를 가지며 몇 번 복사하느냐가 다르다
+- 스트리밍 방법은 모두 REQBUFS, QBUF, DQBUF, STREAMON의 같은 큐를 쓴다
+- 보통은 mmap, 다른 장치로 복사 없이 넘길 때는 dmabuf를 쓴다
+
+## 참고 문서
+
+- [V4L2: Input/Output](https://docs.kernel.org/userspace-api/media/v4l/io.html)
+- [V4L2: Streaming I/O (DMA buffer importing)](https://docs.kernel.org/userspace-api/media/v4l/dmabuf.html)

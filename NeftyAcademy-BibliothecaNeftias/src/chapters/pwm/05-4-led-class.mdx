@@ -1,0 +1,125 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '커널에 맡기는 LED: 장치 트리의 pwm-leds, /sys/class/leds의 brightness와 trigger, 곧은 비례';
+export const terms = [];
+
+PWM 채널을 프로그램이 직접 다루는 대신 커널의 LED 드라이버에 맡길 수 있습니다. 장치 트리에 "이 채널에 LED가 달려 있다"고 적으면 `/sys/class/leds` 아래에 LED가 하나 생기고, 밝기를 0부터 정해진 최댓값까지의 수로 적습니다. 깜박임 같은 것은 커널의 트리거가 해 줍니다. 이 쪽은 그 길과 한계를 봅니다.
+
+## 장치 트리에 적기
+
+```text
+/dts-v1/;
+/plugin/;
+
+/ {
+    compatible = "brcm,bcm2835";
+
+    fragment@0 {
+        target-path = "/";
+        __overlay__ {
+            led-controller {
+                compatible = "pwm-leds";
+
+                led-0 {
+                    label = "lamp";
+                    pwms = <&pwm 0 1000000 0>;
+                    max-brightness = <255>;
+                };
+            };
+        };
+    };
+};
+```
+
+- **`pwm-leds`라는 드라이버가 받는다**: 아래의 노드 하나가 LED 하나입니다. `pwms`와 `max-brightness`는 꼭 적어야 합니다
+- **`pwms`의 세 칸은 채널, 주기, 깃발이다**: 위는 채널 0에 주기 1,000,000ns, 뒤집지 않음입니다. 낮을 때 켜지는 LED라면 노드에 `active-low`를 더합니다
+- **핀을 PWM으로 돌리는 오버레이도 있어야 한다**: 이 오버레이는 드라이버만 붙입니다. `dtoverlay=pwm`이 먼저 실려야 신호가 핀으로 나갑니다([「dtoverlay로 켜기」](#/read/pwm/hw-overlay))
+- **커널이 채널을 가져간다**: 이 채널은 sysfs에서 내놓으려 하면 `EBUSY`입니다([「pwmchip과 export」](#/read/pwm/sy-export))
+- **위의 글은 컴파일해 보지 못했다**: 바인딩 문서의 보기를 라즈베리파이의 오버레이 꼴로 옮긴 것입니다
+
+## 밝기를 적기
+
+```c
+// 커널의 pwm-leds 드라이버가 brightness를 켜진 시간으로 바꾸는 식을 따라 해 본다
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    uint64_t period_ns;
+    unsigned max_brightness;
+    bool active_low;
+} PwmLed;
+
+// 드라이버의 셈: 주기에 brightness를 곱하고 max_brightness로 나눈다. 곧은 비례다
+static uint64_t duty_for(PwmLed led, unsigned brightness) {
+    const uint64_t duty = led.period_ns * brightness / led.max_brightness;
+    return led.active_low ? led.period_ns - duty : duty;
+}
+
+int main(void) {
+    const PwmLed led = {1000000, 255, false};
+    const PwmLed low = {1000000, 255, true};
+    printf("brightness  duty_cycle  active-low\n");
+    const unsigned values[] = {0, 1, 2, 64, 128, 255};
+    for (int i = 0; i < 6; ++i)
+        printf("%10u  %10llu  %10llu\n", values[i],
+               (unsigned long long)duty_for(led, values[i]),
+               (unsigned long long)duty_for(low, values[i]));
+}
+```
+
+```text
+brightness  duty_cycle  active-low
+         0           0     1000000
+         1        3921      996079
+         2        7843      992157
+        64      250980      749020
+       128      501960      498040
+       255     1000000           0
+```
+
+```sh
+cat /sys/class/leds/lamp/max_brightness     # 255
+echo 64 > /sys/class/leds/lamp/brightness   # 켜진 비율로 25%쯤
+echo heartbeat > /sys/class/leds/lamp/trigger
+echo timer > /sys/class/leds/lamp/trigger   # delay_on, delay_off 파일이 생긴다
+```
+
+- **드라이버의 셈을 따라 한 것이다**: 주기에 `brightness`를 곱하고 `max_brightness`로 나눕니다. 정수의 나눗셈이라 1은 3,921ns가 됩니다
+- **곧은 비례다**: 밝기 식이 없습니다. 128은 켜진 비율 50%이고 눈에는 76%로 보입니다. 고르게 보이게 하려면 프로그램이 식을 거친 수를 적어야 합니다([「눈은 선형이 아니다: 감마 보정」](#/read/pwm/led-gamma))
+- **255단계는 어두운 쪽이 거칠다**: 0에서 1로 가는 첫 걸음이 눈에 띕니다. `max-brightness`를 더 큰 수로 적으면 걸음이 잘아집니다
+- **끌 때에도 PWM을 켜 둔다**: 드라이버는 밝기 0을 "켠 채로 켜진 시간 0"으로 적습니다. 꺼진 PWM의 출력을 믿을 수 없기 때문이라고 소스에 적혀 있습니다([「enable과 polarity」](#/read/pwm/sy-enable))
+- **`active-low`면 주기에서 뺀다**: 표의 셋째 칸입니다
+
+## 트리거
+
+- **트리거는 커널이 LED를 움직이는 까닭이다**: `trigger` 파일을 읽으면 쓸 수 있는 이름이 나오고, 이름을 적으면 바뀝니다
+- **`timer`는 깜박임이다**: 켜진 시간과 꺼진 시간을 밀리초로 적는 `delay_on`과 `delay_off`가 생깁니다. 프로그램이 죽어도 깜박입니다
+- **`heartbeat`는 심장처럼 뛴다**: 라즈베리파이의 오버레이 README는 이것을 보기 좋은 부하 표시라고 적습니다
+- **밝기에 0을 적으면 트리거가 풀린다**: `trigger`에 `none`을 적어도 풀립니다. 다시 걸려면 이름을 다시 적습니다
+
+## 언제 이 길을 쓰는가
+
+| 경우 | 고를 것 |
+|---|---|
+| 상태를 알리는 표시등 | LED 클래스. 트리거가 일을 해 준다 |
+| 부팅할 때부터 켜져야 한다 | LED 클래스. 프로그램을 기다리지 않는다 |
+| 색을 섞거나 부드럽게 바꾼다 | sysfs의 PWM. 나노초로 바로 적는다 |
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 드라이버의 식을 따라 셈한 것입니다. 오버레이는 컴파일하지 못했고 보드에 실어 보지도 못했습니다. `pwm-leds`의 속성은 리눅스 커널 6.12의 leds-pwm.yaml에서, 밝기를 켜진 시간으로 바꾸는 식과 끌 때에도 PWM을 켜 두는 까닭은 drivers/leds/leds-pwm.c에서, `brightness`·`max_brightness`·`trigger` 파일과 `timer` 트리거는 LED 클래스 문서와 ABI 문서(sysfs-class-led)에서 읽었습니다. `pwms`의 칸이 셋이라는 것은 라즈베리파이 커널의 bcm283x.dtsi에 있는 `#pwm-cells`에서 보았습니다. `heartbeat`와 `none`은 라즈베리파이의 오버레이 README에 있는 gpio-led 오버레이의 설명에서 보았습니다. 그 README에 PWM으로 LED를 붙여 주는 기성 오버레이는 없었습니다.
+{/* 확인 필요: 이 오버레이가 dtc로 컴파일되고 라즈베리파이에서 /sys/class/leds/lamp를 만드는지, 5에서 target과 compatible을 어떻게 적어야 하는지, heartbeat와 timer 트리거가 라즈베리파이 OS의 커널에 들어 있는지는 보지 못했다 */}
+</Note>
+
+## 정리
+
+- 장치 트리에 `pwm-leds` 노드를 적으면 커널이 PWM 채널을 LED로 다루고 `/sys/class/leds` 아래에 내놓는다
+- `brightness`는 켜진 비율에 곧게 비례하므로 고르게 보이게 하려면 프로그램이 밝기 식을 거친 수를 적는다
+- 깜박임과 상태 표시는 트리거에 맡기면 프로그램 없이도 돈다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: Documentation/devicetree/bindings/leds/leds-pwm.yaml](https://github.com/torvalds/linux/blob/v6.12/Documentation/devicetree/bindings/leds/leds-pwm.yaml)
+- [리눅스 커널 6.12: drivers/leds/leds-pwm.c(led_pwm_set)](https://github.com/torvalds/linux/blob/v6.12/drivers/leds/leds-pwm.c)
+- [리눅스 커널 6.12: Documentation/leds/leds-class.rst(brightness, 트리거)](https://github.com/torvalds/linux/blob/v6.12/Documentation/leds/leds-class.rst)
+- [리눅스 커널 6.12: Documentation/ABI/testing/sysfs-class-led](https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-class-led)

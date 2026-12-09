@@ -1,0 +1,73 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'GStreamer에서 libcamera의 카메라를 여는 조각 libcamerasrc: 띄워 보기, 포맷 정하기, 인코딩해 보내기';
+export const terms = [];
+
+GStreamer는 영상을 다루는 조각들을 이어 붙여 파이프라인을 만드는 틀입니다. libcamera는 GStreamer용 조각 `libcamerasrc`를 함께 냅니다. 이것을 맨 앞에 두면 라즈베리파이의 카메라가 GStreamer의 다른 조각들(변환, 인코더, 네트워크 전송)과 이어집니다. 받은 영상을 인코딩해 어디론가 보내는 일이라면 프로그램을 짜기 전에 이것으로 되는지 먼저 봅니다.
+
+## 띄워 보기
+
+```sh
+gst-launch-1.0 libcamerasrc ! videoconvert ! autovideosink
+```
+
+- **libcamerasrc가 카메라다**: 「V4L2」에서 `v4l2src`가 하던 자리에 이것이 옵니다. 라즈베리파이의 CSI 카메라는 `v4l2src`로는 제대로 열리지 않으므로 이 조각을 씁니다(「V4L2」의 [「libv4l과 감싸는 층들」](#/read/v4l2/wrap))
+- **`!`가 잇는다**: 왼쪽 조각의 출력이 오른쪽 조각의 입력으로 갑니다
+- **조각이 없다고 나오면**: `gst-inspect-1.0 libcamerasrc`로 조각이 깔렸는지 봅니다. libcamera의 GStreamer 플러그인 꾸러미가 따로 있습니다
+
+## 포맷 정하기
+
+```sh
+gst-launch-1.0 libcamerasrc ! \
+    video/x-raw,width=1280,height=720,framerate=30/1,format=NV12 ! \
+    videoconvert ! autovideosink
+```
+
+- **캡스가 구성이다**: 조각 사이에 적은 `video/x-raw,...`가 "이런 영상이어야 한다"는 조건입니다. libcamerasrc는 이 조건에 맞춰 스트림을 구성합니다. 이 책의 [「크기와 픽셀 포맷」](#/read/libcamera/cf-stream)에서 손으로 하던 일입니다
+- **안 맞으면 협상 실패**: 카메라가 낼 수 없는 조합을 적으면 파이프라인이 시작하지 못합니다. 조건을 하나씩 빼 보며 무엇이 걸리는지 찾습니다
+- **카메라가 둘이면**: `libcamerasrc camera-name=...`에 카메라의 id를 줍니다([「카메라 고르기」](#/read/libcamera/fs-ids))
+
+## 인코딩해 보내기
+
+```sh
+gst-launch-1.0 libcamerasrc ! \
+    video/x-raw,width=1280,height=720,framerate=30/1 ! \
+    videoconvert ! x264enc tune=zerolatency bitrate=2000 ! \
+    h264parse ! rtph264pay ! udpsink host=192.168.0.10 port=5000
+```
+
+- **x264enc는 소프트웨어 인코더**: 어느 보드에서나 돌지만 CPU를 씁니다. 라즈베리파이 4라면 하드웨어 인코더의 조각(`v4l2h264enc`)으로 바꿔 CPU를 아낄 수 있습니다(「V4L2」의 [「라즈베리파이 4와 5의 차이」](#/read/v4l2/mm-pi))
+- **주소는 보기**: `host`와 `port`는 받는 쪽의 것으로 바꿉니다
+- **조각을 갈아 끼운다**: 끝의 조각을 `filesink`로 바꾸면 파일에, RTSP 서버의 조각으로 바꾸면 여러 사람이 볼 수 있게 됩니다. 카메라 쪽은 그대로입니다
+
+## 프로그램 안에서
+
+- **같은 파이프라인을 코드로**: GStreamer의 C API나 파이썬 바인딩으로 위의 글을 그대로 넘겨 파이프라인을 만들 수 있습니다. `appsink` 조각을 끝에 두면 프레임을 프로그램이 받습니다
+- **OpenCV와 잇기**: OpenCV가 GStreamer와 함께 빌드되어 있으면, `VideoCapture`에 파이프라인의 글을 주어 libcamera의 카메라를 엽니다([「OpenCV로 넘기기」](#/read/libcamera/ot-opencv))
+
+## libcamera를 직접 쓰는 것과 견주면
+
+| | libcamerasrc | libcamera를 직접 |
+| --- | --- | --- |
+| 인코딩과 전송 | 조각을 잇기만 한다 | 직접 짜거나 다른 라이브러리를 부른다 |
+| 컨트롤 | 조각이 드러낸 것만 | 모두 |
+| 프레임마다의 메타데이터 | 제한적 | 모두 |
+| 버퍼와 지연 | GStreamer가 정한다 | 프로그램이 정한다 |
+
+- **보내는 것이 목적이면 GStreamer**: 카메라의 그림을 인코딩해 네트워크로 보내거나 저장하는 것이 전부라면 이쪽이 훨씬 짧습니다
+- **프레임을 만지는 것이 목적이면 libcamera**: 프레임마다 노출을 바꾸거나 메타데이터를 읽어 판단하는 일은 직접 쓰는 쪽이 맞습니다
+
+<Note>
+`libcamerasrc`가 libcamera와 함께 빌드되는 GStreamer 조각이라는 것은 libcamera의 빌드 옵션(`-Dgstreamer`)과 문서를 따랐습니다. 이 쪽의 파이프라인은 GStreamer의 조각 이름과 속성을 문서대로 적은 것이고, 카메라가 없는 곳에서 써서 하나도 돌려 보지 못했습니다. {/* 확인 필요: 파이에서 세 파이프라인을 돌려 볼 것(특히 캡스의 format=NV12, camera-name, 받는 쪽 명령). libcamerasrc가 든 꾸러미의 이름(gstreamer1.0-libcamera로 알고 있음)과 v4l2h264enc가 4에서 도는지도 확인할 것 */}
+</Note>
+
+## 정리
+
+- `libcamerasrc`는 libcamera의 카메라를 GStreamer 파이프라인의 맨 앞에 놓는 조각이다
+- 크기, 프레임 속도, 포맷은 조각 사이의 캡스로 정하고, 뒤에 인코더와 전송 조각을 이어 붙인다
+- 인코딩해 보내는 일은 GStreamer가 짧고, 프레임과 컨트롤을 세밀하게 다루는 일은 libcamera를 직접 쓴다
+
+## 참고 문서
+
+- [libcamera 문서](https://docs.libcamera.org/master/)
+- [GStreamer: gst-launch-1.0](https://gstreamer.freedesktop.org/documentation/tools/gst-launch.html)

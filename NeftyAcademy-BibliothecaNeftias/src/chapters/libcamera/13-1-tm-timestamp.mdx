@@ -1,0 +1,124 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '프레임이 찍힌 때 SensorTimestamp: 어느 시계인가, 간격과 빠진 프레임, 다른 시계와 맞추기';
+export const terms = ['CLOCK_BOOTTIME', 'controls::FrameWallClock'];
+
+프레임에는 "언제 찍혔나"가 붙어 옵니다. 이 시각으로 프레임 사이의 간격을 재고, 빠진 프레임을 찾고, 다른 센서의 값이나 다른 카메라의 프레임과 짝을 짓습니다. 이 쪽은 그 시각이 정확히 무엇이고 어떻게 쓰는지를 봅니다.
+
+## 시각이 두 군데에 있다
+
+| | `controls::SensorTimestamp` | `FrameMetadata::timestamp` |
+| --- | --- | --- |
+| 읽는 곳 | 요청의 메타데이터 | 버퍼의 메타데이터 |
+| 뜻 | 센서가 첫 줄의 노출을 시작한 때 | 프레임이 찍힌 때 |
+| 시계 | `CLOCK_BOOTTIME`, 나노초 | 시스템의 시계, 나노초 |
+
+- **SensorTimestamp를 쓴다**: 문서가 뜻과 시계를 분명히 정해 둔 쪽입니다. 버퍼의 `timestamp`는 "기준이 정해지지 않은 시스템 시계"라고만 적혀 있고, 문서 스스로 더 분명히 해야 한다고 밝혀 두었습니다([「메타데이터 읽기」](#/read/libcamera/ct-metadata))
+- **첫 줄의 노출이 시작된 때다**: 프레임이 프로그램에 도착한 때가 아닙니다. 도착은 노출과 읽어 내기, ISP를 다 거친 뒤라 수십 밀리초 늦습니다
+- **줄마다 찍힌 때가 다르다**: 롤링 셔터 센서는 위에서 아래로 줄을 차례로 노출합니다. 이 시각은 맨 윗줄의 것이고, 아랫줄은 그보다 늦습니다. 빠르게 움직이는 것의 위치를 잴 때는 이것까지 셈에 넣습니다([「카메라 모듈들」](#/read/libcamera/sk-modules))
+- **CLOCK_BOOTTIME**: 부팅한 뒤로 흐른 시간입니다. 사람이 시계를 고치거나 NTP가 시각을 맞춰도 뛰지 않고, 기기가 잠든 동안에도 흐릅니다
+
+## 간격과 빠진 프레임
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+
+int main()
+{
+    /* 끝난 요청마다 읽어 둔 SensorTimestamp(ns)라고 하자. 30fps로 받는 중이다 */
+    const int64_t ts[] = {
+        5'000'000'000, 5'033'341'000, 5'066'659'000, 5'100'012'000,
+        5'166'655'000,      /* 이 앞에서 한 장이 빠졌다 */
+        5'200'001'000, 5'233'498'000,
+    };
+    const int64_t period = 33'333'333;      /* 구성한 프레임 길이 */
+    const int n = sizeof ts / sizeof ts[0];
+
+    for (int i = 1; i < n; i++) {
+        const int64_t gap = ts[i] - ts[i - 1];
+        const int64_t frames = (gap + period / 2) / period;     /* 반올림 */
+        const int64_t jitter = gap - frames * period;
+        std::printf("%d번째: 간격 %6.3fms, 흔들림 %+4lldµs", i, gap / 1e6,
+                    static_cast<long long>(jitter / 1000));
+        if (frames > 1)
+            std::printf("  <- %lld장 빠짐", static_cast<long long>(frames - 1));
+        std::printf("\n");
+    }
+    return 0;
+}
+```
+
+```text
+1번째: 간격 33.341ms, 흔들림   +7µs
+2번째: 간격 33.318ms, 흔들림  -15µs
+3번째: 간격 33.353ms, 흔들림  +19µs
+4번째: 간격 66.643ms, 흔들림  -23µs  <- 1장 빠짐
+5번째: 간격 33.346ms, 흔들림  +12µs
+6번째: 간격 33.497ms, 흔들림 +163µs
+```
+
+- **간격은 이웃한 두 시각의 차다**: 30fps면 33.333ms 언저리여야 합니다
+- **반올림해서 몇 장인지 센다**: 간격을 프레임 길이로 나눠 반올림한 값이 2면 그 사이에 한 장이 빠진 것입니다. 4번째 줄이 그 경우입니다
+- **흔들림은 작아야 정상이다**: 이 시각은 센서가 프레임을 시작한 때라, 프로그램이 바쁘든 말든 고르게 찍힙니다. 흔들림이 크면 센서의 프레임 길이가 고정되어 있지 않은 것입니다. 자동 노출이 프레임을 늘이고 있을 수 있습니다([「프레임 길이」](#/read/libcamera/ct-fps))
+- **순번과 함께 본다**: 버퍼의 `sequence`가 건너뛴 것과 여기서 찾은 빠진 프레임이 같은 곳이어야 합니다
+
+## 다른 시계와 맞추기
+
+```cpp nocheck frag
+#include <cstdint>
+#include <ctime>
+
+static int64_t now_ns(clockid_t clock)
+{
+    timespec t;
+    clock_gettime(clock, &t);
+    return t.tv_sec * 1'000'000'000LL + t.tv_nsec;
+}
+
+/* 프레임이 찍힌 뒤로 지금까지 흐른 시간 */
+int64_t frame_age_ns(int64_t sensor_timestamp)
+{
+    return now_ns(CLOCK_BOOTTIME) - sensor_timestamp;
+}
+
+/* 부팅 시계의 시각을 벽시계의 시각(1970년부터의 ns)으로 */
+int64_t to_wall_clock_ns(int64_t sensor_timestamp)
+{
+    const int64_t offset = now_ns(CLOCK_REALTIME) - now_ns(CLOCK_BOOTTIME);
+    return sensor_timestamp + offset;
+}
+```
+
+- **같은 시계로 지금을 읽는다**: `clock_gettime(CLOCK_BOOTTIME, ...)`으로 읽은 지금에서 프레임의 시각을 빼면, 찍힌 뒤로 얼마나 지났는지가 나옵니다. 콜백에서 재면 카메라에서 프로그램까지의 지연입니다(「V4L2」의 [「지연 재기」](#/read/v4l2/pf-latency))
+- **벽시계로는 차이를 더해 바꾼다**: 두 시계를 잇달아 읽어 차이를 구하고 프레임의 시각에 더합니다. 파일에 "몇 시 몇 분에 찍었다"를 적을 때 씁니다
+- **바꾼 값으로 간격을 재지 않는다**: 벽시계는 NTP가 맞출 때마다 조금씩 움직입니다. 프레임 사이의 간격은 늘 원래의 시각으로 잽니다
+- **CLOCK_MONOTONIC과는 잠든 시간만큼 다르다**: 리눅스의 `CLOCK_MONOTONIC`은 기기가 잠든 동안 멈추고 `CLOCK_BOOTTIME`은 흐릅니다. 다른 장치의 시각이 어느 시계인지 확인하고, 다르면 위와 같은 방법으로 차이를 구해 맞춥니다
+
+## 더 새로운 libcamera의 FrameWallClock
+
+- **벽시계의 시각이 따로 온다**: 최신 libcamera의 문서에는 `controls::FrameWallClock`이 있습니다. `SensorTimestamp`와 같은 순간을 `CLOCK_REALTIME`으로 적은 나노초입니다
+- **기기 사이에서 쓴다**: 부팅 시계는 기기마다 따로 흐르니 두 기기의 프레임을 견줄 수 없습니다. 벽시계는 네트워크로 맞춰 둘 수 있어서, 다른 기기의 프레임과 짝지을 때는 이쪽을 씁니다([「카메라 둘 동기화」](#/read/libcamera/tm-sync))
+- **판에 따라 없다**: 이 책이 컴파일에 쓴 0.2.0의 헤더에는 없습니다. 없으면 위의 `to_wall_clock_ns`처럼 직접 바꿉니다
+
+## 시각으로 하는 일
+
+- **영상의 시각**: 인코더에 프레임을 넘길 때 이 시각을 함께 넘기면 눌린 프레임에 그대로 붙습니다. 첫 프레임의 시각을 빼서 0부터 시작하게 합니다([「하드웨어 인코더로 넘기기」](#/read/libcamera/ot-encode))
+- **다른 센서와 짝짓기**: 가속도계나 거리 센서의 값에도 읽은 시각을 붙여 두고, 프레임의 시각과 가장 가까운 것을 고릅니다. 노출의 한가운데와 맞추려면 프레임의 시각에 노출 시간의 절반을 더합니다
+- **실제 프레임 속도**: 설정한 값이 아니라 받은 값을 알고 싶으면 간격의 평균을 냅니다
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 시각의 줄은 손으로 지어낸 것입니다. 둘째 코드는 리눅스에만 있는 시계를 써서 GCC 14로 컴파일만 했습니다. `SensorTimestamp`와 `FrameWallClock`의 뜻과 시계, 버퍼의 `timestamp`에 대한 설명은 libcamera의 문서에서 확인했고, 0.2.0의 헤더에 `FrameWallClock`이 없는 것도 직접 봤습니다. 도착이 수십 밀리초 늦다는 것은 어림입니다. {/* 확인 필요: 파이 카메라에서 SensorTimestamp와 버퍼의 timestamp를 나란히 찍어 둘이 같은지 볼 것. 30fps로 고정했을 때 간격의 흔들림이 실제로 몇 µs인지, frame_age_ns로 잰 콜백까지의 지연이 얼마인지 적을 것. 라즈베리파이 OS의 libcamera에 FrameWallClock이 있는지도 */}
+</Note>
+
+## 정리
+
+- `controls::SensorTimestamp`는 센서가 첫 줄의 노출을 시작한 때를 `CLOCK_BOOTTIME`의 나노초로 적은 것이다
+- 이웃한 시각의 차로 간격을 재고, 프레임 길이로 나눠 반올림하면 빠진 프레임의 수가 나온다
+- 지연은 같은 시계로 지금을 읽어 빼고, 벽시계로 바꿀 때는 두 시계의 차이를 더한다
+
+## 참고 문서
+
+- [libcamera: controls 이름공간(컨트롤 목록)](https://docs.libcamera.org/master/public-api/namespacelibcamera_1_1controls.html)
+- [libcamera: FrameMetadata](https://docs.libcamera.org/master/public-api/structlibcamera_1_1FrameMetadata.html)
+- [clock_gettime(2)](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)

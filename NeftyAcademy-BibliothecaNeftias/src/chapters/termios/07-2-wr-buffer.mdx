@@ -1,0 +1,137 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '보내는 버퍼가 차면 write가 덜 받고 받는 버퍼가 차면 바이트가 사라진다: 끝까지 보내기, 넘침 세기';
+export const terms = [];
+
+버퍼는 두 방향에 다 있고, 둘 다 찰 수 있습니다. 보내는 쪽이 차면 `write`가 기다리거나 덜 받습니다. 프로그램이 알 수 있으므로 다루기 쉽습니다. 받는 쪽이 차면 바이트가 말없이 사라집니다. 이쪽이 어렵고, 커널이 세어 둔 숫자를 봐야 알 수 있습니다.
+
+## 보내는 쪽이 찼을 때
+
+```c
+// 받는 쪽이 읽지 않으면 보내는 쪽의 버퍼가 찬다: write가 덜 받거나 못 받는다
+#define _XOPEN_SOURCE 700
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <unistd.h>
+
+// 다 보낼 때까지 write를 되풀이한다. limit_ms 동안 자리가 없으면 보낸 수를 돌려준다
+static ssize_t write_all(int fd, const char* data, size_t count, int limit_ms) {
+    size_t sent = 0;
+    while (sent < count) {
+        const ssize_t n = write(fd, data + sent, count - sent);
+        if (n > 0) {
+            sent += (size_t)n;              // 덜 받았으면 남은 것부터 다시 보낸다
+            continue;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EINTR)
+            return -1;
+        struct pollfd p = {.fd = fd, .events = POLLOUT};
+        if (poll(&p, 1, limit_ms) <= 0)     // 자리가 날 때까지 기다린다
+            break;
+    }
+    return (ssize_t)sent;
+}
+
+int main(void) {
+    const int far = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (far < 0 || grantpt(far) < 0 || unlockpt(far) < 0)
+        return 1;
+    const int port = open(ptsname(far), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    struct termios t;
+    if (port < 0 || tcgetattr(port, &t) < 0)
+        return 1;
+    t.c_oflag &= ~(tcflag_t)OPOST;
+    t.c_lflag &= ~(tcflag_t)(ECHO | ICANON | ISIG);
+    if (tcsetattr(port, TCSANOW, &t) < 0)
+        return 1;
+
+    static char big[200000];
+    memset(big, 'x', sizeof big);
+
+    // 건너편이 읽지 않는다: 버퍼가 차면 더 받지 않는다
+    ssize_t sent = write_all(port, big, sizeof big, 200);
+    printf("nobody reads:  %s\n",
+           sent > 0 && sent < (ssize_t)sizeof big ? "took part of it, then no room"
+                                                  : "unexpected");
+
+    // 건너편이 읽어 가면 자리가 난다
+    char sink[4096];
+    while (read(far, sink, sizeof sink) > 0) {
+    }
+    struct pollfd p = {.fd = port, .events = POLLOUT};
+    const bool room = poll(&p, 1, 200) > 0 && (p.revents & POLLOUT);
+    printf("far has read:  %s\n", room ? "room again" : "still full");
+    sent = write_all(port, "more", 4, 200);
+    printf("write again:   %zd of 4\n", sent);
+}
+```
+
+```text
+nobody reads:  took part of it, then no room
+far has read:  room again
+write again:   4 of 4
+```
+
+- **`write`는 다 받지 않을 수 있다**: 돌려주는 값이 받은 바이트 수입니다. 바란 것보다 작으면 나머지는 프로그램이 다시 보내야 합니다. `write_all`이 그 일을 합니다
+- **기다리는 포트에서는 `write`가 멈춘다**: `O_NONBLOCK`이 없으면 자리가 날 때까지 돌아오지 않습니다. 건너편이 영영 받지 않으면 영영 멈춥니다
+- **기다리지 않는 포트에서는 `EAGAIN`이 온다**: 보기는 포트를 `O_NONBLOCK`으로 열었습니다. 자리가 없으면 `write`가 -1과 `EAGAIN`을 돌려주고, `poll`에 `POLLOUT`을 청해 자리가 나기를 기다립니다
+- **시간제한을 건다**: 보기는 0.2초 동안 자리가 나지 않자 그만두고 보낸 수를 돌려주었습니다. 건너편이 읽어 가자 다시 보낼 수 있게 됐습니다
+- **언제 차나**: UART는 제 속도로 쉬지 않고 내보내므로 보통은 금방 빕니다. 차는 것은 흐름 제어로 멈춰 있을 때입니다. CTS가 내려가 있거나 XOFF를 받은 뒤입니다([「흐름 제어」](#/read/termios/ua-flow))
+
+## 받는 쪽이 찼을 때
+
+| 넘치는 곳 | 까닭 | 커널이 세는 이름 |
+|---|---|---|
+| UART 칩의 FIFO | 커널이 제때 꺼내 가지 못했다 | `overrun` |
+| 커널의 버퍼 | 프로그램이 제때 읽지 않았다 | `buf_overrun` |
+
+- **넘친 바이트는 그냥 없다**: `read`는 오류를 내지 않고, 빠진 채로 이어진 바이트를 돌려줍니다. 메시지가 가끔 깨진다면 이것을 의심합니다
+- **칩에서 넘치는 것은 프로그램이 막을 수 없다**: 속도가 빠르고 FIFO가 작을수록 잘 넘칩니다. 미니 UART가 빠른 속도에서 글자를 잃는 까닭입니다([「PL011과 mini UART」](#/read/termios/pi-which))
+- **커널에서 넘치는 것은 프로그램이 막는다**: 읽는 고리가 오래 딴 일을 하지 않게 합니다. 느린 일은 다른 스레드로 넘기고, 읽는 쪽은 받아서 쌓아 두기만 합니다
+- **흐름 제어가 있으면 넘치기 전에 멈춘다**: 커널의 버퍼에 남은 자리가 128바이트 아래로 내려가면, `CRTSCTS`가 켜진 포트는 RTS를 내리고 `IXOFF`가 켜진 포트는 XOFF를 보냅니다. 건너편이 그것을 따를 때의 이야기입니다
+
+## 넘친 수 세기
+
+```c nocheck frag
+#include <linux/serial.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+
+// 포트가 열린 뒤로 커널이 센 오류의 수를 찍는다
+bool print_line_errors(int fd) {
+    struct serial_icounter_struct c;
+    if (ioctl(fd, TIOCGICOUNT, &c) < 0)
+        return false;
+    printf("rx %d, tx %d\n", c.rx, c.tx);
+    printf("frame %d, parity %d, break %d\n", c.frame, c.parity, c.brk);
+    printf("overrun %d, buffer overrun %d\n", c.overrun, c.buf_overrun);
+    return true;
+}
+```
+
+- **`TIOCGICOUNT`가 숫자를 준다**: 받은 수와 보낸 수, 프레임 오류와 패리티 오류, 브레이크, 두 가지 넘침이 들어 있습니다
+- **시험 앞뒤로 견준다**: 메시지를 만 번 주고받은 뒤에 `overrun`이 늘었으면 칩에서, `buf_overrun`이 늘었으면 프로그램이 느려서 잃은 것입니다
+- **`frame`이 늘면 속도나 모양이 틀린 것이다**: 정지 비트 자리가 낮았다는 뜻입니다([「깨진 글자」](#/read/termios/tr-garbage))
+- **셸에서도 볼 수 있다**: `sudo cat /proc/tty/driver/ttyAMA`가 PL011 포트마다 같은 숫자를 보여 줍니다. `fe`가 프레임, `pe`가 패리티, `oe`가 칩에서 넘친 것, `bo`가 커널에서 넘친 것이고, 0인 것은 찍지 않습니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 가짜 터미널로 돌렸고 두 곳의 결과가 같았습니다. 진짜 UART 포트가 아닙니다. 건너편이 읽지 않는 가짜 터미널이 `write`를 얼마나 받는지는 시스템마다 달라서 "일부만 받았다"로만 찍었습니다. `print_line_errors`는 리눅스에서 컴파일만 했습니다. 가짜 터미널은 이 `ioctl`을 받지 않으므로 돌려 보지 못했습니다. `write`가 돌려주는 값과 `EAGAIN`은 리눅스 설명서의 write(2)에서, `TIOCGICOUNT`는 ioctl_tty(2)에서, 구조체의 멤버는 커널 6.12의 include/uapi/linux/serial.h에서 읽었습니다. 설명서는 이 `ioctl`을 모뎀 선의 변화를 세는 것으로만 적고 있고, 오류의 수가 함께 들어 있다는 것은 헤더에서 읽은 것입니다. `/proc/tty/driver`에 찍히는 이름과, 버퍼가 찰 무렵 RTS를 내리거나 XOFF를 보낸다는 것은 커널 6.12의 serial_core.c와 n_tty.c에서 읽었습니다. {/* 확인 필요: 라즈베리파이의 PL011에서 print_line_errors가 값을 주는지, 일부러 읽지 않고 두었을 때 buf_overrun이 느는지, 미니 UART에서 빠른 속도로 받을 때 overrun이 느는지 볼 것. sudo cat /proc/tty/driver/ttyAMA의 실제 출력과 이름, CRTSCTS에서 RTS가 내려가는 때도 */}
+</Note>
+
+## 정리
+
+- 보내는 버퍼가 차면 `write`가 기다리거나 덜 받으므로, 돌려준 수를 보고 남은 것을 다시 보낸다
+- 받는 버퍼가 넘치면 바이트가 오류 없이 사라지고, 칩에서 넘친 것과 커널에서 넘친 것은 까닭이 다르다
+- `TIOCGICOUNT`로 넘친 수와 프레임, 패리티 오류의 수를 읽어 어디서 잃는지를 가린다
+
+## 참고 문서
+
+- [리눅스 설명서: write(2)(덜 쓰는 것과 EAGAIN)](https://man7.org/linux/man-pages/man2/write.2.html)
+- [리눅스 설명서: ioctl_tty(2)(TIOCGICOUNT)](https://man7.org/linux/man-pages/man2/ioctl_tty.2.html)
+- [리눅스 커널 6.12: include/uapi/linux/serial.h(serial_icounter_struct)](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/serial.h)
+- [리눅스 커널 6.12: drivers/tty/serial/serial_core.c(/proc에 찍는 수, 버퍼가 찰 때 RTS 내리기)](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/serial/serial_core.c)

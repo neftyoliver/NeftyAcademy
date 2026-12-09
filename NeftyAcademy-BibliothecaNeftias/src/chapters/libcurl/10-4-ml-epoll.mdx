@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '리눅스의 epoll과 timerfd로 multi_socket 루프 만들기, 소켓은 epoll에, 타이머는 timerfd에';
+export const terms = [];
+
+[「multi_socket과 이벤트 루프」](#/read/libcurl/ml-socket)의 루프를 리눅스의 epoll로 바꿉니다. 소켓은 epoll에 넣고, libcurl의 타이머는 timerfd라는 파일 기술자로 만들어 같은 epoll에 넣습니다. 그러면 기다리는 곳이 `epoll_wait` 하나로 모입니다. 라즈베리파이의 프로그램이 이미 epoll 루프를 쓴다면 libcurl을 그대로 얹을 수 있습니다.
+
+## epoll과 timerfd
+
+```c pkg=libcurl nocheck
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <stdio.h>
+#include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+#include <curl/curl.h>
+
+struct loop {
+    int ep;                                 /* epoll */
+    int tfd;                                /* libcurl의 타이머를 맡을 timerfd */
+};
+
+/* libcurl이 지켜볼 소켓을 알리면 epoll에 넣고, 바꾸고, 뺀다 */
+static int on_socket(CURL *e, curl_socket_t s, int what, void *clientp,
+                     void *socketp)
+{
+    struct loop *L = clientp;
+    (void)e, (void)socketp;
+    if (what == CURL_POLL_REMOVE) {
+        epoll_ctl(L->ep, EPOLL_CTL_DEL, s, NULL);
+        return 0;
+    }
+    struct epoll_event ev = {0};
+    ev.events = (what & CURL_POLL_IN ? EPOLLIN : 0u) |
+                (what & CURL_POLL_OUT ? EPOLLOUT : 0u);
+    ev.data.fd = s;
+    if (epoll_ctl(L->ep, EPOLL_CTL_MOD, s, &ev) != 0 && errno == ENOENT)
+        epoll_ctl(L->ep, EPOLL_CTL_ADD, s, &ev);
+    return 0;
+}
+
+/* libcurl의 시간제한을 timerfd에 건다. -1은 끄기, 0은 바로 */
+static int on_timer(CURLM *m, long timeout_ms, void *clientp)
+{
+    struct loop *L = clientp;
+    (void)m;
+    struct itimerspec its = {0};
+    if (timeout_ms == 0)
+        its.it_value.tv_nsec = 1;           /* 0은 끄기라서 1ns 뒤로 */
+    else if (timeout_ms > 0) {
+        its.it_value.tv_sec = timeout_ms / 1000;
+        its.it_value.tv_nsec = (timeout_ms % 1000) * 1000000L;
+    }
+    timerfd_settime(L->tfd, 0, &its, NULL);
+    return 0;
+}
+
+static size_t count(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr;
+    *(curl_off_t *)userdata += (curl_off_t)(size * nmemb);
+    return size * nmemb;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    struct loop L = {epoll_create1(0), timerfd_create(CLOCK_MONOTONIC, 0)};
+    if (L.ep < 0 || L.tfd < 0)
+        return 1;
+    struct epoll_event tev = {.events = EPOLLIN, .data.fd = L.tfd};
+    epoll_ctl(L.ep, EPOLL_CTL_ADD, L.tfd, &tev);
+
+    CURLM *m = curl_multi_init();
+    if (!m)
+        return 1;
+    curl_multi_setopt(m, CURLMOPT_SOCKETFUNCTION, on_socket);
+    curl_multi_setopt(m, CURLMOPT_SOCKETDATA, &L);
+    curl_multi_setopt(m, CURLMOPT_TIMERFUNCTION, on_timer);
+    curl_multi_setopt(m, CURLMOPT_TIMERDATA, &L);
+
+    const char *paths[] = {"/hello.txt", "/big?n=50000", "/slow?s=0.2"};
+    CURL *h[3];
+    curl_off_t got[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        char url[64];
+        snprintf(url, sizeof url, "http://127.0.0.1:8765%s", paths[i]);
+        h[i] = curl_easy_init();
+        if (!h[i])
+            return 1;
+        curl_easy_setopt(h[i], CURLOPT_URL, url);
+        curl_easy_setopt(h[i], CURLOPT_WRITEFUNCTION, count);
+        curl_easy_setopt(h[i], CURLOPT_WRITEDATA, &got[i]);
+        curl_multi_add_handle(m, h[i]);
+    }
+
+    int running = 1;
+    while (running) {
+        struct epoll_event evs[16];
+        int n = epoll_wait(L.ep, evs, 16, -1);
+        for (int i = 0; i < n; i++) {
+            if (evs[i].data.fd == L.tfd) {  /* 시간이 됐다 */
+                unsigned long long ticks;
+                if (read(L.tfd, &ticks, sizeof ticks) < 0)
+                    continue;
+                curl_multi_socket_action(m, CURL_SOCKET_TIMEOUT, 0, &running);
+            } else {
+                unsigned int e = evs[i].events;
+                int ev = (e & EPOLLIN ? CURL_CSELECT_IN : 0) |
+                         (e & EPOLLOUT ? CURL_CSELECT_OUT : 0) |
+                         (e & (EPOLLERR | EPOLLHUP) ? CURL_CSELECT_ERR : 0);
+                curl_multi_socket_action(m, evs[i].data.fd, ev, &running);
+            }
+        }
+    }
+
+    CURLcode result[3] = {CURLE_OK, CURLE_OK, CURLE_OK};
+    CURLMsg *msg;
+    int left;
+    while ((msg = curl_multi_info_read(m, &left)))
+        for (int i = 0; i < 3; i++)
+            if (msg->msg == CURLMSG_DONE && msg->easy_handle == h[i])
+                result[i] = msg->data.result;
+    for (int i = 0; i < 3; i++) {
+        printf("%-13s 결과 %d, %" CURL_FORMAT_CURL_OFF_T "바이트\n",
+               paths[i], (int)result[i], got[i]);
+        curl_multi_remove_handle(m, h[i]);
+        curl_easy_cleanup(h[i]);
+    }
+    curl_multi_cleanup(m);
+    close(L.tfd);
+    close(L.ep);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+/hello.txt    결과 0, 16바이트
+/big?n=50000  결과 0, 50000바이트
+/slow?s=0.2   결과 0, 5바이트
+```
+
+- **소켓은 epoll에 넣는다**: 소켓 콜백에서 MOD를 먼저 해 보고, 아직 없다는 ENOENT가 나오면 ADD합니다. `CURL_POLL_REMOVE`면 DEL합니다
+- **타이머는 timerfd로 만든다**: timerfd는 시간이 되면 읽을 수 있게 되는 파일 기술자라서 epoll에 소켓과 함께 넣을 수 있습니다. `it_value`가 0이면 타이머를 끄는 것이므로, "바로"는 1ns로 겁니다
+- **timerfd는 읽어서 비운다**: 시간이 된 뒤 8바이트를 읽지 않으면 epoll이 계속 깨웁니다
+- **나머지는 poll 판과 같다**: 일이 생긴 소켓마다 socket_action을 부르고, 끝난 전송은 info_read로 줍습니다
+
+<Note>
+epoll과 timerfd는 리눅스에만 있어서 이 책의 맥에서는 컴파일되지 않습니다. 위 코드는 우분투 24.04(x86-64)의 libcurl 8.5.0과 GCC 14로 ASan과 UBSan을 켠 채 컴파일하고 시험 서버에 세 번 돌려 위의 출력을 얻었습니다. 라즈베리파이 OS에서 직접 돌려 보지는 못했습니다. epoll과 timerfd의 약속은 리눅스 man 쪽(epoll(7), timerfd_create(2))을 따랐습니다.
+</Note>
+
+## 정리
+
+- 리눅스에서는 소켓을 epoll에, libcurl의 타이머를 timerfd에 넣어 `epoll_wait` 하나로 기다린다
+- 소켓 콜백은 epoll_ctl로 넣고 바꾸고 빼며, 타이머 콜백은 timerfd_settime으로 건다. 0은 1ns로, -1은 끄기다
+- 시간이 되면 timerfd를 읽어 비우고 `CURL_SOCKET_TIMEOUT`으로 socket_action을 부른다
+
+## 참고 문서
+
+- [libcurl 예제: ephiperfifo.c(epoll과 timerfd)](https://curl.se/libcurl/c/ephiperfifo.html)
+- [리눅스 man 쪽: epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)
+- [리눅스 man 쪽: timerfd_create(2)](https://man7.org/linux/man-pages/man2/timerfd_create.2.html)

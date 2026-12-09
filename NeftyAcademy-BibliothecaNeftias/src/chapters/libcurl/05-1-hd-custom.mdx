@@ -1,0 +1,88 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'libcurl이 기본으로 보내는 헤더, 헤더 더하기와 빼기와 빈 값, USERAGENT 같은 지름길, 목록이 남는 동안';
+export const terms = ['CURLOPT_HTTPHEADER', 'CURLOPT_USERAGENT'];
+
+요청 헤더는 서버에게 나를 소개하고 무엇을 원하는지 알리는 줄들입니다. libcurl은 꼭 필요한 몇 줄만 스스로 넣고, 나머지는 `CURLOPT_HTTPHEADER`의 목록으로 더하거나 빼거나 바꿉니다. 시험 서버의 `/headers`는 받은 요청 헤더를 그대로 돌려줍니다.
+
+## 더하기, 빼기, 빈 값
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/headers");
+
+    /* 1. 아무것도 걸지 않았을 때 */
+    curl_easy_perform(h);
+    putchar('\n');
+
+    /* 2. 더하고, 빼고, 빈 값으로 보낸다 */
+    struct curl_slist *hdrs = NULL, *tmp;
+    const char *lines[] = {
+        "X-Device-Id: pi-01",               /* 새 헤더 */
+        "Accept:",                          /* libcurl이 넣는 헤더를 뺀다 */
+        "X-Empty;",                         /* 값이 빈 헤더 */
+    };
+    for (int i = 0; i < 3; i++) {
+        tmp = curl_slist_append(hdrs, lines[i]);
+        if (!tmp) {
+            curl_slist_free_all(hdrs);
+            return 1;
+        }
+        hdrs = tmp;
+    }
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(h, CURLOPT_USERAGENT, "sensor-agent/1.0");
+    curl_easy_perform(h);
+
+    curl_easy_cleanup(h);
+    curl_slist_free_all(hdrs);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+Host: 127.0.0.1:8765
+Accept: */*
+
+Host: 127.0.0.1:8765
+User-Agent: sensor-agent/1.0
+X-Device-Id: pi-01
+X-Empty:
+```
+
+- **libcurl이 스스로 넣는 것은 몇 줄뿐이다**: GET 하나에 Host와 Accept 두 줄이었습니다. 명령줄 curl과 달리 User-Agent는 넣지 않습니다. 몸통을 보내면 Content-Type과 Content-Length가 더해집니다
+- **`이름: 값`은 더하거나 바꾼다**: libcurl이 넣는 것과 같은 이름이면 목록의 값이 대신 갑니다([「JSON 보내기」](#/read/libcurl/sn-json))
+- **`이름:`처럼 값 없이 콜론으로 끝내면 뺀다**: Accept가 빠졌습니다
+- **값이 빈 헤더를 보내려면 `이름;`**: 세미콜론으로 끝내면 libcurl이 `X-Empty:`로 바꿔 보냅니다
+
+## 지름길과 조심할 것
+
+- **자주 쓰는 헤더에는 지름길이 있다**: User-Agent는 `CURLOPT_USERAGENT`, Referer는 `CURLOPT_REFERER`, Cookie는 `CURLOPT_COOKIE`로 겁니다. 설명서도 이쪽을 권합니다
+- **User-Agent에는 내 프로그램의 이름과 판을 쓴다**: 서버의 기록에서 내 기기를 가려낼 수 있고, 문제가 생겼을 때 서버 쪽에서 판을 보고 연락할 수 있습니다
+- **목록은 핸들이 쥐고 있다**: libcurl은 목록을 베끼지 않으니, 그 핸들로 전송을 다 마친 뒤에 풉니다. 다른 요청에서 헤더를 없애려면 `CURLOPT_HTTPHEADER`에 NULL을 겁니다
+- **줄은 거르지 않고 그대로 간다**: libcurl은 목록의 글자를 검사하지 않습니다. 밖에서 받은 값을 헤더에 넣을 때 줄바꿈이 섞이면 헤더가 하나 더 생기는 셈이니, 넣기 전에 걸러 냅니다
+- **요청 첫 줄은 헤더가 아니다**: `GET / HTTP/1.1` 같은 줄은 목록으로 바꿀 수 없습니다. 메서드는 CUSTOMREQUEST로 바꿉니다([「PUT, PATCH, DELETE」](#/read/libcurl/sn-put))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 헤더를 더하고 빼는 규칙, 지름길 옵션, 목록을 베끼지 않는다는 것은 libcurl 8.7.1의 설명서(CURLOPT_HTTPHEADER)를 따랐습니다.
+</Note>
+
+## 정리
+
+- libcurl은 Host, Accept 같은 몇 줄만 스스로 넣는다. User-Agent는 넣지 않는다
+- 목록의 `이름: 값`은 더하거나 바꾸고, `이름:`은 빼고, `이름;`은 빈 값으로 보낸다
+- User-Agent, Referer, Cookie는 지름길 옵션으로 건다. 목록은 핸들을 다 쓴 뒤에 풀고, 밖에서 온 값은 줄바꿈을 걸러 넣는다
+
+## 참고 문서
+
+- [CURLOPT_HTTPHEADER](https://curl.se/libcurl/c/CURLOPT_HTTPHEADER.html)
+- [CURLOPT_USERAGENT](https://curl.se/libcurl/c/CURLOPT_USERAGENT.html)

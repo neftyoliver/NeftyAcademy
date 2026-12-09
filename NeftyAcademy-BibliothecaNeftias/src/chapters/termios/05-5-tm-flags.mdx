@@ -1,0 +1,153 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '네 깃발 멤버와 c_cc에서 장치 통신에 쓰는 것만 추린 표: 글자의 모양, 패리티 오류, 켜고 끄는 법';
+export const terms = [];
+
+termios의 깃발은 수십 개이지만 장치와 통신하는 프로그램이 손대는 것은 그 가운데 일부입니다. 이 쪽은 네 멤버마다 쓰는 것만 추려 표로 둡니다. 설정이 뜻대로 안 될 때 찾아보는 쪽입니다.
+
+## c_cflag: 선 위의 모양
+
+| 깃발 | 켜면 |
+|---|---|
+| `CS5`~`CS8` | 글자의 비트 수. `CSIZE` 자리를 지우고 하나를 넣는다 |
+| `CSTOPB` | 정지 비트가 둘이 된다 |
+| `PARENB` | 패리티 비트를 붙여 보내고, 받을 때에도 있다고 본다 |
+| `PARODD` | 홀수 패리티. 끄면 짝수다 |
+| `CREAD` | 받기를 켠다 |
+| `CLOCAL` | 모뎀 선을 보지 않는다 |
+| `HUPCL` | 마지막으로 닫을 때 모뎀 선을 내린다 |
+| `CRTSCTS` | RTS/CTS 흐름 제어. POSIX의 것이 아니다 |
+
+```c
+// "8N1" 같은 글로 글자의 모양을 정한다: 데이터 비트, 패리티, 정지 비트
+#include <stdio.h>
+#include <string.h>
+#include <termios.h>
+
+static bool set_format(struct termios* t, const char* format) {
+    if (strlen(format) != 3)
+        return false;
+    tcflag_t size;
+    switch (format[0]) {
+    case '5': size = CS5; break;
+    case '6': size = CS6; break;
+    case '7': size = CS7; break;
+    case '8': size = CS8; break;
+    default: return false;
+    }
+    tcflag_t parity;
+    switch (format[1]) {
+    case 'N': parity = 0; break;
+    case 'E': parity = PARENB; break;
+    case 'O': parity = PARENB | PARODD; break;
+    default: return false;
+    }
+    if (format[2] != '1' && format[2] != '2')
+        return false;
+
+    t->c_cflag &= ~(tcflag_t)(CSIZE | PARENB | PARODD | CSTOPB);
+    t->c_cflag |= size | parity;
+    if (format[2] == '2')
+        t->c_cflag |= CSTOPB;
+    // 패리티를 쓰면 받은 글자의 패리티도 검사하게 한다
+    if (parity != 0)
+        t->c_iflag |= INPCK;
+    else
+        t->c_iflag &= ~(tcflag_t)INPCK;
+    return true;
+}
+
+static void word(const char* name, bool on) {
+    printf(" %s%s", on ? "" : "-", name);
+}
+
+int main(void) {
+    const char* const formats[] = {"8N1", "8E1", "7O2", "9N1"};
+    for (int i = 0; i < 4; ++i) {
+        struct termios t = {0};
+        printf("%s:", formats[i]);
+        if (!set_format(&t, formats[i])) {
+            printf(" termios has no way to say this\n");
+            continue;
+        }
+        const tcflag_t size = t.c_cflag & CSIZE;
+        printf(" cs%d", size == CS8 ? 8 : size == CS7 ? 7 : size == CS6 ? 6 : 5);
+        word("parenb", t.c_cflag & PARENB);
+        word("parodd", t.c_cflag & PARODD);
+        word("cstopb", t.c_cflag & CSTOPB);
+        word("inpck", t.c_iflag & INPCK);
+        printf("\n");
+    }
+}
+```
+
+```text
+8N1: cs8 -parenb -parodd -cstopb -inpck
+8E1: cs8 parenb -parodd -cstopb inpck
+7O2: cs7 parenb parodd cstopb inpck
+9N1: termios has no way to say this
+```
+
+- **여러 비트짜리는 지우고 넣는다**: 글자 크기는 `CSIZE`라는 두 비트 자리에 들어갑니다. 지우지 않고 `|=`만 하면 앞의 값과 섞입니다
+- **끌 때에는 `&= ~`**: `~`의 결과가 부호 있는 수가 되지 않도록 보기는 `tcflag_t`로 바꿔 줍니다
+- **아홉 비트는 적을 길이 없다**: 주소를 아홉째 비트로 알리는 방식의 버스는 termios의 글자 모양으로 나타낼 수 없습니다. `CMSPAR`로 패리티 비트를 늘 1이나 0으로 두어 흉내 내는 길이 있을 뿐입니다
+- **보기는 구조체만 고친다**: 포트에 적어 보지 않았습니다. 포트가 그 모양을 내는지는 다른 문제입니다([「PL011과 mini UART」](#/read/termios/pi-which))
+
+## c_iflag: 들어오는 글자
+
+| 깃발 | 켜면 |
+|---|---|
+| `INPCK` | 받은 글자의 패리티를 검사한다 |
+| `IGNPAR` | 패리티나 프레임이 틀린 글자를 버린다 |
+| `PARMRK` | 틀린 글자 앞에 0xFF 0x00을 붙여 알린다 |
+| `IGNBRK`, `BRKINT` | 브레이크를 무시한다, 브레이크에 신호를 낸다 |
+| `ISTRIP` | 여덟째 비트를 지운다 |
+| `INLCR`, `IGNCR`, `ICRNL` | NL을 CR로, CR을 버림, CR을 NL로 |
+| `IXON`, `IXOFF`, `IXANY` | XON/XOFF 흐름 제어 |
+
+- **틀린 글자는 셋 가운데 하나가 된다**: `IGNPAR`이면 사라지고, `PARMRK`이면 0xFF 0x00 뒤에 붙어 오고, 둘 다 꺼져 있으면 0x00으로 읽힙니다
+- **0x00으로 읽히면 진짜 0x00과 가릴 수 없다**: 오류를 알아야 하는 프로그램은 `INPCK`와 `PARMRK`를 켭니다. 그러면 진짜 0xFF는 0xFF 0xFF로 두 번 오므로 읽는 쪽이 풀어야 합니다([「깨진 글자」](#/read/termios/tr-garbage))
+- **`PARENB`만으로는 틀린 글자를 알려 주지 않는다**: 글자에 패리티 비트가 있다는 것을 정할 뿐입니다. PL011의 드라이버는 `INPCK`가 켜져 있을 때에만 패리티와 프레임 오류를 위로 올립니다. 보기의 `set_format`이 둘을 함께 다루는 까닭입니다
+- **날것이라면 나머지는 다 끈다**: 줄 끝 바꾸기와 `ISTRIP`, `IXON`입니다([「cfmakeraw」](#/read/termios/tm-raw))
+
+## c_oflag과 c_lflag
+
+| 깃발 | 멤버 | 켜면 |
+|---|---|---|
+| `OPOST` | `c_oflag` | 나가는 글자를 가공한다. 끄면 이 멤버의 나머지가 다 쉰다 |
+| `ONLCR` | `c_oflag` | NL 앞에 CR을 붙인다 |
+| `ICANON` | `c_lflag` | 줄 단위로 넘긴다 |
+| `ECHO` | `c_lflag` | 받은 것을 되돌려 보낸다 |
+| `ISIG` | `c_lflag` | 0x03 같은 글자를 신호로 바꾼다 |
+| `IEXTEN` | `c_lflag` | 덧붙은 특수 글자를 켠다 |
+| `NOFLSH` | `c_lflag` | 신호를 낼 때 기다리던 글자를 비우지 않는다 |
+
+- **장치와는 `OPOST`를 끄면 끝이다**: 출력 쪽에서 더 볼 것이 없습니다
+- **`c_lflag`은 줄 규율의 스위치다**: 날것으로 쓸 때에는 위의 넷을 끕니다([「날것으로 쓰려면 꺼야 하는 것들」](#/read/termios/ty-surprises))
+
+## c_cc: 값이 든 배열
+
+| 자리 | 담는 것 |
+|---|---|
+| `VMIN`, `VTIME` | 날것으로 읽을 때 `read`가 돌아오는 조건 |
+| `VINTR`, `VQUIT`, `VSUSP` | 신호를 내는 글자 |
+| `VERASE`, `VKILL`, `VEOF`, `VEOL` | 줄을 고치고 끝내는 글자 |
+| `VSTART`, `VSTOP` | XON과 XOFF로 쓰는 글자 |
+
+- **날것에서 뜻이 있는 것은 `VMIN`과 `VTIME`뿐이다**: 나머지는 그 글자를 쓰는 깃발이 켜져 있을 때에만 듣습니다([「VMIN과 VTIME」](#/read/termios/rd-vmin-vtime))
+- **특수 글자를 없애려면 `_POSIX_VDISABLE`을 적는다**: 깃발은 켜 두고 글자 하나만 끄고 싶을 때 씁니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 구조체의 비트만 고쳐 찍은 것입니다. 포트에 적어 보지 않았으므로 그 모양이 실제로 선에 나오는지는 보지 못했습니다. `INPCK`가 켜져 있을 때에만 오류를 올린다는 것은 커널 6.12의 amba-pl011.c에서 읽었습니다. 깃발의 뜻, 패리티가 틀린 글자가 어떻게 읽히는지(`PARMRK`의 0xFF 0x00과 0xFF 0xFF, 둘 다 꺼졌을 때의 0x00), `CMSPAR`, `_POSIX_VDISABLE`은 리눅스 설명서의 termios(3)에서 읽었습니다. 패리티 오류는 가짜 터미널에서 만들 수 없어 돌려 보지 못했습니다. {/* 확인 필요: 진짜 UART 둘을 패리티를 다르게 맞춰 잇고 INPCK와 PARMRK를 켠 쪽에서 FF 00 글자가 읽히는지, 둘 다 끄면 00으로 읽히는지 볼 것. PL011에서 CMSPAR가 듣는지, 미니 UART에 PARENB나 CS7을 청했을 때 되읽은 값도 */}
+</Note>
+
+## 정리
+
+- 선 위의 모양은 `c_cflag`의 `CSIZE`, `PARENB`, `PARODD`, `CSTOPB`가 정하고, 여러 비트짜리 자리는 지우고 넣는다
+- 받은 글자의 패리티 검사는 `INPCK`가 켜고, 틀린 글자는 `IGNPAR`와 `PARMRK`에 따라 버려지거나 표시되거나 0x00이 된다
+- `c_oflag`은 `OPOST`, `c_lflag`은 `ICANON`·`ECHO`·`ISIG`·`IEXTEN`을 끄면 날것이 된다
+
+## 참고 문서
+
+- [리눅스 설명서: termios(3)(c_iflag, c_oflag, c_cflag, c_lflag, c_cc의 깃발)](https://man7.org/linux/man-pages/man3/termios.3.html)
+- [리눅스 커널 6.12: drivers/tty/serial/amba-pl011.c(INPCK, IGNPAR, IGNBRK를 다루는 곳)](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/serial/amba-pl011.c)

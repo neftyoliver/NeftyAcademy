@@ -1,0 +1,120 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '망이 없을 때의 실패 가르기, 짧은 시간제한, 늘려 가는 기다림, CURLOPT_RESOLVE로 DNS 건너뛰기';
+export const terms = ['CURLOPT_DNS_CACHE_TIMEOUT', 'CURLOPT_RESOLVE'];
+
+와이파이가 끊기거나, 공유기가 다시 켜지거나, 서버가 잠시 내려가는 일은 기기에게 일상입니다. 망이 없을 때 프로그램이 멈추거나 쉬지 않고 다시 시도하면 배터리와 서버를 함께 괴롭힙니다. 실패를 가르고, 짧게 기다리고, 늘려 가며 다시 시도합니다.
+
+## 실패 가르기와 DNS 없이 가기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr;
+    (void)userdata;
+    return size * nmemb;
+}
+
+/* 실패를 사람이 다룰 갈래로 나눈다 */
+static const char *classify(CURLcode rc)
+{
+    switch (rc) {
+    case CURLE_OK:
+        return "성공";
+    case CURLE_COULDNT_RESOLVE_HOST:
+        return "이름을 못 풂: 망이 없거나 DNS가 죽었다";
+    case CURLE_COULDNT_CONNECT:
+        return "연결 거절: 서버가 꺼졌거나 막혔다";
+    case CURLE_OPERATION_TIMEDOUT:
+        return "시간 초과: 망이 느리거나 서버가 바쁘다";
+    default:
+        return "그 밖의 실패";
+    }
+}
+
+static void try_url(CURL *h, const char *url)
+{
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    CURLcode rc = curl_easy_perform(h);
+    printf("%-38s %2d %s\n", url, (int)rc, classify(rc));
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, 2000L);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, 500L);
+
+    try_url(h, "http://nothing.invalid/");  /* .invalid은 풀리지 않는다 */
+    try_url(h, "http://127.0.0.1:1/");
+    try_url(h, "http://127.0.0.1:8765/slow?s=2");
+    try_url(h, "http://127.0.0.1:8765/hello.txt");
+
+    /* DNS 없이도 이름으로: 이름과 포트를 주소에 묶어 둔다 */
+    struct curl_slist *pin =
+        curl_slist_append(NULL, "sensor.example:8765:127.0.0.1");
+    if (!pin)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_RESOLVE, pin);
+    try_url(h, "http://sensor.example:8765/hello.txt");
+
+    /* 기다림 표: 1초에서 두 배씩, 5분에서 멈춘다 */
+    printf("기다림:");
+    long wait = 1;
+    for (int t = 1; t <= 10; t++) {
+        printf(" %ld", wait);
+        wait = wait * 2 > 300 ? 300 : wait * 2;
+    }
+    printf(" (초)\n");
+
+    curl_easy_cleanup(h);
+    curl_slist_free_all(pin);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+http://nothing.invalid/                 6 이름을 못 풂: 망이 없거나 DNS가 죽었다
+http://127.0.0.1:1/                     7 연결 거절: 서버가 꺼졌거나 막혔다
+http://127.0.0.1:8765/slow?s=2         28 시간 초과: 망이 느리거나 서버가 바쁘다
+http://127.0.0.1:8765/hello.txt         0 성공
+http://sensor.example:8765/hello.txt    0 성공
+기다림: 1 2 4 8 16 32 64 128 256 300 (초)
+```
+
+- **6, 7, 28은 할 일이 다르다**: 6은 기기 쪽 망이나 DNS를, 7은 서버 쪽을, 28은 느린 망이나 바쁜 서버를 먼저 의심합니다. 기록에는 번호와 함께 이 갈래를 남겨 두면 나중에 현장의 문제를 가리기 쉽습니다
+- **`.invalid`는 풀리지 않는 이름이다**: 이름이 풀리지 않는 상황을 흉내 낼 때 씁니다. 망이 아예 없는 기기에서도 같은 6이 나옵니다
+- **시간제한은 짧게 잡는다**: 망이 없을 때 기본값대로라면 연결에만 300초를 기다립니다. 기기에서는 몇 초로 줄입니다([「시간제한」](#/read/libcurl/rb-timeout))
+- **기다림은 늘리되 끝을 둔다**: 1초에서 두 배씩 늘려 5분에서 멈추는 표입니다. 여기에 무작위로 조금씩 더하거나 빼면 같은 펌웨어의 기기들이 한꺼번에 몰려들지 않습니다. 한 번 성공하면 다시 1초부터 셉니다([「재시도와 백오프」](#/read/libcurl/rb-retry))
+- **CURLOPT_RESOLVE는 이름을 주소에 묶는다**: `이름:포트:주소`를 주면 DNS를 묻지 않고 그 주소로 갑니다. URL의 이름은 그대로라서 HTTPS의 인증서 확인도 그 이름으로 합니다. DNS가 자주 죽는 망이라면 알고 있는 주소를 비상용으로 묶어 둘 수 있습니다
+
+## 기기에서 더 생각할 것
+
+- **부팅 직후를 조심한다**: 망이 아직 올라오지 않았고, 시계도 아직 맞지 않았을 수 있습니다. systemd 서비스라면 망과 시간 맞추기를 기다린 뒤에 시작하게 둡니다([「인증서 확인」](#/read/libcurl/tl-verify))
+- **멈춰서 기다리지 않는다**: 망을 기다리는 동안 버튼, 센서, 화면이 멈추면 안 됩니다. 전송은 multi나 다른 스레드로 돌리고, 본래의 일은 계속합니다([「여러 전송 한꺼번에」](#/read/libcurl/ml-idea))
+- **보낼 것은 버리지 않는다**: 망이 없는 동안의 측정값은 쌓아 두었다가 망이 돌아오면 보냅니다([「보낼 것 쌓아 두기」](#/read/libcurl/dv-queue))
+- **DNS 캐시는 60초다**: libcurl은 풀어 낸 주소를 60초 동안 기억합니다(`CURLOPT_DNS_CACHE_TIMEOUT`). 망을 바꾼 직후 옛 주소로 가는 듯하면 이 캐시와 시스템의 DNS 설정을 함께 봅니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. `.invalid`가 풀리지 않는 것은 RFC 6761의 약속이지만, 망에 따라 DNS가 늦게 답해 시간이 조금 걸릴 수 있습니다. CURLOPT_RESOLVE와 DNS 캐시의 기본값은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- 망이 없을 때의 실패는 6(이름), 7(연결), 28(시간)로 갈라 기록하고, 시간제한은 몇 초로 짧게 둔다
+- 다시 시도할 때는 두 배씩 늘리고 끝을 두며, 무작위로 흩고, 성공하면 처음부터 센다
+- CURLOPT_RESOLVE로 이름을 알려진 주소에 묶으면 DNS 없이도 그 이름으로 갈 수 있다
+
+## 참고 문서
+
+- [CURLOPT_RESOLVE](https://curl.se/libcurl/c/CURLOPT_RESOLVE.html)
+- [CURLOPT_DNS_CACHE_TIMEOUT](https://curl.se/libcurl/c/CURLOPT_DNS_CACHE_TIMEOUT.html)
+- [RFC 6761: 특별한 쓰임의 도메인 이름(.invalid)](https://www.rfc-editor.org/rfc/rfc6761)

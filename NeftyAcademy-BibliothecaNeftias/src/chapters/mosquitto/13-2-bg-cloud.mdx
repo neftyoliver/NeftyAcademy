@@ -1,0 +1,67 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '클라우드의 MQTT 서비스: 내 브로커와 다른 곳, AWS IoT Core와 Azure IoT Hub의 제약, 함께 쓰는 길';
+export const terms = [];
+
+브로커를 직접 돌리지 않고 클라우드의 서비스에 기기를 붙일 수도 있습니다. 기기를 등록하고, 인증서를 내주고, 받은 메시지를 다른 서비스로 넘기는 일까지 맡아 줍니다. MQTT로 말하지만 Mosquitto와 똑같이 굴지는 않습니다. 이 쪽은 두 서비스의 문서에서 내 브로커와 다른 곳을 골라 적은 것입니다. 붙여서 돌려 본 것은 없습니다.
+
+## 공통으로 다른 곳
+
+- **암호화하지 않은 연결이 없다**: 1883은 열려 있지 않습니다. 8883이나 443으로 TLS를 써서 붙습니다([「서버 인증서 확인」](#/read/mosquitto/ts-server))
+- **기기마다 등록하고 인증한다**: 기기의 인증서나, 서비스가 정한 꼴의 이름과 토큰으로 붙습니다. 이름 없이 붙는 길은 없습니다([「클라이언트 인증서」](#/read/mosquitto/ts-client))
+- **규격의 일부만 된다**: 둘 다 QoS 2를 받지 않습니다. QoS는 0과 1로 짭니다([「QoS 고르기」](#/read/mosquitto/pb-qos))
+- **한도가 있다**: 메시지의 크기, 한 연결이 보낼 수 있는 빠르기, keep-alive의 범위에 끝이 있고, 값은 서비스의 문서에 있습니다. 요금도 여기에 매입니다
+
+## AWS IoT Core
+
+- **MQTT 3.1.1과 5를 바탕으로 하되 다른 곳이 있다고 문서가 밝힌다**: 아래가 그 목록에서 고른 것입니다
+- **QoS 2로 요청하면 답이 오지 않는다**: PUBACK도 SUBACK도 보내지 않습니다
+- **보관 메시지는 되지만 와일드카드 구독에는 오지 않는다**: 필터가 보관된 토픽과 똑같아야 구독할 때 받습니다. Mosquitto에서 `home/+/status`로 상태를 한꺼번에 받던 코드는 그대로 돌지 않습니다([「온라인 표시」](#/read/mosquitto/ds-status))
+- **`#`가 바로 위의 층을 받지 않는다**: `sensor/#`이 `sensor`와는 맞지 않는다고 적혀 있습니다. 규격과 Mosquitto는 맞는 것으로 칩니다([「토픽과 와일드카드」](#/read/mosquitto/mq-topics))
+- **차례를 약속하지 않고, QoS 0도 두 번 올 수 있다**: 받는 쪽은 차례와 중복에 기대지 않게 짭니다
+- **세션은 기본으로 한 시간 남는다**: 계정 단위의 값입니다
+- **같은 클라이언트 ID로 붙으면 먼저 있던 쪽이 끊긴다**: 이것은 Mosquitto와 같습니다
+- **8883에는 X.509 인증서로 붙는다**: 443으로 붙으려면 TLS의 ALPN에 `x-amzn-mqtt-ca`를 실어야 합니다. libmosquitto에는 `MOSQ_OPT_TLS_ALPN`이, 명령줄 도구에는 `--tls-alpn`이 있습니다
+
+## Azure IoT Hub
+
+- **온전한 MQTT 브로커가 아니라고 문서가 적는다**: 브로커가 필요하면 같은 회사의 Event Grid를 쓰라고 합니다
+- **토픽이 정해져 있다**: 기기는 `devices/{device-id}/messages/events/`에 올리고 `devices/{device-id}/messages/devicebound/#`을 구독합니다. 내가 지은 토픽을 쓰지 못하고, 기기끼리 주고받지도 못합니다
+- **연결할 때의 이름들이 정해져 있다**: 클라이언트 ID는 기기 ID이고, 사용자 이름은 `{허브 이름}/{device-id}/?api-version=2021-04-12`의 꼴이며, 암호 자리에 SAS 토큰을 넣습니다. 인증서로 붙을 때에는 암호가 없습니다
+- **QoS 2로 발행하면 연결을 끊는다**: 구독은 QoS 1로 낮춰서 받아 줍니다
+- **보관 표시는 브로커에 남지 않는다**: 메시지에 표시만 달아 뒤쪽으로 넘깁니다. 늦게 붙은 쪽이 마지막 값을 받는 일은 없습니다
+- **유언은 올리는 토픽으로만 낸다**: 연결이 DISCONNECT 없이 닫히면 그 토픽으로 나갑니다
+
+## 견주어 보면
+
+| | 내 Mosquitto | AWS IoT Core | Azure IoT Hub |
+|---|---|---|---|
+| 토픽 | 마음대로 | 마음대로 | 정해진 것만 |
+| QoS 2 | 된다 | 안 된다 | 안 된다 |
+| 보관 | 된다 | 된다, 와일드카드 구독은 빼고 | 안 된다 |
+| 암호화 없는 연결 | 열 수 있다 | 없다 | 없다 |
+
+## 함께 쓰는 길
+
+- **작업장에는 내 브로커를 두고 브리지로 잇는다**: 기기는 가까운 Mosquitto에 붙고, 필요한 토픽만 클라우드로 넘깁니다. 선이 끊겨도 작업장 안은 돕니다([「브로커끼리 잇기」](#/read/mosquitto/bg-bridge))
+- **브리지의 설정은 저쪽의 제약에 맞춘다**: QoS는 1 이하로 적습니다. 매뉴얼은 브리지가 붙지 못하면 `try_private false`를 적어 보라고 합니다. Mosquitto가 아닌 브로커가 그럴 수 있습니다
+- **내 토픽 틀은 지킨다**: 서비스의 토픽과 SDK에 맞춰 짠 코드는 다른 곳으로 옮기기 어렵습니다. 서비스에만 있는 것은 브리지나 얇은 한 겹에 가둡니다([「이름 규칙」](#/read/mosquitto/ds-naming))
+- **작게 시작한다면 내 브로커로 충분하다**: 기기가 수십 대이고 한곳에 있다면 등록과 인증서를 손으로 다룰 수 있습니다
+
+<Note>
+이 쪽에 적은 것은 모두 문서에서 읽은 것이고, 두 서비스의 계정을 만들어 붙여 본 적이 없습니다. AWS의 것은 AWS IoT Core 개발자 안내서의 MQTT 쪽("AWS IoT differences from MQTT specifications")과 프로토콜·포트 쪽에서, Azure의 것은 "Communicate with an IoT hub using the MQTT protocol"에서 2026년 12월 5일에 읽었습니다. 한도와 기본값은 서비스가 바꾸는 것이라 쓰기 전에 다시 봐야 합니다. `MOSQ_OPT_TLS_ALPN`과 `--tls-alpn`은 헤더와 `mosquitto_pub --help`에 있는 것을 보았을 뿐 써 보지 않았습니다. `try_private`에 관한 말은 mosquitto.conf(5)의 것입니다. "함께 쓰는 길"은 제 생각입니다.
+{/* 확인 필요: 이 쪽 전체. AWS IoT Core 나 Azure 에 실제로 붙여 본 적이 없다. Mosquitto 브리지로 클라우드 서비스에 잇는 설정을 돌려 볼 것. 요금과 한도의 수는 적지 않았다 */}
+</Note>
+
+## 정리
+
+- 클라우드의 MQTT 서비스는 TLS와 기기마다의 인증이 기본이고, 규격의 일부만 받는다. 둘 다 QoS 2가 없다
+- AWS IoT Core는 토픽이 자유롭지만 보관과 `#`가 다르게 굴고, Azure IoT Hub는 토픽이 정해져 있다
+- 작업장에 내 브로커를 두고 브리지로 잇는 길이 있다
+
+## 참고 문서
+
+- [AWS IoT Core Developer Guide: MQTT](https://docs.aws.amazon.com/iot/latest/developerguide/mqtt.html)
+- [AWS IoT Core Developer Guide: Device communication protocols](https://docs.aws.amazon.com/iot/latest/developerguide/protocols.html)
+- [Microsoft Learn: Communicate with an IoT hub using the MQTT protocol](https://learn.microsoft.com/en-us/azure/iot/iot-mqtt-connect-to-iot-hub)
+- [Debian Manpages: mosquitto.conf(5)(try_private)](https://manpages.debian.org/trixie/mosquitto/mosquitto.conf.5.en.html)

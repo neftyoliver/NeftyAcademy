@@ -1,0 +1,81 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '서보가 떠는 까닭 가리기: 폭의 흔들림을 각도로 셈하기, 소프트웨어 PWM, 전원, 짐, 긴 신호선';
+export const terms = [];
+
+가만히 있어야 할 서보가 떨거나 웅웅거린다면 까닭은 넷 가운데 하나입니다. 펄스의 폭이 흔들리거나, 전원이 출렁이거나, 팔에 걸린 짐과 싸우고 있거나, 신호선에 잡음이 탔습니다. 폭의 흔들림은 셈으로 가늠할 수 있습니다. 이 쪽은 그 셈을 해 보고, 나머지 까닭을 가리는 법을 봅니다.
+
+## 폭의 흔들림을 각도로
+
+```c
+// 펄스 폭의 흔들림이 서보의 각도로는 얼마인지 셈한다
+#include <stdio.h>
+
+int main(void) {
+    const double degrees_per_us = 40.0 / 400;       // 400us에 40도 움직이는 서보
+    const struct {
+        const char* source;
+        double spread_us;       // 폭이 퍼지는 크기
+    } cases[] = {
+        {"hardware PWM, one 20 ns tick", 0.02},
+        {"the dead band of that servo", 5},
+        {"software PWM, real-time priority", 50},
+        {"software PWM, idle system", 270},
+        {"software PWM, busy system", 2810},
+    };
+    for (int i = 0; i < 5; ++i)
+        printf("%-34s %8.2f us -> %8.3f degrees\n", cases[i].source,
+               cases[i].spread_us, cases[i].spread_us * degrees_per_us);
+}
+```
+
+```text
+hardware PWM, one 20 ns tick           0.02 us ->    0.002 degrees
+the dead band of that servo            5.00 us ->    0.500 degrees
+software PWM, real-time priority      50.00 us ->    5.000 degrees
+software PWM, idle system            270.00 us ->   27.000 degrees
+software PWM, busy system           2810.00 us ->  281.000 degrees
+```
+
+- **1µs에 0.1도인 서보로 셈했다**: HS-311의 사양서 값입니다. 폭이 퍼진 크기에 이 수를 곱하면 팔이 흔들리는 각도입니다
+- **하드웨어 PWM의 눈금은 보이지 않는다**: 한 칸 20ns는 0.002도입니다. 서보의 불감대 5µs보다 250배 작습니다
+- **불감대가 기준이다**: 폭이 이 안에서 흔들리면 서보는 가만히 있습니다. 넘으면 따라 움직입니다
+- **소프트웨어 PWM은 기준을 크게 넘는다**: 「libgpiod」에서 잰 값으로, 프로그램이 직접 핀을 켜고 끌 때 1.5ms의 폭은 한가한 시스템에서도 0.27ms만큼 퍼졌습니다. 이 서보로는 27도입니다(「libgpiod」의 [「소프트웨어 PWM의 한계」](#/read/libgpiod/tm-softpwm))
+- **실시간 우선순위로도 불감대의 열 배다**: 0.05ms로 줄지만 5도입니다. 바쁜 시스템에서는 펄스가 통째로 사라지기도 했습니다
+
+## 까닭을 가리는 표
+
+| 보이는 것 | 의심할 것 | 확인 |
+|---|---|---|
+| 늘 조금씩 떤다 | 폭의 흔들림 | 하드웨어 PWM인지, 주기를 건드리지 않는지 |
+| 다른 서보가 움직일 때 튄다 | 전원 | 움직이는 동안 서보의 전원 전압을 잰다 |
+| 짐을 걸면 웅웅거린다 | 짐과 싸움 | 짐을 떼면 조용해지는지 |
+| 선을 만지면 달라진다 | 신호선의 잡음, GND | 선을 줄이고 GND를 다시 본다 |
+
+- **폭부터 본다**: 하드웨어 PWM으로 켜진 시간만 적고 있다면 폭은 까닭이 아닙니다. 오실로스코프가 있으면 폭을 재 봅니다([「오실로스코프로 보기」](#/read/pwm/me-scope))
+- **주기와 켜진 시간을 함께 적지 않는다**: 두 값을 차례로 적는 사이에 엉뚱한 폭의 펄스가 한 번 나갑니다([「period와 duty_cycle」](#/read/pwm/sy-period))
+- **전원은 움직이는 동안 잰다**: 가만히 있을 때의 전압은 멀쩡합니다([「전원 따로 주기」](#/read/pwm/sv-power))
+- **짐이 까닭이면 서보가 모자란 것이다**: 서보는 자리를 지키려고 계속 밉니다. 버티는 힘보다 짐이 크면 밀렸다 돌아오기를 되풀이합니다
+- **신호선은 짧게, GND와 함께 간다**: 긴 신호선이 모터의 전원선 곁을 지나가면 잡음이 폭을 흔들 수 있습니다
+
+## 쓸데없이 적지 않는다
+
+- **같은 자리면 다시 적지 않는다**: 하드웨어 PWM은 한 번 적으면 그 폭을 계속 냅니다. 고리에서 같은 값을 되풀이해 적을 까닭이 없습니다
+- **불감대보다 잘게 움직이지 않는다**: 5µs보다 작은 걸음에는 서보가 바로 따라오지 않을 수 있습니다. 천천히 움직이게 하려면 걸음을 불감대보다 크게, 간격을 길게 잡습니다
+- **끝에 닿은 채로 두지 않는다**: 끝점을 넘는 폭은 떨림과 열의 까닭입니다([「끝점 맞추기」](#/read/pwm/sv-calibrate))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 셈만 한 것입니다. 서보가 떠는 것을 본 것이 아닙니다. 1µs에 0.1도와 불감대 5µs는 Hitec HS-311의 사양서에서 읽었습니다. 소프트웨어 PWM의 세 값(0.05ms, 0.27ms, 2.81ms)은 「libgpiod」의 표에서 100번 가운데 98번이 든 범위의 너비를 옮긴 것이고, 그 표는 라즈베리파이가 아니라 가상 머신에서 GPIO 없이 잰 것입니다. 타이밍의 흔들림이 서보를 떨게 한다는 것은 Pololu의 글에서 읽었습니다. 까닭을 가리는 표와 그 아래의 줄들은 근거를 대지 않고 적은 일반적인 지식입니다.
+{/* 확인 필요: 불감대 안의 흔들림에 서보가 실제로 가만히 있는지, 소프트웨어 PWM으로 돌린 서보가 셈한 만큼 떠는지, 표의 증상과 까닭이 맞는지는 보지 못했다 */}
+</Note>
+
+## 정리
+
+- 폭이 퍼진 크기에 "1µs에 몇 도"를 곱하면 떨림의 각도이고, 서보의 불감대가 그 기준이다
+- 하드웨어 PWM의 눈금은 불감대보다 훨씬 작고, 소프트웨어 PWM의 흔들림은 훨씬 크다
+- 폭이 까닭이 아니면 전원, 짐, 신호선의 차례로 본다
+
+## 참고 문서
+
+- [Hitec: HS-311 General Specification](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/489/HS-311.pdf)
+- [Pololu: Servo control interface in detail](https://www.pololu.com/blog/17/servo-control-interface-in-detail)

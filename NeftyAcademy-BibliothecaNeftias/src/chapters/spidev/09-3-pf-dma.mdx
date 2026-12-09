@@ -1,0 +1,103 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '전송을 옮기는 세 방식 폴링, 인터럽트, DMA: 드라이버가 고르는 규칙, 바이트 사이의 틈, 되는 버스';
+export const terms = [];
+
+SPI 컨트롤러 안에는 바이트가 잠깐 머무는 작은 대기 줄(FIFO)이 있습니다. 보낼 바이트를 거기에 넣고 받은 바이트를 꺼내는 일을 누가 하느냐에 따라 방식이 셋으로 나뉩니다. 프로그램이 고르는 것이 아니라 드라이버가 전송의 길이와 클럭을 보고 고릅니다. 이 쪽은 라즈베리파이 4까지 쓰는 드라이버(spi-bcm2835)의 규칙을 봅니다.
+
+## 세 방식
+
+| 방식 | 바이트를 옮기는 것 | 바이트마다 클럭 | 프로그램은 |
+|---|---|---|---|
+| 폴링 | CPU가 쉬지 않고 돌며 | 9 | 깨어 있다 |
+| 인터럽트 | CPU가 인터럽트 때마다 | 9 | 자다가 깬다 |
+| DMA | DMA 장치가 메모리에서 바로 | 8 | 끝까지 잔다 |
+
+- **폴링**: 아주 짧게 끝날 전송입니다. 재웠다 깨우는 것보다 기다리는 편이 빠릅니다
+- **인터럽트**: 대기 줄이 비거나 차 가면 컨트롤러가 인터럽트를 겁니다. 긴 전송에서는 인터럽트가 여러 번 걸립니다
+- **DMA**: 메모리와 대기 줄 사이를 CPU 없이 옮기는 장치가 따로 있습니다. CPU는 처음에 일을 맡기고 끝났다는 인터럽트를 한 번 받습니다
+- **틈이 다르다**: 폴링과 인터럽트에서는 바이트마다 클럭 하나가 쉽니다. DMA에서는 클럭이 쉬지 않고 이어집니다([「낼 수 있는 속도」](#/read/spidev/pi-speed))
+
+## 드라이버가 고르는 규칙
+
+```c
+// 라즈베리파이 4까지의 SPI 드라이버가 전송마다 고르는 방식을 그 규칙대로 셈한다
+#include <stdio.h>
+
+enum { POLLING_LIMIT_US = 30, DMA_MIN_LENGTH = 96 };
+
+// 드라이버의 차례 그대로: 짧으면 폴링, 아니면 길이가 되면 DMA, 나머지는 인터럽트
+static const char* path(unsigned long speed_hz, unsigned len) {
+    const unsigned long hz_per_byte = 9 * 1000000 / POLLING_LIMIT_US;
+    const unsigned long byte_limit = speed_hz / hz_per_byte;
+    if (len < byte_limit)
+        return "poll";
+    if (len >= DMA_MIN_LENGTH)
+        return "dma";
+    return "irq";
+}
+
+int main(void) {
+    const unsigned long speeds[] = {1'000'000, 8'000'000, 32'000'000};
+    const unsigned lengths[] = {2, 3, 25, 26, 95, 96, 105, 106, 4096};
+    printf("  %6s  %-15s  %-15s  %s\n", "bytes", "at 1 MHz", "at 8 MHz",
+           "at 32 MHz");
+    for (int i = 0; i < 9; ++i) {
+        printf("  %6u", lengths[i]);
+        for (int k = 0; k < 3; ++k) {
+            const char* p = path(speeds[k], lengths[i]);
+            const int clocks = p[0] == 'd' ? 8 : 9;       // DMA에만 틈이 없다
+            printf("  %-4s %7.1f us", p, lengths[i] * clocks * 1e6 / speeds[k]);
+        }
+        printf("\n");
+    }
+}
+```
+
+```text
+   bytes  at 1 MHz         at 8 MHz         at 32 MHz
+       2  poll    18.0 us  poll     2.2 us  poll     0.6 us
+       3  irq     27.0 us  poll     3.4 us  poll     0.8 us
+      25  irq    225.0 us  poll    28.1 us  poll     7.0 us
+      26  irq    234.0 us  irq     29.2 us  poll     7.3 us
+      95  irq    855.0 us  irq    106.9 us  poll    26.7 us
+      96  dma    768.0 us  dma     96.0 us  poll    27.0 us
+     105  dma    840.0 us  dma    105.0 us  poll    29.5 us
+     106  dma    848.0 us  dma    106.0 us  dma     26.5 us
+    4096  dma  32768.0 us  dma   4096.0 us  dma   1024.0 us
+```
+
+- **30µs 안에 끝날 전송은 폴링이다**: 드라이버는 바이트 하나를 클럭 아홉 개로 쳐서 셈합니다. 1MHz에서는 두 바이트까지, 8MHz에서는 스물다섯 바이트까지입니다
+- **그보다 길고 96바이트가 되면 DMA다**: 나머지는 인터럽트입니다
+- **폴링을 먼저 따진다**: 32MHz에서는 105바이트도 30µs 안이라 폴링입니다. DMA는 106바이트부터입니다
+- **96바이트에서 시간이 줄어든다**: 1MHz에서 95바이트는 855µs이고 96바이트는 768µs입니다. 틈이 없어졌기 때문입니다
+- **30µs는 바꿀 수 있다**: 드라이버의 매개변수 `polling_limit_us`입니다
+
+## DMA가 되는 버스
+
+- **SPI0과 SPI3부터 SPI6까지**: 라즈베리파이의 문서가 이 버스들에서 DMA가 된다고 적습니다
+- **SPI1은 다른 드라이버다**: 보조 SPI는 컨트롤러가 달라 이 쪽의 규칙이 맞지 않습니다([「SPI 버스 더 쓰기」](#/read/spidev/pi-aux))
+- **5는 또 다르다**: 5의 헤더는 RP1이 맡고 SPI 드라이버도 다릅니다. 이 쪽의 표를 5에 그대로 옮기지 않습니다(「라즈베리파이 시작하기」의 [「라즈베리파이 5의 RP1」](#/read/sbc-start/hdr-rp1))
+- **안 되면 커널이 적어 둔다**: DMA 채널을 얻지 못하면 드라이버는 "not using dma mode"라는 줄을 남기고 인터럽트로 갑니다. `dmesg`에서 볼 수 있습니다
+
+## 프로그램이 알아 둘 것
+
+- **켜는 것이 없다**: 전송이 길면 알아서 DMA로 갑니다
+- **틈이 없어야 하는 일은 길게 보낸다**: 펄스의 폭을 비트로 그리는 일이 그렇습니다. 짧으면 0을 덧붙여서라도 96바이트를 넘깁니다([「WS2812의 타이밍을 SPI로 흉내 내기」](#/read/spidev/ld-ws2812))
+- **빠른 클럭의 짧은 전송은 CPU를 쓴다**: 폴링은 그동안 CPU 하나를 붙듭니다. 길어야 30µs이지만 초에 수만 번 하면 눈에 보입니다
+- **정렬은 spidev가 맞춘다**: DMA는 버퍼가 일정한 단위로 놓이기를 바랍니다. spidev가 전송마다 자리를 올려 잡는 까닭입니다([「버퍼 크기 한도」](#/read/spidev/pf-buffer))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 드라이버의 규칙을 옮겨 적어 셈한 것입니다. 30µs와 아홉 클럭의 셈, 96바이트, 폴링을 먼저 따지는 차례, DMA에 틈이 없다는 주석, `polling_limit_us`, DMA 채널이 없을 때의 문구는 커널 6.12의 spi-bcm2835.c에서 읽었습니다. DMA가 되는 버스는 라즈베리파이 문서의 SPI 절에 있습니다. 표의 시간은 클럭이 요청한 그대로 나온다고 치고 낸 것입니다. 실제 클럭은 기준 클럭을 짝수로 나눈 값이라 문턱의 바이트 수가 조금 달라질 수 있습니다. 라즈베리파이 OS의 커널이 이 규칙을 그대로 쓰는지와 5의 드라이버는 확인하지 못했습니다. {/* 확인 필요: 라즈베리파이 4에서 1MHz로 95바이트와 96바이트를 보내고 오실로스코프로 SCLK를 봐서 바이트 사이의 틈이 사라지는지 볼 것. dmesg에 dma 관련 줄이 있는지, 5에서 긴 전송에 틈이 있는지도 */}
+</Note>
+
+## 정리
+
+- 드라이버는 30µs 안에 끝날 전송은 폴링으로, 그보다 길고 96바이트가 되면 DMA로, 나머지는 인터럽트로 보낸다
+- 폴링과 인터럽트에서는 바이트마다 클럭 하나가 쉬고, DMA에서는 쉬지 않는다
+- 프로그램이 고르는 것은 없고, 전송의 길이와 클럭이 방식을 정한다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: drivers/spi/spi-bcm2835.c(방식을 고르는 차례, 폴링의 한도, DMA의 길이)](https://github.com/torvalds/linux/blob/v6.12/drivers/spi/spi-bcm2835.c)
+- [Raspberry Pi 문서: Raspberry Pi computer hardware(SPI의 DMA)](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html)

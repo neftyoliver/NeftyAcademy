@@ -1,0 +1,153 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'cJSON은 UTF-8을 확인 없이 지나 보낸다: 바른지 확인하기, 글자 수 세기, 글자 가운데를 자르지 않기';
+export const terms = [];
+
+JSON의 글은 UTF-8입니다. cJSON은 한글이든 그림 글자든 바이트를 그대로 담았다가 그대로 내보냅니다. 편하지만, 그 바이트가 바른 UTF-8인지는 보지 않습니다. 깨진 바이트가 들어오면 깨진 채로 나갑니다. 확인이 필요하면 내가 합니다.
+
+```c nocheck pkg=libcjson
+// cJSON passes UTF-8 through without checking it. Check, count and cut.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <string.h>
+
+// 1 when s is well-formed UTF-8: no stray bytes, overlong forms,
+// surrogates, or code points past U+10FFFF.
+static int utf8_valid(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != 0) {
+        int more;
+        unsigned min, cp;
+        if (*p < 0x80) { p++; continue; }
+        else if ((*p & 0xe0) == 0xc0) { more = 1; min = 0x80; cp = *p & 0x1f; }
+        else if ((*p & 0xf0) == 0xe0) { more = 2; min = 0x800; cp = *p & 0x0f; }
+        else if ((*p & 0xf8) == 0xf0) { more = 3; min = 0x10000; cp = *p & 0x07; }
+        else return 0;
+        for (p++; more > 0; more--, p++) {
+            if ((*p & 0xc0) != 0x80)
+                return 0;
+            cp = cp << 6 | (*p & 0x3f);
+        }
+        if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+            return 0;
+    }
+    return 1;
+}
+
+// Code points, not bytes: count the bytes that start a character.
+static size_t utf8_length(const char *s)
+{
+    size_t n = 0;
+    for (; *s != '\0'; s++)
+        n += ((unsigned char)*s & 0xc0) != 0x80;
+    return n;
+}
+
+// Copy at most size - 1 bytes, never ending in the middle of a character.
+static void utf8_copy(char *out, size_t size, const char *s)
+{
+    size_t n = strlen(s);
+    if (n > size - 1) {
+        n = size - 1;
+        while (n > 0 && ((unsigned char)s[n] & 0xc0) == 0x80)
+            n--;
+    }
+    memcpy(out, s, n);
+    out[n] = '\0';
+}
+
+static void check(const char *what, const char *json)
+{
+    cJSON *item = cJSON_Parse(json);
+    const char *s = cJSON_GetStringValue(item);
+    printf("%-24s cJSON %s", what, s != NULL ? "accepted," : "refused");
+    if (s != NULL)
+        printf(" %s UTF-8", utf8_valid(s) ? "valid" : "NOT valid");
+    printf("\n");
+    cJSON_Delete(item);
+}
+
+int main(void)
+{
+    // Two escaped letters, two letters as UTF-8 bytes, an escaped pair.
+    cJSON *item = cJSON_Parse("\"\\uc628\\ub3c4 \xec\x84\xbc\xec\x84\x9c"
+                              " \\ud83d\\ude00\"");
+    const char *s = cJSON_GetStringValue(item);
+    if (s == NULL)
+        return 1;
+    char *again = cJSON_PrintUnformatted(item);
+    printf("%s: %zu bytes, %zu characters\n", again, strlen(s), utf8_length(s));
+    cJSON_free(again);
+
+    char cut[9];
+    memcpy(cut, s, sizeof cut - 1); // the careless way
+    cut[sizeof cut - 1] = '\0';
+    printf("8 bytes, careless: %s UTF-8\n",
+           utf8_valid(cut) ? "valid" : "NOT valid");
+    utf8_copy(cut, sizeof cut, s);
+    printf("8 bytes, careful:  \"%s\", %s UTF-8\n", cut,
+           utf8_valid(cut) ? "valid" : "NOT valid");
+    cJSON_Delete(item);
+
+    check("Latin-1 byte e9", "\"caf\xe9\"");
+    check("overlong slash c0 af", "\"\xc0\xaf\"");
+    check("surrogate as bytes", "\"\xed\xa0\xbd\"");
+    check("cut-off character", "\"\xec\x98\"");
+    check("half pair, escaped", "\"\\ud83d\"");
+    check("good Korean", "\"\xec\x98\xa8\xeb\x8f\x84\"");
+    return 0;
+}
+```
+
+```text
+"온도 센서 😀": 18 bytes, 7 characters
+8 bytes, careless: NOT valid UTF-8
+8 bytes, careful:  "온도 ", valid UTF-8
+Latin-1 byte e9          cJSON accepted, NOT valid UTF-8
+overlong slash c0 af     cJSON accepted, NOT valid UTF-8
+surrogate as bytes       cJSON accepted, NOT valid UTF-8
+cut-off character        cJSON accepted, NOT valid UTF-8
+half pair, escaped       cJSON refused
+good Korean              cJSON accepted, valid UTF-8
+```
+
+## cJSON이 하는 것
+
+- **UTF-8 바이트를 건드리지 않는다**: 읽을 때에도 찍을 때에도 그대로입니다
+- **`\uXXXX`는 UTF-8로 바꿔 담는다**: 보기의 글에는 이스케이프로 적은 글자와 바이트로 적은 글자가 섞여 있습니다. 읽고 나면 구별이 없고, 찍으면 모두 바이트로 나옵니다
+- **번호가 네 자리를 넘는 글자는 쌍으로 적힌 것을 합친다**: `\ud83d\ude00`이 네 바이트짜리 글자 하나가 되었습니다. 쌍의 반쪽만 있으면 거절합니다
+- **맨 앞의 바이트 순서 표시는 건너뛴다**: 규격은 붙이지 말라고 하지만 붙여 보내는 프로그램이 있습니다
+- **그 밖에는 확인하지 않는다**: 보기의 아래쪽입니다. Latin-1로 적힌 `é`, 규칙보다 길게 적은 빗금, 바이트로 적힌 대리 쌍의 반쪽, 중간에 끊긴 글자를 모두 받았습니다. README도 깨진 UTF-8이 그대로 지나간다고 적습니다
+
+## 바른지 확인하기
+
+- **받는 쪽이 엄격할 수 있다**: 깨진 UTF-8이 든 JSON을 다른 언어의 파서는 통째로 거절하기도 합니다. 내가 그것을 그대로 다시 내보내면 내 메시지가 거절됩니다
+- **확인하는 함수는 짧다**: 보기의 `utf8_valid`입니다. 첫 바이트로 글자의 길이를 알고, 뒤따르는 바이트가 `10`으로 시작하는지 보고, 번호가 그 길이에 맞는 범위인지 봅니다
+- **볼 것이 넷이다**: 엉뚱한 바이트, 필요 이상으로 길게 적은 꼴, 대리 쌍에 쓰는 번호, 끝 번호(U+10FFFF)를 넘는 것입니다
+- **밖에서 온 글을 다시 내보낼 때 확인한다**: 내 코드가 적은 이름과 값은 확인할 필요가 없습니다([「믿을 수 없는 입력」](#/read/cjson/vl-untrusted))
+
+## 세고 자르기
+
+- **`strlen`은 바이트 수다**: `온도 센서`와 그림 글자 하나가 18바이트이고 글자로는 일곱입니다. 한글 한 글자가 3바이트, 그림 글자가 4바이트입니다
+- **글자 수는 시작하는 바이트를 센다**: `10`으로 시작하지 않는 바이트가 글자의 처음입니다. 보기의 `utf8_length`입니다. 화면에서 차지하는 칸 수와는 또 다릅니다
+- **바이트 수로 자르면 글자가 깨진다**: 8바이트로 잘랐더니 넷째 글자의 첫 바이트만 남아 바른 UTF-8이 아니게 되었습니다
+- **글자의 처음까지 물러나서 자른다**: 보기의 `utf8_copy`입니다. 자를 자리가 뒤따르는 바이트이면 앞으로 물러납니다. 같은 8바이트 버퍼에 `온도 `까지만 들어갔고 바른 UTF-8입니다
+- **버퍼의 크기는 바이트로 정한다**: "이름은 16자까지"라는 약속을 한글로 채우면 48바이트입니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. cJSON이 확인하지 않는 것은 README의 Character Encoding에서 읽고 돌려 확인했습니다. UTF-8의 규칙은 RFC 8259가 가리키는 UTF-8의 정의를 바탕으로 적었고, `utf8_valid`가 그 규칙과 맞는지는 보기의 여섯 글과 따로 넣어 본 몇 가지로만 확인했습니다. 빠짐없는 시험은 아닙니다.
+{/* 확인 필요: utf8_valid 를 UTF-8 시험 모음(잘못된 꼴을 모아 둔 파일)으로 돌려 볼 것. RFC 3629 의 표와 한 줄씩 맞춰 보지 않았다 */}
+</Note>
+
+## 정리
+
+- cJSON은 UTF-8 바이트를 그대로 지나 보내고 `\uXXXX`만 UTF-8로 바꾼다. 바른지는 확인하지 않는다
+- 밖에서 온 글을 다시 내보낼 때에는 UTF-8이 바른지 직접 확인한다
+- 길이는 바이트로 세고, 자를 때에는 글자의 처음까지 물러난다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Character Encoding)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)
+- [RFC 8259: The JavaScript Object Notation (JSON) Data Interchange Format](https://www.rfc-editor.org/rfc/rfc8259.txt)

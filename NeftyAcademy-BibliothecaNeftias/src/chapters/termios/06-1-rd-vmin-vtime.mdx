@@ -1,0 +1,165 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '날것으로 읽을 때 read가 돌아오는 조건을 정하는 두 수: 네 가지 짝과 쓸모, 0이 돌아올 때의 뜻';
+export const terms = [];
+
+캐노니컬 모드에서는 줄 끝이 `read`를 돌려보냈습니다. 날것으로 읽을 때에는 그 구실을 `c_cc` 배열의 두 값이 합니다. `VMIN`은 바이트 수, `VTIME`은 0.1초 단위의 시간입니다. 둘이 0인지 아닌지에 따라 `read`의 성격이 네 가지로 갈립니다.
+
+## 네 가지 짝
+
+| `VMIN` | `VTIME` | `read`가 돌아오는 때 | 부르는 이름 |
+|---|---|---|---|
+| 0 | 0 | 바로. 와 있는 만큼, 없으면 0 | 들여다보기 |
+| 1 이상 | 0 | `VMIN`바이트가 찼을 때 | 기다리는 읽기 |
+| 0 | 1 이상 | 한 바이트라도 오거나 시간이 다 됐을 때 | 시간제한이 있는 읽기 |
+| 1 이상 | 1 이상 | `VMIN`이 차거나, 바이트 사이가 `VTIME`을 넘었을 때 | 틈을 재는 읽기 |
+
+```c
+// VMIN과 VTIME의 네 가지 짝을 가짜 터미널에서 본다: read가 언제 돌아오나
+#define _XOPEN_SOURCE 700
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static int far, port;
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static void pause_ms(long ms) {
+    const struct timespec t = {.tv_sec = 0, .tv_nsec = ms * 1000000};
+    nanosleep(&t, nullptr);
+}
+
+// 건너편이 지금(delay_ms가 0) 또는 조금 뒤에 bytes를 보낸다
+static void send(const char* bytes, long delay_ms) {
+    if (delay_ms == 0) {
+        if (write(far, bytes, strlen(bytes)) < 0)
+            exit(1);
+        pause_ms(50);                       // 포트에 닿을 틈을 준다
+    } else if (fork() == 0) {
+        pause_ms(delay_ms);
+        _exit(write(far, bytes, strlen(bytes)) < 0);
+    }
+}
+
+static void try_read(const char* what, int min, int time) {
+    struct termios t;
+    if (tcgetattr(port, &t) < 0)
+        exit(1);
+    t.c_cc[VMIN] = (cc_t)min;
+    t.c_cc[VTIME] = (cc_t)time;             // 0.1초 단위
+    if (tcsetattr(port, TCSANOW, &t) < 0)
+        exit(1);
+
+    char buf[16];
+    const double start = now();
+    const ssize_t n = read(port, buf, sizeof buf);
+    const double waited = now() - start;
+    printf("VMIN %d VTIME %d, %-22s read %zd, ", min, time, what, n);
+    if (waited < 0.08)
+        printf("no wait\n");
+    else                                    // 0.2초와 0.3초 언저리는 뭉뚱그린다
+        printf("waited about %.1f s\n",
+               waited < 0.26 ? 0.2 : waited < 0.38 ? 0.3 : waited);
+    while (wait(nullptr) > 0) {
+    }
+    tcflush(port, TCIFLUSH);
+}
+
+int main(void) {
+    far = posix_openpt(O_RDWR | O_NOCTTY);
+    if (far < 0 || grantpt(far) < 0 || unlockpt(far) < 0)
+        return 1;
+    port = open(ptsname(far), O_RDWR | O_NOCTTY);
+    struct termios t;
+    if (port < 0 || tcgetattr(port, &t) < 0)
+        return 1;
+    t.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR |
+                             ICRNL | IXON);
+    t.c_oflag &= ~(tcflag_t)OPOST;
+    t.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    if (tcsetattr(port, TCSANOW, &t) < 0)
+        return 1;
+
+    try_read("nothing there", 0, 0);
+    send("abc", 0);
+    try_read("3 bytes there", 0, 0);
+
+    send("abc", 200);
+    try_read("3 bytes come later", 1, 0);
+
+    try_read("nothing comes", 0, 3);
+    send("abc", 200);
+    try_read("3 bytes come later", 0, 3);
+
+    send("abc", 0);
+    try_read("3 bytes, then quiet", 5, 3);
+    send("abcdef", 0);
+    try_read("6 bytes there", 5, 3);
+    send("abc", 0);
+    send("de", 200);
+    try_read("3 there, 2 come later", 5, 0);
+}
+```
+
+```text
+VMIN 0 VTIME 0, nothing there          read 0, no wait
+VMIN 0 VTIME 0, 3 bytes there          read 3, no wait
+VMIN 1 VTIME 0, 3 bytes come later     read 3, waited about 0.2 s
+VMIN 0 VTIME 3, nothing comes          read 0, waited about 0.3 s
+VMIN 0 VTIME 3, 3 bytes come later     read 3, waited about 0.2 s
+VMIN 5 VTIME 3, 3 bytes, then quiet    read 3, waited about 0.3 s
+VMIN 5 VTIME 3, 6 bytes there          read 6, no wait
+VMIN 5 VTIME 0, 3 there, 2 come later  read 5, waited about 0.2 s
+```
+
+## 줄마다 읽기
+
+- **0과 0은 기다리지 않는다**: 와 있는 것이 없으면 0을 돌려주고 바로 돌아옵니다. 다른 일을 하면서 틈틈이 들여다보는 프로그램이 씁니다. 쉬지 않고 돌리면 CPU를 다 씁니다
+- **1과 0이 가장 흔하다**: 한 바이트라도 올 때까지 기다렸다가 온 만큼 돌려줍니다. `cfmakeraw`가 넣어 주는 값도 이것입니다. 셋째 줄에서 0.2초 뒤에 온 세 바이트를 받았습니다
+- **0과 3은 읽기 한 번의 시간제한이다**: 0.3초 동안 아무것도 오지 않으면 0을 돌려줍니다. 그 안에 오면 바로 돌아옵니다. 시계는 `read`를 부를 때 돕니다
+- **5와 3은 바이트 사이의 틈을 잰다**: 세 바이트가 오고 0.3초 동안 다음이 없자 세 바이트로 돌아왔습니다. 시계는 첫 바이트가 온 뒤에야 돌고, 바이트가 올 때마다 다시 돕니다
+- **`VMIN`은 "적어도"다**: 여섯 바이트가 와 있으면 여섯을 다 돌려줍니다. 버퍼가 받을 수 있는 만큼까지입니다
+- **5와 0은 다섯이 찰 때까지 기다린다**: 마지막 줄에서 세 바이트가 와 있었는데도 두 바이트가 더 올 때까지 돌아오지 않았습니다
+
+## 조심할 것
+
+- **0이 돌아왔다고 끝이 아니다**: 보통의 파일에서 `read`의 0은 파일의 끝이지만, 여기서는 "지금은 없다"나 "시간이 다 됐다"일 수 있습니다. 끊긴 것과는 `poll`이 주는 표시로 가립니다([「poll로 기다리기」](#/read/termios/rd-poll))
+- **틈을 재는 읽기는 첫 바이트를 끝없이 기다린다**: 시계가 첫 바이트 뒤에 돌기 시작하므로, 아무것도 오지 않으면 돌아오지 않습니다. 답이 안 올 수도 있는 통신에는 따로 시간제한을 둡니다([「시간제한」](#/read/termios/rd-timeout))
+- **`VTIME`은 거칠다**: 0.1초 단위이고, 값이 한 바이트라 25.5초가 가장 깁니다. 밀리초 단위의 시간제한은 `poll`로 겁니다
+- **큰 `VMIN`은 마지막 조각을 붙든다**: `VMIN`을 메시지 길이에 맞추면 편해 보이지만, 한 바이트가 빠지면 `read`가 영영 돌아오지 않습니다. `VMIN`은 1로 두고 모자란 만큼 다시 읽는 편이 안전합니다([「조각나서 들어온다」](#/read/termios/rd-partial))
+- **`O_NONBLOCK`과 섞지 않는다**: 이 깃발이 켜져 있으면 두 값과 상관없이 바로 돌아올 수 있습니다. 포트를 연 뒤에 이 깃발을 푸는 까닭입니다([「open과 O_NOCTTY」](#/read/termios/tm-open))
+
+## 무엇을 고를까
+
+| 하려는 일 | `VMIN`, `VTIME` |
+|---|---|
+| `poll`로 기다린 뒤에 읽는다 | 1, 0 |
+| 읽기만 하는 간단한 프로그램 | 1, 0 |
+| 답이 없을 수도 있는 장치에 묻고 기다린다 | 0, 시간제한 |
+| 길이를 모르는 묶음을 틈으로 가른다 | 묶음의 가장 긴 길이, 틈 |
+
+- **틈으로 가르는 약속이 있다**: Modbus RTU는 메시지 사이에 조용한 틈을 두어 끝을 알립니다. 다만 그 틈은 0.1초보다 훨씬 짧아서 `VTIME`으로는 재지 못합니다([「Modbus RTU」](#/read/termios/dv-modbus))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 가짜 터미널로 돌렸고 두 곳의 결과가 같았습니다. 진짜 UART 포트가 아니지만, `VMIN`과 `VTIME`을 다루는 것은 포트의 종류와 상관없는 줄 규율입니다. "조금 뒤에 온다"는 자식 프로세스가 0.2초 뒤에 건너편에 쓰는 것으로 만들었습니다. 기다린 시간은 잰 값을 0.2초와 0.3초 언저리로 뭉뚱그려 찍었고, 정확한 값이 아닙니다. 네 가지 짝의 뜻, 시계가 도는 때, 요청한 바이트 수가 차도 돌아온다는 것, `O_NONBLOCK`과의 관계는 리눅스 설명서의 termios(3)에서 읽었습니다. `VTIME`의 가장 긴 값은 `cc_t`가 부호 없는 한 바이트라는 데서 셈한 것입니다. {/* 확인 필요: 진짜 UART에서 같은 여덟 줄이 나오는지 볼 것. 특히 VMIN 5 VTIME 3에서 바이트 사이의 틈이 0.1초 단위로 얼마나 정확히 재어지는지, 115200으로 이어 보내는 바이트가 한 번의 read에 몇 개씩 오는지도 */}
+</Note>
+
+## 정리
+
+- `VMIN`은 `read`가 돌아오려면 차야 하는 바이트 수, `VTIME`은 0.1초 단위의 시간이고, 둘의 짝에 따라 읽기의 성격이 넷으로 갈린다
+- 흔히 쓰는 것은 1과 0이고, 시간제한은 0과 `VTIME`으로 걸거나 `poll`로 건다
+- 틈을 재는 읽기는 첫 바이트가 온 뒤에야 시계가 돌므로 아무것도 안 오면 끝없이 기다린다
+
+## 참고 문서
+
+- [리눅스 설명서: termios(3)(noncanonical mode의 MIN과 TIME 네 가지)](https://man7.org/linux/man-pages/man3/termios.3.html)

@@ -1,0 +1,103 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'M2M 장치의 넣는 큐(OUTPUT)와 받는 큐(CAPTURE), 열 때마다 생기는 작업 자리, 두 큐의 포맷';
+export const terms = ['V4L2_CAP_VIDEO_M2M', 'V4L2_CAP_VIDEO_M2M_MPLANE', 'V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE'];
+
+카메라는 프레임을 만들어 내기만 합니다. 인코더, 디코더, 크기를 바꾸는 장치는 다릅니다. 프로그램이 데이터를 넣으면 장치가 처리해서 돌려줍니다. V4L2는 이런 장치를 메모리에서 메모리로(memory-to-memory), 줄여서 M2M 장치라 부르고, 노드 하나에 큐 둘을 둡니다.
+
+## 두 큐
+
+| 큐 | 버퍼 형 | 흐름 |
+| --- | --- | --- |
+| 넣는 큐 | `V4L2_BUF_TYPE_VIDEO_OUTPUT` | 프로그램 → 장치 |
+| 받는 큐 | `V4L2_BUF_TYPE_VIDEO_CAPTURE` | 장치 → 프로그램 |
+
+- **이름은 프로그램 쪽에서 본 것이다**: OUTPUT은 프로그램이 내보내는 것, CAPTURE는 프로그램이 받는 것입니다. 인코더라면 날 프레임을 OUTPUT 큐에 넣고 압축된 것을 CAPTURE 큐에서 꺼냅니다. "인코더의 출력"이 CAPTURE 큐에 있어서 처음에는 거꾸로 들립니다
+- **큐마다 따로**: 포맷도, 버퍼도, STREAMON도 큐마다 따로 합니다. 같은 ioctl을 `type`만 바꿔 두 번씩 부릅니다([「STREAMON과 STREAMOFF」](#/read/v4l2/st-on-off))
+- **대부분 여러 평면 API다**: 코덱 장치는 `_MPLANE` 형을 쓰는 것이 보통입니다([「평면 하나와 여러 개」](#/read/v4l2/fm-planes))
+- **한쪽은 압축, 한쪽은 날것**: 인코더는 OUTPUT이 NV12 같은 날 포맷이고 CAPTURE가 H.264입니다. 디코더는 그 반대입니다. 크기를 바꾸는 장치는 양쪽이 다 날 포맷입니다
+
+## 두 큐의 포맷 보기
+
+```c nocheck
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <linux/videodev2.h>
+
+static void list_formats(int fd, enum v4l2_buf_type type, const char *label)
+{
+    struct v4l2_fmtdesc d = {.type = type};
+    printf("%s:", label);
+    for (d.index = 0; ioctl(fd, VIDIOC_ENUM_FMT, &d) == 0; d.index++)
+        printf(" %c%c%c%c%s", d.pixelformat & 0xff, (d.pixelformat >> 8) & 0xff,
+               (d.pixelformat >> 16) & 0xff, (d.pixelformat >> 24) & 0xff,
+               (d.flags & V4L2_FMT_FLAG_COMPRESSED) ? "(압축)" : "");
+    printf("\n");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        fprintf(stderr, "쓰는 법: %s /dev/videoN\n", argv[0]);
+        return 2;
+    }
+    int fd = open(argv[1], O_RDWR | O_NONBLOCK);
+    if (fd < 0) {
+        perror(argv[1]);
+        return 1;
+    }
+    struct v4l2_capability cap;
+    if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) {
+        perror("VIDIOC_QUERYCAP");
+        return 1;
+    }
+    printf("%s (%s)\n", (const char *)cap.card, (const char *)cap.driver);
+    if (cap.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE) {
+        list_formats(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, "넣는 큐");
+        list_formats(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, "받는 큐");
+    } else if (cap.device_caps & V4L2_CAP_VIDEO_M2M) {
+        list_formats(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, "넣는 큐");
+        list_formats(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, "받는 큐");
+    } else {
+        fprintf(stderr, "M2M 장치가 아니다\n");
+        return 1;
+    }
+    close(fd);
+    return 0;
+}
+```
+
+- **능력 비트로 알아본다**: `V4L2_CAP_VIDEO_M2M`이나 `V4L2_CAP_VIDEO_M2M_MPLANE`이 서 있으면 M2M 장치입니다([「VIDIOC_QUERYCAP」](#/read/v4l2/qr-cap))
+- **어느 쪽이 압축이냐로 정체를 안다**: 받는 큐에 압축 포맷이 있으면 인코더, 넣는 큐에 있으면 디코더입니다. 노드 번호는 보드와 커널마다 다르니 번호를 외우지 말고 이렇게 가립니다
+- **명령으로는**: `v4l2-ctl -d N --list-formats-out`이 넣는 큐, `--list-formats`가 받는 큐의 포맷을 보여 줍니다([「v4l2-ctl」](#/read/v4l2/tl-ctl))
+
+## 열 때마다 작업 자리 하나
+
+- **open마다 따로**: 카메라 노드는 여러 번 열어도 같은 스트림을 가리킵니다. M2M 노드는 열 때마다 독립된 작업 자리(context)가 생깁니다. 포맷, 버퍼, 컨트롤이 파일 기술자마다 따로입니다
+- **동시에 여러 개**: 한 프로그램이 같은 인코더 노드를 두 번 열어 영상 둘을 따로 압축할 수 있습니다. 몇 개까지 되는지는 하드웨어가 정합니다
+- **닫으면 사라진다**: 파일 기술자를 닫으면 그 작업 자리의 모든 것이 정리됩니다
+
+## 넣은 것과 나오는 것
+
+- **poll의 뜻**: `POLLOUT`은 넣는 큐에서 다 쓴 버퍼를 꺼낼 수 있다는 뜻이고, `POLLIN`은 받는 큐에 결과가 나왔다는 뜻입니다. 둘을 함께 걸어 기다립니다([「poll로 기다리기」](#/read/v4l2/st-poll))
+- **하나 넣으면 하나 나오는 것이 아니다**: 크기를 바꾸는 장치는 한 장에 한 장이지만, 코덱은 그렇지 않습니다. 디코더는 몇 장을 받고 나서야 첫 장을 내놓고, 순서를 바꿔 내놓기도 합니다
+- **timestamp가 꼬리표다**: 넣은 버퍼의 `timestamp`가 그 버퍼에서 나온 결과 버퍼에 그대로 옮겨집니다. 어느 입력이 어느 출력이 됐는지는 이것으로 짝짓습니다([「타임스탬프와 순번」](#/read/v4l2/bf-meta))
+- **양쪽 큐를 다 돌려야 흐른다**: 받는 큐에 빈 버퍼가 없으면 장치는 결과를 둘 곳이 없어 멈추고, 넣는 큐도 따라 막힙니다. 한쪽만 보고 있으면 프로그램이 서 버립니다
+
+<Note>
+코드는 리눅스(우분투 22.04 aarch64, GCC 11)에서 컴파일만 했고, M2M 장치가 없어 돌린 화면은 싣지 못했습니다. 두 큐의 약속은 커널 문서의 Video Memory-To-Memory Interface를 따랐습니다. {/* 확인 필요: 라즈베리파이 4에서 /dev/video10, 11, 12에 돌린 화면을 붙일 것(어느 노드가 인코더·디코더·ISP인지) */}
+</Note>
+
+## 정리
+
+- M2M 장치는 노드 하나에 넣는 큐(OUTPUT)와 받는 큐(CAPTURE)를 두고, 포맷과 버퍼와 스트리밍을 큐마다 따로 다룬다
+- 노드를 열 때마다 독립된 작업 자리가 생겨, 여러 작업을 동시에 돌릴 수 있다
+- 넣은 것과 나오는 것은 timestamp로 짝짓고, 두 큐를 모두 돌려야 막히지 않는다
+
+## 참고 문서
+
+- [V4L2: Video Memory-To-Memory Interface](https://docs.kernel.org/userspace-api/media/v4l/dev-mem2mem.html)
+- [V4L2: Video Output Interface](https://docs.kernel.org/userspace-api/media/v4l/dev-output.html)

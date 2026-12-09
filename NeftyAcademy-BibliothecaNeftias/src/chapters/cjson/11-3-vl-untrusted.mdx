@@ -1,0 +1,168 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '밖에서 온 JSON을 읽기 전과 뒤에 할 일: 크기 한계, 나무의 메모리, 깊이, cJSON이 봐주지 않는 것';
+export const terms = [];
+
+네트워크로 들어온 JSON은 누가 보냈는지 모릅니다. 실수로 깨진 글일 수도, 일부러 만든 글일 수도 있습니다. cJSON은 문법만 봅니다. 문법에 맞으면서 프로그램을 곤란하게 하는 글은 얼마든지 있습니다. 읽기 전에 크기를 끊고, 읽은 뒤에 내용을 확인합니다.
+
+```c nocheck pkg=libcjson
+// Input from outside: limit it before parsing, and see what a small text
+// can cost in memory. The allocator adds up the bytes cJSON asks for.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { MAX_TEXT = 4096 }; // longer messages are not even parsed
+
+static size_t asked, peak, in_use_bytes;
+
+typedef struct { size_t size; size_t pad; } header;
+
+static void *adding_malloc(size_t size)
+{
+    header *h = malloc(sizeof *h + size);
+    if (h == NULL)
+        return NULL;
+    h->size = size;
+    asked += size;
+    in_use_bytes += size;
+    if (in_use_bytes > peak)
+        peak = in_use_bytes;
+    return h + 1;
+}
+
+static void adding_free(void *p)
+{
+    if (p == NULL)
+        return;
+    header *h = (header *)p - 1;
+    in_use_bytes -= h->size;
+    free(h);
+}
+
+// Parse bytes from outside: a size limit, then exactly one value.
+static cJSON *parse_untrusted(const char *buf, size_t len)
+{
+    if (len == 0 || len > MAX_TEXT)
+        return NULL;
+    const char *end = NULL;
+    cJSON *v = cJSON_ParseWithLengthOpts(buf, len, &end, false);
+    for (; v != NULL && end < buf + len; end++) {
+        if (*end != ' ' && *end != '\t' && *end != '\n' && *end != '\r') {
+            cJSON_Delete(v);
+            return NULL;
+        }
+    }
+    return v;
+}
+
+static void try(const char *what, const char *buf, size_t len)
+{
+    peak = in_use_bytes = 0;
+    cJSON *v = parse_untrusted(buf, len);
+    printf("%-22s %5zu bytes  %s", what, len, v ? "accepted" : "refused");
+    if (v != NULL)
+        printf(", the tree took %zu bytes (x%zu)", peak, peak / len);
+    printf("\n");
+    cJSON_Delete(v);
+}
+
+int main(void)
+{
+    cJSON_Hooks hooks = {adding_malloc, adding_free};
+    cJSON_InitHooks(&hooks);
+    static char buf[16384];
+
+    const char *reading = "{\"device\": \"node7\", \"temp\": 21.5}";
+    try("an ordinary reading", reading, strlen(reading));
+
+    size_t n = 0; // [0,0,0,...]: two bytes of text for each value
+    buf[n++] = '[';
+    while (n < MAX_TEXT - 3) {
+        buf[n++] = '0';
+        buf[n++] = ',';
+    }
+    buf[n++] = '0';
+    buf[n++] = ']';
+    try("an array of zeros", buf, n);
+
+    memset(buf, '[', 1000); // 1000 arrays inside each other
+    memset(buf + 1000, ']', 1000);
+    try("1000 levels deep", buf, 2000);
+    memset(buf, '[', 1001);
+    memset(buf + 1001, ']', 1001);
+    try("1001 levels deep", buf, 2002);
+
+    memset(buf, ' ', sizeof buf);
+    memcpy(buf, "[1]", 3);
+    try("a text over the limit", buf, sizeof buf);
+    try("two values", "{\"a\": 1} {\"a\": 2}", 17);
+    try("cut short", reading, strlen(reading) - 1);
+    try("nothing", "", 0);
+    return 0;
+}
+```
+
+```text
+an ordinary reading       33 bytes  accepted, the tree took 213 bytes (x6)
+an array of zeros       4095 bytes  accepted, the tree took 131072 bytes (x32)
+1000 levels deep        2000 bytes  accepted, the tree took 64000 bytes (x32)
+1001 levels deep        2002 bytes  refused
+a text over the limit  16384 bytes  refused
+two values                17 bytes  refused
+cut short                 32 bytes  refused
+nothing                    0 bytes  refused
+```
+
+보기는 cJSON이 달라고 한 바이트를 더하는 할당 함수를 넣어, 글 하나를 읽는 동안 메모리를 가장 많이 쓴 때의 크기를 잽니다([「할당자 바꾸기」](#/read/cjson/ow-hooks)).
+
+## 읽기 전에
+
+- **크기를 먼저 끊는다**: 보기의 `MAX_TEXT`입니다. 넘는 글은 읽지도 않습니다. 내가 받을 메시지 가운데 가장 큰 것보다 조금 크게 잡습니다
+- **나무는 글보다 훨씬 크다**: 4095바이트짜리 `[0,0,0,...]`이 131072바이트를 썼습니다. 32배입니다. 값 하나가 글에서는 두 바이트, 나무에서는 64바이트이기 때문입니다. 크기 한계는 "이만큼의 글"이 아니라 "이것의 32배의 메모리"를 허락하는 것입니다([「메모리」](#/read/cjson/lm-memory))
+- **길이를 주고 읽는다**: 받은 바이트는 0으로 끝나지 않습니다([「길이를 아는 버퍼」](#/read/cjson/ps-length))
+- **값 하나만 받는다**: 끝난 자리 뒤에 공백 말고 다른 것이 있으면 거절합니다. 보기의 `two values`입니다
+- **깊이는 cJSON이 끊는다**: 1000단까지 받고 1001단에서 거절했습니다. 깊이마다 함수가 저 자신을 부르므로 스택을 씁니다. 스택이 작은 스레드에서는 1000도 깊습니다([「깊이」](#/read/cjson/lm-depth))
+
+## 읽은 뒤에
+
+cJSON이 받아 주지만 내가 걸러야 하는 것들입니다.
+
+| 글 | cJSON | 내가 할 일 |
+|---|---|---|
+| 타입이 다른 값 | 받는다 | 타입을 묻는다 |
+| `1e400` | 무한대로 받는다 | `isfinite`로 본다 |
+| 같은 이름 둘 | 앞의 것을 준다 | 필요하면 겹침을 찾는다 |
+| `"a\u0000b"` | `"a"`로 자른다 | 아래를 본다 |
+| 깨진 UTF-8 | 받는다 | 다시 내보낼 때 확인한다 |
+
+- **타입과 범위를 확인한다**: [「필수 항목」](#/read/cjson/vl-required)과 [「범위」](#/read/cjson/vl-range)입니다
+- **같은 이름이 둘이면 파서마다 다른 값을 본다**: cJSON은 앞의 것, 다른 많은 파서는 뒤의 것입니다. 내가 확인한 값과 뒤의 서비스가 쓰는 값이 달라질 수 있습니다. 받은 글을 그대로 넘기지 말고, 확인한 값으로 새로 지어 넘깁니다([「숫자, 유니코드, 중복 키」](#/read/cjson/js-pitfalls))
+- **`\u0000`에서 잘린 문자열은 다른 문자열과 같아진다**: `"node7\u0000x"`가 `"node7"`이 됩니다. 이름을 견주어 권한을 정하는 곳이라면 통과합니다. 글자를 정해서 받는 확인이 여기에는 듣지 않습니다. 잘린 뒤에 보기 때문입니다. 읽기 전에 글에서 `\u0000`을 찾아 거절하는 수밖에 없습니다. 찾을 때에는 역빗금 다음 글자를 건너뛰면서 봐야 `\\u0000`(역빗금 글자 뒤의 `u0000`)을 잘못 잡지 않습니다
+- **문자열의 길이와 글자를 본다**: 토픽, 파일 이름, 명령에 들어갈 문자열은 받을 글자를 정해 둡니다
+- **UTF-8이 바른지 본다**: 다시 내보낼 글이라면 확인합니다([「UTF-8」](#/read/cjson/sg-utf8))
+
+## 받은 것을 쓸 때
+
+- **받은 문자열로 JSON을 손으로 짓지 않는다**: `printf`의 `%s`에도, `cJSON_CreateRaw`에도 넣지 않습니다([「이스케이프」](#/read/cjson/sg-escape))
+- **다 확인한 뒤에 움직인다**: 반쯤 확인하고 움직이지 않습니다
+- **틀린 글을 기록할 때 길이를 끊는다**: 기록이 공격의 통로가 되지 않게 합니다
+- **거절한 수를 센다**: 틀린 글이 갑자기 늘면 무언가 바뀐 것입니다
+
+<Note>
+보기는 우분투 24.04(x86-64)에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 메모리의 크기는 cJSON이 `malloc`에 달라고 한 바이트를 더한 것이고, `malloc`이 조각마다 덧붙이는 것은 빠져 있습니다. 실제로는 더 씁니다. 32비트 보드에서는 구조체가 작아 배수가 낮을 것입니다. `\u0000`이 든 이름이 `strcmp`로 `node7`과 같다고 나오는 것과, 읽기 전에 글을 훑어 그것을 찾아내는 함수는 보기와 따로 돌려 보았습니다. 글 다섯 가지에서 바르게 갈랐습니다.
+{/* 확인 필요: \u0000 을 찾는 함수를 이 쪽의 보기에 넣지 않았다(길이 때문). 넣을지 정할 것. 따로 돌린 시험은 글 다섯 가지뿐이다 */}
+</Note>
+
+## 정리
+
+- 읽기 전에 글의 크기를 끊는다. 나무는 글의 수십 배 메모리를 쓴다
+- 길이를 주어 읽고, 값 하나만 받는다. 깊이는 cJSON이 1000에서 끊는다
+- 타입, 범위, 무한대, 겹친 이름, 잘린 문자열, 깨진 UTF-8은 cJSON이 봐주지 않는다. 읽은 뒤에 확인한다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Caveats)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)
+- [RFC 8259: The JavaScript Object Notation (JSON) Data Interchange Format](https://www.rfc-editor.org/rfc/rfc8259.txt)

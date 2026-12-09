@@ -1,0 +1,108 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '401과 WWW-Authenticate, Basic 인증은 base64일 뿐이다, Bearer 토큰, 비밀을 다루는 법';
+export const terms = ['CURLOPT_XOAUTH2_BEARER', 'CURLOPT_HTTPAUTH', 'CURLOPT_PASSWORD', 'CURLOPT_USERNAME'];
+
+서버가 누구인지 묻는 자원에 그냥 가면 401과 함께 어떤 방식으로 증명하라는 `WWW-Authenticate` 헤더가 옵니다. libcurl은 이름과 암호, 또는 토큰을 받아 Authorization 헤더를 지어 줍니다. 시험 서버의 `/auth`는 이름 `nefty`, 암호 `test`일 때만 들여보냅니다.
+
+## Basic과 Bearer
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+static void try_auth(CURL *h, const char *what)
+{
+    curl_easy_perform(h);
+    long code = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    printf("%s: 상태 %ld\n", what, code);
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/auth");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+
+    try_auth(h, "이름 없이");
+    struct curl_header *ask;
+    CURLHcode hc =
+        curl_easy_header(h, "WWW-Authenticate", 0, CURLH_HEADER, -1, &ask);
+    if (hc == CURLHE_OK)
+        printf("  서버의 요구: %s\n", ask->value);
+
+    curl_easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_BASIC);
+    curl_easy_setopt(h, CURLOPT_USERNAME, "nefty");
+    curl_easy_setopt(h, CURLOPT_PASSWORD, "wrong");
+    try_auth(h, "틀린 암호");
+    curl_easy_setopt(h, CURLOPT_PASSWORD, "test");
+    try_auth(h, "맞는 암호");
+
+    /* 무엇이 오갔는지 본다 */
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/headers");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, NULL);   /* 다시 표준 출력으로 */
+    curl_easy_perform(h);
+
+    /* 토큰은 Bearer로 */
+    curl_easy_setopt(h, CURLOPT_USERNAME, NULL);
+    curl_easy_setopt(h, CURLOPT_PASSWORD, NULL);
+    curl_easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_BEARER);
+    curl_easy_setopt(h, CURLOPT_XOAUTH2_BEARER, "example-token-123");
+    curl_easy_perform(h);
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+이름 없이: 상태 401
+  서버의 요구: Basic realm="test"
+틀린 암호: 상태 401
+맞는 암호: 상태 200
+Host: 127.0.0.1:8765
+Authorization: Basic bmVmdHk6dGVzdA==
+Accept: */*
+Host: 127.0.0.1:8765
+Authorization: Bearer example-token-123
+Accept: */*
+```
+
+- **401은 증명하라는 뜻이다**: `WWW-Authenticate: Basic realm="test"`는 Basic 방식으로, "test"라는 영역의 이름과 암호를 대라는 요구입니다
+- **이름과 암호는 따로 건다**: `CURLOPT_USERNAME`과 `CURLOPT_PASSWORD`로 겁니다. 옛 `CURLOPT_USERPWD`처럼 `이름:암호`를 한 문자열로 이으면 이름에 콜론이 들어갈 때 헷갈립니다
+- **Basic은 암호화가 아니다**: `bmVmdHk6dGVzdA==`는 `nefty:test`를 base64로 바꾼 것일 뿐이라 누구든 되돌릴 수 있습니다. 평문 HTTP에서는 오가는 길의 누구에게나 암호가 보입니다. Basic은 HTTPS 위에서만 씁니다
+- **Bearer는 토큰을 그대로 싣는다**: `CURLAUTH_BEARER`와 `CURLOPT_XOAUTH2_BEARER`를 걸면 `Authorization: Bearer 토큰`이 갑니다. API 서버가 준 토큰을 쓸 때의 방식입니다. 토큰도 암호와 같이 HTTPS로만 보냅니다
+
+## 비밀 다루기
+
+- **소스에 적지 않는다**: 암호와 토큰을 코드에 적으면 저장소에, 실행 파일에 그대로 남습니다. 권한을 좁힌 설정 파일(`chmod 600`)이나 환경 변수에서 읽습니다
+- **URL에 넣지 않는다**: `http://이름:암호@호스트/`도 동작하지만, URL은 기록과 화면에 자주 찍힙니다
+- **기록에 남기지 않는다**: VERBOSE를 켜면 Authorization 헤더가 그대로 찍힙니다. 기기의 기록 파일로 가는 출력에서는 끕니다([「VERBOSE」](#/read/libcurl/db-verbose))
+- **방식을 여럿 허락하면 한 번 더 오간다**: HTTPAUTH에 비트를 여럿 주면 libcurl이 먼저 서버가 무엇을 받는지 물어봅니다. 서버의 방식을 안다면 하나만 겁니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 이름 `nefty`와 암호 `test`, 토큰 `example-token-123`은 시험 서버만의 지어낸 값입니다. 인증 방식과 옵션의 뜻은 libcurl 8.7.1의 설명서(CURLOPT_HTTPAUTH, CURLOPT_USERNAME, CURLOPT_XOAUTH2_BEARER)를 따랐습니다.
+</Note>
+
+## 정리
+
+- 401과 `WWW-Authenticate`가 오면 증명할 차례다. 이름과 암호는 USERNAME과 PASSWORD로, 토큰은 BEARER로 건다
+- Basic은 base64일 뿐이고 Bearer 토큰도 그대로 실린다. 둘 다 HTTPS 위에서만 쓴다
+- 비밀은 소스와 URL과 기록에 남기지 않는다
+
+## 참고 문서
+
+- [CURLOPT_HTTPAUTH](https://curl.se/libcurl/c/CURLOPT_HTTPAUTH.html)
+- [CURLOPT_XOAUTH2_BEARER](https://curl.se/libcurl/c/CURLOPT_XOAUTH2_BEARER.html)
+- [RFC 7617: Basic 인증](https://www.rfc-editor.org/rfc/rfc7617)

@@ -1,0 +1,57 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Mosquitto 밖의 브로커들: EMQX, HiveMQ, VerneMQ, NanoMQ가 다른 곳, 옮길 까닭과 옮길 때 볼 것';
+export const terms = [];
+
+이 책은 Mosquitto로 썼지만 MQTT 브로커는 여럿입니다. 규약이 같으므로 클라이언트의 코드는 대체로 그대로 붙습니다. 달라지는 것은 브로커를 여럿 묶어 돌릴 수 있는지, 설정과 권한을 어떻게 적는지, 라이선스가 무엇인지입니다. 이 쪽은 다른 브로커들을 돌려 본 것이 아니라, 저마다의 문서와 저장소에 적힌 것을 모은 것입니다.
+
+## 넷
+
+| 브로커 | 짠 언어 | 라이선스 | 여러 대로 묶기 |
+|---|---|---|---|
+| Mosquitto | C | EPL, EDL | 없다. 브리지로 잇는다 |
+| EMQX | Erlang | 5.9.0부터 BSL 1.1 | 있다 |
+| HiveMQ CE | Java | Apache 2.0 | 상용판에 있다 |
+| VerneMQ | Erlang | Apache 2.0 | 있다 |
+
+- **Mosquitto는 한 대로 도는 브로커다**: 작고, 한 스레드로 돌고, 여러 대를 한 브로커처럼 묶는 기능이 없습니다. 여러 곳을 이으려면 브리지를 씁니다([「브로커끼리 잇기」](#/read/mosquitto/bg-bridge))
+- **EMQX는 묶어서 크게 돌리는 쪽이다**: 2025년 5월에 나온 5.9.0부터 라이선스가 Apache 2.0에서 BSL 1.1로 바뀌었습니다. 소스는 볼 수 있지만 쓰는 데에 조건이 붙고, 판마다 네 해 뒤에 Apache 2.0으로 바뀐다고 적혀 있습니다. 쓰기 전에 조건을 읽어야 합니다
+- **HiveMQ는 Java로 짠 브로커다**: 공개판(Community Edition)은 Apache 2.0이고 MQTT 3.x와 5를 받습니다. 여러 대로 묶는 기능과 관리 화면은 상용판의 것이라고 회사가 적습니다
+- **VerneMQ도 Erlang으로 짠, 묶어 돌리는 브로커다**: 라이선스는 Apache 2.0입니다
+- **NanoMQ는 가장자리에 두는 작은 브로커다**: C로 짰고 MIT 라이선스입니다. EMQX를 만든 회사의 것입니다
+- **이 밖에도 많다**: mqtt.org의 소프트웨어 쪽에 목록이 있습니다. 클라우드의 서비스는 [「클라우드 IoT 서비스」](#/read/mosquitto/bg-cloud)에서 보았습니다
+
+## 옮길 까닭
+
+- **한 대가 죽으면 안 될 때**: Mosquitto 한 대는 그것이 꺼지면 모두 끊깁니다. 묶어 돌리는 브로커는 한 대가 죽어도 다른 대가 받습니다
+- **연결이 아주 많을 때**: 한 대의 메모리와 열린 파일 수로 감당하지 못할 만큼일 때입니다([「브로커의 한계」](#/read/mosquitto/sc-limits))
+- **받은 메시지를 브로커가 곧바로 DB나 다른 시스템에 넣어 주어야 할 때**: 그런 기능을 붙여 파는 브로커들이 있습니다. Mosquitto에서는 구독하는 프로그램을 따로 짭니다
+- **그렇지 않으면 옮기지 않는다**: 기기 수십 대, 수백 대는 Mosquitto 한 대로 넉넉합니다. 묶어 돌리는 브로커는 돌리는 일 자체가 큽니다
+
+## 옮길 때 볼 것
+
+- **규약의 어디까지 되는가**: QoS 2, 보관, 유언, 공유 구독, MQTT 5의 프로퍼티를 다 받는지를 문서에서 봅니다. 클라우드의 서비스들이 그랬듯이 빠진 것이 있을 수 있습니다
+- **기본값이 다르다**: 쌓아 두는 메시지의 수, 세션이 남는 시간, 메시지의 크기 제한은 브로커마다 다릅니다. Mosquitto의 기본값에 기대어 돌던 것이 조용히 달라집니다
+- **`$SYS`는 표준이 아니다**: 토픽의 이름이 브로커마다 다릅니다. 감시하는 프로그램은 다시 짜야 합니다([「로그」](#/read/mosquitto/br-log))
+- **사용자와 ACL은 옮겨 적어야 한다**: 암호 파일과 ACL 파일의 꼴은 Mosquitto의 것입니다([「ACL」](#/read/mosquitto/br-acl))
+- **묶었을 때 세션과 보관 메시지가 어떻게 되는가**: 한 대가 죽었을 때 쌓여 있던 것이 다른 대에 있는지는 브로커마다 다르게 풉니다
+- **클라이언트는 브로커에만 있는 것에 기대지 않게 짠다**: 규약에 있는 것만 썼다면 주소만 바꾸면 됩니다. 이 책의 보기들은 그렇게 짰지만, 다른 브로커에 붙여 확인한 것은 아닙니다
+
+<Note>
+이 쪽의 브로커들은 하나도 돌려 보지 않았습니다. EMQX의 라이선스는 EMQ의 발표(2025년 5월 7일)와 라이선스 안내, 저장소의 README에서, HiveMQ의 것은 Community Edition의 저장소와 회사의 글에서 읽었습니다. Mosquitto, VerneMQ, NanoMQ의 언어와 라이선스는 EMQ가 쓴 견줌 글의 표와 위키백과의 견줌 표에 적힌 것이고, 저마다의 저장소에서 다시 확인하지 않았습니다. Mosquitto에 묶는 기능이 없다는 것도 그 글들에 적힌 것입니다. 견주는 글을 쓴 회사들은 제 브로커를 파는 쪽이라는 것을 감안하고 읽어야 합니다. "옮길 까닭"과 "옮길 때 볼 것"은 제 생각입니다. 읽은 날은 2026년 12월 5일입니다.
+{/* 확인 필요: 이 쪽 전체. VerneMQ, NanoMQ 의 라이선스와 지금 상태를 저장소에서 확인할 것. 이 책의 보기를 다른 브로커(HiveMQ CE, NanoMQ 등)에 붙여 돌려 볼 것 */}
+</Note>
+
+## 정리
+
+- Mosquitto는 한 대로 도는 작은 브로커이고, EMQX, HiveMQ, VerneMQ는 여러 대로 묶어 돌리는 쪽이다
+- 한 대가 죽으면 안 되거나 연결이 아주 많을 때 옮긴다. 그렇지 않으면 Mosquitto로 넉넉하다
+- 옮길 때에는 규약의 어디까지 되는지, 기본값, 라이선스를 본다
+
+## 참고 문서
+
+- [EMQX: Licensing FAQ](https://www.emqx.com/en/content/license-faq)
+- [EMQ: EMQX Adopts Business Source License](https://www.emqx.com/en/news/emqx-adopts-business-source-license)
+- [HiveMQ Community Edition](https://github.com/hivemq/hivemq-community-edition)
+- [EMQ: Comparison of Open Source MQTT Brokers 2023](https://www.emqx.com/en/blog/a-comprehensive-comparison-of-open-source-mqtt-brokers-in-2023)
+- [MQTT.org: Software](https://mqtt.org/software/)

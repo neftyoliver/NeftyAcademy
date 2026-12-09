@@ -1,0 +1,227 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'ST7789 화면의 D/C 줄: 낮으면 명령, 높으면 데이터. 배선, 줄이 어긋났을 때의 일, 보내는 함수 둘';
+export const terms = [];
+
+작은 컬러 화면은 SPI의 줄에 하나를 더 씁니다. MOSI로 오는 바이트가 명령인지 데이터인지를 알려 주는 D/C 줄입니다. 이 장은 ST7789가 든 240x320 화면을 spidev와 libgpiod로 직접 몰아 봅니다.
+
+## 배선
+
+| 화면의 핀 | 하는 일 | 라즈베리파이 | 헤더 핀 |
+|---|---|---|---|
+| VCC | 전원 | 3.3V | 1 |
+| GND | 접지 | GND | 6 |
+| SCL(CLK) | 클럭 | GPIO 11 | 23 |
+| SDA(DIN) | 데이터 | GPIO 10 | 19 |
+| CS | 칩 선택 | GPIO 8 | 24 |
+| DC(RS, A0) | 명령과 데이터 구분 | GPIO 25 | 22 |
+| RST(RES) | 리셋 | GPIO 27 | 13 |
+| BL(LED) | 백라이트 | GPIO 18 | 12 |
+
+- **MISO를 잇지 않는다**: 화면은 받기만 합니다. 칩에 읽는 길이 있기는 하지만 데이터 핀 하나로 드나드는 방식이라, 흔한 모듈에서는 쓰지 않습니다
+- **받았다는 대답이 없다**: 보낸 것이 맞게 전해졌는지는 화면을 눈으로 보고 압니다([「I2C와 견주기」](#/read/spidev/bs-compare))
+- **D/C, 리셋, 백라이트는 SPI의 줄이 아니다**: 보통의 GPIO 줄이라 libgpiod로 올리고 내립니다
+- **GPIO 25, 27, 18은 약속일 뿐**: 라즈베리파이의 오버레이 문서가 다른 화면에 쓰는 배치를 따랐습니다. 비어 있는 GPIO면 됩니다
+- **핀 이름은 모듈마다 다르다**: 괄호 안이 흔한 다른 이름입니다. 내 모듈의 설명서와 견줍니다
+
+## 낮으면 명령, 높으면 데이터
+
+- **D/C가 낮을 때 온 바이트는 명령이다**: 무엇을 할지 알리는 한 바이트입니다
+- **높을 때 온 바이트는 그 명령에 딸린 것이다**: 설정 값이거나 픽셀입니다
+- **화면은 바이트의 마지막 비트에서 D/C를 본다**: 데이터시트는 여덟째 클럭이 오를 때라고 적습니다. 바이트를 보내기 전에 줄을 맞춰 두면 넉넉합니다
+- **모드는 0**: 화면은 클럭이 오를 때 읽고, CS가 내려갈 때 클럭이 어느 높이여도 된다고 합니다. 모드 0과 3이 다 맞는 셈입니다([「모드 0~3: 극성과 위상」](#/read/spidev/bs-modes))
+- **줄 없이 아홉째 비트로 알리는 방식도 있다**: D/C를 바이트 앞에 한 비트로 끼워 보냅니다. 라즈베리파이의 SPI는 여덟 비트씩 보내므로, D/C 핀이 따로 나온 모듈을 씁니다
+
+## 줄이 어긋나면
+
+```c
+// 화면이 받은 바이트를 D/C 줄의 높이에 따라 어떻게 읽는지 흉내 낸다
+#include <stdint.h>
+#include <stdio.h>
+
+struct chunk {
+    int dc;                                 // 보내는 동안 D/C 줄: 0 낮음, 1 높음
+    int len;
+    uint8_t bytes[4];
+};
+
+static const char* command_name(uint8_t command) {
+    switch (command) {
+    case 0x00: return "NOP";
+    case 0x01: return "SWRESET";
+    case 0x28: return "DISPOFF";
+    case 0x2A: return "CASET";
+    case 0x2C: return "RAMWR";
+    default: return "?";
+    }
+}
+
+// 화면의 눈으로: 낮을 때 온 바이트는 명령, 높을 때 온 바이트는 그 명령의 데이터
+static void panel_receive(const char* title, const struct chunk* chunks,
+                          int count) {
+    const char* current = "nothing";        // 마지막으로 받은 명령
+    printf("%s\n", title);
+    for (int i = 0; i < count; ++i) {
+        const struct chunk* c = &chunks[i];
+        printf("  dc=%d ", c->dc);
+        for (int k = 0; k < 4; ++k) {
+            if (k < c->len)
+                printf(" %02X", c->bytes[k]);
+            else
+                printf("   ");
+        }
+        if (c->dc) {
+            printf("   %d data byte%s for %s\n", c->len, c->len > 1 ? "s" : "",
+                   current);
+            continue;
+        }
+        printf("   command");
+        for (int k = 0; k < c->len; ++k) {
+            current = command_name(c->bytes[k]);
+            printf("%s %s", k ? "," : "", current);
+        }
+        printf("\n");
+    }
+}
+
+int main(void) {
+    // 열 범위를 정하고(2A), 색이 0x2801인 픽셀 둘을 쓴다(2C)
+    struct chunk sent[] = {
+        {0, 1, {0x2A}},
+        {1, 4, {0x00, 0x00, 0x00, 0xEF}},
+        {0, 1, {0x2C}},
+        {1, 4, {0x28, 0x01, 0x28, 0x01}},
+    };
+    panel_receive("D/C driven as intended", sent, 4);
+    for (int i = 0; i < 4; ++i)
+        sent[i].dc = 0;
+    panel_receive("D/C stuck low", sent, 4);
+    for (int i = 0; i < 4; ++i)
+        sent[i].dc = 1;
+    panel_receive("D/C stuck high", sent, 4);
+}
+```
+
+```text
+D/C driven as intended
+  dc=0  2A            command CASET
+  dc=1  00 00 00 EF   4 data bytes for CASET
+  dc=0  2C            command RAMWR
+  dc=1  28 01 28 01   4 data bytes for RAMWR
+D/C stuck low
+  dc=0  2A            command CASET
+  dc=0  00 00 00 EF   command NOP, NOP, NOP, ?
+  dc=0  2C            command RAMWR
+  dc=0  28 01 28 01   command DISPOFF, SWRESET, DISPOFF, SWRESET
+D/C stuck high
+  dc=1  2A            1 data byte for nothing
+  dc=1  00 00 00 EF   4 data bytes for nothing
+  dc=1  2C            1 data byte for nothing
+  dc=1  28 01 28 01   4 data bytes for nothing
+```
+
+- **맞게 몰았을 때**: 0x2A와 0x2C만 명령이고, 나머지는 거기에 딸린 데이터입니다
+- **낮게 붙어 있으면 픽셀이 명령이 된다**: 색으로 보낸 0x28과 0x01이 화면 끄기와 리셋으로 읽힙니다. 그림을 보낼수록 화면이 제멋대로 바뀝니다
+- **높게 붙어 있으면 명령이 하나도 전해지지 않는다**: 화면은 깨어나지 못하고 깜깜한 채로 있습니다
+- **배선을 먼저 본다**: D/C를 이은 핀과 코드의 번호가 다르면 둘 중 하나가 됩니다. `pinctrl get 25`로 줄이 움직이는지 볼 수 있습니다(「libgpiod」의 [「pinctrl」](#/read/libgpiod/tl-pinctrl))
+
+## 보내는 함수
+
+```c nocheck frag
+// 화면에 명령과 데이터를 보낸다: SPI는 spidev로, D/C와 리셋 줄은 libgpiod로
+#include <fcntl.h>
+#include <gpiod.h>
+#include <linux/spi/spidev.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+enum { DC = 25, RESET = 27 };               // GPIO 25(핀 22)와 GPIO 27(핀 13)
+
+struct panel {
+    int spi;                                // /dev/spidev0.0
+    struct gpiod_line_request* lines;       // D/C와 리셋
+};
+
+static int spi_transfer(int fd, const uint8_t* tx, uint8_t* rx, size_t len) {
+    struct spi_ioc_transfer t = {
+        .tx_buf = (uintptr_t)tx,
+        .rx_buf = (uintptr_t)rx,
+        .len = (uint32_t)len,
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0 ? -1 : 0;
+}
+
+// 두 줄을 출력으로 쥔다. 처음 값은 둘 다 높음: 데이터 쪽, 리셋은 풀린 채
+static struct gpiod_line_request* request_lines(void) {
+    struct gpiod_chip* chip = gpiod_chip_open("/dev/gpiochip0");
+    if (!chip)
+        return nullptr;
+    const unsigned int offsets[] = {DC, RESET};
+    struct gpiod_line_settings* settings = gpiod_line_settings_new();
+    struct gpiod_line_config* config = gpiod_line_config_new();
+    struct gpiod_line_request* request = nullptr;
+    if (settings && config) {
+        gpiod_line_settings_set_direction(settings, GPIOD_LINE_DIRECTION_OUTPUT);
+        gpiod_line_settings_set_output_value(settings, GPIOD_LINE_VALUE_ACTIVE);
+        gpiod_line_config_add_line_settings(config, offsets, 2, settings);
+        request = gpiod_chip_request_lines(chip, nullptr, config);
+    }
+    gpiod_line_config_free(config);
+    gpiod_line_settings_free(settings);
+    gpiod_chip_close(chip);
+    return request;
+}
+
+int panel_open(struct panel* p) {
+    const uint8_t mode = SPI_MODE_0;
+    const uint32_t speed = 8'000'000;
+    p->spi = open("/dev/spidev0.0", O_RDWR);
+    p->lines = p->spi < 0 ? nullptr : request_lines();
+    if (p->lines && ioctl(p->spi, SPI_IOC_WR_MODE, &mode) == 0 &&
+        ioctl(p->spi, SPI_IOC_WR_MAX_SPEED_HZ, &speed) == 0)
+        return 0;
+    if (p->lines)
+        gpiod_line_request_release(p->lines);
+    if (p->spi >= 0)
+        close(p->spi);
+    return -1;
+}
+
+// 명령 한 바이트: D/C를 내리고 보낸다
+int panel_command(struct panel* p, uint8_t command) {
+    if (gpiod_line_request_set_value(p->lines, DC, GPIOD_LINE_VALUE_INACTIVE) < 0)
+        return -1;
+    return spi_transfer(p->spi, &command, nullptr, 1);
+}
+
+// 데이터: D/C를 올리고 보낸다. 한 번에 4096바이트까지
+int panel_data(struct panel* p, const uint8_t* bytes, size_t len) {
+    if (gpiod_line_request_set_value(p->lines, DC, GPIOD_LINE_VALUE_ACTIVE) < 0)
+        return -1;
+    return spi_transfer(p->spi, bytes, nullptr, len);
+}
+```
+
+- **`request_lines`**: D/C와 리셋을 한 번에 출력으로 쥡니다. 처음 값은 둘 다 높음입니다(「libgpiod」의 [「여러 줄 한꺼번에 쓰기」](#/read/libgpiod/out-multi))
+- **`panel_command`와 `panel_data`**: 줄을 맞추고 나서 보냅니다. 이 장의 나머지 코드는 이 둘만 부릅니다
+- **받을 것이 없으면 `rx`에 `nullptr`**: 들어오는 바이트를 버립니다([「SPI_IOC_MESSAGE」](#/read/spidev/ap-message))
+- **명령과 거기 딸린 데이터는 `ioctl` 두 번이다**: 한 번의 `ioctl` 안에서는 D/C를 바꿀 틈이 없습니다. 그 사이에 CS가 올라갔다 내려오는데, 화면은 바이트의 경계에서라면 그것을 받아 줍니다. 커널의 드라이버도 같은 순서로 보냅니다
+- **속도는 8MHz로 시작한다**: 커널의 드라이버는 명령을 10MHz 아래로 보냅니다. 픽셀을 더 빨리 보내는 것은 [「한 프레임에 걸리는 시간」](#/read/spidev/dp-speed)에서 봅니다
+- **줄을 쥐지 못하면**: 다른 프로그램이나 커널의 드라이버가 그 GPIO를 쓰는 중입니다(「libgpiod」의 [「이미 쓰이는 줄」](#/read/libgpiod/rq-busy))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 화면이 아니라 화면의 규칙을 흉내 낸 것입니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 libgpiod 2.2.4의 머리 파일로 컴파일만 했습니다. D/C가 낮으면 명령이고 높으면 데이터라는 것, 여덟째 클럭이 오를 때 본다는 것, 클럭이 오를 때 데이터를 읽는다는 것, 바이트를 다 보낸 뒤에는 CS를 올렸다가 이어 갈 수 있다는 것은 Sitronix의 ST7789V 데이터시트(1.3판)에서 확인했습니다. 명령 한 바이트와 매개변수를 따로 보내고 그 사이에 D/C를 바꾸는 순서, 명령을 10MHz 아래로 보내는 것은 커널 6.12의 drm_mipi_dbi.c에서 읽었습니다. GPIO 25, 27, 18은 오버레이 문서의 gc9a01 항목에 적힌 배치입니다. 줄이 높게 붙었을 때 "아무 일도 없다"는 것은 흉내의 가정이고, 앞서 받은 명령이 있으면 그 데이터로 들어갑니다. {/* 확인 필요: ST7789 모듈에서 D/C를 일부러 GND와 3.3V에 묶어 두고 증상이 이 쪽의 설명과 같은지, 모드 3으로도 그려지는지, 명령과 매개변수 사이에 CS가 올라가도 되는지 볼 것. 모듈의 핀 이름과 3.3V 전원이 맞는지는 모듈 설명서로 */}
+</Note>
+
+## 정리
+
+- D/C 줄이 낮을 때 보낸 바이트는 명령이고, 높을 때 보낸 바이트는 그 명령의 데이터다
+- D/C는 SPI가 아니라 GPIO 줄이어서, 보내기 전에 libgpiod로 맞추고 `ioctl`은 명령과 데이터에 따로 부른다
+- 줄이 낮게 붙으면 픽셀이 명령으로 읽히고, 높게 붙으면 명령이 전해지지 않는다
+
+## 참고 문서
+
+- [Sitronix: ST7789V 데이터시트 1.3판(직렬 인터페이스, D/CX, 전송을 멈췄다 잇기)](https://dl.espressif.com/dl/schematics/LCD_ST7789.pdf)
+- [리눅스 커널 6.12: drivers/gpu/drm/drm_mipi_dbi.c(명령과 매개변수를 보내는 순서, 명령의 속도)](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/drm_mipi_dbi.c)
+- [Raspberry Pi 펌웨어: 오버레이 README(gc9a01: DC, RST, BL에 쓰는 GPIO)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

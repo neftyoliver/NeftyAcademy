@@ -1,0 +1,122 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '라즈베리파이의 SPI 켜기: config.txt의 한 줄, /dev/spidev0.0이라는 이름의 뜻, 쓸 권한';
+export const terms = [];
+
+라즈베리파이의 헤더에는 SPI 버스가 나와 있지만, 처음에는 꺼져 있습니다. 켜면 `/dev/spidev0.0` 같은 장치 파일이 생기고, 프로그램은 그 파일을 열어 장치와 주고받습니다. 이 쪽은 켜는 법과, 그 파일의 이름이 무엇을 뜻하는지를 봅니다.
+
+## 켜기
+
+```sh
+sudo raspi-config        # Interface Options에서 SPI를 켠다
+```
+
+```text
+dtparam=spi=on
+```
+
+- **두 길이 같은 일을 한다**: `raspi-config`의 메뉴는 `/boot/firmware/config.txt`에 아래의 한 줄을 넣어 줍니다. 손으로 넣어도 됩니다(「라즈베리파이 시작하기」의 [「raspi-config」](#/read/sbc-start/cfg-raspi-config))
+- **다시 켜야 적용된다**: `config.txt`는 켜질 때 읽힙니다
+- **헤더의 버스는 SPI0다**: 이 한 줄이 켜는 것은 헤더의 19번, 21번, 23번, 24번, 26번 핀에 나온 버스입니다([「핀과 CS 줄」](#/read/spidev/pi-pins))
+
+## 장치 파일의 이름
+
+```c
+// 장치 파일의 이름 spidevB.C 를 버스 번호와 칩 선택 번호로 푼다
+#define _POSIX_C_SOURCE 200809L
+#include <glob.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// dir 아래의 spidev* 를 찾아 늘어놓는다. 찾은 수를 돌려준다
+static int list_spidev(const char* dir) {
+    char pattern[160];
+    snprintf(pattern, sizeof pattern, "%s/spidev*", dir);
+    glob_t found;
+    if (glob(pattern, 0, nullptr, &found) != 0) {
+        printf("no spidev files: is SPI enabled?\n");
+        return 0;
+    }
+    int count = (int)found.gl_pathc;
+    for (int i = 0; i < count; ++i) {
+        const char* name = found.gl_pathv[i] + snprintf(nullptr, 0, "%s/", dir);
+        int bus, cs;
+        if (sscanf(name, "spidev%d.%d", &bus, &cs) == 2)
+            printf("%-10s  bus %d, chip select %d\n", name, bus, cs);
+    }
+    globfree(&found);
+    return count;
+}
+
+int main(void) {
+    // 실제로는 list_spidev("/dev") 다. 여기서는 흉내 낸 디렉터리를 만들어 돌린다
+    char dir[64], path[96];
+    snprintf(dir, sizeof dir, "/tmp/fake-dev-%ld", (long)getpid());
+    mkdir(dir, 0700);
+    list_spidev(dir);    // 아직 아무것도 없다
+
+    const char* const names[] = {"spidev0.0", "spidev0.1", "spidev1.0"};
+    for (int i = 0; i < 3; ++i) {
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        fclose(fopen(path, "w"));
+    }
+    list_spidev(dir);
+
+    for (int i = 0; i < 3; ++i) {
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        unlink(path);
+    }
+    rmdir(dir);
+}
+```
+
+```text
+no spidev files: is SPI enabled?
+spidev0.0   bus 0, chip select 0
+spidev0.1   bus 0, chip select 1
+spidev1.0   bus 1, chip select 0
+```
+
+- **`spidevB.C`**: B가 버스의 번호, C가 그 버스의 몇째 칩 선택인지입니다. `/dev/spidev0.1`은 0번 버스의 CE1에 이은 장치입니다
+- **파일 하나가 장치 하나다**: I2C에서는 버스 하나가 파일 하나이고 주소로 장치를 골랐습니다. SPI에서는 칩 선택마다 파일이 따로 있어서, 어느 파일을 여느냐가 곧 어느 장치와 말하느냐입니다(「I2C」의 [「/dev/i2c-N 열기」](#/read/i2c-dev/ap-open))
+- **SPI0를 켜면 둘이 생긴다**: 칩 선택이 둘이라 `spidev0.0`과 `spidev0.1`이 생깁니다. 장치가 달려 있든 아니든 생깁니다
+- **보기는 흉내 낸 디렉터리에서 돌렸다**: 프로그램이 임시 디렉터리에 빈 파일 셋을 만들어 이름을 풀어 봅니다. 실제로는 `/dev`를 넘깁니다
+
+## 켜졌는지 보기
+
+```sh
+ls -l /dev/spidev*       # 장치 파일이 생겼는가, 누가 쓸 수 있는가
+pinctrl get 7-11         # 다섯 핀이 SPI로 돌려졌는가
+```
+
+- **파일이 없으면**: `config.txt`의 줄이 주석으로 막혀 있지 않은지, 다시 켰는지 봅니다
+- **핀의 기능을 본다**: SPI가 켜지면 다섯 핀의 기능이 입력이나 출력이 아닌 것으로 바뀝니다(「libgpiod」의 [「pinctrl」](#/read/libgpiod/tl-pinctrl))
+- **장치가 있는지는 여기서 알 수 없다**: SPI에는 장치를 훑어 찾는 방법이 없습니다. 파일이 있다는 것은 버스가 켜졌다는 것뿐입니다([「I2C와 견주기」](#/read/spidev/bs-compare))
+
+## 권한
+
+- **spi 그룹**: 라즈베리파이 OS에서 `/dev/spidev*`는 root와 `spi` 그룹이 쓸 수 있게 되어 있습니다(「libgpiod」의 [「권한: gpio 그룹과 udev」](#/read/libgpiod/st-permission))
+- **Permission denied가 나면**: `groups`로 자기 그룹을 보고, 없으면 `sudo usermod -aG spi $USER` 뒤에 다시 로그인합니다
+- **sudo로 돌리지 않는다**: 프로그램 전체를 root로 돌리는 대신 그룹으로 풉니다
+
+## 누가 이 파일을 만드나
+
+- **컨트롤러의 드라이버와 spidev 드라이버**: 버스를 모는 것은 컨트롤러의 드라이버이고, 그 위에서 장치 파일을 내놓는 것이 `spidev`라는 드라이버입니다. 라즈베리파이 4까지는 컨트롤러의 드라이버가 `spi-bcm2835`이고, 5는 RP1이라는 칩의 SPI를 다른 드라이버가 몹니다(「라즈베리파이 시작하기」의 [「라즈베리파이 5의 RP1」](#/read/sbc-start/hdr-rp1))
+- **프로그램은 같다**: 어느 보드에서든 `/dev/spidevB.C`를 여는 코드는 그대로입니다
+- **다른 드라이버가 쥔 칩 선택에는 파일이 없다**: 화면이나 센서의 커널 드라이버가 어느 칩 선택을 맡으면, 그 자리의 `spidev` 파일은 생기지 않습니다([「커널 드라이버와의 관계」](#/read/spidev/kernel-drivers))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 임시 디렉터리에 빈 파일을 만들어 이름만 푼 것입니다. 실제 `/dev/spidev*`를 본 것이 아닙니다. `raspi-config`와 `dtparam=spi=on`, SPI0가 처음에는 꺼져 있고 칩 선택이 둘이라는 것, 드라이버의 이름(4까지는 spi-bcm2835, 5는 RP1의 것)은 라즈베리파이 문서의 SPI 절에서, `spidevB.C`의 B가 버스이고 C가 칩 선택이라는 것은 커널 문서 "SPI userspace API"에서 확인했습니다. `spi` 그룹은 라즈베리파이 OS의 udev 규칙(raspberrypi-sys-mods의 99-com.rules)에서 앞서 확인한 것입니다. {/* 확인 필요: 라즈베리파이에서 dtparam=spi=on 뒤에 ls -l /dev/spidev* 가 spidev0.0과 spidev0.1을 root:spi 로 보이는지, pinctrl get 7-11 이 무엇을 찍는지 볼 것. 라즈베리파이 5에서도 같은 이름인지(spidev0.0인지 다른 번호인지) */}
+</Note>
+
+## 정리
+
+- `dtparam=spi=on`으로 헤더의 SPI0를 켜면 `/dev/spidev0.0`과 `/dev/spidev0.1`이 생긴다
+- `spidevB.C`의 B는 버스, C는 칩 선택이고, 파일 하나가 장치 하나다
+- 파일이 있다는 것은 버스가 켜졌다는 것뿐이고, 장치가 달렸는지는 알려 주지 않는다
+
+## 참고 문서
+
+- [Raspberry Pi 문서: Raspberry Pi computer hardware(SPI 절: 켜기, 드라이버)](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html)
+- [커널 문서: SPI userspace API(/dev/spidevB.C)](https://docs.kernel.org/spi/spidev.html)

@@ -1,0 +1,92 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '서버의 공개 키를 해시로 고정하는 PINNEDPUBLICKEY, 핀 구하기, 90번 오류, 예비 핀과 키를 바꿀 때';
+export const terms = ['CURLOPT_PINNEDPUBLICKEY'];
+
+CA 확인은 "믿는 CA 가운데 누구든 서명했으면 통과"입니다. 기기가 내 서버 하나와만 이야기한다면 한 걸음 더 좁힐 수 있습니다. 서버의 공개 키가 꼭 이것이어야 한다고 못 박는 것입니다. 이것을 공개 키 고정(pinning)이라고 합니다. 예제는 [「인증서 확인」](#/read/libcurl/tl-verify)의 TLS 서버를 씁니다.
+
+## 핀 구하기
+
+```sh
+$ openssl x509 -in server.pem -noout -pubkey \
+    | openssl pkey -pubin -outform der \
+    | openssl dgst -sha256 -binary | openssl enc -base64
+8uvjpHDBQkCkcbdhFb+1Gh6TnIeJiOGgJT2KfRcGdts=
+```
+
+- **공개 키의 SHA-256을 base64로 쓴다**: 인증서에서 공개 키를 꺼내 DER로 바꾸고, SHA-256 해시를 base64로 적은 것이 핀입니다. 앞에 `sha256//`을 붙여 libcurl에 줍니다
+- **내가 만든 키라면 값이 다르다**: 이 값은 이 책의 시험 서버 키의 것입니다. 직접 만든 `server.pem`이라면 위 명령으로 자기 값을 구합니다
+- **돌아가는 서버에서도 구할 수 있다**: `openssl s_client -connect 호스트:443`으로 받은 인증서를 같은 관에 넣습니다. 다만 그 순간 가로채이지 않았다고 믿을 수 있는 망에서 구합니다
+
+## 고정하기
+
+```c pkg=libcurl httpsd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+static void get(CURL *h, const char *pin, const char *what)
+{
+    char err[CURL_ERROR_SIZE];
+    curl_easy_setopt(h, CURLOPT_ERRORBUFFER, err);
+    curl_easy_setopt(h, CURLOPT_PINNEDPUBLICKEY, pin);
+    CURLcode rc = curl_easy_perform(h);
+    printf("%s: %d %s\n", what, (int)rc, rc ? err : "성공");
+    curl_easy_setopt(h, CURLOPT_ERRORBUFFER, NULL);     /* err가 곧 사라진다 */
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "https://127.0.0.1:8766/hello.txt");
+    curl_easy_setopt(h, CURLOPT_CAINFO, "ca.pem");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+
+    get(h, "sha256//8uvjpHDBQkCkcbdhFb+1Gh6TnIeJiOGgJT2KfRcGdts=", "맞는 핀");
+    get(h, "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "틀린 핀");
+    get(h, "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=;"
+           "sha256//8uvjpHDBQkCkcbdhFb+1Gh6TnIeJiOGgJT2KfRcGdts=", "둘 중 하나");
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+맞는 핀: 0 성공
+틀린 핀: 90 SSL: public key does not match pinned public key
+둘 중 하나: 0 성공
+```
+
+- **고정은 확인에 더하는 것이다**: CA 확인과 이름 확인을 통과한 뒤에, 서버의 공개 키가 핀과 같은지 한 번 더 봅니다. 다르면 90(`CURLE_SSL_PINNEDPUBKEYNOTMATCH`)입니다
+- **핀은 세미콜론으로 여럿 줄 수 있다**: 그 가운데 하나만 맞으면 통과합니다. 셋째 요청은 틀린 핀이 앞에 있어도 둘째 핀이 맞아서 통과했습니다
+- **인증서가 아니라 키를 고정한다**: 인증서를 새로 받아도 같은 키를 쓰면 핀은 그대로입니다. 새 키로 받으면 핀이 바뀝니다
+
+## 키를 바꿀 때를 대비하기
+
+- **예비 핀을 함께 넣는다**: 다음에 쓸 키를 미리 만들어 두고, 그 핀을 지금의 핀과 함께 펌웨어에 넣습니다. 서버가 키를 바꿔도 기기는 붙습니다
+- **고정은 양날의 칼이다**: 서버의 키가 사고로 바뀌거나 잃어버리면, 핀만 아는 기기는 영영 붙지 못합니다. 핀을 고칠 길(다른 경로의 업데이트, 고정을 끄는 설정)을 남겨 둔 뒤에 씁니다
+- **공용 서비스에는 쓰지 않는 편이 낫다**: 내가 키를 관리하지 않는 서버는 언제 키를 바꿀지 모릅니다. 내 서버와 내 기기 사이에서 씁니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1(LibreSSL 3.3.6)과 TLS 시험 서버로 돌린 것이고, 핀은 위의 openssl 명령(맥의 OpenSSL 4.1)으로 구한 그 서버 키의 값입니다. 핀의 꼴과 세미콜론으로 여럿 주는 것은 libcurl 8.7.1의 설명서(CURLOPT_PINNEDPUBLICKEY)를 따랐습니다.
+</Note>
+
+## 정리
+
+- 핀은 서버 공개 키의 SHA-256을 base64로 적은 것이고, `sha256//`을 붙여 `CURLOPT_PINNEDPUBLICKEY`에 준다
+- 고정은 CA 확인에 더해지는 검사다. 다르면 90이고, 세미콜론으로 여럿 주면 하나만 맞아도 된다
+- 키를 바꿀 때를 대비해 예비 핀과 핀을 고칠 길을 두고, 내가 관리하는 서버에만 쓴다
+
+## 참고 문서
+
+- [CURLOPT_PINNEDPUBLICKEY](https://curl.se/libcurl/c/CURLOPT_PINNEDPUBLICKEY.html)

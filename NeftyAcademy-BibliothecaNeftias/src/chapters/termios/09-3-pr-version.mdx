@@ -1,0 +1,148 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '약속을 고쳐도 옛 장치와 통하게: 꼬리표와 길이를 붙인 칸, 모르는 칸 건너뛰기, 판 묻기';
+export const terms = [];
+
+통신 약속은 한 번 정하면 끝나지 않습니다. 칸이 하나 더 필요해지고, 값의 폭이 모자라게 됩니다. 그때 두 쪽의 프로그램을 한꺼번에 바꿀 수 있으면 좋겠지만, 장치는 현장에 나가 있고 펌웨어는 판이 여럿입니다. 처음 정할 때 몇 가지를 해 두면 나중에 고쳐도 옛것과 새것이 통합니다.
+
+## 모르는 칸을 건너뛴다
+
+```c
+// 꼬리표와 길이를 붙인 칸으로 메시지를 짠다: 모르는 칸은 건너뛰고 읽는다
+#include <stdint.h>
+#include <stdio.h>
+
+enum { TAG_TEMP = 1, TAG_HUMIDITY = 2, TAG_BATTERY = 3 };   // 3은 2판에서 더했다
+
+typedef struct {
+    int temp_tenths, humidity, battery_mv;
+    bool has_battery;
+} Reading;
+
+// 칸 하나: 꼬리표 1바이트, 길이 1바이트, 값. 수는 낮은 바이트부터 적는다
+static size_t put_field(uint8_t* out, uint8_t tag, uint8_t len, uint32_t value) {
+    out[0] = tag;
+    out[1] = len;
+    for (uint8_t i = 0; i < len; ++i)
+        out[2 + i] = (uint8_t)(value >> (8 * i));
+    return 2u + len;
+}
+
+// 아는 꼬리표만 읽고 모르는 것은 길이만큼 건너뛴다. 칸이 틀 밖으로 나가면 false
+static bool parse(const uint8_t* in, size_t len, bool knows_battery, Reading* r) {
+    *r = (Reading){.battery_mv = 0, .has_battery = false};
+    size_t at = 0;
+    while (at < len) {
+        if (at + 2 > len || at + 2 + in[at + 1] > len)
+            return false;
+        const uint8_t tag = in[at], n = in[at + 1];
+        uint32_t value = 0;
+        for (uint8_t i = 0; i < n && i < 4; ++i)
+            value |= (uint32_t)in[at + 2 + i] << (8 * i);
+        if (tag == TAG_TEMP && n == 2) {
+            r->temp_tenths = (int16_t)value;
+        } else if (tag == TAG_HUMIDITY && n == 1) {
+            r->humidity = (int)value;
+        } else if (tag == TAG_BATTERY && n == 2 && knows_battery) {
+            r->battery_mv = (int)value;
+            r->has_battery = true;
+        } else {
+            printf("    skipped field %u (%u bytes)\n", (unsigned)tag, (unsigned)n);
+        }
+        at += 2u + n;
+    }
+    return true;
+}
+
+static void show(const char* who, const uint8_t* msg, size_t len,
+                 bool knows_battery) {
+    Reading r;
+    printf("  %s\n", who);
+    if (!parse(msg, len, knows_battery, &r)) {
+        printf("    malformed\n");
+        return;
+    }
+    printf("    %d tenths, %d %%", r.temp_tenths, r.humidity);
+    if (r.has_battery)
+        printf(", battery %d mV\n", r.battery_mv);
+    else
+        printf(", battery unknown\n");
+}
+
+int main(void) {
+    uint8_t v1[16], v2[16];
+    size_t n1 = put_field(v1, TAG_TEMP, 2, 215);
+    n1 += put_field(v1 + n1, TAG_HUMIDITY, 1, 40);
+    size_t n2 = put_field(v2, TAG_TEMP, 2, 215);
+    n2 += put_field(v2 + n2, TAG_BATTERY, 2, 3712);        // 새 칸이 가운데에 꼈다
+    n2 += put_field(v2 + n2, TAG_HUMIDITY, 1, 40);
+
+    printf("message from an old device, %zu bytes\n", n1);
+    show("read by an old program", v1, n1, false);
+    show("read by a new program", v1, n1, true);
+    printf("message from a new device, %zu bytes\n", n2);
+    show("read by an old program", v2, n2, false);
+    show("read by a new program", v2, n2, true);
+}
+```
+
+```text
+message from an old device, 7 bytes
+  read by an old program
+    215 tenths, 40 %, battery unknown
+  read by a new program
+    215 tenths, 40 %, battery unknown
+message from a new device, 11 bytes
+  read by an old program
+    skipped field 3 (2 bytes)
+    215 tenths, 40 %, battery unknown
+  read by a new program
+    215 tenths, 40 %, battery 3712 mV
+```
+
+- **칸마다 꼬리표와 길이가 있다**: 값 앞에 "이것이 무엇인가"와 "몇 바이트인가"를 적었습니다. 읽는 쪽은 꼬리표를 보고 제 변수에 담습니다
+- **옛 프로그램이 새 메시지를 읽었다**: 배터리 칸은 모르는 꼬리표지만 길이가 있으므로 그만큼 건너뛰고 다음 칸을 읽었습니다. 온도와 습도는 제대로 나왔습니다
+- **새 프로그램이 옛 메시지를 읽었다**: 배터리 칸이 없으므로 "모른다"로 두었습니다. 없는 칸에 0을 넣으면 0V라는 값과 구분할 수 없습니다
+- **칸의 순서가 달라져도 된다**: 새 칸이 가운데에 끼어 있었지만 문제가 없었습니다. 자리로 읽지 않고 꼬리표로 읽기 때문입니다
+- **칸이 틀 밖으로 나가면 버린다**: 길이가 깨지면 메시지 끝을 넘어 읽게 됩니다. 보기는 칸마다 남은 길이와 견줍니다
+
+## 자리로 읽는 메시지라면
+
+- **뒤에만 붙인다**: 꼬리표 없이 자리로 읽는 메시지는 가운데에 칸을 넣을 수 없습니다. 새 칸은 맨 뒤에 붙입니다
+- **받는 쪽은 길이가 길어도 받아들인다**: 아는 데까지만 읽고 남은 것은 버립니다. 길이가 딱 맞아야 받아들이는 프로그램은 새 칸이 붙는 순간 통하지 않게 됩니다([「길이 접두」](#/read/termios/fr-length))
+- **빈자리를 미리 둔다**: 쓰지 않는 바이트를 0으로 채워 두고, 받는 쪽은 그 값을 보지 않기로 약속합니다. 나중에 그 자리에 뜻을 줍니다
+- **깃발 바이트의 남는 비트도 마찬가지다**: 보내는 쪽은 0으로 두고 받는 쪽은 무시합니다
+
+## 판을 묻는다
+
+- **이어지면 먼저 판을 묻는다**: 약속의 판과 펌웨어의 판을 답하는 명령을 처음부터 넣어 둡니다. 이 명령의 모양만은 영영 바꾸지 않습니다
+- **판 대신 "할 줄 아는 것"을 묻기도 한다**: 판 번호보다 기능의 목록이 오래 갑니다. 판 3이 무엇을 뜻하는지는 잊혀도 "배터리 칸을 안다"는 그대로입니다
+- **모르는 명령에는 모른다고 답한다**: 아무 답도 하지 않으면 묻는 쪽은 시간 초과와 구분할 수 없습니다. "그 명령은 모른다"는 답을 약속에 넣어 둡니다([「요청과 응답, 재시도」](#/read/termios/pr-request))
+- **새 쪽이 옛 쪽에 맞춘다**: 판을 알았으면 건너편이 아는 것만 보냅니다
+
+## 고치지 말 것
+
+| 하지 말 것 | 생기는 일 |
+|---|---|
+| 꼬리표나 명령 번호를 다른 뜻으로 다시 쓴다 | 옛 쪽이 새 뜻을 옛 뜻으로 읽는다 |
+| 칸의 단위를 바꾼다 | 값이 그럴듯해서 아무도 모른다 |
+| 칸의 길이를 바꾼다 | 자리로 읽는 쪽이 모두 어긋난다 |
+| 틀의 모양을 바꾼다 | 판을 물을 수도 없게 된다 |
+
+- **없애지 않고 더한다**: 쓰지 않게 된 꼬리표는 비워 두고 새 번호를 씁니다. 단위를 바꾸고 싶으면 새 칸을 만듭니다
+- **틀은 처음에 넉넉히 정한다**: 길이 칸의 폭, 검사 값의 종류는 나중에 바꾸기가 가장 어렵습니다([「체크섬과 CRC」](#/read/termios/fr-checksum))
+- **약속을 글로 적어 둔다**: 칸마다 꼬리표, 길이, 단위, 바이트 순서, 처음 들어간 판을 표로 남깁니다. 두 쪽의 코드가 이 표에서 나오게 합니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 메시지를 배열에 지어 놓고 읽은 것입니다. 포트도 진짜 장치도 쓰지 않았습니다. 꼬리표와 길이와 값으로 칸을 짜는 방식은 여러 통신 약속에서 쓰는 것이고, 보기의 꼬리표 번호와 칸은 설명하려고 제가 정한 것입니다. 새 칸을 더하는 것은 안전하고, 없앤 칸의 번호는 다시 쓰지 않는다는 규칙은 Protocol Buffers의 문서에도 같은 꼴로 적혀 있습니다. 나머지 요령은 일반적인 권고이고 규격이 아닙니다. {/* 확인 필요: 실제 장치의 펌웨어 판 둘을 두고 parse가 양쪽 메시지를 다 읽는지 볼 것. 마이크로컨트롤러 쪽에서 꼬리표 방식이 차지하는 코드와 메모리가 감당할 만한지도 */}
+</Note>
+
+## 정리
+
+- 칸마다 꼬리표와 길이를 붙이면, 옛 프로그램이 모르는 칸을 건너뛰고 나머지를 읽을 수 있다
+- 자리로 읽는 메시지는 뒤에만 붙이고, 받는 쪽은 긴 메시지를 받아들이며, 빈자리는 0으로 두고 무시한다
+- 꼬리표와 단위와 틀의 모양은 다시 쓰거나 바꾸지 않고, 판을 묻는 명령은 처음부터 넣어 둔다
+
+## 참고 문서
+
+- [Protocol Buffers 문서: Language Guide (proto3)(칸을 더하고 없앨 때의 규칙: 번호를 다시 쓰지 않는다)](https://protobuf.dev/programming-guides/proto3/)

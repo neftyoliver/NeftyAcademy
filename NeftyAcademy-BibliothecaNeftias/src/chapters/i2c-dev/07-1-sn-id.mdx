@@ -1,0 +1,124 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'BME280 붙이기와 칩 ID 확인: 주소, ID 레지스터, 닮은 칩 BMP280, 처음 상태로 돌리기';
+export const terms = [];
+
+이 장은 센서 하나를 처음부터 끝까지 다룹니다. Bosch의 BME280은 온도, 기압, 습도를 재는 센서이고, 앞 장들에서 보기로 써 온 그 칩입니다. 차례는 이렇습니다. 맞는 칩인지 확인하고(이 쪽), 설정을 쓰고, 칩마다 다른 보정 계수를 읽고, 날 값을 단위가 있는 값으로 계산하고, 그 일을 주기적으로 되풀이합니다. 다른 센서도 거의 같은 차례를 밟습니다.
+
+## 붙이기
+
+| 모듈의 핀 | 라즈베리파이의 핀 | 하는 일 |
+| --- | --- | --- |
+| VIN 또는 VCC | 1번(3.3V) | 전원 |
+| GND | 6번(GND) | 0V |
+| SDA | 3번(GPIO2) | 데이터 |
+| SCL | 5번(GPIO3) | 클럭 |
+
+- **3.3V로 준다**: 칩은 1.71V에서 3.6V까지의 전원을 받습니다. 모듈 가운데는 5V를 받아 낮추는 부품을 얹은 것도 있지만, 라즈베리파이에는 3.3V 핀에 잇습니다. 그래야 신호선도 3.3V까지만 올라갑니다([「3.3V와 5V 섞기」](#/read/i2c-dev/tr-level))
+- **주소는 0x76 아니면 0x77**: 칩의 SDO 핀이 GND에 이어져 있으면 0x76, 전원 쪽에 이어져 있으면 0x77입니다. 모듈은 이 핀을 어느 한쪽에 미리 이어 둡니다. 띄워 두면 주소가 정해지지 않는다고 데이터시트가 적습니다
+- **CSB 핀은 전원 쪽에**: 이 칩은 SPI로도 말합니다. CSB 핀이 전원 쪽에 이어져 있어야 I2C로 말하고, 한 번이라도 낮아지면 전원을 다시 켤 때까지 I2C를 닫습니다. 핀이 여섯 개인 모듈에서 CSB를 건드렸다면 이것부터 봅니다
+
+## 찾기
+
+- **`i2cdetect -y 1`**: 표의 70 줄에 `76`이나 `77`이 보이면 그 주소에서 장치가 대답한 것입니다([「i2cdetect」](#/read/i2c-dev/tl-detect))
+- **보이지 않으면**: 배선, 전원, 버스 번호의 차례로 봅니다([「응답이 없다」](#/read/i2c-dev/tr-nack))
+- **보인다고 그 칩인 것은 아니다**: 주소는 대답하는 장치가 있다는 것만 알려 줍니다. 무슨 칩인지는 물어봐야 압니다
+
+## ID 레지스터
+
+- **0xD0을 읽으면 0x60**: BME280의 `id` 레지스터는 늘 0x60을 돌려줍니다([「데이터시트의 레지스터 표」](#/read/i2c-dev/rg-map))
+- **명령으로**: `i2cget -y 1 0x76 0xd0`이 `0x60`을 찍으면 맞는 칩입니다([「i2cget과 i2cset」](#/read/i2c-dev/tl-get-set))
+- **0x58이면 BMP280**: 습도를 재지 못하는 형제 칩입니다. 주소가 같고 온도와 기압 쪽의 레지스터도 거의 같아서, 주소만 보아서는 가릴 수 없습니다. BME280이라고 팔린 모듈에 이 칩이 얹혀 있었다는 이야기가 드물지 않습니다
+
+```c
+// 칩 ID로 무슨 칩인지 가려낸다
+#include <stdint.h>
+#include <stdio.h>
+
+enum chip { CHIP_UNKNOWN, CHIP_BME280, CHIP_BMP280 };
+
+static enum chip identify(uint8_t id) {
+    switch (id) {
+    case 0x60:
+        return CHIP_BME280;    // 온도, 기압, 습도
+    case 0x58:
+        return CHIP_BMP280;    // 온도, 기압. 습도가 없다
+    default:
+        return CHIP_UNKNOWN;
+    }
+}
+
+int main(void) {
+    const uint8_t seen[] = {0x60, 0x58, 0x00, 0xFF};
+    for (size_t i = 0; i < sizeof seen / sizeof seen[0]; ++i) {
+        const char* what = "모르는 칩이다. 주소와 배선을 다시 본다";
+        switch (identify(seen[i])) {
+        case CHIP_BME280:
+            what = "BME280";
+            break;
+        case CHIP_BMP280:
+            what = "BMP280: 습도는 재지 못한다";
+            break;
+        default:
+            break;
+        }
+        printf("0x%02X  %s\n", seen[i], what);
+    }
+}
+```
+
+```text
+0x60  BME280
+0x58  BMP280: 습도는 재지 못한다
+0x00  모르는 칩이다. 주소와 배선을 다시 본다
+0xFF  모르는 칩이다. 주소와 배선을 다시 본다
+```
+
+- **아는 값만 받아들인다**: 0x60이 아니면 이 장의 코드는 맞지 않습니다. 모르는 값이 나왔는데 그대로 나아가면, 엉뚱한 칩의 레지스터에 설정을 쓰게 됩니다([「함부로 훑으면 안 되는 이유」](#/read/i2c-dev/tl-caution))
+- **0x00이나 0xFF**: 어느 칩의 ID도 아닌 값입니다. 신호가 온전하지 않았거나 다른 장치가 대답한 것일 수 있으므로, 배선과 주소를 다시 봅니다([「풀업과 배선 길이」](#/read/i2c-dev/tr-pullup))
+
+## 프로그램에서 확인하기
+
+```c nocheck frag
+#include <stddef.h>
+#include <stdint.h>
+
+int reg_read(int fd, int address, uint8_t reg, uint8_t* buf, size_t len);
+
+// 0x76과 0x77을 차례로 물어 BME280을 찾는다. 찾으면 그 주소, 없으면 -1
+int find_bme280(int fd) {
+    static const int candidates[] = {0x76, 0x77};
+    for (size_t i = 0; i < 2; ++i) {
+        uint8_t id;
+        if (reg_read(fd, candidates[i], 0xD0, &id, 1) == 0 && id == 0x60)
+            return candidates[i];
+    }
+    return -1;
+}
+```
+
+- **`reg_read`는 앞 장의 그 함수다**: 레지스터 번호를 쓰고 반복 시작으로 이어서 읽습니다([「레지스터 읽기 패턴」](#/read/i2c-dev/rg-read))
+- **읽기가 실패한 것과 값이 다른 것은 다른 일이다**: 실패는 그 주소에 대답하는 장치가 없다는 것이고, 값이 다른 것은 다른 칩이 있다는 것입니다. 사람에게 알릴 때는 둘을 나눠 알립니다([「오류 값 읽기」](#/read/i2c-dev/ap-errors))
+- **시작할 때 한 번이면 된다**: ID는 바뀌지 않습니다. 프로그램을 시작하며 한 번 확인합니다
+
+## 처음 상태로 돌리기
+
+- **`reset`에 0xB6을 쓴다**: 0xE0번 레지스터에 0xB6을 쓰면 전원을 껐다 켠 것과 같은 일이 벌어집니다. 다른 값은 아무 일도 하지 않습니다
+- **왜 돌리나**: 프로그램이 죽었다 다시 떠도 센서의 전원은 그대로라서, 앞의 실행이 써 둔 설정이 남아 있습니다. 돌리고 시작하면 늘 같은 상태에서 출발합니다([「비트 필드 고치기」](#/read/i2c-dev/rg-bits))
+- **돌린 뒤에는 기다린다**: 켜져서 말을 받기까지 2ms가 걸립니다. 그 뒤에도 `status`(0xF3)의 0번 비트 `im_update`가 1인 동안은 칩이 보정 계수를 레지스터로 옮겨 싣는 중입니다. 0이 되면 읽습니다
+- **돌린 뒤에는 잠들어 있다**: 켜진 직후의 칩은 재지 않고 잠들어 있습니다. 잠든 동안에도 레지스터는 모두 읽고 쓸 수 있습니다. 깨워서 재게 하는 것이 다음 쪽의 일입니다
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, ID는 손으로 넣은 값입니다. 둘째 코드는 조각이라 컴파일만 했습니다. 전원의 범위, SDO와 주소, CSB와 I2C, `id`의 값 0x60, `reset`의 0xB6, 시작에 걸리는 2ms, `im_update`의 뜻, 잠든 동안에도 레지스터를 읽을 수 있다는 것은 Bosch의 BME280 데이터시트 1.6판에서 확인했습니다. BMP280의 ID 0x58은 그 칩의 데이터시트 1.26판에서 보았습니다. BMP280이 BME280으로 팔린다는 것은 아두이노 게시판의 글을 비롯한 여러 경험담에서 본 것입니다. 표의 모듈 핀 이름은 흔한 것을 적었고 모듈마다 조금씩 다릅니다. {/* 확인 필요: BME280 모듈을 라즈베리파이에 붙여 i2cdetect에 76(또는 77)이 보이는지, i2cget -y 1 0x76 0xd0이 0x60을 찍는지 볼 것. reset에 0xB6을 쓴 뒤 im_update가 실제로 1로 읽히는 순간이 있는지도 */}
+</Note>
+
+## 정리
+
+- 주소가 대답한다고 맞는 칩은 아니다. 0xD0번 레지스터를 읽어 0x60인지 확인하고, 0x58이면 습도가 없는 BMP280이다
+- ID 확인은 시작할 때 한 번 하고, 모르는 값이면 더 나아가지 않는다
+- 0xE0에 0xB6을 써서 처음 상태로 돌리고, 2ms와 `im_update`를 기다린 뒤에 다음 일을 한다
+
+## 참고 문서
+
+- [Bosch Sensortec: BME280 데이터시트 1.6판(전원, 주소, 인터페이스 고르기, id와 reset, status)](https://cdn.sparkfun.com/assets/5/3/0/f/7/BME280_Datasheet.pdf)
+- [Arduino Forum: I2C-BME280/BMP280 works with bmp.begin(0x76,0x58)(ID가 0x58로 읽힌 모듈의 경험담)](https://forum.arduino.cc/t/solved-i2c-bme280-bmp280-works-with-bmp-begin-0x76-0x58/689445)

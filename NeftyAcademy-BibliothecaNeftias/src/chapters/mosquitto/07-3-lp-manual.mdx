@@ -1,0 +1,206 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'mosquitto_loop를 내 루프에서 부르기: 다음 할 일까지만 기다리기, 끊겼을 때 내가 다시 걸기';
+export const terms = [];
+
+스레드를 쓰지 않고도 재면서 받을 수 있습니다. 내 프로그램의 루프 안에서 `mosquitto_loop`를 한 번씩 불러 주면 됩니다. 한 번 부르면 정한 시간까지 네트워크를 돌보고 돌아옵니다. 그 사이사이에 내 일을 합니다. 스레드가 하나라서 잠글 것이 없고, 일의 차례가 눈에 보입니다. 대신 다시 붙는 일은 내가 해야 합니다.
+
+## 재면서 받기
+
+```c nocheck pkg=libmosquitto
+#define _POSIX_C_SOURCE 200809L
+#include <mosquitto.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+struct app {
+    bool ready;         /* 붙어서 구독까지 되었다 */
+};
+
+static long long now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void on_connect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)obj;
+    printf("  connected, rc %d\n", rc);
+    if (rc == 0) {
+        mosquitto_subscribe(mosq, NULL, "demo/manual/temp", 0);
+    }
+}
+
+static void on_subscribe(struct mosquitto *mosq, void *obj, int mid,
+                         int qos_count, const int *granted_qos)
+{
+    (void)mosq;
+    (void)mid;
+    (void)qos_count;
+    (void)granted_qos;
+    ((struct app *)obj)->ready = true;
+}
+
+static void on_disconnect(struct mosquitto *mosq, void *obj, int rc)
+{
+    (void)mosq;
+    ((struct app *)obj)->ready = false;
+    printf("  disconnected, rc %d\n", rc);
+}
+
+static void on_message(struct mosquitto *mosq, void *obj,
+                       const struct mosquitto_message *message)
+{
+    (void)mosq;
+    (void)obj;
+    printf("  received %.*s\n", message->payloadlen,
+           (const char *)message->payload);
+}
+
+int main(int argc, char **argv)
+{
+    int port = argc > 1 ? atoi(argv[1]) : 1883;
+    int ticks = argc > 2 ? atoi(argv[2]) : 5;
+    long long period = argc > 3 ? atoi(argv[3]) : 200;     /* 밀리초 */
+    struct app app = {.ready = false};
+
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    mosquitto_lib_init();
+    struct mosquitto *mosq = mosquitto_new("lp-manual", true, &app);
+    mosquitto_connect_callback_set(mosq, on_connect);
+    mosquitto_subscribe_callback_set(mosq, on_subscribe);
+    mosquitto_disconnect_callback_set(mosq, on_disconnect);
+    mosquitto_message_callback_set(mosq, on_message);
+    if (mosquitto_connect(mosq, "localhost", port, 60) != MOSQ_ERR_SUCCESS) {
+        fprintf(stderr, "cannot connect\n");
+        return 1;
+    }
+    while (!app.ready) {                    /* 첫 연결과 구독을 기다린다 */
+        mosquitto_loop(mosq, 100, 1);
+    }
+
+    long long next_tick = now_ms() + period;
+    long long next_retry = 0;
+    int tick = 0;
+
+    while (tick < ticks) {
+        long long wait = next_tick - now_ms();
+
+        if (wait > 0) {
+            /* 다음 할 일까지만 네트워크를 돌본다 */
+            int rc = mosquitto_loop(mosq, (int)wait, 1);
+
+            if (rc != MOSQ_ERR_SUCCESS && now_ms() >= next_retry) {
+                /* 끊겼다: 1초에 한 번만 다시 걸어 본다 */
+                rc = mosquitto_reconnect(mosq);
+                printf("  reconnect: %s\n", mosquitto_strerror(rc));
+                next_retry = now_ms() + 1000;
+            } else if (rc != MOSQ_ERR_SUCCESS) {
+                nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL);
+            }
+            continue;
+        }
+
+        /* 내 일: 재고 발행한다 */
+        tick++;
+        next_tick += period;
+        char text[16];
+        int length = snprintf(text, sizeof text, "%.1f", 20.0 + 0.3 * tick);
+        int rc = mosquitto_publish(mosq, NULL, "demo/manual/temp", length, text,
+                                   0, false);
+        printf("tick %d: %s %s\n", tick, text,
+               rc == MOSQ_ERR_SUCCESS ? "sent" : "not sent");
+    }
+
+    for (int i = 0; i < 5; i++) {
+        mosquitto_loop(mosq, 20, 1);        /* 마지막 것이 돌아올 틈 */
+    }
+    mosquitto_disconnect(mosq);
+    mosquitto_destroy(mosq);
+    mosquitto_lib_cleanup();
+    return 0;
+}
+```
+
+```text
+  connected, rc 0
+tick 1: 20.3 sent
+  received 20.3
+tick 2: 20.6 sent
+  received 20.6
+tick 3: 20.9 sent
+  received 20.9
+tick 4: 21.2 sent
+  received 21.2
+tick 5: 21.5 sent
+  received 21.5
+  disconnected, rc 0
+```
+
+- **`mosquitto_loop(mosq, 시간, 1)`이 한 차례를 돈다**: 소켓에 읽을 것이 생기거나 정한 밀리초가 지나면 돌아옵니다. 그 안에서 읽고, 콜백을 부르고, 남은 것을 쓰고, 핑을 살핍니다
+- **기다릴 시간을 다음 할 일까지로 준다**: 보기는 다음 눈금까지 남은 밀리초를 줍니다. 메시지가 오면 일찍 깨어나고, 다시 남은 시간을 셈해 또 부릅니다. 0.2초마다의 눈금이 밀리지 않습니다
+- **`sleep`으로 쉬지 않는다**: 쉬는 동안에는 받지도 못하고 핑도 못 보냅니다. 쉬는 자리에 `mosquitto_loop`를 둡니다. 기다리면서 네트워크를 돌보는 것입니다
+- **눈금은 흐른 시간이 아니라 정해 둔 시각으로 잡는다**: `next_tick += period`입니다. 일이 조금 늦어도 다음 눈금이 따라서 밀리지 않습니다. 시계는 단조 시계를 씁니다(「측정값 다루기」의 [「단조 시계와 벽시계」](#/read/sbc-measure/tm-clock))
+- **콜백은 `mosquitto_loop`의 안에서 불린다**: `received`의 줄이 그것입니다. 내 일과 콜백이 같은 스레드에서 번갈아 돌아서, 함께 만지는 것을 잠그지 않아도 됩니다
+- **얼마나 자주 불러야 하나**: 헤더는 자주 부르라고만 적습니다. 받는 것이 늦어도 되는 만큼, 그리고 keep-alive보다는 훨씬 짧게입니다. 보기처럼 기다릴 시간을 주어 부르면 따로 걱정할 것이 없습니다
+
+## 끊겼을 때
+
+보기를 따로 띄운 브로커에 붙여 0.5초마다 열두 번 발행하게 하고, 도중에 브로커를 2초쯤 껐다 켰습니다.
+
+```text
+tick 3: 20.9 sent
+  received 20.9
+  disconnected, rc 7
+  reconnect: Connection refused
+tick 4: 21.2 not sent
+tick 5: 21.5 not sent
+  reconnect: Connection refused
+tick 6: 21.8 not sent
+tick 7: 22.1 not sent
+  reconnect: Connection refused
+tick 8: 22.4 not sent
+tick 9: 22.7 not sent
+  reconnect: No error.
+  connected, rc 0
+tick 10: 23.0 sent
+  received 23.0
+```
+
+- **`mosquitto_loop`는 다시 붙지 않는다**: 끊기면 0이 아닌 값을 돌려줄 뿐입니다. `mosquitto_loop_forever`가 해 주던 일을 내가 합니다
+- **돌려준 값을 본다**: 0이 아니면 `mosquitto_reconnect`를 부릅니다. 앞서 준 주소와 포트로 다시 겁니다
+- **다시 거는 사이를 둔다**: 보기는 1초에 한 번만 겁니다. 끊긴 동안 `mosquitto_loop`는 기다리지 않고 바로 돌아오므로, 사이를 두지 않으면 루프가 CPU를 다 쓰며 헛돕니다. 보기는 그때 20밀리초씩 쉽니다
+- **내 일은 끊긴 동안에도 돈다**: 눈금은 계속 갔고, 발행은 `not sent`가 되었습니다. QoS 0의 발행은 붙어 있지 않으면 `MOSQ_ERR_NO_CONN`을 돌려줍니다. 그 값을 버릴지 쌓아 둘지는 내 프로그램이 정합니다([「끊긴 동안 쌓아 두기」](#/read/mosquitto/rc-offline))
+- **다시 붙으면 연결 콜백이 불린다**: 구독을 거기에서 하니 `received`가 다시 나옵니다([「다시 구독」](#/read/mosquitto/rc-resubscribe))
+
+## 곱게 끝내기
+
+- **끝낼 때를 내가 정할 수 있다**: 루프가 내 것이라 조건을 내가 봅니다. 보기는 눈금의 수로 끝냅니다. 신호를 받으면 표시를 세워 두고 루프의 조건에서 보는 식으로 Ctrl+C에도 작별 인사를 하고 끝낼 수 있습니다
+- **끝내기 전에 조금 더 돌린다**: 마지막에 보낸 것이 나가고 돌아올 틈을 줍니다. QoS 1, 2로 보냈다면 발행 콜백을 세어 기다립니다([「메시지 ID와 완료 콜백」](#/read/mosquitto/pb-mid))
+- **`mosquitto_disconnect`를 부르고 없앤다**
+
+## 지킬 것
+
+- **콜백 안에서 `mosquitto_loop`를 부르지 않는다**: 헤더가 금합니다
+- **`mosquitto_connect_async`와 함께 쓰지 않는다**: 헤더는 `mosquitto_loop`를 직접 돌릴 때에는 `mosquitto_connect`로 붙으라고 적습니다
+- **내 일이 오래 걸리면 그동안은 네트워크가 멈춘다**: 한 스레드이기 때문입니다. 센서를 읽는 데 수 초가 걸린다면 스레드로 나누는 쪽이 맞습니다([「loop_start」](#/read/mosquitto/lp-start))
+
+<Note>
+보기는 우분투 24.04(x86-64)에서 GCC 14와 clang 18로 지어, 같은 컴퓨터의 Mosquitto 2.0.18 브로커에 대고 돌렸습니다. 끊겼을 때의 화면은 18894 포트에 따로 띄운 브로커에 `./lpmanual 18894 12 500`으로 붙여 놓고 브로커를 `pkill`로 끄고 다시 띄워 받은 것이고, 앞의 다섯 줄과 뒤의 다섯 줄을 잘랐습니다. `mosquitto_loop`가 하는 일과 기다릴 시간을 keep-alive의 다음 때에 맞춰 스스로 줄인다는 것은 소스(lib/loop.c)에서 읽었습니다. 헤더는 셋째 인자가 쓰이지 않는다고 적습니다. 눈금은 0.2초마다 서른 번을 돌려 재 보았고, 정해 둔 시각에서 0에서 2밀리초 늦었으며 마지막 눈금은 0밀리초로 쌓인 밀림이 없었습니다. 같은 컴퓨터의 가상 기계에서 잰 것입니다. 신호를 받아 끝내는 꼴은 글로만 적고 보기에 넣지 않았습니다.
+{/* 확인 필요: 라즈베리파이에서 센서를 읽는 시간이 섞일 때 눈금이 얼마나 흔들리는지 재 볼 것. 신호(SIGINT)로 곱게 끝내는 보기를 프로젝트 장에서 넣을 것 */}
+</Note>
+
+## 정리
+
+- 내 루프에서 `mosquitto_loop(mosq, 다음 할 일까지의 밀리초, 1)`을 부른다. 기다리는 자리에 `sleep` 대신 둔다
+- 돌려준 값이 0이 아니면 끊긴 것이다. 사이를 두고 `mosquitto_reconnect`를 부른다
+- 스레드가 하나라 잠글 것이 없다. 대신 내 일이 오래 걸리면 네트워크도 멈춘다
+
+## 참고 문서
+
+- [Mosquitto 2.0.18: include/mosquitto.h(mosquitto_loop, mosquitto_reconnect)](https://github.com/eclipse/mosquitto/blob/v2.0.18/include/mosquitto.h)
+- [Mosquitto 2.0.18: lib/loop.c](https://github.com/eclipse/mosquitto/blob/v2.0.18/lib/loop.c)

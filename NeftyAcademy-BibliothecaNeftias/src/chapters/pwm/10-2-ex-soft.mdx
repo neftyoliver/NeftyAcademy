@@ -1,0 +1,91 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '소프트웨어 PWM을 써도 되는 경우: 흔들림이 주기의 몇 퍼센트인가, 커널의 pwm-gpio, 쓰면 안 되는 곳';
+export const terms = [];
+
+핀을 프로그램이 직접 켜고 끄면 아무 핀에서나 PWM을 낼 수 있습니다. 그 대신 켜고 끄는 때가 흔들립니다. 흔들림의 크기는 대체로 정해져 있으므로, 주기가 길수록 그 몫이 작아지고 짧을수록 커집니다. 써도 되는지는 "흔들림이 주기의 몇 퍼센트인가"와 "받는 쪽이 그것을 느끼는가"로 가릅니다. 이 쪽은 그 셈과, 커널이 대신 해 주는 소프트웨어 PWM을 봅니다.
+
+## 흔들림의 몫
+
+```c
+// 소프트웨어 PWM의 흔들림이 쓰임새마다 얼마만큼의 몫인지 셈한다
+#include <stdio.h>
+
+int main(void) {
+    const double spread_us = 270;   // 프로그램이 잠으로 만든 PWM에서 폭이 퍼진 크기
+    const struct {
+        const char* use;
+        double period_us;
+    } uses[] = {
+        {"heater, 1 s period", 1e6},     {"fan through pwm-gpio-fan, 50 Hz", 20000},
+        {"LED at 100 Hz", 10000},        {"LED at 1 kHz", 1000},
+        {"4-wire fan at 25 kHz", 40},
+    };
+    printf("%-32s %10s  %s\n", "use", "period", "wobble");
+    for (int i = 0; i < 5; ++i)
+        printf("%-32s %7.0f us  %7.2f%% of the period\n", uses[i].use,
+               uses[i].period_us, 100 * spread_us / uses[i].period_us);
+    // 서보는 비율이 아니라 폭을 읽는다: 1us에 0.1도인 서보라면
+    printf("%-32s %7.0f us  %7.1f degrees\n", "servo", 20000.0, spread_us * 0.1);
+}
+```
+
+```text
+use                                  period  wobble
+heater, 1 s period               1000000 us     0.03% of the period
+fan through pwm-gpio-fan, 50 Hz    20000 us     1.35% of the period
+LED at 100 Hz                      10000 us     2.70% of the period
+LED at 1 kHz                        1000 us    27.00% of the period
+4-wire fan at 25 kHz                  40 us   675.00% of the period
+servo                              20000 us     27.0 degrees
+```
+
+- **흔들림을 270µs로 두었다**: 「libgpiod」에서 프로그램이 잠으로 만든 PWM의 폭을 쟀을 때, 50Hz의 1.5ms 폭이 한가한 시스템에서 100번 가운데 98번 든 범위의 너비입니다. 100Hz의 3ms 폭에서는 210µs였으니 주기가 달라도 크기는 비슷합니다(「libgpiod」의 [「소프트웨어 PWM의 한계」](#/read/libgpiod/tm-softpwm))
+- **1초 주기에는 0.03%다**: 히터처럼 느린 것은 소프트웨어로 충분합니다. 하드웨어 채널을 쓸 까닭이 없습니다
+- **50Hz의 팬에는 1.35%다**: 라즈베리파이의 `pwm-gpio-fan` 오버레이가 주기 20ms의 소프트웨어 PWM으로 팬을 돌립니다. 팬의 속도는 이만한 흔들림을 모릅니다
+- **100Hz의 LED에는 2.7%다**: 밝기가 그만큼 일렁입니다. 표시등으로는 쓸 만하고, 가만히 들여다보는 조명으로는 거슬릴 수 있습니다
+- **1kHz부터는 무너진다**: 흔들림이 주기의 27%입니다. 25kHz에서는 주기보다 흔들림이 큽니다. 높은 주파수는 소프트웨어로 낼 수 없습니다
+- **서보는 주기가 길어도 안 된다**: 비율이 아니라 폭을 읽기 때문입니다. 270µs는 27도입니다([「떨림의 원인」](#/read/pwm/sv-jitter))
+
+## 커널의 pwm-gpio
+
+```text
+dtoverlay=pwm-gpio,gpio=4
+```
+
+- **커널 안에서 핀을 흔드는 드라이버다**: 프로그램의 잠이 아니라 커널의 고해상도 타이머가 핀을 켜고 끕니다. `/sys/class/pwm`에 채널이 하나인 칩으로 나타나고, 쓰는 법은 하드웨어 PWM과 같습니다([「pwmchip과 export」](#/read/pwm/sy-export))
+- **아무 GPIO에나 걸 수 있다**: 기본값은 GPIO 4이고, 오버레이는 여러 번 적어 핀마다 하나씩 둘 수 있게 만들어져 있습니다
+- **값을 바꿔도 펄스가 잘리지 않는다**: 드라이버는 새 값을 적어 두었다가 지금의 주기가 끝난 다음에 씁니다
+- **그래도 소프트웨어다**: 타이머가 울린 다음 핀이 실제로 바뀌기까지의 시간은 시스템의 사정에 따라 달라집니다. 프로그램이 차례를 기다리는 시간이 빠지는 만큼은 나을 것으로 보지만, 하드웨어의 카운터처럼 정해진 눈금에 맞지는 않습니다
+- **5라면 `pwm-pio`가 있다**: PIO는 하드웨어라 흔들리지 않습니다. 아무 핀에서나 내야 하고 정확해야 하면 그쪽을 씁니다([「라즈베리파이 5의 RP1 PWM」](#/read/pwm/hw-pi5))
+
+## 고르는 차례
+
+| 물음 | 그렇다면 |
+|---|---|
+| 서보이거나 주파수가 수백 Hz를 넘는가 | 하드웨어 PWM, PCA9685, 5의 `pwm-pio` |
+| 하드웨어 채널이 남아 있는가 | 하드웨어 PWM. 남는 것을 아낄 까닭이 없다 |
+| 팬이나 히터처럼 느리고 둔한가 | 커널의 `pwm-gpio` |
+| 표시등 하나를 어둡게 하고 싶을 뿐인가 | 커널의 `pwm-gpio`, 또는 프로그램에서 직접 |
+
+- **프로그램에서 직접 흔드는 것은 마지막이다**: 프로그램이 멈추면 핀이 그 순간의 상태로 남습니다. 켜진 채로 멈출 수도 있습니다
+- **CPU를 쓴다**: 소프트웨어 PWM은 주기마다 두 번 깨어납니다. 주파수가 오르면 그만큼 바빠집니다
+- **채널이 모자라서 고민이라면 칩을 다는 것이 싸다**: PCA9685 하나가 열여섯 채널입니다([「PCA9685」](#/read/pwm/ex-pca9685))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 나눗셈만 한 것입니다. 270µs는 「libgpiod」에 실은 표에서 옮긴 값이고, 그 표는 라즈베리파이가 아니라 가상 머신에서 GPIO 없이 잰 것입니다. `pwm-gpio` 드라이버가 고해상도 타이머로 핀을 흔들고 새 값을 주기가 끝난 다음에 쓴다는 것은 리눅스 커널 6.12의 drivers/pwm/pwm-gpio.c에서, 오버레이와 기본 핀, `pwm-gpio-fan`의 주기 20ms는 라즈베리파이 커널 rpi-6.12.y의 오버레이 README와 pwm-gpio-overlay.dts, pwm-gpio-fan-overlay.dts에서 읽었습니다. LED의 일렁임이 거슬리는 정도와 고르는 차례는 근거를 대지 않고 적은 판단입니다.
+{/* 확인 필요: 커널의 pwm-gpio가 라즈베리파이에서 실제로 얼마나 흔들리는지 재 보지 못했다. 오버레이를 두 번 적어 두 핀에서 내 보지도 못했다. 100Hz의 소프트웨어 PWM으로 켠 LED가 눈에 어떻게 보이는지도 확인하지 못했다 */}
+</Note>
+
+## 정리
+
+- 소프트웨어 PWM의 흔들림은 크기가 대체로 정해져 있어서, 주기가 길수록 몫이 작고 1kHz쯤부터는 쓸 수 없다
+- 팬, 히터, 표시등처럼 느리고 둔한 것은 커널의 `pwm-gpio`로 아무 핀에서나 돌린다
+- 서보와 높은 주파수는 하드웨어 PWM, PCA9685, 5의 `pwm-pio`에 맡긴다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: drivers/pwm/pwm-gpio.c](https://github.com/torvalds/linux/blob/v6.12/drivers/pwm/pwm-gpio.c)
+- [라즈베리파이 커널 rpi-6.12.y: overlays/README(pwm-gpio, pwm-gpio-fan, pwm-pio)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/README)
+- [라즈베리파이 커널 rpi-6.12.y: overlays/pwm-gpio-overlay.dts](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/pwm-gpio-overlay.dts)
+- [라즈베리파이 커널 rpi-6.12.y: overlays/pwm-gpio-fan-overlay.dts](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/pwm-gpio-fan-overlay.dts)

@@ -1,0 +1,81 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '상태 없는 디코더: 프로그램이 스트림을 해석해 컨트롤로 넘기고 요청(Request)으로 프레임마다 묶는다';
+export const terms = ['MEDIA_IOC_REQUEST_ALLOC', 'MEDIA_REQUEST_IOC_QUEUE', 'V4L2_BUF_FLAG_REQUEST_FD', 'V4L2_CTRL_WHICH_REQUEST_VAL'];
+
+앞의 디코더는 비트스트림을 통째로 받아 스스로 머리를 읽었습니다. 그런 일을 할 프로세서가 하드웨어 안에 없는 디코더도 있습니다. 픽셀을 푸는 계산만 하고, "이 프레임은 크기가 얼마이고 어느 프레임을 참조한다" 같은 것은 밖에서 알려 줘야 합니다. 이것을 상태 없는(stateless) 디코더라 합니다. 라즈베리파이의 HEVC 디코더가 이런 장치입니다.
+
+## 무엇이 다른가
+
+| | 상태 있는 디코더 | 상태 없는 디코더 |
+| --- | --- | --- |
+| 스트림의 머리(SPS, PPS, 슬라이스 머리) | 장치가 읽는다 | 프로그램이 읽어 컨트롤로 넘긴다 |
+| 참조 프레임 관리 | 장치가 한다 | 프로그램이 한다 |
+| 넣는 포맷 | `V4L2_PIX_FMT_H264` | `V4L2_PIX_FMT_H264_SLICE` |
+| 프레임과 컨트롤을 묶는 법 | 필요 없다 | 요청(Request) |
+
+- **프로그램이 코덱을 알아야 한다**: 비트스트림을 해석하는 코드가 프로그램 쪽에 있어야 합니다. H.264라면 SPS, PPS, 슬라이스 머리를 읽고 참조 프레임의 목록을 꾸립니다
+- **장치는 기억하지 않는다**: 프레임을 풀 때마다 필요한 정보를 모두 다시 받습니다. 그래서 "상태가 없다"고 합니다
+- **포맷 이름으로 가린다**: 넣는 큐의 포맷이 `_SLICE`나 `_FRAME`으로 끝나면(`H264_SLICE`, `HEVC_SLICE`, `VP9_FRAME`) 상태 없는 디코더입니다([「M2M 장치의 두 큐」](#/read/v4l2/mm-idea)의 프로그램으로 볼 수 있습니다)
+
+## 요청으로 묶는다
+
+프레임 하나를 풀려면 압축된 데이터(버퍼)와 그 프레임의 머리 정보(컨트롤 여럿)가 함께 가야 합니다. 따로 보내면 어느 컨트롤이 어느 버퍼의 것인지 알 수 없습니다. 그래서 요청이라는 묶음을 만들어 그 안에 둘을 담습니다.
+
+```c nocheck
+#include <sys/ioctl.h>
+#include <linux/media.h>
+#include <linux/videodev2.h>
+
+/* 프레임 하나를 요청에 담아 보낸다. media_fd는 이 디코더의 /dev/mediaN.
+   ctrls에는 이 프레임의 머리 정보가, buf에는 압축된 데이터가 들어 있다 */
+int submit_frame(int media_fd, int video_fd, struct v4l2_ext_controls *ctrls,
+                 struct v4l2_buffer *buf)
+{
+    int req;
+    if (ioctl(media_fd, MEDIA_IOC_REQUEST_ALLOC, &req) < 0)
+        return -1;                              /* 1. 요청을 하나 만든다 */
+
+    ctrls->which = V4L2_CTRL_WHICH_REQUEST_VAL; /* 2. 컨트롤을 요청에 담는다 */
+    ctrls->request_fd = req;
+    if (ioctl(video_fd, VIDIOC_S_EXT_CTRLS, ctrls) < 0)
+        return -1;
+
+    buf->flags |= V4L2_BUF_FLAG_REQUEST_FD;     /* 3. 버퍼도 요청에 담는다 */
+    buf->request_fd = req;
+    if (ioctl(video_fd, VIDIOC_QBUF, buf) < 0)
+        return -1;
+
+    if (ioctl(req, MEDIA_REQUEST_IOC_QUEUE) < 0)    /* 4. 묶음을 보낸다 */
+        return -1;
+    return req;         /* 끝났는지는 이 파일 기술자를 POLLPRI로 기다린다 */
+}
+```
+
+- **요청은 파일 기술자다**: 미디어 장치(`/dev/mediaN`)에서 `MEDIA_IOC_REQUEST_ALLOC`으로 받습니다. 상태 없는 디코더는 영상 노드와 함께 미디어 노드를 가집니다([「엔티티, 패드, 링크」](#/read/v4l2/mc-graph))
+- **담을 때는 바로 적용되지 않는다**: `which`를 `V4L2_CTRL_WHICH_REQUEST_VAL`로 준 컨트롤과 `V4L2_BUF_FLAG_REQUEST_FD`를 세운 버퍼는 요청에 쌓이기만 합니다. `MEDIA_REQUEST_IOC_QUEUE`를 부를 때 한 덩어리로 넘어갑니다([「확장 컨트롤」](#/read/v4l2/ct-ext))
+- **받는 큐의 버퍼는 평소대로**: 풀린 프레임을 받을 버퍼는 요청에 담지 않고 그냥 `VIDIOC_QBUF`로 넣어 둡니다
+- **끝나면 POLLPRI**: 요청의 파일 기술자를 poll하면 그 프레임이 끝났을 때 `POLLPRI`가 옵니다. 다 쓴 요청은 `MEDIA_REQUEST_IOC_REINIT`으로 비워 다시 쓰거나 닫습니다
+- **참조 프레임은 timestamp로 가리킨다**: "이 프레임은 저 프레임을 참조한다"를 버퍼 번호가 아니라 그 프레임을 넣을 때 적은 timestamp로 적습니다
+
+## 직접 짤 일은 드물다
+
+- **라이브러리가 이미 한다**: 스트림 해석과 참조 프레임 관리는 코덱마다 수천 줄입니다. FFmpeg(v4l2-request)과 GStreamer(v4l2codecs 플러그인의 `v4l2slh264dec` 같은 요소)가 이 일을 합니다. 프로그램은 그 라이브러리로 프레임을 받는 것이 보통입니다
+- **알아 두면 좋은 까닭**: "하드웨어 디코더가 있다는데 왜 `h264_v4l2m2m`으로는 안 되나" 같은 물음의 답이 여기 있습니다. 상태 있는 디코더용 코드는 상태 없는 디코더를 못 씁니다. 둘은 다른 길입니다
+- **인코더에도 있다**: 상태 없는 인코더도 같은 생각으로 만들어지고 있지만, 디코더만큼 널리 쓰이지는 않습니다
+
+<Note>
+코드는 리눅스(우분투 22.04 aarch64, GCC 11)에서 컴파일만 했고, 상태 없는 디코더가 없어 돌려 보지 못했습니다. 요청의 약속은 커널 문서의 Request API와 Memory-to-memory Stateless Video Decoder Interface를 따랐습니다. FFmpeg과 GStreamer의 요소 이름은 그 프로젝트들의 것을 적었고, 라즈베리파이 OS에 들어 있는 판에서 확인하지는 못했습니다. {/* 확인 필요: 라즈베리파이의 HEVC 디코더 노드에서 넣는 큐의 포맷이 HEVC_SLICE로 나오는지, GStreamer나 FFmpeg으로 실제로 풀리는지 볼 것 */}
+</Note>
+
+## 정리
+
+- 상태 없는 디코더는 머리를 읽지 않으므로, 프로그램이 스트림을 해석해 프레임마다 컨트롤로 넘긴다
+- 요청(Request)이 프레임의 데이터와 컨트롤을 한 묶음으로 만들고, `MEDIA_REQUEST_IOC_QUEUE`로 보낸다
+- 직접 짜기보다 FFmpeg이나 GStreamer를 쓰고, 상태 있는 디코더용 코드와는 다른 길이라는 것을 알아 둔다
+
+## 참고 문서
+
+- [V4L2: Memory-to-memory Stateless Video Decoder Interface](https://docs.kernel.org/userspace-api/media/v4l/dev-stateless-decoder.html)
+- [커널 문서: Request API](https://docs.kernel.org/userspace-api/media/mediactl/request-api.html)
+- [V4L2: Stateless Codec Control Reference](https://docs.kernel.org/userspace-api/media/v4l/ext-ctrls-codec-stateless.html)

@@ -1,0 +1,224 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'nRF24L01+로 보는 무선 모듈: 칩마다 다른 첫 바이트, 명령과 함께 오는 STATUS, CE 줄, 꾸러미 보내기';
+export const terms = [];
+
+무선 모듈은 SPI로 설정하고, SPI로 보낼 것을 넣고, SPI로 받은 것을 꺼냅니다. 전파를 다루는 일은 칩이 하고, 프로그램은 레지스터와 버퍼만 만집니다. 이 쪽은 2.4GHz 모듈에 흔한 nRF24L01+를 놓고 봅니다.
+
+## 첫 바이트의 약속은 칩마다 다르다
+
+| 칩 | 레지스터를 읽을 때 | 쓸 때 |
+|---|---|---|
+| BME280, MPU-6500 | 번지에 0x80을 더한다 | 번지 그대로 |
+| SX1276(LoRa) | 번지 그대로 | 번지에 0x80을 더한다 |
+| nRF24L01+ | 번지 그대로 | 번지에 0x20을 더한다 |
+
+- **같은 비트가 반대로 쓰이기도 한다**: 맨 윗비트가 한 칩에서는 읽기이고 다른 칩에서는 쓰기입니다. 다른 칩의 코드를 가져다 쓰면 읽으려던 것이 쓰기가 됩니다([「레지스터 읽고 쓰기 규칙」](#/read/spidev/pt-register))
+- **nRF24L01+는 번지가 다섯 비트다**: 위의 세 비트가 명령의 종류입니다. 레지스터가 아닌 일에는 따로 명령 바이트가 있습니다
+
+## 배선
+
+| 모듈의 핀 | 하는 일 | 잇는 곳 |
+|---|---|---|
+| VCC | 전원 | 3.3V |
+| GND | 접지 | GND |
+| CE | 전파를 켠다 | GPIO 25(핀 22) |
+| CSN | 칩 선택 | GPIO 8(핀 24) |
+| SCK | 클럭 | GPIO 11(핀 23) |
+| MOSI | 받는 데이터 | GPIO 10(핀 19) |
+| MISO | 내보내는 데이터 | GPIO 9(핀 21) |
+| IRQ | 일이 끝났다는 알림 | 빈 GPIO, 쓸 때만 |
+
+- **CE는 칩 선택이 아니다**: 이름이 비슷하지만 SPI와 상관없는 GPIO 줄입니다. 높이면 칩이 전파를 보내거나 받기 시작합니다
+- **전원은 3.3V**: 칩은 1.9V에서 3.6V로 돕니다. 5V에 이으면 안 됩니다
+- **SPI는 10Mbps까지**: 이 쪽은 1MHz로 둡니다
+
+## 대화의 꼴
+
+```c
+// nRF24L01+의 대화를 작은 모형으로 본다: 첫 바이트를 보내는 동안 STATUS가 온다
+#include <stdint.h>
+#include <stdio.h>
+
+struct radio {
+    uint8_t reg[32];
+    int payload_waiting;                    // 보낼 것이 TX FIFO에 있다
+};
+
+// CS가 낮은 동안의 한 대화. tx를 받아 rx를 채운다
+static void radio_talk(struct radio* r, const uint8_t* tx, uint8_t* rx, int len) {
+    const uint8_t command = tx[0];
+    rx[0] = r->reg[0x07];                   // 어떤 명령이든 첫 바이트는 STATUS
+    for (int i = 1; i < len; ++i)
+        rx[i] = 0x00;
+    if (command < 0x20 && len > 1) {        // R_REGISTER: 000A AAAA
+        rx[1] = r->reg[command];
+    } else if (command < 0x40 && len > 1) { // W_REGISTER: 001A AAAA
+        if ((command & 0x1F) == 0x07)
+            r->reg[0x07] &= (uint8_t)~(tx[1] & 0x70);     // 1을 쓴 깃발이 내려간다
+        else
+            r->reg[command & 0x1F] = tx[1];
+    } else if (command == 0xA0) {           // W_TX_PAYLOAD
+        r->payload_waiting = 1;
+    }
+}
+
+// CE를 잠깐 올린다: 보낼 것이 있으면 내보내고, 결과를 STATUS의 깃발로 남긴다
+static void radio_pulse_ce(struct radio* r, int someone_listening) {
+    if (!r->payload_waiting || !(r->reg[0x00] & 0x02) || (r->reg[0x07] & 0x10))
+        return;
+    if (someone_listening) {
+        r->reg[0x07] |= 0x20;               // TX_DS: 받았다는 대답이 왔다
+        r->payload_waiting = 0;
+    } else {
+        r->reg[0x07] |= 0x10;               // MAX_RT: 되풀이해도 대답이 없다
+    }
+}
+
+static void show(struct radio* r, const char* what, const uint8_t* tx, int len) {
+    uint8_t rx[4];
+    radio_talk(r, tx, rx, len);
+    printf("%-22s tx", what);
+    for (int i = 0; i < len; ++i)
+        printf(" %02X", tx[i]);
+    printf("%*srx", 3 * (4 - len) + 2, "");
+    for (int i = 0; i < len; ++i)
+        printf(" %02X", rx[i]);
+    printf("\n");
+}
+
+int main(void) {
+    struct radio r = {.reg = {[0x00] = 0x08, [0x05] = 0x02, [0x07] = 0x0E}};
+    show(&r, "NOP", (uint8_t[]){0xFF}, 1);
+    show(&r, "read CONFIG", (uint8_t[]){0x00, 0xFF}, 2);
+    show(&r, "write CONFIG = 0A", (uint8_t[]){0x20, 0x0A}, 2);
+    show(&r, "read CONFIG", (uint8_t[]){0x00, 0xFF}, 2);
+    show(&r, "write payload 'hi'", (uint8_t[]){0xA0, 'h', 'i'}, 3);
+    radio_pulse_ce(&r, 0);
+    show(&r, "NOP, nobody listening", (uint8_t[]){0xFF}, 1);
+    show(&r, "clear the flags", (uint8_t[]){0x27, 0x70}, 2);
+    radio_pulse_ce(&r, 1);
+    show(&r, "NOP, acknowledged", (uint8_t[]){0xFF}, 1);
+}
+```
+
+```text
+NOP                    tx FF           rx 0E
+read CONFIG            tx 00 FF        rx 0E 08
+write CONFIG = 0A      tx 20 0A        rx 0E 00
+read CONFIG            tx 00 FF        rx 0E 0A
+write payload 'hi'     tx A0 68 69     rx 0E 00 00
+NOP, nobody listening  tx FF           rx 1E
+clear the flags        tx 27 70        rx 1E 00
+NOP, acknowledged      tx FF           rx 2E
+```
+
+- **첫 바이트 동안 STATUS가 온다**: 어떤 명령을 보내든 그 바이트가 나가는 동안 칩은 STATUS 레지스터를 내놓습니다. 아무 일도 하지 않는 명령 0xFF를 보내면 상태만 읽습니다
+- **리셋 뒤의 STATUS는 0x0E다**: 모듈을 잇고 처음 해 볼 것이 이것입니다. 0x00이나 0xFF가 오면 배선을 봅니다
+- **보낼 것은 0xA0 뒤에 싣는다**: 한 꾸러미는 32바이트까지입니다. 싣는 것만으로는 나가지 않고, CE를 올려야 나갑니다
+- **대답이 없으면 0x1E**: 칩은 받는 쪽의 대답을 기다리고, 없으면 몇 번 다시 보낸 뒤 비트 4(MAX_RT)를 세웁니다. 받는 모듈이 없으면 늘 이쪽입니다
+- **대답이 오면 0x2E**: 비트 5(TX_DS)가 섭니다
+- **깃발은 1을 써서 내린다**: STATUS에 0x70을 쓰면 세 깃발이 내려갑니다. 비트 4를 내리지 않으면 칩은 다음 것을 보내지 않습니다
+- **대답이 없던 꾸러미는 칩에 남는다**: 위에서는 깃발을 내리고 CE를 다시 올리자 같은 꾸러미가 나갔습니다
+
+## 코드
+
+```c nocheck frag
+// nRF24L01+: 상태 읽기, 레지스터 읽고 쓰기, 꾸러미 하나 보내기
+#include <gpiod.h>
+#include <linux/spi/spidev.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <threads.h>
+
+enum { CE = 25 };                           // GPIO 25, 헤더의 핀 22
+
+static int spi_transfer(int fd, const uint8_t* tx, uint8_t* rx, size_t len) {
+    struct spi_ioc_transfer t = {
+        .tx_buf = (uintptr_t)tx,
+        .rx_buf = (uintptr_t)rx,
+        .len = (uint32_t)len,
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0 ? -1 : 0;
+}
+
+// NOP을 보내면 그 한 바이트 동안 STATUS가 온다
+int radio_status(int fd) {
+    const uint8_t tx = 0xFF;
+    uint8_t rx;
+    return spi_transfer(fd, &tx, &rx, 1) < 0 ? -1 : rx;
+}
+
+int radio_read(int fd, uint8_t reg) {
+    const uint8_t tx[2] = {reg & 0x1F, 0xFF};
+    uint8_t rx[2];
+    return spi_transfer(fd, tx, rx, 2) < 0 ? -1 : rx[1];
+}
+
+int radio_write(int fd, uint8_t reg, uint8_t value) {
+    const uint8_t tx[2] = {0x20 | (reg & 0x1F), value};
+    return spi_transfer(fd, tx, nullptr, 2);
+}
+
+// 꾸러미 하나(32바이트까지)를 보낸다. 받았다는 대답이 오면 0, 아니면 -1
+int radio_send(int fd, struct gpiod_line_request* ce, const uint8_t* payload,
+               size_t len) {
+    const struct timespec ms = {.tv_nsec = 1'000'000};
+    uint8_t tx[33] = {0xA0};                // W_TX_PAYLOAD
+    if (len < 1 || len > 32)
+        return -1;
+    memcpy(tx + 1, payload, len);
+    if (radio_write(fd, 0x00, 0x0A) < 0)    // CONFIG: 전원을 올리고 보내는 쪽으로
+        return -1;
+    thrd_sleep(&(struct timespec){.tv_nsec = 2'000'000}, nullptr);
+    if (radio_write(fd, 0x07, 0x70) < 0 ||  // STATUS: 남은 깃발을 내린다
+        spi_transfer(fd, tx, nullptr, len + 1) < 0)
+        return -1;
+    gpiod_line_request_set_value(ce, CE, GPIOD_LINE_VALUE_ACTIVE);
+    thrd_sleep(&ms, nullptr);               // 10µs가 넘는 펄스
+    gpiod_line_request_set_value(ce, CE, GPIOD_LINE_VALUE_INACTIVE);
+    for (int tries = 0; tries < 100; ++tries) {
+        const int status = radio_status(fd);
+        if (status < 0)
+            return -1;
+        if (status & 0x10) {                // MAX_RT: 대답이 없어 비운다
+            const uint8_t flush = 0xE1;
+            spi_transfer(fd, &flush, nullptr, 1);
+            return -1;
+        }
+        if (status & 0x20)                  // TX_DS: 보냈고 대답도 받았다
+            return 0;
+        thrd_sleep(&ms, nullptr);
+    }
+    return -1;
+}
+```
+
+- **CE 줄은 넘겨받는다**: 출력으로 요청해 둔 줄입니다(「libgpiod」의 [「LED 켜기」](#/read/libgpiod/out-led))
+- **CONFIG에 0x0A**: 비트 1이 전원이고 비트 0이 받는 쪽인지 보내는 쪽인지입니다. 전원을 올린 뒤 수정 발진기가 자리를 잡는 데 1.5ms가 들어 2ms를 기다립니다
+- **레지스터는 CE가 낮을 때 쓴다**: 데이터시트는 쓰기 명령이 전원을 내린 상태나 쉬는 상태에서만 된다고 적습니다
+- **CE 펄스는 10µs가 넘으면 된다**: 프로그램이 재는 1ms는 그보다 훨씬 깁니다
+- **실패하면 비운다**: 남은 꾸러미가 다음 것 앞에 서지 않게 0xE1(FLUSH_TX)을 보냅니다
+- **끝났는지는 STATUS를 물어서 안다**: IRQ 핀을 이었다면 그 줄이 내려가기를 기다려도 됩니다(「libgpiod」의 [「기다리고 읽기」](#/read/libgpiod/ed-wait))
+
+## 알아 둘 것
+
+- **양쪽의 설정이 같아야 한다**: 채널, 주소, 속도가 하나라도 다르면 서로 듣지 못합니다. 주파수는 2400에 RF_CH 레지스터의 값을 더한 MHz이고, 리셋 뒤의 값은 2입니다
+- **받는 쪽은 CE를 높인 채로 둔다**: CONFIG의 비트 0을 1로 하고 CE를 올리면 듣기 시작합니다. 받은 것은 명령 0x61로 꺼냅니다
+- **SPI가 되는 것과 전파가 되는 것은 따로다**: 레지스터가 읽히면 배선은 맞습니다. 그래도 안 되면 설정, 전원, 거리의 차례로 봅니다
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 칩이 아니라 데이터시트의 몇 가지 규칙만 넣은 모형입니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 libgpiod 2.2.4의 머리 파일로 컴파일만 했습니다. 명령의 번호, 명령과 함께 STATUS가 나온다는 것, 리셋 뒤의 값(CONFIG 0x08, STATUS 0x0E, RF_CH 2), 깃발의 자리와 1을 써서 내린다는 것, 대답이 없던 꾸러미가 남는다는 것과 FLUSH_TX, CE 펄스 10µs, 1.5ms, 전압, 10Mbps, 32바이트, 주파수의 식은 Nordic의 nRF24L01+ 제품 명세(1.0판)에서 확인했습니다. SX1276의 첫 바이트는 Semtech의 데이터시트(7판)의 SPI 인터페이스 절에서, BME280과 MPU-6500의 것은 앞 쪽들에서 본 대로입니다. 모형이 STATUS 뒤에 돌려주는 0x00은 뜻이 없는 값이고, 데이터시트는 그 자리에 무엇이 오는지 적지 않습니다. 데이터시트는 SPI의 모드 번호도 적지 않아 모드 0으로 두었습니다. 깃발을 내린 뒤 CE를 올리면 남은 꾸러미가 다시 나간다는 것은 데이터시트의 설명에서 끌어낸 것입니다. {/* 확인 필요: nRF24L01+ 모듈에서 radio_status가 0x0E를 돌려주는지, 받는 쪽 없이 radio_send가 MAX_RT로 끝나는지, 모듈 둘로 TX_DS가 서는지 볼 것. 모드 0이 맞는지와 CE를 1ms 올려도 되는지도 */}
+</Note>
+
+## 정리
+
+- 레지스터를 읽고 쓸 때의 첫 바이트는 칩마다 달라서, 다른 칩의 코드를 그대로 쓸 수 없다
+- nRF24L01+는 어떤 명령이든 첫 바이트 동안 STATUS를 내놓고, 리셋 뒤에는 0x0E다
+- 보낼 것을 0xA0으로 싣고 CE를 잠깐 올리면 나가고, 결과는 STATUS의 비트 5와 4로 안다
+
+## 참고 문서
+
+- [Nordic Semiconductor: nRF24L01+ 제품 명세 1.0판(SPI 명령, 레지스터, 동작 모드)](https://cdn.sparkfun.com/assets/home_page_posts/2/6/7/3/nRF24L01P.pdf)
+- [Semtech: SX1276/77/78/79 데이터시트 7판(SPI 인터페이스 절)](https://cdn.sparkfun.com/assets/7/7/3/2/2/SX1276_Datasheet.pdf)

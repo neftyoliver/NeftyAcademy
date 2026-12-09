@@ -1,0 +1,41 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'V4L2 위의 libcamera, GStreamer, OpenCV, 웹캠은 V4L2로 바로, CSI 카메라는 libcamera로';
+export const terms = [];
+
+카메라를 다루는 길은 여럿입니다. 모두 결국 커널의 V4L2를 거치지만, 그 위에 무엇을 얹느냐에 따라 할 일이 크게 달라집니다. 이 책은 맨 아래의 V4L2를 직접 다룹니다.
+
+## 층으로 보면
+
+- **V4L2**: 커널이 주는 인터페이스입니다. 노드를 열고 ioctl로 포맷을 정하고 버퍼를 주고받습니다. 가장 아래라서 가장 자세하고, 가장 손이 많이 갑니다
+- **libcamera**: V4L2와 미디어 컨트롤러 위에서 도는 사용자 공간의 카메라 스택입니다. 센서, 수신기, ISP를 잇고 노출과 화이트 밸런스 같은 알고리즘(IPA)을 돌립니다. 라즈베리파이 OS의 카메라 프로그램(rpicam-apps)과 Picamera2가 이 위에 있습니다([「센서, ISP, 파이프라인 핸들러」](#/read/libcamera/sk-pipeline))
+- **GStreamer**: 요소를 이어 영상을 흘려보내는 틀입니다. V4L2 장치는 `v4l2src`, libcamera 카메라는 `libcamerasrc`로 받습니다([「요소, 패드, 캡스」](#/read/gstreamer/id-elements))
+- **OpenCV**: 리눅스에서 `VideoCapture`는 보통 V4L2 백엔드로 장치를 엽니다(빌드에 따라 GStreamer나 FFmpeg 백엔드가 먼저일 수 있습니다). 받은 프레임을 바로 행렬로 다룹니다
+
+## 카메라에 따라
+
+- **USB 웹캠**: 웹캠 안에서 영상 처리를 끝내고 YUYV나 MJPEG으로 줍니다. V4L2로 바로 받으면 됩니다. 이 책의 예제가 겨누는 곳입니다
+- **라즈베리파이의 CSI 카메라**: 센서가 베이어 원본을 주고, 색을 만드는 일은 ISP와 알고리즘이 해야 합니다. 노드도 여럿이라 libcamera를 쓰는 것이 맞습니다. V4L2만으로는 원본 프레임까지만 쉽게 얻습니다([「베이어 원본」](#/read/v4l2/px-bayer))
+- **하드웨어 코덱**: 인코더와 디코더는 V4L2의 M2M 장치로 보입니다. libcamera나 GStreamer를 쓰더라도 아래에서는 이 노드를 씁니다([「H.264 인코딩」](#/read/v4l2/mm-encode))
+
+## 언제 V4L2를 직접 쓰나
+
+- **웹캠 하나를 가볍게**: 의존성 없이 프레임만 받으면 될 때
+- **지연을 줄이고 싶을 때**: 버퍼 수와 복사를 직접 다스릴 수 있습니다([「지연 재기」](#/read/v4l2/pf-latency))
+- **위층이 무엇을 하는지 알고 싶을 때**: libcamera와 GStreamer의 문제를 풀 때도 아래의 V4L2를 알면 로그가 읽힙니다
+
+<Note>
+층의 구분은 커널 문서, libcamera 문서, 라즈베리파이 카메라 문서를 따랐습니다.
+</Note>
+
+## 정리
+
+- 모든 길은 커널의 V4L2를 거치고, libcamera, GStreamer, OpenCV는 그 위에 앉는다
+- USB 웹캠은 V4L2로 바로 받고, ISP가 필요한 라즈베리파이 CSI 카메라는 libcamera를 쓴다
+- 의존성 없이 가볍게, 또는 지연과 복사를 직접 다스리고 싶을 때 V4L2를 직접 쓴다
+
+## 참고 문서
+
+- [Linux Media Subsystem Documentation](https://docs.kernel.org/userspace-api/media/index.html)
+- [libcamera: Getting started](https://libcamera.org/getting-started.html)
+- [Raspberry Pi: Camera software](https://www.raspberrypi.com/documentation/computers/camera_software.html)

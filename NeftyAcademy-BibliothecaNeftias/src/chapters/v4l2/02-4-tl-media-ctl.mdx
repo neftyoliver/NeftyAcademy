@@ -1,0 +1,63 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'media-ctl로 미디어 그래프 보기, 엔티티에서 장치 노드 찾기, 링크와 패드 포맷 정하기';
+export const terms = [];
+
+웹캠은 `/dev/video0` 하나로 끝나지만, 센서와 수신기와 ISP가 따로 있는 카메라는 여러 조각이 이어진 그래프입니다. `media-ctl`은 `/dev/mediaN`을 열어 그 그래프를 보여 주고, 조각 사이의 길과 조각마다의 포맷을 정합니다. 그래프의 낱말은 [「엔티티, 패드, 링크」](#/read/v4l2/mc-graph)에서 다룹니다.
+
+## 그래프 보기
+
+```sh
+media-ctl -d /dev/media0 -p            # 엔티티, 패드, 링크를 글로
+media-ctl -d /dev/media0 --print-dot > graph.dot
+dot -Tpng graph.dot -o graph.png       # graphviz로 그림을 만든다
+```
+
+- **-d를 안 쓰면 /dev/media0**: 라즈베리파이에는 미디어 장치가 여럿입니다. 코덱, ISP, 카메라 수신기가 저마다 하나씩 가집니다. 번호는 부팅마다 달라질 수 있어 `-p`의 첫머리에 나오는 드라이버 이름으로 가립니다
+- **-p의 화면**: 엔티티마다 이름, 종류, 딸린 장치 노드가 나오고, 그 아래에 패드와 그 패드에서 나가거나 들어오는 링크가 적힙니다. 서브디바이스의 패드에는 지금의 포맷도 함께 나옵니다
+- **그림으로 보면 빠르다**: `--print-dot`은 graphviz의 dot 글을 냅니다. 엔티티가 열 개를 넘으면 글보다 그림이 낫습니다
+
+## 엔티티에서 노드 찾기
+
+```sh
+media-ctl -d /dev/media0 -e "imx219 10-0010"   # 이 엔티티의 장치 노드
+```
+
+- **이름은 -p에 나온 그대로**: 센서 엔티티의 이름에는 I2C 버스 번호와 주소가 붙어 있습니다. 위의 이름은 보기이고, 자기 기기의 `-p` 화면에서 옮겨 적습니다
+- **스크립트에서 쓴다**: `/dev/v4l-subdev0` 같은 번호는 바뀔 수 있으니, 이름으로 노드를 찾아 쓰면 덜 깨집니다([「/dev/video와 그 친구들」](#/read/v4l2/ov-nodes))
+
+## 링크와 포맷 정하기
+
+```sh
+media-ctl -d /dev/media0 -r                    # 모든 링크를 끈다
+media-ctl -d /dev/media0 -l '"A":0 -> "B":0 [1]'
+media-ctl -d /dev/media0 -V '"A":0 [fmt:SRGGB10_1X10/1920x1080]'
+media-ctl -d /dev/media0 --get-v4l2 '"A":0'
+```
+
+- **-l은 길을 켜고 끈다**: `"엔티티":패드 -> "엔티티":패드 [1]`에서 끝의 1이 켜기, 0이 끄기입니다. 엔티티 이름에 빈칸이 있어 큰따옴표로 싸고, 셸이 건드리지 않게 전체를 작은따옴표로 쌉니다
+- **-V는 패드의 포맷을 정한다**: `fmt:` 뒤에 미디어 버스 코드와 크기를 적습니다. `SRGGB10_1X10`은 10비트 베이어를 한 번에 10비트씩 보낸다는 뜻의 버스 코드로, 픽셀 포맷의 FourCC와는 다른 이름입니다([「서브디바이스」](#/read/v4l2/mc-subdev))
+- **버스 코드의 목록**: `media-ctl --known-mbus-fmts`가 이름과 번호를 찍어 줍니다
+- **바꿀 수 없는 링크도 있다**: 기판에 고정된 연결은 `IMMUTABLE`로 표시되고 켜진 채 바뀌지 않습니다
+
+## 언제 손으로 하나
+
+- **라즈베리파이 카메라는 libcamera가 한다**: 센서에서 ISP까지 길을 잇고 포맷을 맞추는 일을 libcamera의 파이프라인 핸들러가 대신합니다. 보통은 media-ctl로 직접 정할 일이 없고, 무엇이 어떻게 이어졌는지 들여다보는 데 씁니다([「V4L2, libcamera, GStreamer의 자리」](#/read/v4l2/ov-stack))
+- **직접 잇는 경우**: libcamera가 모르는 센서나 보드, HDMI 입력 칩처럼 V4L2만으로 다루는 장치에서는 media-ctl로 길과 포맷을 맞춘 뒤 `/dev/videoN`에서 캡처합니다([「센서에서 ISP까지 잇기」](#/read/v4l2/mc-pipeline))
+- **포맷이 안 맞으면 STREAMON이 실패한다**: 이웃한 두 패드의 포맷이 다르면 스트리밍을 켤 때 `EPIPE`가 납니다. `-p`로 패드마다 포맷을 따라가며 어긋난 곳을 찾습니다
+
+<Note>
+옵션과 링크, 포맷의 글 꼴은 media-ctl의 도움말(`media-ctl -h`)을 따랐습니다. 엔티티 이름 `imx219 10-0010`과 `"A"`, `"B"`는 보기입니다. 미디어 장치가 없는 곳에서 써서 화면을 싣지 못했습니다. {/* 확인 필요: 라즈베리파이에서 media-ctl -p 화면과 --print-dot 그림을 붙이고, 실제 엔티티 이름으로 바꿀 것. EPIPE는 커널 문서의 설명이고 돌려 보지 못함 */}
+</Note>
+
+## 정리
+
+- media-ctl은 `/dev/mediaN`의 그래프를 `-p`로 글, `--print-dot`으로 그림으로 보여 준다
+- `-e`로 엔티티의 장치 노드를 찾고, `-l`로 링크를 켜고 끄고, `-V`로 패드의 버스 포맷을 정한다
+- 라즈베리파이 카메라에서는 libcamera가 이 일을 하므로 주로 들여다보는 데 쓰고, V4L2만으로 다루는 장치에서 직접 잇는다
+
+## 참고 문서
+
+- [v4l-utils 저장소: utils/media-ctl](https://git.linuxtv.org/v4l-utils.git/tree/utils/media-ctl)
+- [커널 문서: Media Controller API](https://docs.kernel.org/userspace-api/media/mediactl/media-controller.html)
+- [커널 문서: Media Bus Formats](https://docs.kernel.org/userspace-api/media/v4l/subdev-formats.html)

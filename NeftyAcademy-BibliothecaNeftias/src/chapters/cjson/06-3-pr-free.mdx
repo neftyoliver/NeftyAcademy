@@ -1,0 +1,119 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '찍은 글을 푸는 법: cJSON_free를 쓰는 까닭, 포인터를 받아 두지 않아 새는 꼴, 조각을 세어 확인하기';
+export const terms = [];
+
+`cJSON_Print`와 `cJSON_PrintUnformatted`가 돌려준 글은 새로 잡은 메모리입니다. 나무를 지워도 풀리지 않습니다. 따로 풀어야 하고, 푸는 것을 잊기 쉽습니다. 나무는 `cJSON_Delete`, 글은 `cJSON_free`입니다.
+
+```c nocheck pkg=libcjson
+// Who frees the printed text, and with what. Count blocks to see a leak.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int in_use; // blocks handed out and not yet given back
+
+static void *counting_malloc(size_t size)
+{
+    void *p = malloc(size);
+    in_use += p != NULL;
+    return p;
+}
+
+static void counting_free(void *p)
+{
+    in_use -= p != NULL;
+    free(p);
+}
+
+int main(void)
+{
+    cJSON_Hooks hooks = {counting_malloc, counting_free};
+    cJSON_InitHooks(&hooks);
+
+    cJSON *root = cJSON_Parse("{\"device\": \"node7\", \"temp\": 21.5}");
+    if (root == NULL)
+        return 1;
+    int tree = in_use;
+    printf("the tree: %d blocks\n", tree);
+
+    // Right: keep the pointer, use it, give it back with cJSON_free.
+    char *text = cJSON_PrintUnformatted(root);
+    if (text != NULL)
+        printf("%s\n", text);
+    printf("after printing: %d more\n", in_use - tree);
+    cJSON_free(text);
+    printf("after cJSON_free: %d more\n", in_use - tree);
+
+    // Wrong: print again and again and never free. The blocks pile up.
+    char *forgotten[3];
+    for (int i = 0; i < 3; i++)
+        forgotten[i] = cJSON_PrintUnformatted(root);
+    printf("after three prints without cJSON_free: %d more\n", in_use - tree);
+    for (int i = 0; i < 3; i++)
+        cJSON_free(forgotten[i]); // kept only so that this example ends clean
+
+    // cJSON_PrintPreallocated hands out nothing, so there is nothing to free.
+    char buf[64];
+    if (cJSON_PrintPreallocated(root, buf, sizeof buf, false))
+        printf("%s\n", buf);
+
+    cJSON_Delete(root);
+    printf("after deleting the tree: %d blocks still in use\n", in_use);
+    return 0;
+}
+```
+
+```text
+the tree: 6 blocks
+{"device":"node7","temp":21.5}
+after printing: 1 more
+after cJSON_free: 0 more
+after three prints without cJSON_free: 3 more
+{"device":"node7","temp":21.5}
+after deleting the tree: 0 blocks still in use
+```
+
+## 무엇으로 푸는가
+
+| 돌려받은 것 | 푸는 것 |
+|---|---|
+| `cJSON_Parse`, `cJSON_Create...`의 나무 | `cJSON_Delete` |
+| `cJSON_Print`, `cJSON_PrintUnformatted`, `cJSON_PrintBuffered`의 글 | `cJSON_free` |
+| `cJSON_PrintPreallocated`로 찍은 버퍼 | 없다. 내 버퍼다 |
+
+- **`cJSON_free`를 쓴다**: cJSON이 메모리를 잡을 때 쓴 것과 짝이 맞는 함수로 풉니다. 할당 함수를 바꾸지 않았다면 `free`와 같은 일을 하지만, 바꿨다면 `free`는 틀린 함수입니다. `cJSON_free`는 언제나 맞습니다([「할당자 바꾸기」](#/read/cjson/ow-hooks))
+- **글을 `cJSON_Delete`에 주지 않는다**: 글은 나무가 아닙니다
+- **`NULL`을 주어도 된다**: 찍기가 실패해 `NULL`을 받았을 때 그대로 넘겨도 됩니다
+- **순서는 상관없다**: 글과 나무는 따로입니다. 어느 쪽을 먼저 풀어도 됩니다([「Print와 PrintUnformatted」](#/read/cjson/pr-print))
+
+## 새는 꼴
+
+- **받아 두지 않고 바로 넘기기**: `printf("%s\n", cJSON_Print(root));`가 가장 흔합니다. 한 줄로 끝나 보이지만 글을 가리키는 포인터가 사라져 풀 길이 없습니다. 디버깅하려고 넣은 줄이 그대로 남아 샙니다
+- **보내는 함수에 바로 넘기기**: 발행하거나 쓰는 함수의 인자 자리에 찍는 함수를 넣은 것도 같습니다
+- **일찍 돌아가기**: 글을 받은 뒤 보내기가 실패해 `return`하는 길에서 풀기를 빠뜨립니다
+- **되풀이 안에서 새면 쌓인다**: 보기에서 세 번 찍고 풀지 않으니 조각 셋이 남았습니다. 1초에 한 번 찍는 프로그램이라면 며칠 뒤에 메모리가 바닥납니다. 처음에는 멀쩡해 보입니다
+
+## 확인하기
+
+- **조각을 센다**: 보기는 잡을 때 하나 더하고 풀 때 하나 뺍니다. 일을 한 바퀴 돈 뒤에 수가 처음으로 돌아오는지 봅니다. 돌아오지 않으면 그 바퀴 안에서 샙니다
+- **주소 검사기를 켠다**: 리눅스에서 `-fsanitize=address`로 지으면 끝날 때 풀지 않은 조각과 그것을 잡은 자리를 알려 줍니다. 이 보기의 처음 판은 포인터를 정말로 버렸고, 검사기가 조각 셋을 짚었습니다
+- **오래 도는 프로그램은 메모리를 지켜본다**: 며칠 돌리면서 프로세스의 메모리가 늘지 않는지 `ps`나 `top`으로 봅니다. 천천히 새는 것은 이렇게만 드러납니다
+- **찍는 길에서 할당을 없애면 샐 것도 없다**: 미리 잡은 버퍼에 찍습니다([「미리 잡은 버퍼에」](#/read/cjson/pr-buffer))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 세 번 찍고 풀지 않는 부분은 포인터를 배열에 받아 두었다가 끝에 풀게 해 두었습니다. 정말로 버리면 검사기가 프로그램을 실패로 끝내기 때문입니다. 처음 판에서 그렇게 되는 것을 보았습니다. `cJSON_free`가 바꾼 할당 함수를 부르는 것은 소스(cJSON.c)에서 읽었고, 보기의 수가 줄어드는 것으로 확인했습니다. 할당 함수를 바꾼 뒤에 `free`로 푸는 것은 돌려 보지 않았습니다.
+{/* 확인 필요: 프로세스의 메모리를 지켜보는 법은 「임베디드 리눅스 시스템」(sbc-linux)에서 다룰 내용이다. 그 책을 쓴 뒤에 여기서 링크를 걸 것 */}
+</Note>
+
+## 정리
+
+- 찍어서 받은 글은 `cJSON_free`로 푼다. 나무를 지워도 글은 풀리지 않는다
+- 찍는 함수를 다른 함수의 인자 자리에 바로 넣으면 샌다. 포인터를 변수에 받아 둔다
+- 조각을 세거나 주소 검사기를 켜서 한 바퀴 돈 뒤에 남는 것이 없는지 본다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Printing JSON)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)

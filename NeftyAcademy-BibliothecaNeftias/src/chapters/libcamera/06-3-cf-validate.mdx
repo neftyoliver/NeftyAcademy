@@ -1,0 +1,107 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'validate가 돌려주는 Valid, Adjusted, Invalid와, 청한 값이 어떻게 고쳐지는지 견줘 보기';
+export const terms = ['CameraConfiguration::validate', 'CameraConfiguration::Status', 'Camera::configure'];
+
+프로그램이 구성에 적은 값은 바람일 뿐입니다. 센서가 그 크기를 낼 수 있는지, ISP가 그 포맷을 만들 수 있는지는 카메라가 압니다. `validate`는 구성을 카메라가 할 수 있는 가장 가까운 꼴로 고치고, 고쳤는지를 알려 줍니다. `configure`에는 이것을 거친 구성만 넘깁니다.
+
+## 세 가지 답
+
+| 돌려주는 값 | 뜻 | 프로그램이 할 일 |
+| --- | --- | --- |
+| `Valid` | 청한 그대로 된다 | `configure`로 넘어간다 |
+| `Adjusted` | 고쳤다. 고친 값이 구성에 들어 있다 | 고쳐진 값을 받아들일지 정한다 |
+| `Invalid` | 고쳐서도 안 된다 | 구성을 다시 짠다 |
+
+## 청한 것과 받은 것 견주기
+
+```cpp pkg=libcamera nocheck
+#include <iostream>
+#include <memory>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+int main()
+{
+    logSetTarget(LoggingTargetNone);
+    auto cm = std::make_unique<CameraManager>();
+    if (cm->start())
+        return 1;
+    if (cm->cameras().empty()) {
+        std::cerr << "카메라가 없다\n";
+        cm->stop();
+        return 1;
+    }
+    int ret = 1;
+    {
+        std::shared_ptr<Camera> camera = cm->cameras()[0];
+        if (camera->acquire())
+            return 1;
+        std::unique_ptr<CameraConfiguration> config =
+            camera->generateConfiguration({StreamRole::Viewfinder});
+        if (!config)
+            return 1;
+        StreamConfiguration &sc = config->at(0);
+        sc.size = Size(1001, 701);              /* 일부러 어색한 값을 청한다 */
+        sc.pixelFormat = formats::RGB888;
+        const Size wantSize = sc.size;
+        const PixelFormat wantFormat = sc.pixelFormat;
+
+        switch (config->validate()) {
+        case CameraConfiguration::Valid:
+            std::cout << "그대로 된다: " << sc.toString() << "\n";
+            break;
+        case CameraConfiguration::Adjusted:
+            std::cout << "고쳐졌다: " << wantSize.toString() << "-"
+                      << wantFormat.toString() << " → " << sc.toString() << "\n";
+            if (sc.pixelFormat != wantFormat)
+                std::cout << "픽셀 포맷이 달라졌으니 읽는 코드도 달라야 한다\n";
+            break;
+        case CameraConfiguration::Invalid:
+            std::cerr << "이 구성은 안 된다\n";
+            camera->release();
+            return 1;
+        }
+        ret = camera->configure(config.get());
+        std::cout << "configure: " << ret << "\n";
+        camera->release();
+    }
+    cm->stop();
+    return ret ? 1 : 0;
+}
+```
+
+- **Adjusted는 실패가 아니다**: 그대로 `configure`해도 됩니다. 다만 고쳐진 값이 프로그램이 다룰 수 있는 값인지는 프로그램이 봐야 합니다. 크기가 조금 달라진 것은 대개 괜찮지만, 픽셀 포맷이 달라졌는데 YUV를 읽는 코드로 RGB를 읽으면 그림이 깨집니다
+- **고친 값은 그 자리에**: 따로 돌려받는 것이 아니라 넘긴 구성의 필드가 바뀌어 있습니다. 그래서 청한 값을 미리 따로 적어 두어야 견줄 수 있습니다
+- **configure는 0이 성공**: 유효하지 않은 구성을 넘기면 `-EINVAL`입니다
+
+## 무엇이 고쳐지나
+
+- **크기**: 카메라가 낼 수 있는 가까운 크기로 맞춥니다. 너비나 높이가 짝수여야 하는 포맷에서 홀수를 청하면 짝수로 고쳐집니다
+- **픽셀 포맷**: 못 내는 포맷은 낼 수 있는 것으로 바뀝니다
+- **색 공간**: 비워 두면 카메라가 채우고, 청한 것을 못 하면 할 수 있는 것으로 바꿉니다
+- **방향**: 구성의 `orientation`에 청한 뒤집기나 돌리기를 센서가 못 하면 할 수 있는 것으로 바뀝니다
+- **스트림의 수**: 카메라가 한꺼번에 낼 수 있는 수보다 많이 청하면, 남는 스트림을 빼고 Adjusted를 주는 핸들러도 있고 Invalid를 주는 핸들러도 있습니다([「스트림 둘 이상」](#/read/libcamera/cf-multi))
+- **stride와 frameSize**: 고쳐지는 것이 아니라 이때 처음 채워집니다([「크기와 픽셀 포맷」](#/read/libcamera/cf-stream))
+
+## 쓰는 요령
+
+- **고친 뒤에는 늘 부른다**: 필드를 하나라도 바꿨으면 `configure` 앞에 `validate`를 다시 부릅니다
+- **되는지 물어만 볼 수도 있다**: `validate`는 카메라를 바꾸지 않습니다. "1920×1080 NV12가 되나"를 알아보려고 구성을 만들어 `validate`만 해 보고 버려도 됩니다
+- **V4L2의 TRY_FMT와 같은 생각이다**: 청하고, 고쳐진 값을 받고, 그 값으로 일한다는 흐름은 「V4L2」의 [「VIDIOC_S_FMT와 협상」](#/read/v4l2/fm-set)과 같습니다
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 컴파일하고 돌렸습니다. 카메라가 없는 곳이라 "카메라가 없다"에서 끝났습니다. 세 가지 답과 고쳐지는 것의 목록은 libcamera의 CameraConfiguration 문서를 따랐고, 1001×701이 무엇으로 고쳐지는지는 카메라에서 돌려 봐야 압니다. {/* 확인 필요: 파이 카메라와 USB 웹캠에서 돌린 화면을 붙일 것(1001x701 RGB888이 무엇으로 고쳐지는지). 유효하지 않은 구성으로 configure했을 때 -EINVAL인지도 볼 것 */}
+</Note>
+
+## 정리
+
+- `validate`는 구성을 카메라가 할 수 있는 가장 가까운 값으로 고치고 Valid, Adjusted, Invalid 가운데 하나를 돌려준다
+- Adjusted면 고쳐진 값이 구성에 들어 있으니, 특히 픽셀 포맷이 달라졌는지 보고 받아들인다
+- 구성을 고칠 때마다 `validate`를 다시 부른 뒤에 `configure`한다
+
+## 참고 문서
+
+- [libcamera: CameraConfiguration 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1CameraConfiguration.html)
+- [libcamera: Camera 클래스 (configure)](https://docs.libcamera.org/master/public-api/classlibcamera_1_1Camera.html)

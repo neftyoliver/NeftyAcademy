@@ -1,0 +1,127 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '컨트롤러가 할 수 있는 전송을 묻는 I2C_FUNCS: 기능 값의 비트, 날것의 I2C와 SMBus 흉내';
+export const terms = ['I2C_FUNCS', 'I2C_FUNC_I2C', 'I2C_FUNC_SMBUS_EMUL'];
+
+`/dev/i2c-N`이라는 이름은 같아도 그 뒤의 컨트롤러는 저마다 다릅니다. 무엇이든 보낼 수 있는 것이 있고, 정해진 몇 가지 꼴의 전송만 하는 것이 있습니다. `I2C_FUNCS`는 그 컨트롤러가 할 수 있는 전송의 종류를 비트의 모음으로 알려 줍니다.
+
+## 묻기
+
+```c nocheck frag
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+
+// 연 버스가 날것의 I2C 전송을 할 수 있는지 묻는다
+bool bus_can_rdwr(int fd) {
+    unsigned long funcs = 0;
+    if (ioctl(fd, I2C_FUNCS, &funcs) < 0) {
+        perror("I2C_FUNCS");
+        return false;
+    }
+    return funcs & I2C_FUNC_I2C;
+}
+```
+
+- **unsigned long 하나를 채워 준다**: 비트마다 전송의 종류 하나입니다. 상수는 `linux/i2c.h`에 `I2C_FUNC_`로 시작하는 이름으로 있습니다
+- **버스에는 아무것도 안 나간다**: 컨트롤러의 드라이버가 답합니다. 장치가 없어도 물을 수 있습니다
+- **명령으로는**: `i2cdetect -F 1`이 같은 것을 yes와 no의 표로 보여 줍니다([「i2cdetect」](#/read/i2c-dev/tl-detect))
+
+## 기능 값 읽기
+
+```c nocheck
+// 기능 값에서 이 책이 쓰는 전송이 되는지 가려낸다
+#include <stdio.h>
+#include <linux/i2c.h>
+
+static void show(unsigned long funcs) {
+    const struct {
+        unsigned long bit;
+        const char* what;
+    } wanted[] = {
+        {I2C_FUNC_I2C, "날것의 I2C 전송(I2C_RDWR, read, write)"},
+        {I2C_FUNC_10BIT_ADDR, "10비트 주소"},
+        {I2C_FUNC_PROTOCOL_MANGLING, "규격을 비트는 플래그들"},
+        {I2C_FUNC_NOSTART, "I2C_M_NOSTART"},
+        {I2C_FUNC_SMBUS_QUICK, "SMBus 짧은 쓰기"},
+        {I2C_FUNC_SMBUS_BYTE_DATA, "SMBus 바이트 읽기와 쓰기"},
+        {I2C_FUNC_SMBUS_WORD_DATA, "SMBus 워드 읽기와 쓰기"},
+        {I2C_FUNC_SMBUS_READ_BLOCK_DATA, "SMBus 블록 읽기"},
+        {I2C_FUNC_SMBUS_WRITE_BLOCK_DATA, "SMBus 블록 쓰기"},
+        {I2C_FUNC_SMBUS_I2C_BLOCK, "I2C 블록 읽기와 쓰기"},
+        {I2C_FUNC_SMBUS_PEC, "SMBus PEC"},
+    };
+    printf("기능 값 0x%08lx\n", funcs);
+    for (size_t i = 0; i < sizeof wanted / sizeof wanted[0]; ++i) {
+        // 묶음 상수는 비트가 여럿이라, 모두 서 있어야 "된다"
+        bool yes = (funcs & wanted[i].bit) == wanted[i].bit;
+        printf("  %-3s  %s\n", yes ? "yes" : "no", wanted[i].what);
+    }
+}
+
+int main(void) {
+    // 날것의 I2C를 하는 컨트롤러가 흔히 알려 주는 값
+    show(I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL);
+}
+```
+
+```text
+기능 값 0x0eff0009
+  yes  날것의 I2C 전송(I2C_RDWR, read, write)
+  no   10비트 주소
+  no   규격을 비트는 플래그들
+  no   I2C_M_NOSTART
+  yes  SMBus 짧은 쓰기
+  yes  SMBus 바이트 읽기와 쓰기
+  yes  SMBus 워드 읽기와 쓰기
+  no   SMBus 블록 읽기
+  yes  SMBus 블록 쓰기
+  yes  I2C 블록 읽기와 쓰기
+  yes  SMBus PEC
+```
+
+- **위의 값은 보기다**: 무엇이든 보낼 수 있는 컨트롤러가 흔히 알려 준다고 커널 문서가 적은 값, 곧 `I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL`을 풀어 본 것입니다. 실제 버스의 값은 위의 `ioctl`로 읽어 넣습니다
+- **묶음 상수는 비트가 여럿이다**: `I2C_FUNC_SMBUS_BYTE_DATA`는 읽기 비트와 쓰기 비트를 합친 것입니다. `&`의 결과가 0이 아닌지가 아니라 상수와 같은지를 봐야 "둘 다 된다"가 됩니다
+
+## 두 갈래의 컨트롤러
+
+- **날것의 I2C를 하는 컨트롤러**: `I2C_FUNC_I2C`가 서 있습니다. 메시지를 마음대로 짜서 보낼 수 있습니다. 라즈베리파이의 버스가 이쪽입니다([「I2C_RDWR: 반복 시작을 낀 전송」](#/read/i2c-dev/ap-rdwr))
+- **SMBus만 하는 컨트롤러**: PC 메인보드의 것이 흔히 이쪽입니다. "바이트 읽기", "워드 쓰기" 같은 정해진 꼴만 하드웨어가 해 줍니다. `I2C_FUNC_I2C`가 없고, 되는 꼴마다 `I2C_FUNC_SMBUS_…` 비트가 섭니다([「I2C와 SMBus의 관계」](#/read/i2c-dev/sm-what))
+- **I2C_FUNC_SMBUS_EMUL**: 날것의 I2C를 하는 컨트롤러에서는 커널이 SMBus의 꼴을 I2C 메시지로 바꿔 흉내 내 줍니다. 그렇게 흉내 낼 수 있는 꼴들의 묶음이 이 상수입니다. 프로그램은 하드웨어가 하는지 커널이 흉내 내는지 알 필요가 없습니다
+- **흉내에서 빠진 것**: 출력에서 SMBus 블록 읽기만 no입니다. 장치가 길이를 먼저 알려 주는 이 꼴은 묶음에 들어 있지 않습니다. 길이를 프로그램이 정하는 I2C 블록 읽기는 됩니다([「I2C_SMBUS ioctl」](#/read/i2c-dev/sm-ioctl))
+
+## 자주 보는 비트
+
+| 상수 | 되는 일 |
+| --- | --- |
+| `I2C_FUNC_I2C` | `I2C_RDWR`, `read`, `write` |
+| `I2C_FUNC_SMBUS_QUICK` | 주소만 부르는 짧은 쓰기(`i2cdetect`가 훑는 방법의 하나) |
+| `I2C_FUNC_SMBUS_BYTE_DATA` | 레지스터 한 바이트 읽기와 쓰기 |
+| `I2C_FUNC_SMBUS_WORD_DATA` | 레지스터 두 바이트 읽기와 쓰기 |
+| `I2C_FUNC_SMBUS_I2C_BLOCK` | 레지스터부터 여러 바이트 읽기와 쓰기 |
+| `I2C_FUNC_10BIT_ADDR` | 10비트 주소 |
+| `I2C_FUNC_NOSTART` | `I2C_M_NOSTART` 플래그 |
+| `I2C_FUNC_PROTOCOL_MANGLING` | 규격을 비트는 나머지 플래그들 |
+
+## 언제 물어야 하나
+
+- **라즈베리파이에서만 돌 프로그램**: 헤더의 버스는 날것의 I2C를 하니, 이 책의 코드는 묻지 않고 `I2C_RDWR`을 씁니다. 그래도 시작할 때 한 번 물어 두면, 다른 버스에 물렸을 때 첫 전송의 알 수 없는 오류 대신 "이 버스는 안 된다"는 말을 찍을 수 있습니다
+- **여러 기기에서 돌 프로그램**: 꼭 묻습니다. `I2C_FUNC_I2C`가 없으면 SMBus의 꼴로 돌아가거나, 못 한다고 알리고 끝냅니다
+- **흔치 않은 플래그를 쓸 때**: `I2C_M_NOSTART`나 10비트 주소처럼 컨트롤러마다 되고 안 되는 것은 쓰기 전에 묻습니다
+- **묻지 않으면**: 못 하는 전송을 시키면 `ioctl`이 실패합니다. 커널 문서는 이때의 오류를 `EOPNOTSUPP`로 적고, 그러니 먼저 기능을 확인하라고 합니다([「오류 값 읽기」](#/read/i2c-dev/ap-errors))
+
+<Note>
+둘째 코드는 리눅스의 헤더가 있어야 해서 우분투 24.04의 GCC 14와 커널 6.8의 헤더로 돌렸고, 첫 조각은 같은 곳에서 컴파일만 했습니다. 상수의 이름과 뜻, 묶음 상수, 날것의 I2C를 하는 컨트롤러가 `I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL`을 알려 준다는 것, SMBus만 하는 컨트롤러의 보기는 커널 문서의 I2C/SMBus 기능 쪽에서 확인했습니다. 출력의 값 0x0eff0009와 SMBus 블록 읽기가 묶음에서 빠져 있다는 것은 이 헤더로 셈한 결과입니다. 라즈베리파이의 버스가 실제로 어떤 값을 알려 주는지는 보지 못했습니다. {/* 확인 필요: 라즈베리파이 4와 5의 /dev/i2c-1, i2c-gpio로 만든 버스에서 I2C_FUNCS가 주는 값을 show에 넣어 찍고, i2cdetect -F의 화면과 나란히 붙일 것 */}
+</Note>
+
+## 정리
+
+- `ioctl(fd, I2C_FUNCS, &funcs)`는 컨트롤러가 할 수 있는 전송의 종류를 비트로 알려 주고, 버스에는 아무것도 내보내지 않는다
+- `I2C_FUNC_I2C`가 있으면 메시지를 마음대로 짤 수 있고, 없으면 SMBus의 정해진 꼴만 쓸 수 있다
+- 여러 기기에서 돌 프로그램과 흔치 않은 플래그를 쓰는 프로그램은 전송 전에 기능을 묻는다
+
+## 참고 문서
+
+- [커널 문서: I2C/SMBus Functionality(상수의 목록, 컨트롤러와 프로그램이 쓰는 법)](https://docs.kernel.org/i2c/functionality.html)
+- [커널 문서: I2C/SMBUS Fault Codes(EOPNOTSUPP)](https://docs.kernel.org/i2c/fault-codes.html)

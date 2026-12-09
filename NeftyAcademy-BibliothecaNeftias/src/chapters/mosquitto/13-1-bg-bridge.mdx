@@ -1,0 +1,96 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '브로커 둘을 브리지로 잇기: connection과 topic 줄, 앞머리 바꾸기, 끊겼을 때 쌓이는 것, TLS와 고리';
+export const terms = [];
+
+브로커 둘을 이으면 한쪽에 발행한 메시지가 다른 쪽에도 나타납니다. 작업장의 라즈베리파이에 브로커를 하나 두고, 그것을 집이나 클라우드의 브로커에 잇는 것이 흔한 꼴입니다. 기기들은 가까운 브로커에만 붙고, 바깥으로 나가는 선은 브로커가 맡습니다. Mosquitto의 브리지는 한 브로커가 다른 브로커에 클라이언트로 붙는 것입니다.
+
+## 설정
+
+작업장 쪽(edge)의 설정 파일에만 적습니다. 저쪽(hub)은 보통의 브로커입니다.
+
+```text
+connection edge-to-hub
+address 127.0.0.1:18931
+remote_clientid edge1
+topic sensors/# out 1 "" site1/
+topic cmd/# in 1 "" site1/
+cleansession false
+restart_timeout 2
+```
+
+- **`connection`이 브리지 하나를 연다**: 뒤따르는 줄들이 그 브리지의 것입니다. `address`가 붙을 곳입니다
+- **`topic` 줄은 무늬, 방향, QoS, 이쪽 앞머리, 저쪽 앞머리다**: `out`은 이쪽에서 저쪽으로, `in`은 저쪽에서 이쪽으로, `both`는 둘 다입니다. 앞머리가 없으면 `""`라고 적습니다
+- **앞머리로 토픽을 옮긴다**: 첫 줄은 이쪽의 `sensors/...`를 저쪽의 `site1/sensors/...`로 보냅니다. 둘째 줄은 저쪽의 `site1/cmd/...`를 이쪽의 `cmd/...`로 가져옵니다. 작업장이 여럿이어도 저쪽에서 섞이지 않습니다
+- **`remote_clientid`는 저쪽에 보일 이름이다**: 주지 않으면 브리지의 이름에 호스트 이름이 붙습니다
+- **`cleansession false`가 기본이다**: 끊겨도 저쪽의 구독이 남습니다
+
+## 돌려 보기
+
+```sh
+mosquitto_pub -p 18930 -t sensors/node7/temp -m 21.5 -q 1
+mosquitto_pub -p 18930 -t other/thing -m ignored -q 1
+mosquitto_pub -p 18931 -t site1/cmd/node7/led -m on -q 1
+```
+
+```text
+$SYS/broker/connection/edge1/state 1
+site1/sensors/node7/temp 21.5
+site1/cmd/node7/led on
+```
+
+저쪽에서 `site1/#`과 `$SYS/broker/connection/#`을 구독해 본 것입니다. 이쪽에서 `cmd/#`을 구독한 쪽에는 `cmd/node7/led on`이 왔습니다.
+
+- **적은 토픽만 넘어간다**: `other/thing`은 가지 않았습니다
+- **이어져 있는지가 토픽으로 나온다**: `$SYS/broker/connection/edge1/state`가 1이면 이어진 것이고 0이면 끊긴 것입니다. 보관으로 양쪽에 발행됩니다. 지켜보는 쪽이 이것을 구독합니다([「온라인 표시」](#/read/mosquitto/ds-status))
+- **보관 메시지도 넘어간다**: 이쪽에 보관으로 발행한 것이 저쪽에도 보관되었고, 지우면 저쪽에서도 지워졌습니다
+
+## 끊겼을 때
+
+저쪽 브로커를 끄고 이쪽에 QoS 1로 둘, QoS 0으로 하나를 발행한 뒤에 저쪽을 다시 켰습니다.
+
+```text
+$SYS/broker/connection/edge1/state 0
+09:41:42 site1/sensors/node7/temp 21.6 (qos 1)
+09:41:42 site1/sensors/node7/temp 21.7 (qos 1)
+```
+
+- **QoS 1로 발행된 것은 쌓였다가 넘어간다**: 다시 이어지자마자 갔습니다. QoS 0으로 발행한 것은 오지 않았습니다([「QoS 고르기」](#/read/mosquitto/pb-qos))
+- **들어오는 방향도 되살아난다**: 저쪽이 다시 뜬 뒤에 `site1/cmd/...`에 발행한 것이 이쪽에 왔습니다
+- **다시 붙는 간격은 `restart_timeout`이다**: 수 하나면 늘 그 간격이고, 둘이면 그 사이에서 늘려 갑니다. 기본은 5와 30입니다
+- **쌓이는 양에는 끝이 있다**: 선이 오래 끊기는 곳이라면 한계를 살핍니다([「브로커의 한계」](#/read/mosquitto/sc-limits))
+
+## TLS와 권한
+
+```text
+address hub.example.org:8883
+bridge_cafile /etc/mosquitto/ca_certificates/ca.crt
+bridge_certfile /etc/mosquitto/certs/edge1.crt
+bridge_keyfile /etc/mosquitto/certs/edge1.key
+```
+
+- **바깥으로 나가는 브리지는 TLS로 잇는다**: `bridge_cafile`이 저쪽을 확인할 CA입니다. 저쪽이 클라이언트 인증서를 요구하면 뒤의 두 줄을 더합니다([「서버 인증서 확인」](#/read/mosquitto/ts-server), [「클라이언트 인증서」](#/read/mosquitto/ts-client))
+- **열쇠 파일은 브로커가 읽을 수 있어야 한다**: root만 읽게 둔 열쇠를 주었더니 `Permission denied`로 붙지 못했습니다. `mosquitto` 사용자의 것으로 두니 붙었습니다
+- **이름과 암호는 `remote_username`과 `remote_password`다**: 설정 파일에 그대로 적히므로 파일의 권한을 좁힙니다
+- **저쪽에서는 이 브리지를 클라이언트 하나로 본다**: ACL로 `site1/#`에만 쓰게 합니다. 이쪽 뒤의 기기들은 저쪽에서 가려지지 않으니 토픽에 기기의 이름이 있어야 합니다([「ACL」](#/read/mosquitto/br-acl))
+
+## 조심할 곳
+
+- **고리를 만들지 않는다**: 양쪽이 같은 토픽을 서로에게 보내면 메시지가 끝없이 돕니다. 매뉴얼은 브로커의 CPU가 치솟으면 이것을 의심하라고 적습니다. 위처럼 앞머리로 방향을 나누면 생기지 않습니다
+- **`both`보다 `out`과 `in`을 따로 적는다**: 무엇이 어느 쪽으로 가는지가 설정에 드러납니다
+- **MQTT 5의 프로퍼티는 기본으로는 넘어가지 않는다**: 브리지는 3.1.1로 붙습니다. `bridge_protocol_version mqttv50`을 적으니 `content-type`과 `user-property`가 저쪽에 왔습니다([「프로퍼티」](#/read/mosquitto/v5-props))
+
+<Note>
+우분투 24.04의 Mosquitto 2.0.18 둘을 같은 컴퓨터의 18930(edge)과 18931(hub)에 띄워 돌렸습니다. 둘 다 `listener ... 127.0.0.1`과 `allow_anonymous true`이고 지속성은 켜지 않았습니다. 시각이 붙은 줄은 `mosquitto_sub -F '@H:@M:@S %t %p'`로 본 것입니다. TLS의 것은 [「클라이언트 인증서」](#/read/mosquitto/ts-client)의 브로커(8884)에 붙여 본 것이고, 저쪽 로그에 `New bridge connected ... as edge1 (..., u'node7')`이 찍혔습니다. 쪽의 `hub.example.org`는 꾸며 낸 이름이고 실제로는 `localhost:8884`였습니다. 옵션의 뜻과 기본값, 고리에 관한 말은 mosquitto.conf(5)에서 읽었습니다. 고리를 실제로 만들어 보지는 않았습니다. `remote_username`은 돌려 보지 않았습니다.
+{/* 확인 필요: 이쪽 브로커가 꺼졌다 켜져도 쌓인 것이 남는지(지속성) 돌려 볼 것. 라즈베리파이에서 실제 다른 컴퓨터의 브로커로 이어 볼 것. 고리를 만들어 try_private 의 효과를 볼 것 */}
+</Note>
+
+## 정리
+
+- 브리지는 한쪽 브로커의 설정에 `connection`, `address`, `topic` 줄로 적는다. 앞머리로 토픽을 옮긴다
+- 끊긴 동안 QoS 1로 발행된 것은 쌓였다가 넘어가고, 이어져 있는지는 `$SYS/broker/connection/이름/state`로 본다
+- 바깥으로는 TLS로 잇고, 앞머리로 방향을 나눠 고리를 피한다
+
+## 참고 문서
+
+- [Debian Manpages: mosquitto.conf(5)(Configuring Bridges)](https://manpages.debian.org/trixie/mosquitto/mosquitto.conf.5.en.html)

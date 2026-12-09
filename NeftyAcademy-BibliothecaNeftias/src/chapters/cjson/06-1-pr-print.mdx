@@ -1,0 +1,126 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '나무를 글로 바꾸는 cJSON_Print와 cJSON_PrintUnformatted: 보기 좋은 꼴과 짧은 꼴, 받은 글의 주인';
+export const terms = [];
+
+나무를 다 지었으면 글로 바꿉니다. 함수는 둘입니다. `cJSON_Print`는 사람이 읽기 좋게 줄을 나누고 들여 쓰고, `cJSON_PrintUnformatted`는 공백 없이 한 줄로 적습니다. 둘 다 새 메모리에 글을 적어 돌려주고, 그 메모리는 내가 풀어야 합니다.
+
+```c nocheck pkg=libcjson
+// Turn a tree into text: formatted for people, unformatted for the wire.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <string.h>
+
+// cJSON_Print indents with tab characters. Show each one as four spaces.
+static void put_with_spaces(const char *text)
+{
+    for (const char *p = text; *p != '\0'; p++) {
+        if (*p == '\t')
+            fputs("    ", stdout);
+        else
+            putchar(*p);
+    }
+    putchar('\n');
+}
+
+int main(void)
+{
+    cJSON *root = cJSON_Parse("{\"device\": \"node7\", \"temp\": 21.5,"
+                              " \"ok\": true, \"tags\": [\"a\", \"b\"],"
+                              " \"place\": {\"room\": \"lab\"}}");
+    if (root == NULL)
+        return 1;
+
+    char *pretty = cJSON_Print(root);
+    char *compact = cJSON_PrintUnformatted(root);
+    if (pretty == NULL || compact == NULL) {
+        cJSON_free(pretty);
+        cJSON_free(compact);
+        cJSON_Delete(root);
+        return 1;
+    }
+    put_with_spaces(pretty);
+    printf("%s\n", compact);
+    printf("formatted %zu bytes, unformatted %zu bytes\n", strlen(pretty),
+           strlen(compact));
+
+    // The text is a block of its own: it outlives the tree.
+    cJSON_Delete(root);
+    printf("after deleting the tree: %.20s...\n", compact);
+
+    // Reading the text back gives an equal tree.
+    cJSON *again = cJSON_Parse(compact);
+    cJSON *first = cJSON_Parse(pretty);
+    printf("the two texts hold the same value: %s\n",
+           cJSON_Compare(again, first, true) ? "yes" : "no");
+    cJSON_Delete(again);
+    cJSON_Delete(first);
+
+    cJSON_free(pretty);
+    cJSON_free(compact);
+    printf("printing NULL gives %s\n", cJSON_Print(NULL) ? "text" : "NULL");
+    return 0;
+}
+```
+
+```text
+{
+    "device":    "node7",
+    "temp":    21.5,
+    "ok":    true,
+    "tags":    ["a", "b"],
+    "place":    {
+        "room":    "lab"
+    }
+}
+{"device":"node7","temp":21.5,"ok":true,"tags":["a","b"],"place":{"room":"lab"}}
+formatted 103 bytes, unformatted 80 bytes
+after deleting the tree: {"device":"node7","t...
+the two texts hold the same value: yes
+printing NULL gives NULL
+```
+
+## 두 가지 꼴
+
+| 함수 | 꼴 | 쓰는 곳 |
+|---|---|---|
+| `cJSON_Print` | 줄을 나누고 탭으로 들여 쓴다 | 사람이 볼 파일, 디버깅 |
+| `cJSON_PrintUnformatted` | 공백 없이 한 줄 | 네트워크, 기록 |
+
+- **값은 같다**: 보기의 끝에서 두 글을 다시 읽어 견주니 같은 값이었습니다. 받는 쪽에는 차이가 없습니다
+- **보내는 것은 짧은 꼴로 한다**: 같은 내용이 103바이트와 80바이트입니다. 메시지마다 붙는 차이입니다
+- **들여쓰기는 탭 글자다**: 칸 수를 바꾸는 옵션은 없습니다. 이름과 값 사이에도 탭이 하나 들어갑니다. 보기는 탭을 공백 넷으로 바꿔 찍었습니다
+- **배열은 한 줄에 적는다**: 보기 좋은 꼴에서도 `["a", "b"]`처럼 나옵니다. 객체만 줄을 나눕니다
+- **순서는 더한 순서다**: 이름 순으로 바꾸지 않습니다
+- **끝에 줄 바꿈을 붙이지 않는다**: 파일에 한 줄씩 적으려면 내가 붙입니다
+
+## 돌려받은 글
+
+- **0으로 끝나는 C 문자열이다**: 길이는 `strlen`으로 잽니다. 길이를 따로 돌려주지 않습니다
+- **실패하면 `NULL`이다**: 메모리가 모자랐거나 `NULL`을 찍으라고 한 경우입니다. 쓰기 전에 확인합니다
+- **나무와 따로 산다**: 글은 새 메모리에 있고 나무를 가리키지 않습니다. 보기는 나무를 지운 뒤에 글을 썼습니다. 거꾸로 글을 풀어도 나무는 그대로입니다
+- **내가 푼다**: `cJSON_free`에 넘깁니다([「결과 해제」](#/read/cjson/pr-free))
+- **찍을 때마다 메모리를 잡는다**: 처음에 256바이트를 잡고, 모자라면 늘리고, 끝에 글 길이에 맞춥니다. 자주 찍는 프로그램에서는 미리 잡아 둔 버퍼에 찍는 길이 있습니다([「미리 잡은 버퍼에」](#/read/cjson/pr-buffer))
+
+## 찍히는 모양
+
+- **수는 짧게 적는다**: 정수는 소수점 없이, 실수는 15자리로 적어 보고 모자라면 17자리로 적습니다([「자릿수」](#/read/cjson/nm-precision))
+- **문자열은 필요한 만큼 이스케이프한다**: 따옴표, 역빗금, 제어 글자입니다. 한글은 그대로 UTF-8로 나갑니다([「이스케이프」](#/read/cjson/sg-escape))
+- **글에서 공백을 빼는 함수가 따로 있다**: `cJSON_Minify`는 나무가 아니라 JSON 글을 받아 제자리에서 공백을 지웁니다. `//`와 `/* */` 꼴의 주석도 지웁니다. 문자열 안은 건드리지 않습니다. 주석을 단 설정 파일을 읽기 전에 쓸 수 있습니다([「설정 파일로 쓰기」](#/read/cjson/config))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 출력의 들여쓰기는 탭을 공백 넷으로 바꾼 것입니다. 처음에 256바이트를 잡는다는 것은 README와 소스(cJSON.c)에서 읽었습니다. `cJSON_Minify`가 주석을 지우고 문자열 안을 남기는 것은 따로 돌려 확인했습니다. 주석이 든 글은 그대로는 거절되고, 지운 뒤에는 읽혔습니다.
+{/* 확인 필요: cJSON_Print 의 꼴(탭, 배열 한 줄)은 문서가 약속한 것이 아니다. 판이 바뀌면 달라질 수 있으니 찍힌 글의 모양에 기대는 시험을 짜지 말 것 */}
+</Note>
+
+## 정리
+
+- `cJSON_Print`는 사람이 볼 꼴로, `cJSON_PrintUnformatted`는 보낼 꼴로 적는다. 값은 같다
+- 돌려받은 글은 나무와 따로 사는 C 문자열이다. `NULL`인지 확인하고, 다 쓰면 `cJSON_free`로 푼다
+- 찍을 때마다 메모리를 잡는다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Printing JSON)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)
+- [cJSON 1.7.17: cJSON.c](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.c)

@@ -1,0 +1,127 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '같은 간격으로 재야 할 때: 늦게 재면 틀리는 크기, 시각으로 자는 반복, 박자를 커널이나 칩에 맡기기';
+export const terms = [];
+
+온도는 조금 늦게 재도 값이 같습니다. 소리나 진동은 그렇지 않습니다. 신호가 빠르게 바뀌는 동안에는 재는 때가 어긋난 만큼 값이 틀립니다. 리눅스의 프로그램은 깨어나는 때를 마이크로초 단위로 지키지 못합니다(「libgpiod」의 [「사용자 공간에서 얼마나 정확한가」](#/read/libgpiod/tm-jitter)). 이 쪽은 그것이 SPI로 재는 값에 무슨 뜻인지를 봅니다.
+
+## 늦게 재면 얼마나 틀리나
+
+```c
+// 재는 때가 늦으면 값이 얼마나 틀리나: 사인파를 10비트 ADC의 가득 찬 폭으로 잴 때
+#include <math.h>
+#include <stdio.h>
+
+// 주파수 f인 사인파를 late초 늦게 쟀을 때 가장 크게 틀리는 값(눈금)
+static double worst_error(double f, double late) {
+    const double amplitude = 511.5, pi = 3.14159265358979323846;
+    const double half_turn = pi * f * late;
+    return half_turn >= pi / 2 ? 2 * amplitude : 2 * amplitude * sin(half_turn);
+}
+
+int main(void) {
+    const double lates[] = {10e-6, 100e-6, 1e-3};
+    printf("worst error in steps of a 10-bit ADC\n");
+    printf("  signal    10 us late  100 us late   1 ms late\n");
+    for (double f = 1; f <= 1000; f *= 10) {
+        printf("  %4.0f Hz", f);
+        for (int i = 0; i < 3; ++i)
+            printf("  %10.1f", worst_error(f, lates[i]));
+        printf("\n");
+    }
+    printf("lateness that keeps the error under one step\n");
+    for (double f = 1; f <= 1000; f *= 10)
+        printf("  %4.0f Hz  %8.1f us\n", f,
+               asin(1 / (2 * 511.5)) / (3.14159265358979323846 * f) * 1e6);
+}
+```
+
+```text
+worst error in steps of a 10-bit ADC
+  signal    10 us late  100 us late   1 ms late
+     1 Hz         0.0         0.3         3.2
+    10 Hz         0.3         3.2        32.1
+   100 Hz         3.2        32.1       316.1
+  1000 Hz        32.1       316.1      1023.0
+lateness that keeps the error under one step
+     1 Hz     311.2 us
+    10 Hz      31.1 us
+   100 Hz       3.1 us
+  1000 Hz       0.3 us
+```
+
+- **신호가 빠를수록, 늦을수록 크게 틀린다**: 표는 10비트 ADC의 폭을 가득 채운 사인파를 잴 때, 가장 가파른 자리에서 틀리는 눈금 수입니다
+- **1Hz 신호는 1ms 늦어도 세 눈금이다**: 느린 신호에는 박자가 문제가 되지 않습니다
+- **100Hz 신호는 0.1ms 늦으면 서른두 눈금이다**: 열 비트 가운데 아래 다섯 비트가 뜻을 잃습니다
+- **한 눈금 안에 들려면**: 100Hz에서 3.1µs, 1kHz에서 0.3µs 안에 재야 합니다. 프로그램이 지킬 수 있는 수가 아닙니다
+- **고르게 늦는 것은 괜찮다**: 늘 같은 만큼 늦으면 파형이 통째로 밀릴 뿐입니다. 틀리게 하는 것은 그때그때 달라지는 몫입니다
+
+## 박자를 지키는 반복
+
+```c nocheck frag
+// 정해진 박자로 재기: 깨어날 시각을 적어 두고 자고, 늦은 정도를 값과 함께 남긴다
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <time.h>
+
+int adc_read(int fd, unsigned channel);     // 「채널 값 읽기」의 것
+
+struct sample {
+    int64_t late_ns;                        // 눈금보다 얼마나 늦게 깼나
+    int value;
+};
+
+// period_ns마다 count번 잰다. 통째로 지나친 눈금의 수를 돌려준다
+int sample_loop(int fd, struct sample* out, int count, long period_ns) {
+    struct timespec next, now;
+    int missed = 0;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    for (int i = 0; i < count; ++i) {
+        next.tv_nsec += period_ns;          // 다음 눈금은 앞 눈금에서 센다
+        while (next.tv_nsec >= 1'000'000'000) {
+            next.tv_nsec -= 1'000'000'000;
+            ++next.tv_sec;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        out[i].late_ns = (now.tv_sec - next.tv_sec) * 1'000'000'000LL +
+                         (now.tv_nsec - next.tv_nsec);
+        out[i].value = adc_read(fd, 0);
+        if (out[i].late_ns >= period_ns)
+            ++missed;
+    }
+    return missed;
+}
+```
+
+- **깨어날 시각을 적고 잔다**: 길이로 자면 일한 시간과 늦게 깬 시간이 바퀴마다 쌓입니다. 시각으로 자면 한 번 늦어도 다음 눈금은 제자리입니다
+- **얼마나 늦었는지를 함께 적는다**: 값마다 늦은 정도를 남겨 두면, 나중에 믿을 수 없는 값을 골라내거나 재는 때에 맞춰 고쳐 쓸 수 있습니다
+- **지나친 눈금을 센다**: 한 주기 넘게 늦었으면 그 사이의 눈금을 놓친 것입니다. 이 수가 0이 아니면 주기가 이 프로그램에 너무 짧습니다
+- **재는 데 드는 시간도 있다**: 깨어난 뒤에 `ioctl`을 부르고 변환이 시작되기까지의 시간이 더 붙습니다([「호출 한 번의 값」](#/read/spidev/pf-overhead))
+
+## 박자를 맡기기
+
+- **한 묶음 안의 지연은 커널이 센다**: 전송마다 `delay_usecs`를 주면 커널이 전송 사이에서 기다립니다. 프로그램이 눈금마다 깨어날 필요가 없습니다. 다만 커널도 10µs가 넘는 지연은 잠으로 처리하고 1할까지 더 자도 되게 둡니다([「cs_change와 지연」](#/read/spidev/ap-cs-change))
+- **칩이 박자를 세게 한다**: 제 클럭으로 재서 쌓아 두는 칩은 프로그램이 늦게 와도 값의 간격이 고릅니다. IMU의 FIFO가 그런 것입니다([「IMU」](#/read/spidev/dv-imu))
+- **커널의 드라이버와 트리거**: IIO는 커널 안의 타이머로 재서 버퍼에 쌓아 줍니다(「IIO」의 [「트리거」](#/read/iio/bf-trigger))
+- **마이크로컨트롤러에 맡긴다**: 재는 일은 작은 칩이 제 타이머로 하고, 라즈베리파이는 모인 값을 받습니다. 빠르고 고른 측정에는 이 길이 가장 확실합니다
+
+## 프로그램 쪽에서 할 수 있는 것
+
+- **시각으로 자기, 타이머 여유 줄이기, 실시간 정책**: 셋의 효과와 값은 「libgpiod」의 [「사용자 공간에서 얼마나 정확한가」](#/read/libgpiod/tm-jitter)에서 쟀습니다. 대개의 바퀴는 좋아지지만 가장 늦는 바퀴는 남습니다
+- **필요한 빠르기를 먼저 정한다**: 신호가 바뀌는 빠르기의 두 배가 넘게 재야 하고, 그 간격을 얼마나 고르게 지켜야 하는지는 위의 표로 가늠합니다(「아날로그에서 디지털로」의 [「샘플링과 나이퀴스트」](#/read/analog-digital/ad-sampling))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 사인파의 식으로 셈만 한 것입니다. 진폭이 A인 사인파를 d만큼 늦게 재면 가장 크게 2A sin(πfd)가 틀린다는 식을 썼습니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 컴파일만 했습니다. 전송 사이의 지연을 커널이 어떻게 기다리는지(10µs까지는 돌면서, 그 위로는 1할의 여유를 둔 잠으로)는 커널 6.12의 spi.c에서 읽었습니다. 프로그램이 얼마나 늦게 깨는지의 숫자는 이 쪽에서 재지 않았고 「libgpiod」의 쪽에 기댔습니다. 그 숫자도 라즈베리파이의 것이 아닙니다. {/* 확인 필요: 라즈베리파이에서 sample_loop를 1ms 주기로 돌려 late_ns의 분포와 지나친 눈금 수를 볼 것. 신호 발생기의 100Hz 사인파를 MCP3008로 재어 파형이 얼마나 흐트러지는지, delay_usecs로 묶어 잰 것과 견주면 어떤지도 */}
+</Note>
+
+## 정리
+
+- 빠르게 바뀌는 신호는 재는 때가 어긋난 만큼 값이 틀리고, 100Hz 신호를 한 눈금 안에 재려면 3µs 안에 맞춰야 한다
+- 프로그램은 깨어날 시각을 적고 자서 박자가 밀리지 않게 하고, 늦은 정도를 값과 함께 남긴다
+- 고른 간격이 꼭 필요하면 박자를 커널, 칩, 마이크로컨트롤러에 맡긴다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: drivers/spi/spi.c(전송 사이의 지연을 기다리는 방식)](https://github.com/torvalds/linux/blob/v6.12/drivers/spi/spi.c)
+- [리눅스 설명서: clock_nanosleep(2)(TIMER_ABSTIME)](https://man7.org/linux/man-pages/man2/clock_nanosleep.2.html)

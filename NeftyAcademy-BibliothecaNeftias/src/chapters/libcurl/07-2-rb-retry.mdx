@@ -1,0 +1,133 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'libcurl에는 재시도가 없다, 다시 해 볼 실패 고르기, Retry-After와 두 배씩 늘리는 기다림, 횟수의 끝';
+export const terms = ['CURLINFO_RETRY_AFTER'];
+
+망이 잠깐 끊기거나 서버가 바쁘다고 답하는 일은 흔합니다. 명령줄 curl에는 `--retry`가 있지만 libcurl에는 다시 시도하는 옵션이 없습니다. 무엇을 다시 할지, 얼마나 기다릴지는 프로그램이 정합니다. 시험 서버의 `/flaky?id=X&n=N`은 처음 N번은 503과 `Retry-After: 1`로 답하고, 그 뒤로 200을 줍니다.
+
+## 다시 해 보기
+
+```c pkg=libcurl httpd
+#define _POSIX_C_SOURCE 200809L /* nanosleep */
+#include <stdio.h>
+#include <time.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+static void sleep_ms(long ms)
+{
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+/* 다시 해 볼 만한 실패인가 */
+static int transient(CURLcode rc, long code)
+{
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_GOT_NOTHING:
+        return 1;
+    case CURLE_OK:
+        return code == 429 || code == 502 || code == 503 || code == 504;
+    default:
+        return 0;
+    }
+}
+
+static CURLcode get_with_retry(CURL *h, int max_tries)
+{
+    long wait_ms = 200;                     /* 처음 기다림, 실패마다 두 배 */
+    for (int t = 1;; t++) {
+        CURLcode rc = curl_easy_perform(h);
+        long code = 0;
+        curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+        if (!transient(rc, code) || t == max_tries) {
+            printf("시도 %d: 결과 %d, 상태 %ld → 끝\n", t, (int)rc, code);
+            return rc;
+        }
+        curl_off_t after = 0;               /* 서버가 말한 기다림(초), 없으면 0 */
+        curl_easy_getinfo(h, CURLINFO_RETRY_AFTER, &after);
+        long ms = after > 0 ? (long)after * 1000 : wait_ms;
+        printf("시도 %d: 결과 %d, 상태 %ld → %ldms 뒤 다시\n",
+               t, (int)rc, code, ms);
+        sleep_ms(ms);
+        wait_ms *= 2;
+    }
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 10L);
+
+    printf("[바쁜 서버]\n");
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/flaky?id=a&n=2");
+    get_with_retry(h, 5);
+
+    printf("[꺼진 서버]\n");
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:1/");
+    get_with_retry(h, 3);
+
+    printf("[없는 쪽]\n");
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/status/404");
+    get_with_retry(h, 3);
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+[바쁜 서버]
+시도 1: 결과 0, 상태 503 → 1000ms 뒤 다시
+시도 2: 결과 0, 상태 503 → 1000ms 뒤 다시
+시도 3: 결과 0, 상태 200 → 끝
+[꺼진 서버]
+시도 1: 결과 7, 상태 0 → 200ms 뒤 다시
+시도 2: 결과 7, 상태 0 → 400ms 뒤 다시
+시도 3: 결과 7, 상태 0 → 끝
+[없는 쪽]
+시도 1: 결과 0, 상태 404 → 끝
+```
+
+- **다시 할 것을 고른다**: 연결이 안 되거나(6, 7), 시간이 다 됐거나(28), 주고받다 끊긴(55, 56, 52) 실패는 잠깐 뒤에 될 수 있습니다. 서버가 바쁘다는 429, 502, 503, 504도 그렇습니다. 404처럼 요청이 틀린 것은 몇 번을 해도 같으니 바로 그만둡니다
+- **Retry-After를 따른다**: 서버가 기다릴 시간을 알려 주면 `CURLINFO_RETRY_AFTER`가 그 초를 돌려줍니다(7.66.0부터). 헤더가 없으면 0입니다. 바쁜 서버에는 서버가 말한 1초씩 기다렸습니다
+- **기다림을 두 배씩 늘린다**: 꺼진 서버에는 200ms, 400ms로 늘려 가며 기다렸습니다. 서버가 살아날 때 기기들이 한꺼번에 몰려들지 않게 됩니다
+- **횟수에 끝을 둔다**: 끝없이 다시 하면 영영 돌아오지 않는 함수가 됩니다. 시도 횟수나 전체 시간에 끝을 둡니다
+
+## 더 생각할 것
+
+- **기기가 많으면 기다림을 흩는다**: 같은 펌웨어의 기기들이 같은 순간에 다시 시도하면 서버가 또 넘어집니다. 기다림에 무작위로 조금씩 더하거나 빼서 흩습니다
+- **두 번 가도 괜찮은 요청만 다시 보낸다**: GET이나 PUT은 두 번 가도 결과가 같지만, 주문을 넣는 POST는 첫 요청이 서버에 닿고 답만 잃었을 수도 있습니다. 그런 요청은 서버와 중복을 가릴 표시를 맞춰 두고 다시 보냅니다
+- **500은 경우에 따라**: 서버 안의 오류라 다시 해서 될 수도, 안 될 수도 있습니다. 예제는 넣지 않았습니다
+- **네트워크가 아예 없을 때는 쌓아 둔다**: 몇 번 해 보고 안 되면 보낼 것을 파일에 쌓아 두었다가 나중에 보내는 편이 낫습니다([「보낼 것 쌓아 두기」](#/read/libcurl/dv-queue))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. `127.0.0.1:1`은 아무도 받지 않는 포트라서 바로 7이 돌아옵니다. 다시 해 볼 오류 번호는 libcurl의 오류 목록에서, Retry-After의 뜻은 HTTP 명세(RFC 9110)와 libcurl 설명서(CURLINFO_RETRY_AFTER)에서 골랐습니다.
+</Note>
+
+## 정리
+
+- libcurl에는 재시도 옵션이 없다. 다시 해 볼 실패(6, 7, 28, 52, 55, 56과 429, 502~504)를 프로그램이 고른다
+- 서버가 Retry-After를 주면 그만큼, 아니면 두 배씩 늘려 가며 기다리고, 횟수에 끝을 둔다
+- 기기가 많으면 기다림을 흩고, 두 번 가면 안 되는 요청은 다시 보내기 전에 따져 본다
+
+## 참고 문서
+
+- [CURLINFO_RETRY_AFTER](https://curl.se/libcurl/c/CURLINFO_RETRY_AFTER.html)
+- [libcurl-errors](https://curl.se/libcurl/c/libcurl-errors.html)
+- [RFC 9110: Retry-After](https://www.rfc-editor.org/rfc/rfc9110#name-retry-after)

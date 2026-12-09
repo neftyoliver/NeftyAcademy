@@ -1,0 +1,88 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'libcamera와 rpicam-apps를 소스에서 빌드하기: 언제 필요한가, meson의 옵션';
+export const terms = [];
+
+보통은 라즈베리파이 OS의 꾸러미로 깔린 libcamera로 충분합니다. 소스에서 직접 빌드하는 것은 꾸러미에 없는 기능이 필요하거나, 아직 꾸러미로 나오지 않은 고친 내용이 필요하거나, libcamera 자체를 고쳐 보고 싶을 때입니다. 한 시간쯤 걸리는 일이니 까닭이 있을 때만 합니다.
+
+## 언제 빌드하나
+
+- **후처리 단계가 꾸러미에 없을 때**: OpenCV나 TensorFlow Lite를 쓰는 rpicam-apps의 단계는 그 옵션을 켜고 빌드해야 들어갑니다. 이때는 rpicam-apps만 빌드하면 되고 libcamera는 꾸러미의 것을 씁니다([「후처리 단계」](#/read/libcamera/ap-post))
+- **새 센서나 고친 버그가 필요할 때**: 꾸러미가 따라오기 전의 것을 써야 하면 libcamera부터 빌드합니다
+- **라즈베리파이의 것을 쓴다**: 라즈베리파이의 카메라를 쓰려면 원래의 libcamera가 아니라 라즈베리파이가 관리하는 갈래를 빌드합니다. 꾸러미로 깔리는 것도 이 갈래입니다
+
+## rpicam-apps만 빌드하기
+
+```sh
+sudo apt remove --purge rpicam-apps
+sudo apt install -y libcamera-dev libepoxy-dev libjpeg-dev libtiff5-dev \
+    libpng-dev
+sudo apt install -y cmake libboost-program-options-dev libdrm-dev libexif-dev
+sudo apt install -y meson ninja-build git
+
+git clone https://github.com/raspberrypi/rpicam-apps.git
+cd rpicam-apps
+meson setup build -Denable_libav=disabled -Denable_drm=enabled \
+    -Denable_egl=disabled -Denable_qt=disabled -Denable_opencv=disabled \
+    -Denable_tflite=disabled -Denable_hailo=disabled
+meson compile -C build
+sudo meson install -C build
+sudo ldconfig
+rpicam-still --version
+```
+
+- **꾸러미의 것을 먼저 지운다**: 둘이 함께 있으면 어느 것이 도는지 헷갈립니다
+- **위의 옵션은 화면 없는 OS용**: 데스크톱이 있는 OS에서는 `-Denable_libav`, `-Denable_egl`, `-Denable_qt`를 `enabled`로 두고, 그에 필요한 개발 꾸러미(Qt, libav)를 더 깝니다
+- **필요한 것을 켠다**: `-Denable_opencv=enabled`, `-Denable_tflite=enabled`가 후처리 단계를 넣는 옵션입니다. 켜려면 그 라이브러리의 개발 꾸러미가 깔려 있어야 합니다
+- **ldconfig**: 깔고 나서 새 명령이 라이브러리를 못 찾는다고 하면 한 번 돌립니다
+- **판을 확인한다**: `rpicam-still --version`이 방금 빌드한 것의 판과 빌드 날짜를 찍습니다
+
+## libcamera부터 빌드하기
+
+```sh
+sudo apt install -y libboost-dev libgnutls28-dev openssl libtiff5-dev \
+    pybind11-dev meson cmake python3-yaml python3-ply
+
+git clone https://github.com/raspberrypi/libcamera.git
+cd libcamera
+meson setup build --buildtype=release \
+    -Dpipelines=rpi/vc4,rpi/pisp -Dipas=rpi/vc4,rpi/pisp \
+    -Dv4l2=true -Dgstreamer=disabled -Dtest=false \
+    -Dlc-compliance=disabled -Dcam=disabled -Dqcam=disabled \
+    -Ddocumentation=disabled -Dpycamera=enabled
+ninja -C build
+sudo ninja -C build install
+```
+
+- **pipelines와 ipas**: 빌드할 파이프라인 핸들러와 IPA 모듈입니다. `rpi/vc4`가 라즈베리파이 4와 그 앞의 보드, `rpi/pisp`가 5의 것입니다. 쓰지 않는 다른 보드의 것을 빼서 빌드를 줄입니다([「센서, ISP, 파이프라인 핸들러」](#/read/libcamera/sk-pipeline))
+- **-Dv4l2=true**: V4L2 호환 층을 함께 빌드합니다([「V4L2 호환 층」](#/read/libcamera/oh-v4l2))
+- **-Dgstreamer**: `enabled`로 두면 GStreamer의 `libcamerasrc`가 함께 빌드됩니다. GStreamer의 개발 꾸러미가 더 필요합니다([「libcamerasrc」](#/read/libcamera/oh-gstreamer))
+- **-Dpycamera=enabled**: 파이썬 바인딩입니다. Picamera2가 이것을 씁니다([「Picamera2」](#/read/libcamera/oh-picamera2))
+- **libcamera를 먼저, rpicam-apps를 나중에**: rpicam-apps는 깔린 libcamera에 맞춰 빌드됩니다. libcamera를 새로 빌드했으면 rpicam-apps도 다시 빌드합니다
+
+## 메모리가 작은 보드에서
+
+- **-j 1을 붙인다**: 메모리가 1GB 이하인 보드(Zero, 3)에서는 여러 파일을 한꺼번에 컴파일하다 메모리가 바닥나 멈춥니다. `ninja -C build -j 1`, `meson compile -C build -j 1`처럼 한 번에 하나만 컴파일하게 합니다. 느리지만 끝까지 갑니다
+- **큰 보드에서 빌드해 옮기지 않는다**: 4에서 빌드한 것을 Zero로 옮기는 식은 라이브러리의 판이 맞아야 해서 생각보다 까다롭습니다. 쓸 보드에서 빌드하는 것이 덜 헤맵니다
+
+## 깔리는 곳과 되돌리기
+
+- **/usr/local 아래에 깔린다**: 직접 빌드한 것은 꾸러미의 것(`/usr`)과 다른 곳에 깔립니다. 프로그램을 빌드할 때 pkg-config가 어느 것을 잡는지 `pkg-config --modversion libcamera`로 봅니다([「CMake로 잇기」](#/read/libcamera/bd-cmake))
+- **꾸러미로 돌아가기**: `build` 폴더에서 `sudo ninja uninstall`로 지우고 꾸러미를 다시 깝니다
+- **튜닝 파일의 자리도 달라진다**: 직접 빌드한 libcamera는 자기가 깔린 곳의 튜닝 파일을 봅니다([「튜닝 파일」](#/read/libcamera/tn-file))
+
+<Note>
+apt 꾸러미의 이름, 저장소의 주소, meson의 옵션, `-j 1` 권고는 Raspberry Pi 문서의 Camera software 쪽에서 확인한 것을 줄여 옮겼습니다. 꾸러미 이름은 OS의 판에 따라 달라질 수 있으니 그 문서의 지금 내용을 함께 봅니다. 라즈베리파이가 없는 곳에서 써서 빌드해 보지 못했고, 걸리는 시간과 `sudo ninja uninstall`은 확인하지 못했습니다. {/* 확인 필요: 파이에서 rpicam-apps만 빌드해 보고 걸린 시간과 --version의 출력을 적을 것. 트릭시에서 꾸러미 이름(libtiff5-dev 등)이 그대로인지, 깔리는 경로와 uninstall이 되는지도 볼 것 */}
+</Note>
+
+## 정리
+
+- 꾸러미에 없는 후처리 단계가 필요하면 rpicam-apps만, 새 센서나 고친 내용이 필요하면 라즈베리파이의 libcamera부터 빌드한다
+- meson의 옵션으로 쓸 파이프라인과 기능만 골라 빌드하고, libcamera를 새로 빌드했으면 rpicam-apps도 다시 빌드한다
+- 메모리가 작은 보드에서는 `-j 1`로 한 번에 하나씩 컴파일한다
+
+## 참고 문서
+
+- [Raspberry Pi 문서: Camera software](https://www.raspberrypi.com/documentation/computers/camera_software.html)
+- [라즈베리파이의 libcamera 저장소](https://github.com/raspberrypi/libcamera)
+- [rpicam-apps 저장소](https://github.com/raspberrypi/rpicam-apps)

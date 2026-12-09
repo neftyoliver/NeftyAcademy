@@ -1,0 +1,142 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '터미널 프로그램 셋으로 포트를 열고 나가는 법, 줄 끝 맞추기, 되찍기와 흐름 제어, 값으로 보기';
+export const terms = [];
+
+터미널 프로그램은 자판에서 친 것을 포트로 보내고 포트에서 온 것을 화면에 찍습니다. 장치가 살아 있는지, 무엇을 보내는지를 코드 없이 볼 수 있어서, 프로그램을 짜기 전에 먼저 붙여 봅니다. 흔히 쓰는 것이 셋 있습니다.
+
+## 열고 나가기
+
+```sh
+sudo apt install minicom picocom screen
+
+minicom -b 115200 -D /dev/serial0        # 나갈 때는 Ctrl-A 를 누르고 X
+picocom -b 115200 /dev/serial0           # 나갈 때는 Ctrl-A 를 누르고 Ctrl-X
+screen /dev/serial0 115200               # 나갈 때는 Ctrl-A 를 누르고 K
+```
+
+| 프로그램 | 어떤 것인가 | 설정을 바꾸는 키 |
+|---|---|---|
+| `minicom` | 메뉴가 있는 오래된 모뎀용 프로그램 | Ctrl-A 다음에 O, 도움말은 Z |
+| `picocom` | 포트를 열어 주기만 하는 작은 프로그램 | Ctrl-A 다음에 Ctrl-U와 Ctrl-D로 속도 |
+| `screen` | 터미널 창을 여럿 다루는 프로그램의 한 기능 | 열 때 속도 뒤에 `cs8` 같은 낱말 |
+
+- **셋 다 Ctrl-A로 시작한다**: 그 뒤의 키가 명령입니다. 나가는 키를 모르면 창을 닫는 수밖에 없으니 먼저 익혀 둡니다
+- **`picocom`이 가장 단순하다**: 포트를 날것으로 맞추고 글자를 그대로 나릅니다. 장치와 바이트를 주고받아 볼 때 헷갈릴 것이 적습니다
+- **`minicom`은 모뎀을 다루려 든다**: 열 때 모뎀 초기화 문자열을 보냅니다. `-o`를 주면 건너뜁니다. 나갈 때 X는 모뎀을 리셋하고 Q는 그대로 두고 나갑니다
+- **한 번에 한 프로그램만 붙인다**: 둘이 같은 포트를 읽으면 글자를 나눠 먹습니다. 내 프로그램을 돌리기 전에 터미널 프로그램을 닫습니다
+
+## 줄 끝을 맞춘다
+
+```c
+// 터미널 프로그램의 줄 끝 바꾸기를 흉내 낸다: Enter는 CR을 보낸다
+#include <stdio.h>
+#include <string.h>
+
+typedef enum { AS_IS, CR_TO_LF, CR_TO_CRLF, DROP_CR, LF_TO_CRLF } Map;
+
+// in의 바이트를 규칙대로 바꿔 out에 담고 길이를 돌려준다
+static size_t apply(Map map, const char* in, size_t len, char* out) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const char c = in[i];
+        if (c == '\r' && map == CR_TO_LF) {
+            out[n++] = '\n';
+        } else if (c == '\r' && map == CR_TO_CRLF) {
+            out[n++] = '\r';
+            out[n++] = '\n';
+        } else if (c == '\r' && map == DROP_CR) {
+            // 버린다
+        } else if (c == '\n' && map == LF_TO_CRLF) {
+            out[n++] = '\r';
+            out[n++] = '\n';
+        } else {
+            out[n++] = c;
+        }
+    }
+    return n;
+}
+
+static void show(const char* what, Map map, const char* in) {
+    char out[64];
+    const size_t n = apply(map, in, strlen(in), out);
+    printf("  %-24s", what);
+    for (size_t i = 0; i < n; ++i) {
+        if (out[i] == '\r')
+            printf(" CR");
+        else if (out[i] == '\n')
+            printf(" LF");
+        else
+            printf(" %c", out[i]);
+    }
+    printf("\n");
+}
+
+int main(void) {
+    printf("typed: A T Enter, sent to the device\n");
+    show("as is", AS_IS, "AT\r");
+    show("CR to LF (crlf)", CR_TO_LF, "AT\r");
+    show("CR to CR LF (crcrlf)", CR_TO_CRLF, "AT\r");
+
+    printf("device answers O K CR LF, shown on the screen\n");
+    show("as is", AS_IS, "OK\r\n");
+    show("drop CR (igncr)", DROP_CR, "OK\r\n");
+    printf("device answers O K LF only\n");
+    show("as is", AS_IS, "OK\n");
+    show("LF to CR LF (lfcrlf)", LF_TO_CRLF, "OK\n");
+}
+```
+
+```text
+typed: A T Enter, sent to the device
+  as is                    A T CR
+  CR to LF (crlf)          A T LF
+  CR to CR LF (crcrlf)     A T CR LF
+device answers O K CR LF, shown on the screen
+  as is                    O K CR LF
+  drop CR (igncr)          O K LF
+device answers O K LF only
+  as is                    O K LF
+  LF to CR LF (lfcrlf)     O K CR LF
+```
+
+- **Enter는 CR 하나를 보낸다**: 장치가 NL이나 CR NL을 줄 끝으로 바란다면 명령을 쳐도 답이 없습니다. 나가는 쪽의 줄 끝을 바꿔 줍니다
+- **장치가 NL만 보내면 계단처럼 찍힌다**: NL은 한 줄 내려가기만 하므로 다음 줄이 앞 줄이 끝난 자리에서 시작합니다. 들어오는 NL을 CR NL로 바꿔 봅니다
+- **`picocom`은 낱말로 정한다**: `--omap crlf`가 보낼 때 CR을 NL로, `--imap lfcrlf`가 받을 때 NL을 CR NL로 바꿉니다. 보기의 괄호 안이 그 낱말입니다
+- **`minicom`은 키로 켠다**: Ctrl-A 다음에 A가 줄바꿈 더하기, U가 CR 더하기입니다
+- **프로그램에서도 같은 문제다**: 장치가 바라는 줄 끝을 데이터시트에서 확인하고 그대로 보냅니다([「AT 명령」](#/read/termios/dv-modem))
+
+## 되찍기와 흐름 제어
+
+- **친 글자가 안 보이는 것이 보통이다**: 터미널 프로그램은 친 글자를 화면에 찍지 않습니다. 장치가 되돌려 보내야 보입니다. 장치가 되찍지 않으면 `picocom --echo`나 `minicom`의 Ctrl-A E로 켭니다
+- **글자가 두 번씩 보이면 둘 다 되찍는 것이다**: 한쪽을 끕니다
+- **쳐도 아무것도 안 나가면 흐름 제어를 본다**: `minicom`은 하드웨어 흐름 제어를 켠 채로 시작하기도 합니다. 선 셋만 이었다면 Ctrl-A O의 Serial port setup에서 끕니다([「흐름 제어」](#/read/termios/ua-flow))
+- **`picocom`은 꺼진 채로 시작한다**: 켜려면 `--flow h`(RTS/CTS)나 `--flow x`(XON/XOFF)를 줍니다. 패리티는 `--parity e`, 데이터 비트는 `--databits 7`처럼 줍니다
+
+## 값으로 보기
+
+```sh
+minicom -H -b 9600 -D /dev/serial0        # 받은 것을 16진수로 찍는다
+picocom -b 9600 --imap spchex,8bithex /dev/serial0
+```
+
+- **글자가 아닌 것을 보내는 장치는 화면이 깨진다**: 이진 데이터는 터미널 프로그램으로는 읽기 어렵습니다. 16진수로 찍게 하면 값이 보입니다
+- **`picocom`은 값으로 보낼 수도 있다**: Ctrl-A 다음에 Ctrl-W를 누르고 `01 03 00 00`처럼 16진수를 적습니다
+- **깨진 글자가 쏟아지면 속도다**: 값으로 볼 것도 없이 속도부터 바꿔 봅니다([「깨진 글자」](#/read/termios/tr-garbage))
+- **기록해 둔다**: `minicom -C 파일`이나 `picocom --logfile 파일`이 주고받은 것을 파일에 적습니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 줄 끝 바꾸기를 흉내 낸 것일 뿐 터미널 프로그램을 돌린 것이 아닙니다. 세 프로그램은 이 글을 쓰며 포트에 붙여 보지 못했습니다. `minicom`의 옵션(`-b`, `-D`, `-o`, `-H`, `-C`)과 키(A, E, O, Q, U, X, Z)는 데비안 bookworm의 minicom(1) 설명서(2.8)에서, `picocom`의 옵션과 키, 줄 끝을 바꾸는 낱말은 picocom 저장소의 설명서(picocom.1.md)에서 읽었습니다. 그 설명서는 저장소의 가장 새 판이라, 16진수로 바꾸는 낱말(`spchex`, `8bithex`)과 Ctrl-W는 배포판에 든 판에 없을 수 있습니다. `screen`이 장치 이름 뒤에 속도와 `cs8`, `ixon` 같은 낱말을 받는다는 것, Ctrl-A K가 창을 없앤다는 것은 GNU screen 설명서에서 읽었습니다. `minicom`이 하드웨어 흐름 제어를 켠 채로 시작하기도 한다는 것은 흔히 겪는 일을 적은 것입니다. {/* 확인 필요: 라즈베리파이 OS에 깔리는 minicom, picocom, screen의 판에서 위의 옵션과 키가 그대로 듣는지 볼 것. minicom의 흐름 제어 기본값, picocom의 --imap spchex,8bithex와 Ctrl-A Ctrl-W가 있는지도 */}
+</Note>
+
+## 정리
+
+- `minicom`, `picocom`, `screen`은 코드 없이 포트에 붙어 장치가 무엇을 보내는지 보여 준다
+- 명령에 답이 없거나 글이 계단처럼 찍히면 줄 끝이 맞지 않는 것이다
+- 친 글자가 안 보이면 되찍기를, 아무것도 안 나가면 흐름 제어를, 글자가 깨지면 속도를 본다
+
+## 참고 문서
+
+- [데비안 설명서: minicom(1)(옵션과 Ctrl-A 뒤의 키)](https://manpages.debian.org/bookworm/minicom/minicom.1.en.html)
+- [picocom 저장소: picocom.1.md(옵션, 키, 줄 끝 바꾸기)](https://github.com/npat-efault/picocom/blob/master/picocom.1.md)
+- [GNU screen 설명서(장치를 창으로 열기, break, 창 없애기)](https://www.gnu.org/software/screen/manual/screen.html)

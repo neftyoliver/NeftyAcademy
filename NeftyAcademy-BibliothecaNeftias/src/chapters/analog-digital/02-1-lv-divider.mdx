@@ -1,0 +1,157 @@
+import { Figure, Note } from 'paragoniahex';
+import { Circuit } from '../../components/Circuit';
+import { Scope } from '../../components/Scope';
+import { cpNone, cpOver, cpRight, dv100k, dv10k, dvIn } from './data/lv-divider';
+
+export const summary = '풀 저항이 바꾸는 분배기의 전압, 핀 용량과 변의 늦음, 보정 커패시터와 지나친 보정, 값 고르기';
+export const terms = [];
+
+「첫 넷리스트: 전압 분배기」의 10kΩ과 20kΩ은 오차를 따지면 3.615V까지 올라갔고, 「부품 오차와 몬테카를로」에서 R2를 15kΩ으로 바꿔 가장 높은 구석을 3.275V로 낮췄습니다. 비만 맞으면 끝일 것 같지만, 분배기를 핀에 달면 두 가지가 더 끼어듭니다. 핀 안의 풀 저항과, 핀과 선의 커패시턴스입니다. 이 쪽은 그 둘을 따지고 값을 고르는 법으로 마칩니다.
+
+<Figure caption="5V 출력을 3.3V 핀으로 낮추는 분배기. 핀과 선의 커패시턴스를 10pF로 그렸다. 위의 C3는 셋째 절에서 다는 보정 커패시터다">
+  <Circuit spec="O 0,1 ^in; W 0,1 0,0; C 0,0 2,0 C3 15pF; W 2,0 2,1; R 0,1 2,1 R1 10kΩ; D 0,1; D 2,1; W 2,1 4,1; O 4,1 ^핀; R 2,1 2,3 R2 15kΩ; D 3,1; C 3,1 3,3 10pF; W 2,3 3,3; G 2,3" label="5볼트 출력 in에서 10킬로옴 저항 R1을 지나 핀으로 가고, 핀에서 15킬로옴 저항 R2와 10피코패럿 커패시턴스가 접지로 가며, R1에 15피코패럿 커패시터 C3가 나란히 걸린 회로" />
+</Figure>
+
+## 핀 안의 풀 저항이 끼어든다
+
+라즈베리파이 4의 풀 저항은 33~73kΩ이고 5는 55kΩ쯤입니다([「3.3V 논리와 전류 한계」](#/read/sbc-start/hdr-voltage)). 분배기를 단 핀에 풀다운을 켜 두면 R2에 저항 하나가 나란히 붙고, 풀업을 켜 두면 3.3V로 끄는 저항이 하나 더 생깁니다.
+
+```python
+def node(vin, r1, r2, rp=None, vp=0):
+    g = 1 / r1 + 1 / r2
+    i = vin / r1
+    if rp:          # 핀 안의 풀 저항
+        g += 1 / rp
+        i += vp / rp
+    return i / g
+
+pairs = [(10e3, 15e3), (100e3, 150e3)]
+for r1, r2 in pairs:
+    hi = node(5, r1, r2)
+    hp = node(5, r1, r2, 33e3, 0)
+    lp = node(0, r1, r2, 33e3, 3.3)
+    k1, k2 = r1 / 1e3, r2 / 1e3
+    name = f"{k1:.0f}k/{k2:.0f}k"
+    print(f"{name:9s}", f"{hi:.2f}V",
+          f"{hp:.2f}V", f"{lp:.2f}V")
+```
+
+```text
+10k/15k   3.00V 2.54V 0.51V
+100k/150k 3.00V 1.06V 2.13V
+```
+
+- **세 숫자의 뜻**: 차례로 풀을 끈 채 5V 쪽이 HIGH일 때, 풀다운 33kΩ을 켜고 HIGH일 때, 풀업 33kΩ을 켜고 5V 쪽이 LOW일 때의 핀 전압입니다
+- **10k/15k는 견딘다**: 풀다운이 HIGH를 2.54V로, 풀업이 LOW를 0.51V로 끌지만 둘 다 문턱의 바깥입니다
+- **100k/150k는 뒤집힌다**: 풀다운을 켜면 HIGH가 1.06V로 문턱 사이에 빠지고, 풀업을 켜면 LOW가 2.13V가 되어 HIGH로 읽힙니다. 분배기를 단 줄은 바이어스를 끄고 요청합니다([「바이어스 설정」](#/read/libgpiod/in-bias))
+- **누설 전류도 같은 식으로 끼어든다**: 분배기를 핀 쪽에서 보면 R1과 R2가 나란한 저항, 10k/15k는 6kΩ이고 100k/150k는 60kΩ입니다. MCP3008의 디지털 입력은 누설이 ±10µA까지라고 적혀 있고, 이것이 60kΩ에 흐르면 0.6V입니다. 보통은 그보다 훨씬 적게 새지만, 보장된 것은 이 한도뿐입니다
+
+## 핀의 커패시턴스가 변을 늦춘다
+
+핀과 선이 가진 커패시턴스는 분배기의 나란한 저항과 함께 RC가 됩니다. 시정수는 1k/1.5k가 6ns, 10k/15k가 60ns, 100k/150k가 600ns입니다. 1MHz 네모파를 셋에 넣어 봅니다.
+
+```spice
+분배기 셋의 변: 핀 10pF
+V1 in 0 PULSE(0 5 0 1n 1n 0.5u 1u)
+R1 in a 1k
+R2 a 0 1.5k
+C1 a 0 10p
+R3 in b 10k
+R4 b 0 15k
+C2 b 0 10p
+R5 in c 100k
+R6 c 0 150k
+C3 c 0 10p
+.tran 1n 2u
+.meas tran ta WHEN v(a)=2.0 RISE=1
+.meas tran tb WHEN v(b)=2.0 RISE=1
+.meas tran pc MAX v(c) FROM=0 TO=0.5u
+.end
+```
+
+```text
+$ ngspice -b edge.cir
+ta = 7.09363e-09
+tb = 6.64180e-08
+pc = 1.69297e+00 at= 4.99013e-07
+```
+
+<Figure caption="1MHz 5V 네모파(CH1)를 10k/15k(CH2)와 100k/150k(CH3)로 낮춘 것. 둘 다 핀 쪽에 10pF">
+  <Scope tdiv={2e-7} dt={5e-9} traces={[{ name: 'CH1 5V 출력', data: dvIn, vdiv: 2, pos: 1.5 }, { name: 'CH2 10k/15k', data: dv10k, vdiv: 1, pos: -1.5 }, { name: 'CH3 100k/150k', data: dv100k, vdiv: 1, pos: -4 }]} />
+</Figure>
+
+- **2.0V까지의 시간은 시정수의 1.1배다**: 끝의 값이 3.0V이므로 2.0V에 닿는 데 시정수의 ln 3배, 곧 1.1배가 걸립니다. 입력이 2.5V를 지나는 0.5ns를 빼면 1k/1.5k는 6.6ns, 10k/15k는 66ns입니다
+- **100k/150k는 1MHz를 뭉갠다**: 0.5µs 동안 오른 것이 1.69V로, HIGH의 문턱 2.0V에 닿지 못합니다. 핀은 이 신호를 한 번도 HIGH로 읽지 못할 수 있습니다
+- **신호의 빠르기와 견준다**: 115200bps의 UART는 한 비트가 8.68µs라서 66ns는 문제가 되지 않습니다. 반 주기가 50ns인 10MHz의 SPI에는 10k/15k도 모자랍니다
+
+## 보정 커패시터
+
+R1에 커패시터 C3를 나란히 걸고 R1 × C3 = R2 × (핀의 커패시턴스)가 되게 하면, 빠른 변은 커패시터 둘이, 느린 변은 저항 둘이 같은 비로 나눕니다. 오실로스코프의 10배 프로브를 보정할 때 맞추는 것과 같은 회로입니다([「1배와 10배, 보정」](#/read/scope/pb-x10)). 10k/15k와 10pF면 C3는 15pF입니다.
+
+```spice
+보정 커패시터: 10k/15k, 핀 10pF
+V1 in 0 PULSE(0 5 0 1n 1n 0.5u 1u)
+R1 in a 10k
+R2 a 0 15k
+C1 a 0 10p
+R3 in b 10k
+R4 b 0 15k
+C2 b 0 10p
+CB in b 15p
+R5 in c 10k
+R6 c 0 15k
+C3 c 0 10p
+CC in c 33p
+.tran 0.1n 1u
+.meas tran ta WHEN v(a)=2.0 RISE=1
+.meas tran tb WHEN v(b)=2.0 RISE=1
+.meas tran pb MAX v(b) FROM=0 TO=0.5u
+.meas tran pc MAX v(c) FROM=0 TO=0.5u
+.end
+```
+
+```text
+$ ngspice -b comp.cir
+ta = 6.64174e-08
+tb = 6.66667e-10
+pb = 3.00000e+00 at= 1.15000e-09
+pc = 3.83559e+00 at= 1.00000e-09
+```
+
+<Figure caption="10k/15k에 보정 커패시터가 없을 때(CH1), 15pF일 때(CH2), 33pF일 때(CH3)">
+  <Scope tdiv={1e-7} dt={2.5e-9} traces={[{ name: 'CH1 없음', data: cpNone, vdiv: 2, pos: 2 }, { name: 'CH2 15pF', data: cpRight, vdiv: 2, pos: -0.5 }, { name: 'CH3 33pF', data: cpOver, vdiv: 2, pos: -3.9 }]} />
+</Figure>
+
+- **맞게 걸면 변이 그대로 지나간다**: 15pF를 걸자 2.0V까지 0.67ns, 입력 자체의 변과 같아졌고, 평평한 곳은 3.00V 그대로입니다
+- **지나치면 순간 전압이 넘친다**: 33pF는 변의 순간에 5V를 33 : 10의 커패시터 비로 나눠 3.84V를 핀에 줍니다. 「부품 오차와 몬테카를로」에서 쓴 한도 3.465V를 넘고, 그 뒤 시정수 258ns로 3.0V까지 내려옵니다
+- **핀의 커패시턴스는 정확히 모른다**: 선의 길이와 빵판이 바꿉니다. 맞추려면 오실로스코프로 보며 고르고, 모르면 계산값보다 작게 겁니다. 작게 걸면 변이 조금 둥글 뿐이지만, 크게 걸면 넘칩니다
+
+## 값 고르기
+
+| 신호 | 저항 | 까닭 |
+| --- | --- | --- |
+| 단추, 느린 센서의 출력 | 10kΩ과 15kΩ | 풀을 켜 둬도 읽힌다 |
+| UART, 수십 kHz까지 | 10kΩ과 15kΩ | 변이 66ns로 비트보다 훨씬 짧다 |
+| 1MHz가 넘는 신호 | 1kΩ과 1.5kΩ, 또는 IC | 변이 7ns, 대신 5V 쪽이 2mA를 낸다 |
+| 늘 달려 있는 전압 | 100kΩ이 넘게 | 전류를 아끼지만 풀을 꺼야 한다 |
+
+- **5V 쪽이 전류를 낸다**: HIGH인 동안 5V ÷ (R1 + R2)가 흐릅니다. 1k/1.5k면 2mA로, 5V 출력이 그 전류에서도 HIGH를 지키는지 데이터시트를 봅니다([「논리 레벨과 문턱, 잡음 여유」](#/read/analog-digital/tw-thresholds))
+- **방향은 하나뿐이다**: 3.3V 쪽에서 5V 쪽으로는 신호가 가지 못합니다. I2C처럼 한 선으로 오가는 신호에는 쓸 수 없습니다([「MOSFET 양방향 레벨 시프터」](#/read/analog-digital/lv-mosfet))
+- **5V 쪽이 꺼지면 LOW다**: R2가 핀을 GND로 끌어 두므로 5V 장치가 꺼져 있어도 핀이 떠 있지 않습니다
+- **ADC 앞의 분배기는 따로 따진다**: 배터리처럼 전압을 숫자로 읽을 때는 ADC가 입력에서 순간마다 전하를 가져가는 일이 끼어듭니다([「배터리 전압 재기」](#/read/analog-digital/pw-battery))
+
+<Note>
+넷리스트 둘과 그림은 ngspice 47로 돌린 결과입니다. 핀과 선의 커패시턴스 10pF는 제가 고른 값이고, 라즈베리파이 핀의 커패시턴스는 공식 문서에서 찾지 못했습니다. 풀 저항 33kΩ은 「3.3V 논리와 전류 한계」의 표에서 라즈베리파이 4의 가장 작은 값을 썼습니다. ±10µA는 MCP3008 데이터시트에 적힌 디지털 입력의 누설 한도입니다.
+</Note>
+
+## 정리
+
+- 분배기를 단 핀에서는 칩 안의 풀을 끈다. 큰 저항으로 만든 분배기는 풀과 누설 전류만으로 값이 뒤집힐 수 있다
+- 핀의 커패시턴스와 분배기의 나란한 저항이 시정수를 만든다. 10k/15k는 2.0V까지 66ns가 걸리고, 100k/150k는 1MHz를 HIGH로 올리지 못한다
+- R1에 R1 × C = R2 × (핀의 커패시턴스)인 커패시터를 걸면 변이 그대로 지나간다. 지나치게 크면 순간 전압이 핀의 한도를 넘는다
+
+## 참고 문서
+
+- [Raspberry Pi 문서: Raspberry Pi computer hardware(GPIO의 문턱과 풀 저항)](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html)
+- [Microchip: MCP3008(디지털 입력의 누설 ±10µA, 핀 커패시턴스 10pF 이하)](https://www.microchip.com/en-us/product/MCP3008)
+- [SparkFun: Voltage Dividers(분배기의 식과 레벨 바꾸기에 쓰는 예)](https://learn.sparkfun.com/tutorials/voltage-dividers/all)

@@ -1,0 +1,130 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '끊긴 다운로드를 RESUME_FROM_LARGE로 이어 받기, Range와 206, 이어 받기를 모르는 서버의 33번';
+export const terms = ['CURLOPT_RESUME_FROM_LARGE'];
+
+큰 파일을 받다가 끊겼을 때 처음부터 다시 받으면 망도 시간도 아깝습니다. 이미 받은 만큼 건너뛰고 나머지만 달라고 하면 됩니다. HTTP에서는 `Range: bytes=N-` 요청과 206 응답이 그 약속이고, libcurl에서는 `CURLOPT_RESUME_FROM_LARGE` 하나로 겁니다. 시험 서버의 `/big`은 Range를 알아듣고, `/hello.txt`는 모릅니다.
+
+## 끊긴 데서 잇기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+/* 받은 것을 파일에 쓰다가, stop 바이트를 넘기면 끊어 버린다(사고 흉내) */
+struct sink {
+    FILE *f;
+    size_t written, stop;
+};
+
+static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    struct sink *s = userdata;
+    size_t n = size * nmemb;
+    if (s->stop && s->written + n > s->stop)
+        return 0;                           /* 여기서 끊긴다 */
+    fwrite(ptr, 1, n, s->f);
+    s->written += n;
+    return n;
+}
+
+static long file_size(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fclose(f);
+    return n;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/big?n=100000");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_cb);
+
+    /* 1. 받다가 끊긴다 */
+    struct sink s = {fopen("big.bin", "wb"), 0, 30000};
+    if (!s.f)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, &s);
+    CURLcode rc = curl_easy_perform(h);
+    fclose(s.f);
+    printf("처음: 결과 %d, 3만 바이트 앞에서 끊김: %s\n", (int)rc,
+           file_size("big.bin") < 30000 ? "예" : "아니오");
+
+    /* 2. 있는 만큼 건너뛰고 이어 받는다 */
+    long have = file_size("big.bin");
+    s = (struct sink){fopen("big.bin", "ab"), 0, 0};
+    if (!s.f)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, &s);
+    curl_easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)have);
+    rc = curl_easy_perform(h);
+    fclose(s.f);
+    long code = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    printf("이어서: 결과 %d, 상태 %ld, 파일 %ld바이트\n", (int)rc, code,
+           file_size("big.bin"));
+    printf("이번에 받은 것 + 있던 것 = %ld\n", (long)s.written + have);
+
+    /* 받은 것이 맞는지: i번째 바이트는 i % 256 */
+    FILE *f = fopen("big.bin", "rb");
+    long bad = 0;
+    for (long i = 0; f && i < 100000; i++)
+        bad += fgetc(f) != (int)(i % 256);
+    if (f)
+        fclose(f);
+    printf("틀린 바이트 %ld개\n", bad);
+
+    /* 3. 이어 받기를 모르는 서버 */
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/hello.txt");
+    curl_easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)5);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, NULL);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, stdout);
+    rc = curl_easy_perform(h);
+    printf("범위를 무시한 서버: %d %s\n", (int)rc, curl_easy_strerror(rc));
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+처음: 결과 23, 3만 바이트 앞에서 끊김: 예
+이어서: 결과 0, 상태 206, 파일 100000바이트
+이번에 받은 것 + 있던 것 = 100000
+틀린 바이트 0개
+범위를 무시한 서버: 33 Requested range was not delivered by the server
+```
+
+- **있는 만큼이 이어 받을 자리다**: 끊긴 파일의 크기를 재서 RESUME_FROM_LARGE에 넘기고, 파일은 `"ab"`로 열어 끝에 덧붙입니다. 끊긴 자리는 조각의 경계라 돌릴 때마다 다르지만, 합치면 늘 10만 바이트였고 틀린 바이트도 없었습니다
+- **206이면 이어 준 것이다**: 서버가 `206 Partial Content`와 `Content-Range: bytes N-99999/100000`으로 나머지만 보냈습니다
+- **이어 받기를 모르는 서버는 33이다**: 서버가 Range를 무시하고 처음부터 200으로 보내면, libcurl은 그대로 덧붙이지 않고 33(`CURLE_RANGE_ERROR`)으로 멈춥니다. 그때는 파일을 비우고 처음부터 받습니다
+- **0을 넣으면 처음부터다**: 같은 핸들로 다른 것을 받을 때 RESUME_FROM_LARGE를 0으로 되돌립니다
+
+## 이어 붙여도 괜찮은지
+
+- **그사이에 파일이 바뀌었을 수 있다**: 끊긴 사이 서버의 파일이 새것으로 바뀌었다면, 앞부분은 옛것이고 뒷부분은 새것인 파일이 됩니다. 서버가 주는 ETag나 Last-Modified를 기억했다가 같을 때만 잇거나, 다 받은 뒤 해시로 확인합니다
+- **.part 이름과 함께 쓴다**: 다 받기 전의 파일은 다른 이름에 두었다가 끝나면 바꿉니다([「파일로 받기」](#/read/libcurl/rc-file))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 끊는 일은 쓰기 콜백이 0을 돌려주는 것으로 흉내 냈습니다. RESUME_FROM_LARGE의 약속은 libcurl 8.7.1의 설명서를, 206과 Content-Range의 뜻은 HTTP 명세(RFC 9110)를 따랐습니다.
+</Note>
+
+## 정리
+
+- 끊긴 파일의 크기를 `CURLOPT_RESUME_FROM_LARGE`에 넘기고 파일 끝에 덧붙이면 나머지만 받는다
+- 서버가 206으로 답하면 이어 준 것이고, Range를 모르는 서버에는 33으로 멈춘다
+- 그사이 파일이 바뀌었을 수 있으니 ETag나 해시로 확인하고, 다 받기 전에는 다른 이름에 둔다
+
+## 참고 문서
+
+- [CURLOPT_RESUME_FROM_LARGE](https://curl.se/libcurl/c/CURLOPT_RESUME_FROM_LARGE.html)
+- [RFC 9110: Range 요청](https://www.rfc-editor.org/rfc/rfc9110#name-range-requests)

@@ -1,0 +1,168 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '공장 장비의 약속 Modbus RTU: 틀의 네 칸과 CRC, 레지스터 읽기와 예외 답, 틀 사이의 침묵, 8E1';
+export const terms = [];
+
+전력량계, 온도 조절기, 인버터 같은 장비는 Modbus RTU로 말하는 것이 많습니다. RS-485 선 한 쌍에 장치 여럿을 물리고, 한 대가 묻고 나머지가 제 주소로 불렸을 때에만 답합니다. 틀이 작고 규격이 공개되어 있어 직접 짜 보기에 알맞습니다. 다만 틀의 끝을 표지가 아니라 침묵으로 알린다는 점이 리눅스에서는 까다롭습니다.
+
+## 틀의 모양
+
+| 칸 | 크기 | 뜻 |
+|---|---|---|
+| 주소 | 1바이트 | 답할 장치. 1부터 247까지. 0은 모두에게 하는 말이다 |
+| 기능 | 1바이트 | 무엇을 하라는 것인가. 03은 보유 레지스터 읽기다 |
+| 데이터 | 0~252바이트 | 기능마다 정해진 모양 |
+| CRC | 2바이트 | 앞의 모든 바이트의 CRC-16. 낮은 바이트가 먼저다 |
+
+- **시작 표지도 길이 칸도 없다**: 틀은 3.5글자만큼의 침묵으로 시작하고 끝납니다. 틀 안에서는 글자 사이가 1.5글자를 넘으면 안 됩니다
+- **수는 높은 바이트가 먼저다**: 레지스터 번호도 값도 그렇습니다. CRC만 낮은 바이트가 먼저입니다
+- **묻는 쪽은 하나다**: 장치는 불리지 않으면 말하지 않습니다. 한 번에 한 물음만 오갑니다([「요청과 응답, 재시도」](#/read/termios/pr-request))
+
+## 묻고 읽기
+
+```c
+// Modbus RTU의 물음을 짓고 답을 읽는다: 주소, 기능, 데이터, CRC(낮은 바이트 먼저)
+#include <stdint.h>
+#include <stdio.h>
+
+static uint16_t crc16(const uint8_t* p, size_t n) {
+    uint16_t crc = 0xFFFF;
+    while (n--) {
+        crc ^= *p++;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (uint16_t)(crc & 1 ? (crc >> 1) ^ 0xA001 : crc >> 1);
+    }
+    return crc;
+}
+
+// 기능 03: 보유 레지스터 읽기. 틀의 길이(8)를 돌려준다
+static size_t read_holding_request(uint8_t* out, uint8_t address, uint16_t first,
+                                   uint16_t count) {
+    out[0] = address;
+    out[1] = 0x03;
+    out[2] = (uint8_t)(first >> 8);         // 수는 높은 바이트가 먼저다
+    out[3] = (uint8_t)(first & 0xFF);
+    out[4] = (uint8_t)(count >> 8);
+    out[5] = (uint8_t)(count & 0xFF);
+    const uint16_t crc = crc16(out, 6);
+    out[6] = (uint8_t)(crc & 0xFF);         // CRC만은 낮은 바이트가 먼저다
+    out[7] = (uint8_t)(crc >> 8);
+    return 8;
+}
+
+// 답을 읽는다. 읽은 레지스터 수를 돌려준다. 예외면 -(예외 번호), 틀린 틀이면 -100
+static int read_holding_reply(const uint8_t* in, size_t len, uint8_t address,
+                              uint16_t* values, int max) {
+    if (len < 5 || crc16(in, len - 2) != (uint16_t)(in[len - 2] | in[len - 1] << 8))
+        return -100;
+    if (in[0] != address)
+        return -100;
+    if (in[1] == 0x83)                      // 기능 번호의 맨 윗비트가 서면 예외다
+        return -(int)in[2];
+    if (in[1] != 0x03 || in[2] != len - 5 || in[2] % 2 != 0 || in[2] / 2 > max)
+        return -100;
+    for (int i = 0; i < in[2] / 2; ++i)
+        values[i] = (uint16_t)(in[3 + 2 * i] << 8 | in[4 + 2 * i]);
+    return in[2] / 2;
+}
+
+static void dump(const char* what, const uint8_t* bytes, size_t len) {
+    printf("%-9s", what);
+    for (size_t i = 0; i < len; ++i)
+        printf(" %02X", bytes[i]);
+    printf("\n");
+}
+
+static void handle(uint8_t* reply, size_t len) {
+    const uint16_t crc = crc16(reply, len - 2);     // 장치 노릇: CRC를 붙여 보낸다
+    reply[len - 2] = (uint8_t)(crc & 0xFF);
+    reply[len - 1] = (uint8_t)(crc >> 8);
+    dump("reply", reply, len);
+    uint16_t values[8];
+    const int n = read_holding_reply(reply, len, 0x11, values, 8);
+    if (n == -100)
+        printf("  not a valid frame\n");
+    else if (n < 0)
+        printf("  the device refused: exception %d\n", -n);
+    for (int i = 0; i < n; ++i)
+        printf("  register %d = %u\n", 108 + i, (unsigned)values[i]);
+}
+
+int main(void) {
+    uint8_t request[8];
+    // 17번 장치의 레지스터 108번부터 세 개. 틀에는 하나 작은 107(0x6B)을 적는다
+    dump("request", request, read_holding_request(request, 0x11, 107, 3));
+
+    uint8_t good[] = {0x11, 0x03, 0x06, 0x02, 0x2B, 0x00, 0x00, 0x00, 0x64, 0, 0};
+    handle(good, sizeof good);
+    uint8_t refused[] = {0x11, 0x83, 0x02, 0, 0};
+    handle(refused, sizeof refused);
+    good[4] ^= 0x01;                        // 선에서 비트 하나가 뒤집혔다
+    const int damaged = read_holding_reply(good, sizeof good, 0x11, nullptr, 0);
+    printf("damaged: %s\n", damaged == -100 ? "rejected" : "accepted");
+
+    // 틀 사이에 비울 시간: 글자 3.5개(한 글자는 11비트), 19200보다 빠르면 1.75ms
+    const long bauds[] = {9600, 19200, 115200};
+    for (int i = 0; i < 3; ++i)
+        printf("%6ld baud: at least %.2f ms of silence between frames\n", bauds[i],
+               bauds[i] > 19200 ? 1.75 : 3.5 * 11 * 1000 / (double)bauds[i]);
+}
+```
+
+```text
+request   11 03 00 6B 00 03 76 87
+reply     11 03 06 02 2B 00 00 00 64 C8 BA
+  register 108 = 555
+  register 109 = 0
+  register 110 = 100
+reply     11 83 02 C1 34
+  the device refused: exception 2
+damaged: rejected
+  9600 baud: at least 4.01 ms of silence between frames
+ 19200 baud: at least 2.01 ms of silence between frames
+115200 baud: at least 1.75 ms of silence between frames
+```
+
+- **물음은 여덟 바이트다**: 17번 장치에게 기능 03으로 레지스터 셋을 달라는 것입니다. 끝의 `76 87`이 CRC입니다([「체크섬과 CRC」](#/read/termios/fr-checksum))
+- **레지스터 번호는 하나 작게 적는다**: 장비의 설명서가 1부터 세는 번호를 쓴다면 틀에는 0부터 세는 값이 들어갑니다. 108번을 읽으려고 107을 적었습니다. 설명서마다 세는 법이 달라, 값이 한 칸 밀려 나오면 이것부터 봅니다
+- **답에는 바이트 수가 앞선다**: 기능 뒤의 `06`이 뒤따르는 값의 바이트 수입니다. 레지스터 하나가 두 바이트이므로 셋입니다
+- **예외 답은 기능의 윗비트가 선다**: 03으로 물었는데 83이 오면 거절입니다. 뒤의 한 바이트가 까닭입니다. 02는 그런 번호의 레지스터가 없다는 뜻입니다
+- **CRC가 틀리면 버린다**: 비트 하나가 뒤집힌 답이 걸러졌습니다. 주소가 내가 부른 장치인지도 봅니다
+
+| 예외 번호 | 뜻 |
+|---|---|
+| 01 | 그 기능을 모른다 |
+| 02 | 그 번호의 데이터가 없다 |
+| 03 | 값이 받아들일 수 없는 것이다 |
+| 04 | 하려다 실패했다 |
+
+## 틀 사이의 침묵
+
+- **3.5글자의 침묵이 틀을 가른다**: 한 글자는 시작 비트부터 정지 비트까지 11비트로 칩니다. 9600에서 4ms쯤입니다. 19200보다 빠른 속도에서는 1.75ms로 정해 둡니다
+- **리눅스에서는 이 틈을 재기 어렵다**: `VTIME`은 0.1초 단위이고, `poll`로 재도 프로그램이 깨어나는 때가 몇 ms씩 흔들립니다. USB 어댑터는 바이트를 모았다가 넘기므로 틈이 뭉개집니다([「VMIN과 VTIME」](#/read/termios/rd-vmin-vtime))
+- **묻는 쪽은 틈을 재지 않아도 된다**: 무엇을 물었는지 알기 때문에 답의 길이를 압니다. 기능 03의 답은 셋째 바이트가 남은 길이를 알려 주고, 예외 답은 다섯 바이트입니다. 길이로 읽고 CRC로 확인합니다
+- **보내는 쪽은 틈을 지킨다**: 답을 받자마자 다음 물음을 보내지 않고 잠깐 쉽니다. 장치가 앞 틀의 끝을 알아야 하기 때문입니다
+- **모두에게 하는 말에는 답이 없다**: 주소 0으로 보낸 것은 쓰는 명령이어야 하고, 아무도 답하지 않습니다. 묻는 쪽은 정해 둔 만큼 기다렸다가 다음으로 넘어갑니다
+
+## 포트의 설정
+
+- **기본은 8E1이다**: 여덟 비트에 짝수 패리티, 정지 비트 하나입니다. 패리티를 쓰지 않으면 정지 비트를 둘로 해서 11비트를 맞추라고 규격은 적습니다. 장비마다 8N1로 내놓은 것도 많으니 설명서를 봅니다([「c_cflag, c_iflag, c_oflag, c_lflag」](#/read/termios/tm-flags))
+- **패리티가 필요하면 PL011을 쓴다**: 미니 UART는 패리티를 내지 못합니다([「PL011과 mini UART」](#/read/termios/pi-which))
+- **속도는 9600이나 19200이 흔하다**: 규격은 둘을 다 지원하라고 하고 19200을 기본으로 삼습니다
+- **선은 RS-485다**: 보낼 때에만 선을 쥐고, 다 보내면 놓아야 답을 들을 수 있습니다([「반이중과 방향 전환」](#/read/termios/rs-half))
+- **직접 짜지 않아도 된다**: libmodbus 같은 라이브러리가 틀과 시간제한을 다뤄 줍니다. 값만 읽으면 된다면 그것을 씁니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 틀을 배열에 지어 놓고 읽은 것입니다. Modbus 장치와 주고받은 것이 아닙니다. 물음과 답의 내용은 Modbus 응용 규격의 보기(레지스터 108부터 110, 값 555와 0과 100)를 옮긴 것이고, 주소 17과 CRC는 제가 붙였습니다. 틀의 칸과 크기, 주소의 범위, 3.5글자와 1.5글자, 19200보다 빠를 때의 1.75ms, CRC의 다항식과 처음 값과 바이트 순서, 8E1과 패리티가 없을 때의 정지 비트 둘, 9600과 19200, 모두에게 하는 말은 "MODBUS over Serial Line" 규격 1.02에서 읽었습니다. 기능 03과 예외 답의 꼴, 예외 번호, 높은 바이트가 먼저라는 것, 번호를 하나 작게 적는다는 것은 "MODBUS Application Protocol" 규격에서 읽었습니다. 리눅스에서 틈을 재기 어렵다는 것은 앞 장들에서 본 것을 바탕으로 한 판단이고 재어 본 것이 아닙니다. libmodbus는 이름만 알고 써 보지 않았습니다. {/* 확인 필요: 진짜 Modbus RTU 장비(USB-RS485 어댑터로 이은 것)에 이 물음을 보내 답이 읽히는지, 길이로 읽는 방식이 틈 없이 되는지 볼 것. 그 장비의 패리티 기본값, 리눅스에서 3.5글자의 틈을 어느 정도로 지킬 수 있는지, libmodbus의 쓰임새도 */}
+</Note>
+
+## 정리
+
+- Modbus RTU의 틀은 주소, 기능, 데이터, CRC이고, 수는 높은 바이트가 먼저이며 CRC만 낮은 바이트가 먼저다
+- 틀의 끝은 3.5글자의 침묵이지만, 묻는 쪽은 답의 길이를 알므로 길이로 읽고 CRC로 확인한다
+- 포트의 기본은 8E1이고, 예외 답은 기능의 윗비트가 서서 온다
+
+## 참고 문서
+
+- [Modbus 기구: MODBUS over Serial Line Specification and Implementation Guide V1.02(틀, 시간, CRC, 8E1)](https://millenia.cars.aps.anl.gov/software/epics/Modbus_over_serial_line_V1_02.pdf)
+- [Modbus 기구: MODBUS Application Protocol Specification V1.1b(기능 03, 예외 답)](https://millenia.cars.aps.anl.gov/software/epics/Modbus_Application_Protocol_V1_1b.pdf)

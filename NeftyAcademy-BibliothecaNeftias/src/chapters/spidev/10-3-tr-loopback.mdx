@@ -1,0 +1,181 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'MOSI와 MISO를 이어 보낸 것을 그대로 받는 시험: 판정, 클럭 올려 재기, 알 수 있는 것과 없는 것';
+export const terms = [];
+
+장치가 대답하지 않을 때, 탈이 장치 쪽인지 라즈베리파이 쪽인지부터 가려야 합니다. 가장 쉬운 방법이 루프백입니다. 장치를 떼고 MOSI와 MISO를 선 하나로 잇습니다. 보낸 비트가 그대로 돌아오면 라즈베리파이 쪽은 멀쩡합니다.
+
+## 잇기
+
+- **헤더의 핀 19와 핀 21을 잇는다**: SPI0의 MOSI(GPIO 10)와 MISO(GPIO 9)입니다. 점퍼선 하나면 됩니다([「핀과 CS 줄」](#/read/spidev/pi-pins))
+- **장치는 떼어 둔다**: 달아 둔 채로 하면 장치의 MISO와 부딪칩니다
+- **어느 CS든 같다**: `/dev/spidev0.0`으로 해도 `/dev/spidev0.1`로 해도 MOSI와 MISO는 같은 핀입니다
+
+## 판정
+
+```c
+// 루프백 시험의 판정: 보낸 것과 받은 것을 견주고, 어긋난 꼴로 까닭을 가늠한다
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { LEN = 8 };
+
+// 0과 1이 고루 섞인 무늬. 0xFF만 보내면 떠 있는 선과 가리지 못한다
+static const uint8_t pattern[LEN] = {0x00, 0xFF, 0xAA, 0x55,
+                                     0x0F, 0xF0, 0x12, 0x34};
+
+// 한 비트 늦게 읽었을 때 i째 바이트가 보이는 꼴
+static uint8_t late_byte(const uint8_t* tx, int i) {
+    return (uint8_t)(tx[i] << 1 | (i + 1 < LEN ? tx[i + 1] >> 7 : 0));
+}
+
+static const char* judge(const uint8_t* tx, const uint8_t* rx) {
+    int same = 0, zeros = 0, ones = 0, late = 0;
+    for (int i = 0; i < LEN; ++i) {
+        same += rx[i] == tx[i];
+        zeros += rx[i] == 0x00;
+        ones += rx[i] == 0xFF;
+        late += rx[i] == late_byte(tx, i);
+    }
+    if (same == LEN)
+        return "ok";
+    if (zeros == LEN)
+        return "MISO stays low: no jumper, or the wrong pin";
+    if (ones == LEN)
+        return "MISO stays high: no jumper, or the wrong pin";
+    if (late == LEN)
+        return "one bit late: too fast for this wiring";
+    return "some bytes differ: loose contact or noise";
+}
+
+static void show(const char* what, const uint8_t* rx) {
+    printf("%-14s rx", what);
+    for (int i = 0; i < LEN; ++i)
+        printf(" %02X", rx[i]);
+    printf("\n%-14s %s\n", "", judge(pattern, rx));
+}
+
+int main(void) {
+    uint8_t rx[LEN];
+    printf("%-14s tx", "");
+    for (int i = 0; i < LEN; ++i)
+        printf(" %02X", pattern[i]);
+    printf("\n");
+
+    memcpy(rx, pattern, LEN);               // MOSI와 MISO를 이었다
+    show("jumper on", rx);
+    memset(rx, 0x00, LEN);                  // 잇지 않았고 MISO가 낮게 있다
+    show("no jumper", rx);
+    memset(rx, 0xFF, LEN);                  // 잇지 않았고 MISO가 높게 있다
+    show("no jumper", rx);
+    for (int i = 0; i < LEN; ++i)           // 이었지만 한 비트씩 늦게 읽힌다
+        rx[i] = late_byte(pattern, i);
+    show("long wire", rx);
+    memcpy(rx, pattern, LEN);
+    rx[3] ^= 0x10;                          // 한 비트가 뒤집혔다
+    show("bad contact", rx);
+}
+```
+
+```text
+               tx 00 FF AA 55 0F F0 12 34
+jumper on      rx 00 FF AA 55 0F F0 12 34
+               ok
+no jumper      rx 00 00 00 00 00 00 00 00
+               MISO stays low: no jumper, or the wrong pin
+no jumper      rx FF FF FF FF FF FF FF FF
+               MISO stays high: no jumper, or the wrong pin
+long wire      rx 01 FF 54 AA 1F E0 24 68
+               one bit late: too fast for this wiring
+bad contact    rx 00 FF AA 45 0F F0 12 34
+               some bytes differ: loose contact or noise
+```
+
+- **무늬에 0과 1을 섞는다**: 0xFF만 보내면, 선을 잇지 않아 MISO가 높게 떠 있을 때도 통과한 것처럼 보입니다
+- **모두 0x00이거나 0xFF**: 돌아오는 길이 없습니다. 점퍼가 빠졌거나 다른 핀에 꽂혔습니다
+- **한 비트씩 밀렸다**: 이어지긴 했는데 그 클럭에는 선이 깁니다([「배선과 길이」](#/read/spidev/tr-wiring))
+- **몇 바이트만 다르다**: 접촉이 흔들리거나 잡음이 탑니다
+- **아래 넷은 흉내다**: 받은 바이트를 손으로 채워 판정이 어떻게 갈리는지 본 것입니다
+
+## 클럭을 올려 가며
+
+```c nocheck frag
+// MOSI와 MISO를 이은 채로 클럭을 올려 가며 어긋난 바이트를 센다
+#include <linux/spi/spidev.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+
+// 무늬 256바이트를 rounds번 보내고, 돌아온 것 가운데 어긋난 바이트의 수를 돌려준다
+static long loopback_errors(int fd, uint32_t speed_hz, int rounds) {
+    uint8_t tx[256], rx[256];
+    long errors = 0;
+    for (int i = 0; i < 256; ++i)
+        tx[i] = (uint8_t)(i * 37 + 11);     // 0과 1이 고루 섞인 무늬
+    struct spi_ioc_transfer t = {
+        .tx_buf = (uintptr_t)tx,
+        .rx_buf = (uintptr_t)rx,
+        .len = sizeof tx,
+        .speed_hz = speed_hz,
+    };
+    for (int r = 0; r < rounds; ++r) {
+        if (ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0)
+            return -1;
+        for (int i = 0; i < 256; ++i)
+            errors += rx[i] != tx[i];
+    }
+    return errors;
+}
+
+// 500kHz부터 두 배씩 올리며 한 줄씩 찍는다
+void loopback_sweep(int fd) {
+    for (uint32_t speed = 500'000; speed <= 32'000'000; speed *= 2)
+        printf("%8u Hz: %ld bad bytes of %d\n", speed,
+               loopback_errors(fd, speed, 100), 256 * 100);
+}
+```
+
+- **한 줄에 클럭 하나**: 500kHz에서 32MHz까지 두 배씩 올리며 어긋난 바이트를 셉니다
+- **0이 아닌 수가 처음 나오는 곳이 그 배선의 한도다**: 장치를 달 때는 그보다 넉넉히 낮은 클럭을 씁니다
+- **장치의 한도는 따로 있다**: 이 시험은 선과 핀만 봅니다. 장치가 데이터를 내놓는 데 드는 시간은 들어 있지 않습니다
+
+## spidev_test
+
+```text
+gcc -o spidev_test spidev_test.c
+./spidev_test -D /dev/spidev0.0
+```
+
+- **커널 소스에 딸린 시험 프로그램이다**: 소스 파일 하나(`tools/spi/spidev_test.c`)입니다. 라즈베리파이의 문서가 루프백 시험에 이것을 쓰고, 받는 `wget` 한 줄도 거기에 있습니다. 받은 뒤가 위의 두 줄입니다
+- **모드와 속도를 찍고, 받은 바이트를 줄지어 찍는다**: 문서에 보기의 출력이 실려 있습니다
+- **보낸 것과 견줘 본다**: 프로그램이 보내는 것은 0xFF의 줄들과 `40 00 00 00 00 95`, 끝의 `F0 0D`입니다. 그 꼴이 그대로 돌아와야 합니다
+- **0xFF가 많다**: 받은 것이 모두 0xFF면 통과가 아니라 선이 빠진 것일 수 있습니다. `40 00 00 00 00 95`의 줄이 보이는지를 봅니다
+- **옵션**: `-s`가 속도, `-p`가 보낼 바이트, `-v`가 보낸 것도 찍기입니다. `-H`와 `-O`로 모드를 바꿉니다
+
+## 알 수 있는 것과 없는 것
+
+| 알 수 있다 | 알 수 없다 |
+|---|---|
+| SPI가 켜져 있고 장치 파일을 열 수 있다 | CS 줄이 움직이는지 |
+| MOSI, MISO 핀과 드라이버가 일한다 | 모드가 맞는지 |
+| 그 선이 어느 클럭까지 버티는지 | 장치가 살아 있는지 |
+
+- **CS는 보지 않는다**: 라즈베리파이의 문서도 이 시험이 CE0과 CE1을 시험하지 않는다고 적습니다
+- **모드가 틀려도 통과한다**: 보내는 쪽과 받는 쪽이 같은 컨트롤러라 어느 모드든 맞습니다
+- **통과하면 장치 쪽을 본다**: 전원, CS, 모드, 첫 바이트의 약속의 차례입니다([「모드가 틀렸을 때의 증상」](#/read/spidev/tr-mode))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 받은 바이트를 손으로 채운 흉내입니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 컴파일만 했습니다. 루프백의 명령과 "MOSI와 MISO를 잇는다, CE0과 CE1은 시험하지 않는다"는 말은 라즈베리파이 문서의 SPI 절에서 옮겼습니다. spidev_test가 보내는 바이트와 옵션은 커널 6.12의 tools/spi/spidev_test.c에서 읽었습니다. 문서가 받게 하는 것은 6.1 가지의 파일이라 찍는 꼴이 조금 다르고, 문서의 출력에는 DE AD BE EF BA AD의 줄도 있습니다. `40 00 00 00 00 95`는 「SD카드」에서 셈한 CMD0과 같은 바이트입니다. 어느 모드든 통과한다는 것은 따져서 낸 말이고 해 보지 못했습니다. {/* 확인 필요: 라즈베리파이에서 핀 19와 21을 잇고 spidev_test와 loopback_sweep을 돌려 볼 것. 점퍼를 뺐을 때 받는 값이 0x00인지 0xFF인지, 모드 0~3 모두에서 통과하는지, 몇 MHz부터 어긋나는지도 */}
+</Note>
+
+## 정리
+
+- MOSI와 MISO를 이으면 보낸 것이 그대로 돌아오고, 돌아오면 라즈베리파이 쪽은 멀쩡하다
+- 무늬에는 0과 1을 섞어야 떠 있는 선과 가릴 수 있다
+- 이 시험은 CS, 모드, 장치를 보지 못하므로, 통과한 뒤에는 그쪽을 본다
+
+## 참고 문서
+
+- [Raspberry Pi 문서: Raspberry Pi computer hardware(SPI의 루프백 시험)](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html)
+- [리눅스 커널 6.12: tools/spi/spidev_test.c(보내는 바이트와 옵션)](https://github.com/torvalds/linux/blob/v6.12/tools/spi/spidev_test.c)

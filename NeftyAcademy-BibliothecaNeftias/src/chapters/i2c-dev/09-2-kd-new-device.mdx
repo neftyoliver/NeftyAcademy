@@ -1,0 +1,74 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '다시 켜지 않고 드라이버를 붙였다 떼기: new_device와 delete_device, 이름이 정하는 것';
+export const terms = [];
+
+오버레이는 `config.txt`를 고치고 다시 켜야 적용됩니다. 칩을 브레드보드에 꽂아 놓고 드라이버가 어떻게 움직이는지 잠깐 보려는 데는 번거롭습니다. 버스마다 있는 `new_device`라는 파일에 한 줄을 쓰면, 그 자리에서 커널에 장치를 알려 줄 수 있습니다.
+
+## 붙이기와 떼기
+
+```sh
+# 1번 버스의 0x68에 DS3231이 있다고 알려 준다
+echo ds3231 0x68 | sudo tee /sys/bus/i2c/devices/i2c-1/new_device
+
+ls /sys/bus/i2c/devices/1-0068/      # 생긴 장치 항목
+dmesg | tail                         # 커널이 남긴 말
+
+# 뗀다. 주소만 준다
+echo 0x68 | sudo tee /sys/bus/i2c/devices/i2c-1/delete_device
+```
+
+- **칩의 이름과 주소를 쓴다**: 이름 하나, 빈칸, 주소입니다. 주소는 보통 0x를 붙인 16진수로 적습니다
+- **뗄 때는 주소만**: 한 버스에서 주소는 하나뿐이므로 주소로 충분합니다
+- **`sudo tee`를 쓰는 까닭**: `sudo echo ... > 파일`은 되지 않습니다. 파일을 여는 것은 `sudo`가 아니라 지금의 셸이기 때문입니다
+- **다시 켜면 사라진다**: 이렇게 붙인 것은 꺼지면 없어집니다. 늘 쓰려면 오버레이로 옮깁니다([「사용자 공간 대신 드라이버에 맡기기」](#/read/i2c-dev/kd-bind))
+
+## 이름이 정하는 것
+
+| 칩 | 쓰는 이름 | 드라이버 |
+| --- | --- | --- |
+| DS3231 | `ds3231` | rtc-ds1307 |
+| 24LC256 | `24c256` | at24 |
+| BME280 | `bme280` | bmp280 |
+| MCP23017 | `mcp23017` | pinctrl-mcp23s08 |
+| PCF8574 | `pcf8574` | gpio-pcf857x |
+| TCA9548A | `pca9548` | i2c-mux-pca954x |
+
+- **이름으로 드라이버가 찾아진다**: 드라이버마다 자기가 맡는 이름의 목록이 있습니다. 써 넣은 이름이 그 목록에 있는 드라이버가 붙습니다
+- **이름이 칩의 종류까지 정한다**: 한 드라이버가 여러 칩을 맡습니다. `24c256`과 `24c32`는 같은 드라이버지만 크기와 쪽이 다르게 잡힙니다. 이름을 틀리게 주면 틀린 칩으로 다룹니다([「EEPROM」](#/read/i2c-dev/dv-eeprom))
+- **드라이버가 없어도 장치는 생긴다**: 커널 문서에 따르면 드라이버가 올라와 있지 않아도, 아예 없어도 장치는 만들어집니다. 그때는 항목만 있고 `driver` 링크가 없습니다
+- **드라이버 모듈을 먼저 올려야 할 수 있다**: 라즈베리파이의 문서가 드는 옛 방식의 보기는 `modprobe rtc-ds1307`을 먼저 합니다
+
+## 잘 붙었는지
+
+- **장치 항목과 `driver` 링크**: `1-0068` 항목이 생기고 그 안에 `driver` 링크가 있으면 붙은 것입니다
+- **칩이 대답하지 않으면**: 항목은 생기지만 드라이버가 칩과 말해 보다 실패하고, 그 까닭이 `dmesg`에 남습니다. 배선과 주소를 봅니다([「응답이 없다」](#/read/i2c-dev/tr-nack))
+- **`i2cdetect`에서 `UU`**: 붙은 뒤에는 그 주소가 `UU`로 보입니다([「i2cdetect」](#/read/i2c-dev/tl-detect))
+
+## 뗄 수 있는 것과 없는 것
+
+- **`delete_device`는 `new_device`로 만든 것만 뗀다**: 오버레이나 장치 트리로 생긴 장치는 이 파일로 지울 수 없습니다. 커널의 다른 부분이 그 장치를 붙들고 있을 수 있어서 그렇게 막아 두었습니다
+- **드라이버만 떼는 길은 따로 있다**: 장치는 그대로 두고 드라이버와의 연결만 끊을 수 있습니다([「Device or resource busy」](#/read/i2c-dev/kd-busy))
+
+## 어디에 쓰나
+
+- **드라이버를 미리 보기**: 오버레이를 쓰기 전에, 그 드라이버가 내놓는 파일이 무엇인지 봅니다
+- **내 프로그램과 견주기**: 직접 계산한 값과 드라이버가 내놓는 값을 번갈아 봅니다. 드라이버를 뗀 뒤에 내 프로그램을 돌립니다. 둘을 함께 돌리지 않습니다
+- **오버레이가 없는 칩**: 24 계열 EEPROM처럼 오버레이가 따로 없는 칩은 이 방법이 쉽습니다
+- **IIO 장치를 이렇게 붙이는 법**: 「IIO」의 [「실험용으로 잠깐 붙이기」](#/read/iio/at-new-device)에서 더 봅니다
+
+<Note>
+이 쪽의 명령은 라즈베리파이에서 쳐 보지 못했습니다. `new_device`가 이름과 주소를, `delete_device`가 주소를 받는다는 것, 드라이버가 올라오기 전이나 없을 때도 장치를 만들 수 있다는 것은 커널 문서 "How to instantiate I2C devices"에서 확인했습니다. `delete_device`가 `new_device`로 만든 장치만 지운다는 것과 그 까닭은 커널 6.12의 i2c-core-base.c의 주석에서 읽었습니다. 표의 이름들은 같은 판의 드라이버 소스(rtc-ds1307.c, at24.c, bmp280-i2c.c, pinctrl-mcp23s08_i2c.c, gpio-pcf857x.c, i2c-mux-pca954x.c)의 이름 목록에서 하나씩 찾은 것입니다. `modprobe`를 먼저 하는 보기는 라즈베리파이 펌웨어의 오버레이 README에 옛 방식으로 실려 있습니다. 요즘 시스템에서 모듈이 저절로 올라오는지는 확인하지 못했습니다. {/* 확인 필요: 라즈베리파이에서 DS3231 모듈로 위의 세 명령을 차례로 쳐서 1-0068 항목과 driver 링크가 생기고 지워지는지, modprobe 없이도 rtc-ds1307이 저절로 올라오는지 볼 것. 주소에 칩이 없을 때 dmesg에 무엇이 남는지도 */}
+</Note>
+
+## 정리
+
+- 버스의 `new_device`에 "이름 주소"를 쓰면 다시 켜지 않고 드라이버를 붙이고, `delete_device`에 주소를 쓰면 뗀다
+- 이름이 드라이버와 칩의 종류를 함께 정하므로, 드라이버의 이름 목록에 있는 것을 맞게 쓴다
+- 이렇게 붙인 것은 꺼지면 사라지고, `delete_device`는 이렇게 만든 장치만 지운다
+
+## 참고 문서
+
+- [커널 문서: How to instantiate I2C devices(Method 4: new_device와 delete_device)](https://docs.kernel.org/i2c/instantiating-devices.html)
+- [리눅스 커널 6.12: drivers/i2c/i2c-core-base.c(new_device와 delete_device의 구현)](https://github.com/torvalds/linux/blob/v6.12/drivers/i2c/i2c-core-base.c)
+- [Raspberry Pi 펌웨어: 오버레이 README(옛 방식의 보기)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

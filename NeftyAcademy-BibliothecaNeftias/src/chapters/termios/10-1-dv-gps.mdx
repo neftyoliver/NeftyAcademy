@@ -1,0 +1,162 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'GPS 모듈이 보내는 NMEA 문장: 생김새와 검사 값, GGA와 RMC의 칸, 도와 분 바꾸기, 못 잡았을 때';
+export const terms = [];
+
+GPS 모듈은 켜 두면 묻지 않아도 일 초에 몇 줄씩 글자를 보냅니다. NMEA 0183이라는 약속으로 적힌 문장입니다. 선 하나로 받기만 하면 되고 글자라서 눈으로 읽을 수 있어, 시리얼 통신을 처음 해 보기에 좋은 장치입니다. 앞에서 만든 것들이 여기서 다 쓰입니다.
+
+## 문장의 생김새
+
+| 자리 | 보기 | 뜻 |
+|---|---|---|
+| 시작 | `$` | 문장의 시작 |
+| 꼬리표 | `GNGGA` | 앞의 두 글자는 보낸 쪽, 뒤의 세 글자는 문장의 종류 |
+| 칸들 | `,001043.00,4404.14036,N` | 쉼표로 가른다. 빈 칸도 있다 |
+| 검사 값 | `*47` | `$`와 `*` 사이의 글자를 모두 XOR한 값의 16진수 |
+| 끝 | CR NL | 문장은 이것까지 82바이트를 넘지 않는다 |
+
+- **보낸 쪽의 두 글자는 위성 체계다**: `GP`는 GPS, `GL`은 GLONASS, `GA`는 Galileo, `GB`나 `BD`는 BeiDou이고, 여럿을 함께 쓴 값이면 `GN`입니다. 모듈에 따라 같은 문장이 `GPGGA`로도 `GNGGA`로도 옵니다. 뒤의 세 글자만 보고 가릅니다
+- **속도는 모듈마다 다르다**: 규격의 속도는 4800이지만 요즘 모듈은 9600이 흔합니다. 8N1입니다. 데이터시트의 값으로 맞춥니다([「속도 정하기」](#/read/termios/tm-speed))
+
+## 읽는 코드
+
+```c
+// NMEA 문장을 읽는다: 검사 값을 보고, 쉼표로 가르고, GGA와 RMC에서 자리를 꺼낸다
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// '$'와 '*' 사이의 글자를 모두 XOR한 값이 '*' 뒤의 16진수 두 자리와 같은지 본다
+static bool checksum_ok(const char* line) {
+    const char* star = strchr(line, '*');
+    if (line[0] != '$' || !star || strlen(star) < 3)
+        return false;
+    unsigned char x = 0;
+    for (const char* p = line + 1; p < star; ++p)
+        x ^= (unsigned char)*p;
+    return (unsigned long)x == strtoul(star + 1, nullptr, 16);
+}
+
+// 쉼표와 '*'에서 끊어 칸마다의 시작을 fields에 담는다. 빈 칸도 칸이다
+static int split(char* line, char* fields[], int max) {
+    int count = 0;
+    fields[count++] = line;
+    for (char* p = line; *p != '\0' && count < max; ++p) {
+        if (*p == ',' || *p == '*') {
+            *p = '\0';
+            fields[count++] = p + 1;
+        }
+    }
+    return count;
+}
+
+// "4404.14036"과 'N'을 도 단위의 수로 바꾼다. 앞의 두세 자리가 도, 나머지가 분이다
+static double degrees(const char* text, const char* hemisphere) {
+    const double v = strtod(text, nullptr);
+    const double whole = (double)(long)(v / 100);
+    const double deg = whole + (v - whole * 100) / 60;
+    return hemisphere[0] == 'S' || hemisphere[0] == 'W' ? -deg : deg;
+}
+
+static void handle(const char* sentence) {
+    char line[96];
+    snprintf(line, sizeof line, "%s", sentence);
+    if (!checksum_ok(line)) {
+        printf("bad checksum, dropped\n");
+        return;
+    }
+    char* f[24];
+    const int n = split(line, f, 24);
+    const char* type = f[0] + 3;            // "$GNGGA"의 "GN"은 보낸 쪽의 이름이다
+    if (strcmp(type, "GGA") == 0 && n >= 10) {
+        if (f[6][0] == '0' || f[2][0] == '\0') {
+            printf("GGA at %.6s: no fix yet\n", f[1]);
+            return;
+        }
+        printf("GGA at %.6s: %.5f, %.5f, %s satellites, %s m\n", f[1],
+               degrees(f[2], f[3]), degrees(f[4], f[5]), f[7], f[9]);
+    } else if (strcmp(type, "RMC") == 0 && n >= 10) {
+        if (f[2][0] != 'A') {
+            printf("RMC at %.6s: not valid\n", f[1]);
+            return;
+        }
+        printf("RMC at %.6s on %s: %.5f, %.5f, %s knots\n", f[1], f[9],
+               degrees(f[3], f[4]), degrees(f[5], f[6]), f[7]);
+    } else {
+        printf("%s: not handled\n", type);
+    }
+}
+
+int main(void) {
+    const char* const sentences[] = {
+        "$GNGGA,001043.00,4404.14036,N,12118.85961,W,1,12,0.98,1113.0,M,-21.3,M*47",
+        "$GNRMC,001031.00,A,4404.13993,N,12118.86023,W,0.146,,100117,,,A*7B",
+        "$GNGGA,001044.00,,,,,0,00,99.99,,,,,,*79",
+        "$GNRMC,001044.00,V,,,,,,,100117,,,N*64",
+        "$GNRMC,001031.00,A,4404.13993,N,12118.86923,W,0.146,,100117,,,A*7B",
+        "$GNGSA,A,3,,,,,,,,,,,,,1.9,1.0,1.6*22",
+    };
+    for (int i = 0; i < 6; ++i)
+        handle(sentences[i]);
+}
+```
+
+```text
+GGA at 001043: 44.06901, -121.31433, 12 satellites, 1113.0 m
+RMC at 001031 on 100117: 44.06900, -121.31434, 0.146 knots
+GGA at 001044: no fix yet
+RMC at 001044: not valid
+bad checksum, dropped
+GSA: not handled
+```
+
+- **검사 값부터 본다**: 다섯째 문장은 숫자 하나가 바뀐 것입니다. 형식은 멀쩡하지만 검사 값이 맞지 않아 버려졌습니다([「체크섬과 CRC」](#/read/termios/fr-checksum))
+- **쉼표에서 끊되 빈 칸을 살린다**: 값이 없는 칸은 쉼표가 연달아 옵니다. `strtok`은 빈 칸을 건너뛰어 칸의 번호가 밀리므로 쓰지 않습니다
+- **모르는 문장은 지나친다**: 모듈은 여러 종류의 문장을 섞어 보냅니다. 필요한 것만 읽습니다
+- **줄로 가르는 일은 앞에서 했다**: 포트에서 온 조각을 줄로 모으는 것은 `line_feed`의 몫이고, 이 쪽의 `handle`은 완성된 줄 하나를 받습니다([「줄 단위」](#/read/termios/fr-line))
+
+## GGA와 RMC
+
+| 문장 | 들어 있는 것 | 믿어도 되는지 보는 칸 |
+|---|---|---|
+| GGA | 시각, 위도, 경도, 위성 수, 높이 | 여섯째 칸이 0이면 자리를 못 잡은 것이다 |
+| RMC | 시각, 위도, 경도, 속력, 방향, 날짜 | 둘째 칸이 `A`여야 한다. `V`는 믿지 말라는 뜻이다 |
+
+- **위도는 도와 분이 붙어 있다**: `4404.14036`은 44도 4.14036분입니다. 앞의 두 자리가 도이고(경도는 세 자리) 나머지가 분입니다. 분을 60으로 나눠 도에 더하면 44.06901도가 됩니다
+- **남쪽과 서쪽은 음수다**: 뒤따르는 칸의 `S`나 `W`를 보고 부호를 붙입니다
+- **날짜는 RMC에만 있다**: GGA에는 시각만 있습니다. 날짜와 시각이 다 필요하면 RMC를 읽습니다. 시각은 세계 표준시입니다
+- **속력은 노트다**: 1노트는 시속 1.852km입니다
+
+## 자리를 못 잡았을 때
+
+- **문장은 계속 온다**: 하늘이 안 보여도 모듈은 문장을 보냅니다. 칸이 비어 있을 뿐입니다. 셋째와 넷째 문장이 그런 것입니다
+- **빈 칸을 수로 바꾸지 않는다**: 빈 글자를 수로 바꾸면 0이 됩니다. 위도 0도, 경도 0도는 바다 한가운데의 진짜 자리입니다. 상태를 보는 칸을 먼저 확인합니다
+- **처음 켜면 한참 걸린다**: 실내에서는 끝내 잡지 못하기도 합니다. 문장이 오는데 자리가 안 나온다면 통신은 된 것이고, 안테나와 하늘을 봅니다
+
+## 잇기
+
+| 모듈의 핀 | 라즈베리파이 |
+|---|---|
+| TX | 10번 핀(GPIO 15, RX) |
+| GND | GND |
+| VCC | 모듈이 바라는 전원 |
+
+- **받기만 한다면 선 하나다**: 모듈의 TX만 이으면 됩니다. 모듈에 설정 명령을 보낼 때에만 내 TX를 모듈의 RX에 잇습니다
+- **신호 전압을 본다**: 모듈의 TX가 3.3V인지 확인합니다([「TTL, RS-232, RS-485」](#/read/termios/ua-levels))
+- **콘솔을 꺼 둔다**: 콘솔이 쥔 포트에서는 문장이 띄엄띄엄 빠집니다([「시리얼 콘솔 끄기」](#/read/termios/pi-console))
+- **먼저 눈으로 본다**: `stty`로 속도를 맞추고 `cat`으로 문장이 오는지부터 봅니다([「stty」](#/read/termios/tl-stty))
+- **직접 짜지 않아도 된다**: `gpsd`라는 프로그램이 문장을 읽어 여러 프로그램에 나눠 줍니다. 자리만 필요하다면 그것을 씁니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 문장을 글자열로 적어 놓고 읽은 것입니다. GPS 모듈에서 받은 것이 아닙니다. 첫째와 둘째 문장은 gpsd 문서 "NMEA Revealed"에 실린 보기 그대로이고, 검사 값 47과 7B는 `checksum_ok`가 셈한 값과 맞았습니다. 셋째와 넷째는 자리를 못 잡은 모양으로 제가 지었고, 다섯째는 둘째의 숫자 하나를 바꾼 것입니다. 문장의 생김새, 검사 값을 셈하는 법, 82바이트, 보낸 쪽의 두 글자, 속도, GGA와 RMC의 칸과 상태 값은 같은 문서에서 읽었습니다. 1노트가 1.852km라는 것은 단위의 정의입니다. 핀을 잇는 법은 앞 장들의 내용을 옮긴 것입니다. {/* 확인 필요: 진짜 GPS 모듈을 /dev/serial0에 이어 line_feed와 handle로 문장이 읽히는지 볼 것. 모듈이 실제로 보내는 문장의 종류와 꼬리표(GP인지 GN인지), 자리를 못 잡았을 때의 문장 모양, 모듈의 속도와 신호 전압도 */}
+</Note>
+
+## 정리
+
+- NMEA 문장은 `$`로 시작해 쉼표로 가른 칸들이 오고, `*` 뒤의 검사 값과 CR NL로 끝난다
+- GGA의 여섯째 칸과 RMC의 둘째 칸이 값을 믿어도 되는지를 알려 주고, 자리를 못 잡으면 칸이 비어서 온다
+- 위도와 경도는 도와 분이 붙은 수라, 분을 60으로 나눠 도에 더하고 `S`와 `W`에는 음수를 붙인다
+
+## 참고 문서
+
+- [gpsd 문서: NMEA Revealed(문장의 생김새, 검사 값, GGA와 RMC의 칸, 보기 문장)](https://gpsd.gitlab.io/gpsd/NMEA.html)

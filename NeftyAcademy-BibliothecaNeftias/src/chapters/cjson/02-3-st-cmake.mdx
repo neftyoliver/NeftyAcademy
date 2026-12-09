@@ -1,0 +1,93 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'CMake에서 cJSON을 쓰는 세 길: find_package, pkg-config 모듈, 소스를 넣어 라이브러리로 짓기';
+export const terms = [];
+
+CMake로 짓는 프로젝트에서는 cJSON을 세 가지로 끌어올 수 있습니다. 설치된 패키지를 `find_package`로 찾는 것, `pkg-config`를 거쳐 찾는 것, 소스를 프로젝트에 넣고 라이브러리로 짓는 것입니다. 앞의 둘은 돌려 보았고 셋째는 돌려 보지 못했습니다.
+
+```cmake
+cmake_minimum_required(VERSION 3.16)
+project(first-cjson C)
+
+find_package(cJSON REQUIRED)
+
+add_executable(first main.c)
+target_link_libraries(first PRIVATE cjson)
+```
+
+```sh
+cmake -S . -B build -G Ninja
+cmake --build build
+./build/first
+```
+
+```text
+[1/2] Building C object CMakeFiles/first.dir/main.c.o
+[2/2] Linking C executable first
+header:  1.7.17
+library: 1.7.17
+temp:    21.5
+```
+
+`main.c`는 [「소스 두 파일 넣기」](#/read/cjson/st-add)의 보기에서 첫 줄만 `#include <cjson/cJSON.h>`로 바꾼 것입니다.
+
+## find_package
+
+- **패키지가 CMake 설명을 함께 설치한다**: `cJSONConfig.cmake`입니다. 이름의 대소문자가 `cJSON`입니다
+- **잇는 대상의 이름은 `cjson`이다**: 소문자입니다. Utils는 `cjson_utils`입니다
+- **`<cjson/cJSON.h>`로 불러야 한다**: 이 대상이 알려 주는 헤더 폴더는 `/usr/include`입니다. `<cJSON.h>`로 부르면 찾지 못합니다
+- **판을 요구할 수 있다**: `find_package(cJSON 1.7.17 REQUIRED)`입니다. 1.8을 요구하니 찾지 못했다고 나왔습니다
+- **변수도 준다**: `cJSON_VERSION`, `CJSON_INCLUDE_DIRS`, `CJSON_LIBRARIES`, `CJSON_UTILS_FOUND`입니다. 새로 짜는 프로젝트에서는 대상 이름을 씁니다
+
+## pkg-config를 거쳐
+
+```cmake
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(CJSON REQUIRED IMPORTED_TARGET libcjson)
+
+add_executable(first main.c)
+target_link_libraries(first PRIVATE PkgConfig::CJSON)
+```
+
+- **`.pc` 파일만 있으면 된다**: CMake 설명을 설치하지 않은 배포판이나 직접 지은 cJSON에서도 통합니다([「패키지로 설치」](#/read/cjson/st-package))
+- **이쪽은 `<cJSON.h>`로도 지어진다**: `.pc`가 `cjson` 폴더까지 헤더 길에 넣습니다. 그래도 `<cjson/cJSON.h>`로 통일합니다
+- **교차 컴파일에서는 `pkg-config`가 대상 보드의 `.pc`를 보게 해야 한다**: 짓는 기계의 것을 보면 안 됩니다
+
+## 소스를 넣어
+
+```cmake
+add_library(cjson STATIC third_party/cjson/cJSON.c)
+target_include_directories(cjson PUBLIC third_party)
+target_compile_definitions(cjson PRIVATE ENABLE_LOCALES)
+target_link_libraries(cjson PUBLIC m)
+
+add_executable(first main.c)
+target_link_libraries(first PRIVATE cjson)
+```
+
+- **두 파일을 내 라이브러리로 짓는다**: 헤더 폴더를 `third_party`로 주면 여기서도 `<cjson/cJSON.h>`로 부를 수 있습니다. 세 길의 소스가 같아집니다
+- **`ENABLE_LOCALES`를 내가 켠다**: cJSON의 CMake가 하던 일입니다([「소스 두 파일 넣기」](#/read/cjson/st-add))
+- **cJSON의 CMakeLists를 통째로 끌어오는 길도 있다**: `add_subdirectory`나 `FetchContent`입니다. 그때에는 `ENABLE_CJSON_TEST`를 끄고, 정적으로 지으려면 `BUILD_SHARED_LIBS`를 끕니다. 1.7.17의 CMakeLists는 대상에 헤더 폴더를 달아 주지 않으므로 내가 `target_include_directories`로 알려 줘야 합니다
+- **내 경고 설정을 cJSON에 씌우지 않는다**: `-Werror`를 프로젝트 전체에 걸었다면 cJSON 대상에서는 뺍니다. 남의 코드의 경고로 빌드가 멈추지 않게 합니다
+
+| 길 | 보드에 둘 것 | 돌려 봄 |
+|---|---|---|
+| `find_package(cJSON)` | `libcjson1` | 예 |
+| `pkg_check_modules` | `libcjson1` | 예 |
+| 소스를 넣어 `add_library` | 없다 | 아니오 |
+
+<Note>
+우분투 24.04에서 CMake 3.28.3과 Ninja, 패키지의 cJSON 1.7.17로 앞의 두 CMakeLists를 지어 돌렸습니다. 출력에서 CMake가 구성하며 적는 줄은 뺐습니다. 대상의 이름과 헤더 폴더, 변수는 패키지가 설치한 `cJSONConfig.cmake`와 `cjson.cmake`에서 읽고 `message`로 찍어 보았습니다. 셋째(소스를 넣어 짓기)의 CMakeLists는 돌려 보지 않았습니다. 받은 소스는 읽기만 했습니다. cJSON의 CMake 옵션은 README에서, 대상에 헤더 폴더를 달지 않는다는 것은 1.7.17의 `CMakeLists.txt`에서 읽었습니다.
+{/* 확인 필요: 소스를 넣어 add_library 로 짓는 CMakeLists 를 실제로 돌려 볼 것. add_subdirectory 와 FetchContent 로 끌어오는 것도 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- 패키지를 설치했으면 `find_package(cJSON REQUIRED)` 뒤에 `cjson` 대상을 잇는다
+- `.pc`만 있으면 `pkg_check_modules`의 `IMPORTED_TARGET`으로 잇는다
+- 소스를 넣을 때에는 `add_library`로 직접 짓고 `ENABLE_LOCALES`와 `m`을 달아 준다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Building)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: CMakeLists.txt](https://github.com/DaveGamble/cJSON/blob/v1.7.17/CMakeLists.txt)

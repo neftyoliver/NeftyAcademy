@@ -1,0 +1,89 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '핸들을 다시 쓰면 연결과 캐시가 남는다, NUM_CONNECTS로 세기, 전송마다 새 핸들의 값, 남는 옵션';
+export const terms = ['CURLINFO_NUM_CONNECTS', 'CURLOPT_MAXAGE_CONN', 'CURLOPT_MAXCONNECTS'];
+
+easy 핸들은 옵션만 담는 그릇이 아닙니다. 열어 둔 연결, DNS 캐시, TLS 세션 같은 것을 함께 쥐고 있습니다. 그래서 전송을 여러 번 할 때는 핸들 하나를 계속 쓰는 것이 libcurl을 빠르게 쓰는 첫걸음입니다. 예제는 [「헤더 읽기」](#/read/libcurl/rc-headers)의 시험 서버를 씁니다.
+
+## 새 연결 세기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+/* 한 번 받고, 이번 전송에서 새로 맺은 연결의 수를 돌려준다 */
+static long fetch(CURL *h)
+{
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/hello.txt");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    curl_easy_perform(h);
+    long n = 0;
+    curl_easy_getinfo(h, CURLINFO_NUM_CONNECTS, &n);
+    return n;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    printf("핸들 하나를 다시 쓸 때:");
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    for (int i = 0; i < 4; i++)
+        printf(" %ld", fetch(h));
+    curl_easy_cleanup(h);
+    printf("\n");
+
+    printf("전송마다 새 핸들일 때:");
+    for (int i = 0; i < 4; i++) {
+        CURL *t = curl_easy_init();
+        if (!t)
+            return 1;
+        printf(" %ld", fetch(t));
+        curl_easy_cleanup(t);              /* 연결도 함께 닫힌다 */
+    }
+    printf("\n");
+
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+핸들 하나를 다시 쓸 때: 1 0 0 0
+전송마다 새 핸들일 때: 1 1 1 1
+```
+
+- **NUM_CONNECTS는 새로 맺은 연결의 수다**: 0이면 남아 있던 연결을 다시 쓴 것입니다. 핸들 하나로 네 번 받으니 처음 한 번만 연결했습니다
+- **새 핸들은 매번 처음부터다**: 핸들을 정리하면 그 핸들의 연결도 닫히므로, 전송마다 핸들을 만들면 매번 TCP 연결을 새로 맺습니다. HTTPS라면 TLS 악수까지 매번 합니다
+- **연결 말고도 남는다**: DNS 캐시와 TLS 세션 ID도 핸들에 남아 다음 전송을 빠르게 합니다
+
+## 다시 쓸 때 기억할 것
+
+- **옵션도 남는다**: 앞의 전송에서 건 POSTFIELDS, 헤더, 메서드가 그대로 남습니다. 다른 요청을 할 때는 필요한 것을 다시 걸거나 치웁니다([「PUT, PATCH, DELETE」](#/read/libcurl/sn-put)). 남은 연결은 두고 옵션만 처음으로 돌리려면 `curl_easy_reset`을 씁니다([「초기화와 정리」](#/read/libcurl/ez-init))
+- **연결을 쥐어 둘 수 있는 수에는 끝이 있다**: 핸들의 연결 캐시는 기본 5개이고, 넘치면 가장 오래된 것을 닫습니다(`CURLOPT_MAXCONNECTS`)
+- **오래 쉰 연결은 버린다**: 마지막으로 쓴 지 118초가 넘은 연결은 다시 쓰지 않고 닫습니다(`CURLOPT_MAXAGE_CONN`, 7.65.0부터). 서버나 공유기가 이미 끊었을지 모르기 때문입니다
+- **스레드마다 핸들 하나**: 핸들을 다시 쓰는 것은 한 스레드 안에서의 이야기입니다. 여러 스레드가 연결을 나누려면 다른 길을 찾습니다([「share 인터페이스」](#/read/libcurl/ru-share), [「스레드」](#/read/libcurl/threads))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 연결 캐시의 크기 5와 쉬는 시간 118초는 libcurl 8.7.1의 설명서(CURLOPT_MAXCONNECTS, CURLOPT_MAXAGE_CONN)에 적힌 기본값입니다.
+</Note>
+
+## 정리
+
+- 핸들은 연결, DNS 캐시, TLS 세션을 쥐고 있다. 전송을 여러 번 할 때는 핸들 하나를 다시 쓴다
+- `CURLINFO_NUM_CONNECTS`가 0이면 연결을 다시 쓴 것이다. 전송마다 새 핸들을 만들면 매번 새로 연결한다
+- 옵션도 남으니 다른 요청 전에 다시 걸거나 치운다. 캐시는 기본 5개, 118초 넘게 쉰 연결은 버린다
+
+## 참고 문서
+
+- [CURLINFO_NUM_CONNECTS](https://curl.se/libcurl/c/CURLINFO_NUM_CONNECTS.html)
+- [CURLOPT_MAXCONNECTS](https://curl.se/libcurl/c/CURLOPT_MAXCONNECTS.html)
+- [CURLOPT_MAXAGE_CONN](https://curl.se/libcurl/c/CURLOPT_MAXAGE_CONN.html)

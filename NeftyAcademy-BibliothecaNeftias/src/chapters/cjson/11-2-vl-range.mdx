@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '타입이 맞은 값이 쓸 수 있는 값인지 보기: 정수와 범위, 유한한 수, 문자열의 글자, 값 사이의 관계';
+export const terms = [];
+
+타입이 맞다고 값이 맞는 것은 아닙니다. 주기가 0초이거나, 온도 한계가 400도이거나, 기기 이름에 공백이 들어 있을 수 있습니다. JSON으로는 모두 바른 값입니다. 프로그램이 받아들일 수 있는 값의 테두리는 내가 정하고, 받는 자리에서 확인합니다.
+
+```c nocheck pkg=libcjson
+// The type is right; is the value one the program can live with?
+#include <cjson/cJSON.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static int problems;
+
+static void problem(const char *name, const char *what)
+{
+    printf("    %s: %s\n", name, what);
+    problems++;
+}
+
+// A whole number in [min, max].
+static void check_int(const cJSON *o, const char *name, int min, int max)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(o, name);
+    if (!cJSON_IsNumber(item))
+        problem(name, "not a number");
+    else if ((double)item->valueint != item->valuedouble)
+        problem(name, "not a whole number");
+    else if (item->valueint < min || item->valueint > max)
+        problem(name, "out of range");
+}
+
+// A finite number in [min, max].
+static void check_real(const cJSON *o, const char *name, double min, double max)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(o, name);
+    if (!cJSON_IsNumber(item))
+        problem(name, "not a number");
+    else if (!isfinite(item->valuedouble))
+        problem(name, "not finite");
+    else if (item->valuedouble < min || item->valuedouble > max)
+        problem(name, "out of range");
+}
+
+// 1 to 15 characters out of a-z, 0-9 and '-'.
+static void check_name(const cJSON *o, const char *name)
+{
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(o, name));
+    if (s == NULL)
+        problem(name, "not a string");
+    else if (s[0] == '\0' || strlen(s) > 15)
+        problem(name, "bad length");
+    else if (strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(s))
+        problem(name, "bad character");
+}
+
+// One of a fixed set of words.
+static void check_word(const cJSON *o, const char *name, const char *const *set)
+{
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(o, name));
+    for (; s != NULL && *set != NULL; set++)
+        if (strcmp(s, *set) == 0)
+            return;
+    problem(name, s == NULL ? "not a string" : "not an allowed word");
+}
+
+static void check(const char *text)
+{
+    static const char *const modes[] = {"auto", "manual", NULL};
+    problems = 0;
+    printf("%s\n", text);
+    cJSON *o = cJSON_Parse(text);
+    check_name(o, "device");
+    check_int(o, "interval", 1, 3600);
+    check_real(o, "low", -40, 125);
+    check_real(o, "high", -40, 125);
+    check_word(o, "mode", modes);
+    // Values that must agree with each other, once each one is good.
+    const cJSON *low = cJSON_GetObjectItemCaseSensitive(o, "low");
+    const cJSON *high = cJSON_GetObjectItemCaseSensitive(o, "high");
+    if (problems == 0 && low->valuedouble >= high->valuedouble)
+        problem("low, high", "low is not below high");
+    printf("    %s\n", problems == 0 ? "accepted" : "refused");
+    cJSON_Delete(o);
+}
+
+int main(void)
+{
+    check("{\"device\": \"node7\", \"interval\": 60, \"low\": 5, \"high\": 40,"
+          " \"mode\": \"auto\"}");
+    check("{\"device\": \"Node 7!\", \"interval\": 0, \"low\": 5, \"high\": 400,"
+          " \"mode\": \"turbo\"}");
+    check("{\"device\": \"\", \"interval\": 2.5, \"low\": 1e400, \"high\": 40,"
+          " \"mode\": \"auto\"}");
+    check("{\"device\": \"node7\", \"interval\": 60, \"low\": 40, \"high\": 5,"
+          " \"mode\": \"manual\"}");
+    return 0;
+}
+```
+
+```text
+{"device": "node7", "interval": 60, "low": 5, "high": 40, "mode": "auto"}
+    accepted
+{"device": "Node 7!", "interval": 0, "low": 5, "high": 400, "mode": "turbo"}
+    device: bad character
+    interval: out of range
+    high: out of range
+    mode: not an allowed word
+    refused
+{"device": "", "interval": 2.5, "low": 1e400, "high": 40, "mode": "auto"}
+    device: bad length
+    interval: not a whole number
+    low: not finite
+    refused
+{"device": "node7", "interval": 60, "low": 40, "high": 5, "mode": "manual"}
+    low, high: low is not below high
+    refused
+```
+
+## 수
+
+- **정수여야 하면 정수인지 본다**: `2.5`초마다 재라는 설정을 조용히 2초로 받지 않습니다. `valueint`와 `valuedouble`이 같은지로 봅니다([「숫자」](#/read/cjson/ac-number))
+- **아래와 위를 둘 다 둔다**: 주기 0은 쉬지 않고 도는 반복이 되고, 음수는 부호 없는 수로 바뀌면 아주 큰 수가 됩니다. 위쪽도 같습니다. 하루가 넘는 주기는 실수로 적었을 가능성이 큽니다
+- **유한한지 본다**: `1e400`은 수로 읽히지만 무한대입니다. 견주기는 통과할 수도 있으므로 `isfinite`로 먼저 봅니다([「모두 double」](#/read/cjson/nm-double))
+- **테두리는 물리에서 가져온다**: 센서가 잴 수 있는 범위, 장치가 견디는 범위입니다. 보기의 -40에서 125는 흔한 온도 센서의 범위를 본뜬 것입니다
+
+## 문자열
+
+- **길이의 아래와 위를 본다**: 빈 이름은 대개 뜻이 없습니다. 위쪽은 버퍼와 화면이 정합니다
+- **들어갈 수 있는 글자를 정한다**: 보기는 기기 이름에 소문자와 숫자와 `-`만 받습니다. 이 이름이 MQTT의 토픽이나 파일 이름에 들어간다면 `/`, `+`, `#`, 공백, 줄 바꿈이 섞였을 때 뒤에서 탈이 납니다. 받을 것을 적어 두고 나머지를 거절하는 쪽이, 막을 것을 적어 두는 쪽보다 안전합니다
+- **정해진 낱말은 목록과 견준다**: `mode`가 `auto`와 `manual`뿐이라면 그 밖의 글은 틀린 것입니다. 대소문자를 고쳐 받아 주지 않습니다
+- **낱말을 수로 바꿔 둔다**: 확인한 자리에서 `enum`으로 바꾸면 뒤에서 문자열을 다시 견주지 않습니다
+
+## 값 사이
+
+- **하나씩은 맞아도 함께는 틀릴 수 있다**: 아래 한계가 위 한계보다 높은 넷째 글입니다. 각각이 맞은 뒤에 관계를 봅니다
+- **배열의 길이에도 테두리를 둔다**: 표본이 16개까지라면 17번째를 버릴지 전체를 거절할지 정합니다([「배열 돌기」](#/read/cjson/ac-array))
+
+## 고쳐 받지 않는다
+
+- **범위를 벗어난 값을 끝값으로 당기지 않는다**: 400을 125로 고쳐 받으면 보낸 쪽은 400이 들어간 줄 압니다. 거절하고 알립니다
+- **틀린 설정으로는 시작하지 않는다**: 반쯤 맞는 설정으로 도는 것보다 멈추고 이유를 적는 것이 찾기 쉽습니다. 다만 현장에서 다시 켤 사람이 없는 장치라면 마지막으로 바르던 설정으로 도는 길을 따로 둡니다([「설정 파일로 쓰기」](#/read/cjson/config))
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 범위와 받을 글자는 보기를 위해 제가 정한 것입니다. `strspn`으로 글자를 견주는 것은 ASCII 이름에만 맞습니다. 한글 이름을 받으려면 UTF-8이 바른지부터 봐야 합니다([「UTF-8」](#/read/cjson/sg-utf8)).
+{/* 확인 필요: 온도 센서의 범위(-40~125)는 흔한 부품의 값을 기억으로 적었다. 특정 부품의 데이터시트로 확인하지 않았다 */}
+</Note>
+
+## 정리
+
+- 수는 정수인지, 유한한지, 아래와 위의 테두리 안인지를 본다
+- 문자열은 길이와 들어갈 수 있는 글자를 보고, 정해진 낱말은 목록과 견준다
+- 범위를 벗어난 값은 고쳐 받지 않고 거절한다
+
+## 참고 문서
+
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)

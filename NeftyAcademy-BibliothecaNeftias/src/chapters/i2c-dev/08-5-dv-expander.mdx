@@ -1,0 +1,142 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '핀을 늘리는 칩 둘: 레지스터가 없는 PCF8574, 레지스터가 있는 MCP23017, 바뀜을 알리는 핀';
+export const terms = [];
+
+보드의 핀이 모자라면 I2C로 핀을 늘립니다. 두 줄로 여덟 핀이나 열여섯 핀을 더 얻습니다. 흔한 칩이 둘이고, 다루는 법이 뚜렷이 다릅니다. PCF8574는 레지스터가 없고, MCP23017은 레지스터로 핀마다 방향과 풀업을 정합니다.
+
+## 두 칩
+
+| | PCF8574 | MCP23017 |
+| --- | --- | --- |
+| 핀 | 8 | 16(A쪽 8, B쪽 8) |
+| 주소 | 0x20~0x27 | 0x20~0x27 |
+| 레지스터 | 없다 | 22개 |
+| 버스 속도 | 100kHz까지 | 400kHz까지(2.7V 이상) |
+
+- **주소가 같은 범위다**: 둘 다 위 네 비트가 0100이고 아래 세 비트를 핀으로 정합니다. 한 버스에 섞어 달 때는 겹치지 않게 합니다
+- **PCF8574는 표준 속도까지만**: 버스를 400kHz로 올렸다면 이 칩은 따라오지 못합니다([「속도 등급」](#/read/i2c-dev/bs-speed))
+
+## 레지스터가 없는 칩
+
+```c
+// PCF8574 꼴의 확장기: 입력으로 쓰는 핀에는 늘 1을 써 두어야 한다
+#include <stdint.h>
+#include <stdio.h>
+
+// 장치 흉내. 쓴 비트가 0이면 핀을 낮게 당기고, 1이면 약하게 올려 둔다
+// 약하게 올려 둔 핀은 바깥에서 낮출 수 있다(단추가 GND로 잇는다)
+static uint8_t latch = 0xFF;    // 켜진 직후에는 모두 1
+static uint8_t pressed = 0;     // 눌린 단추의 비트
+static void device_write(uint8_t byte) { latch = byte; }
+static uint8_t device_read(void) { return latch & (uint8_t)~pressed; }
+
+static void show(const char* what) {
+    printf("wrote 0x%02X  read 0x%02X  %s\n", latch, device_read(), what);
+}
+
+// P0~P3에는 LED(0을 쓰면 켜진다), P4~P7에는 단추가 달려 있다
+enum { INPUTS = 0xF0 };
+
+int main(void) {
+    show("켠 직후");
+
+    pressed = 1 << 4;
+    show("P4의 단추를 누름");
+
+    device_write(0x0E);    // LED 하나를 켜면서 위 네 비트를 0으로 써 버렸다
+    show("위 네 비트에 0을 씀: 단추가 모두 눌린 것으로 읽힌다");
+
+    uint8_t leds = 0x0E;
+    device_write(leds | INPUTS);    // 입력 핀의 비트는 늘 1로
+    show("위 네 비트를 1로 두고 씀: P4만 눌린 것으로 읽힌다");
+
+    pressed = 0;
+    show("단추를 뗌");
+}
+```
+
+```text
+wrote 0xFF  read 0xFF  켠 직후
+wrote 0xFF  read 0xEF  P4의 단추를 누름
+wrote 0x0E  read 0x0E  위 네 비트에 0을 씀: 단추가 모두 눌린 것으로 읽힌다
+wrote 0xFE  read 0xEE  위 네 비트를 1로 두고 씀: P4만 눌린 것으로 읽힌다
+wrote 0xFE  read 0xFE  단추를 뗌
+```
+
+- **쓴 한 바이트가 곧 여덟 핀이다**: 레지스터 번호가 없습니다. 주소 다음의 한 바이트가 핀 여덟 개의 값이고, 읽으면 핀 여덟 개의 지금 값이 옵니다
+- **1은 약하게 올리고 0은 세게 당긴다**: 0을 쓴 핀은 낮게 당겨지고(25mA까지), 1을 쓴 핀은 100µA쯤의 약한 힘으로 올라가 있습니다. 약하게 올라간 핀은 바깥에서 낮출 수 있으므로 그대로 입력이 됩니다
+- **입력으로 쓰는 핀에는 늘 1을 쓴다**: 셋째 줄이 그것을 어긴 경우입니다. 단추의 핀에 0을 써 버리면 칩이 스스로 그 핀을 낮추고 있어, 단추가 모두 눌린 것으로 읽힙니다
+- **켜진 직후에는 모두 1이다**: 모든 핀이 입력으로 쓸 수 있는 상태에서 출발합니다
+- **LED는 전원 쪽에 단다**: 올리는 힘이 약하므로, LED는 전원과 핀 사이에 달고 핀이 0일 때 켜지게 합니다
+
+## 레지스터가 있는 칩
+
+```c nocheck frag
+// MCP23017의 A쪽 여덟 핀: 아래 넷은 출력(LED), 위 넷은 입력(단추)
+#include <stddef.h>
+#include <stdint.h>
+
+int reg_read(int fd, int address, uint8_t reg, uint8_t* buf, size_t len);
+int reg_write(int fd, int address, uint8_t reg, const uint8_t* data, size_t len);
+
+enum { EXPANDER = 0x20 };
+enum { IODIRA = 0x00, GPPUA = 0x0C, GPIOA = 0x12, OLATA = 0x14 };
+
+int expander_setup(int fd) {
+    const uint8_t off = 0x00, inputs = 0xF0;
+    if (reg_write(fd, EXPANDER, OLATA, &off, 1) < 0)    // 낼 값을 먼저 정해 두고
+        return -1;
+    if (reg_write(fd, EXPANDER, GPPUA, &inputs, 1) < 0)    // 입력 핀에 풀업
+        return -1;
+    return reg_write(fd, EXPANDER, IODIRA, &inputs, 1);    // 1이 입력, 0이 출력
+}
+
+int expander_set_leds(int fd, uint8_t leds) {
+    leds &= 0x0F;
+    return reg_write(fd, EXPANDER, OLATA, &leds, 1);
+}
+
+// 눌린 단추를 아래 네 비트에 1로 돌려준다. 단추는 핀을 GND로 잇는다
+int expander_buttons(int fd, uint8_t* pressed) {
+    uint8_t pins;
+    if (reg_read(fd, EXPANDER, GPIOA, &pins, 1) < 0)
+        return -1;
+    *pressed = (uint8_t)(~pins >> 4) & 0x0F;
+    return 0;
+}
+```
+
+- **IODIR이 방향이다**: 비트가 1이면 입력, 0이면 출력입니다. 처음 값이 0xFF라서 켜진 직후에는 모든 핀이 입력입니다
+- **GPPU가 풀업이다**: 입력 핀에 100kΩ쯤의 풀업을 칩 안에서 겁니다. 단추에 바깥 저항이 필요 없습니다([「오픈 드레인과 풀업 저항」](#/read/i2c-dev/bs-open-drain))
+- **GPIO와 OLAT은 다르다**: GPIO를 읽으면 핀의 실제 높낮이가, OLAT을 읽으면 내려고 써 둔 값이 나옵니다. 출력 값을 고칠 때는 OLAT을 읽고 고쳐 씁니다([「비트 필드 고치기」](#/read/i2c-dev/rg-bits))
+- **낼 값을 먼저, 방향을 나중에**: 출력으로 바꾸기 전에 OLAT에 값을 써 두면, 출력이 되는 순간 엉뚱한 값이 잠깐 나가는 일이 없습니다
+- **A쪽과 B쪽이 나란히 있다**: IODIRA(0x00) 다음이 IODIRB(0x01)인 식으로 짝을 지어 놓여 있습니다. 두 바이트를 한 전송으로 쓰면 열여섯 핀을 한 번에 다룹니다([「여러 바이트와 자동 증가」](#/read/i2c-dev/rg-multi))
+
+## 바뀌면 알리는 핀
+
+- **두 칩 다 INT 핀이 있다**: 입력 핀의 값이 바뀌면 이 핀으로 알립니다. GPIO 하나에 이어 그 에지를 기다리면, 단추를 보려고 버스를 계속 훑지 않아도 됩니다(「libgpiod」의 [「기다리고 읽기」](#/read/libgpiod/ed-wait))
+- **읽어야 풀린다**: PCF8574는 핀들을 읽거나 쓰면, MCP23017은 GPIO나 INTCAP 레지스터를 읽으면 알림이 풀립니다. 알림을 받으면 반드시 읽습니다
+- **MCP23017은 골라서 켠다**: GPINTEN 레지스터에 알림을 받을 핀을 1로 씁니다. INTCAP에는 알림이 난 순간의 핀 값이 남아 있습니다
+- **PCF8574의 INT에는 풀업이 필요하다**: 낮추기만 하는 출력입니다
+
+## 한계와 커널
+
+- **느리다**: 핀 하나를 바꾸는 데 전송 하나가 들고, 100kHz에서 세 바이트면 0.3ms쯤입니다. 빠르게 깜빡이는 신호나 PWM에는 맞지 않습니다
+- **커널에 맡기면 GPIO 칩이 된다**: `dtoverlay=mcp23017`이나 `dtoverlay=pcf857x,pcf8574`를 적으면 커널의 드라이버가 맡고, 핀들이 보드의 핀과 같은 방식의 GPIO 칩으로 나타납니다. 그 뒤로는 I2C를 잊고 libgpiod로 다룹니다(「libgpiod」의 [「칩 열기」](#/read/libgpiod/ch-open))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 칩을 변수 둘로 흉내 낸 것입니다. 둘째 코드는 조각이라 컴파일만 했습니다. PCF8574에 레지스터가 없다는 것, 입력으로 쓰기 전에 1을 써야 한다는 것, 약하게 올리는 100µA와 낮출 때의 25mA, 켜진 직후 모두 1이라는 것, INT 핀, 100kHz, LED를 전원 쪽에 다는 보기는 TI의 PCF8574 데이터시트(SCPS068K)에서 확인했습니다. MCP23017의 주소, 레지스터의 번호와 처음 값, IODIR과 GPPU(100kΩ), GPIO와 OLAT의 차이, 알림의 레지스터들과 푸는 법, 속도와 전압은 Microchip의 MCP23017/MCP23S17 데이터시트(DS21952A)에서 확인했습니다. 더 새로운 판은 열어 보지 못했습니다. 오버레이는 라즈베리파이 펌웨어의 README에서 보았습니다. "낼 값을 먼저, 방향을 나중에"는 레지스터의 뜻에서 제가 끌어낸 순서입니다. {/* 확인 필요: PCF8574 모듈에서 0x0E를 썼을 때 단추 핀이 실제로 0으로 읽히는지, MCP23017에서 expander_setup 뒤 단추와 LED가 뜻대로 움직이는지 볼 것. MCP23017 데이터시트의 새 판(DS20001952C)에서 달라진 것이 있는지, 특히 GPA7과 GPB7에 관한 주의가 있는지 확인할 것 */}
+</Note>
+
+## 정리
+
+- PCF8574는 쓴 한 바이트가 곧 핀 여덟 개이고, 입력으로 쓰는 핀에는 늘 1을 써 둔다
+- MCP23017은 IODIR로 방향, GPPU로 풀업을 정하고, 핀은 GPIO로 읽고 출력은 OLAT으로 쓴다
+- 두 칩 다 INT 핀으로 입력의 바뀜을 알리고, 커널에 맡기면 보통의 GPIO 칩처럼 쓸 수 있다
+
+## 참고 문서
+
+- [Texas Instruments: PCF8574 데이터시트 SCPS068K(핀의 동작, 읽기와 쓰기, INT, 전류)](https://www.ti.com/lit/ds/symlink/pcf8574.pdf)
+- [Microchip: MCP23017/MCP23S17 데이터시트 DS21952A(레지스터 표, IOCON, 인터럽트)](https://www.farnell.com/datasheets/12170.pdf)
+- [Raspberry Pi 펌웨어: 오버레이 README(mcp23017, pcf857x)](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)

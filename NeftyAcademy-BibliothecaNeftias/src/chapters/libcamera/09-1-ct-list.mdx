@@ -1,0 +1,107 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '카메라가 받는 컨트롤과 범위를 controls()로 훑기, 값을 넣는 세 자리, 넣은 값이 프레임에 닿는 때';
+export const terms = ['Camera::controls', 'ControlInfoMap', 'ControlInfo', 'ControlList'];
+
+노출 시간, 게인, 화이트 밸런스, 초점처럼 찍는 동안 바꾸는 설정이 컨트롤입니다. 카메라마다 받는 컨트롤이 다르고 범위도 다릅니다. 쓰기 전에 카메라에게 무엇을 받는지 묻습니다.
+
+## 훑기
+
+```cpp pkg=libcamera nocheck
+#include <iostream>
+#include <memory>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+int main()
+{
+    logSetTarget(LoggingTargetNone);
+    auto cm = std::make_unique<CameraManager>();
+    if (cm->start())
+        return 1;
+    if (cm->cameras().empty()) {
+        std::cerr << "카메라가 없다\n";
+        cm->stop();
+        return 1;
+    }
+    {
+        std::shared_ptr<Camera> camera = cm->cameras()[0];
+        /* 컨트롤의 목록은 잡지 않고도 읽을 수 있다 */
+        for (const auto &[id, info] : camera->controls())
+            std::cout << id->name() << ": " << info.toString() << "\n";
+
+        const ControlInfoMap &map = camera->controls();
+        auto it = map.find(&controls::ExposureTime);
+        if (it == map.end()) {
+            std::cout << "이 카메라는 노출 시간을 받지 않는다\n";
+        } else {
+            std::cout << "노출 시간: " << it->second.min().get<int32_t>() << "~"
+                      << it->second.max().get<int32_t>() << "µs\n";
+        }
+    }
+    cm->stop();
+    return 0;
+}
+```
+
+- **controls()는 표다**: 컨트롤의 id에서 그 컨트롤의 정보(`ControlInfo`)로 가는 표입니다. 이 카메라가 받는 것만 들어 있습니다
+- **정보에는 범위가 있다**: `min()`, `max()`, `def()`가 가장 작은 값, 큰 값, 기본값을 줍니다. `toString()`은 셋을 한 줄 글로 줍니다
+- **있는지 찾아보고 쓴다**: `find`에 `&controls::ExposureTime`처럼 컨트롤의 주소를 넘깁니다. 없으면 그 카메라에는 없는 기능입니다. 초점 컨트롤은 렌즈가 움직이는 모듈에만 있습니다([「자동 초점」](#/read/libcamera/ct-focus))
+- **값의 형은 컨트롤마다 정해져 있다**: `controls::ExposureTime`은 `int32_t`, `controls::AnalogueGain`은 `float`입니다. `get<형>()`으로 꺼낼 때 형이 맞아야 합니다
+- **범위는 구성에 따라 달라진다**: 노출 시간과 프레임 길이의 범위는 센서 모드에 달려 있습니다. `configure` 뒤에 다시 읽으면 그 구성에서의 범위가 나옵니다([「센서 모드」](#/read/libcamera/cf-sensor-mode))
+
+## 값을 넣는 세 자리
+
+| 자리 | 넣는 법 | 언제 듣나 |
+| --- | --- | --- |
+| 시작할 때 | `camera->start(&controls)` | 첫 프레임부터 |
+| 요청마다 | `request->controls().set(...)` | 그 요청의 프레임부터 |
+| 읽기 | `request->metadata().get(...)` | 그 프레임에 실제로 쓰인 값 |
+
+```cpp pkg=libcamera nocheck frag
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+/* 시작할 때의 값: 첫 프레임부터 밝기와 대비를 준다 */
+int start_with_controls(Camera *camera)
+{
+    ControlList initial(camera->controls());    /* 이 카메라의 표로 만든다 */
+    initial.set(controls::Brightness, 0.1f);
+    initial.set(controls::Contrast, 1.2f);
+    return camera->start(&initial);
+}
+
+/* 도는 중에: 다음에 넣을 요청에 담는다 */
+void change_brightness(Request *request, float value)
+{
+    request->controls().set(controls::Brightness, value);
+}
+```
+
+- **ControlList는 값의 묶음이다**: 컨트롤과 값의 짝을 담습니다. 카메라의 표를 넘겨 만들면, 그 카메라에 없는 컨트롤이나 형이 틀린 값을 넣을 때 걸러집니다
+- **형이 맞아야 컴파일된다**: `set(controls::Brightness, 0.1f)`에서 `float`가 아닌 값을 넘기면 컴파일이 안 됩니다. 실수 컨트롤에 정수를 넘기는 것이 흔한 실수입니다
+- **한 번 넣으면 이어진다**: 요청에 담은 값은 그 뒤의 프레임에도 계속 듣습니다. 요청마다 다시 담지 않아도 됩니다([「다시 넣기」](#/read/libcamera/rq-reuse))
+
+## 넣은 값이 닿는 때
+
+- **바로가 아니다**: 요청에 담은 컨트롤은 그 요청의 프레임에 적용하려고 하지만, 센서에 값이 닿고 그 값으로 찍은 프레임이 나오기까지 몇 프레임이 걸릴 수 있습니다
+- **메타데이터가 말해 준다**: 끝난 요청의 메타데이터에는 그 프레임을 찍을 때 실제로 쓰인 노출과 게인이 있습니다. 넣은 값이 언제 들었는지는 이것으로 확인합니다([「메타데이터 읽기」](#/read/libcamera/ct-metadata))
+- **범위 밖의 값**: 범위를 벗어난 값은 카메라가 범위 안으로 끌어다 씁니다. 실제로 쓰인 값은 역시 메타데이터에서 봅니다
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 컴파일하고, 첫 프로그램은 돌렸습니다. 카메라가 없는 곳이라 "카메라가 없다"에서 끝났습니다. 함수의 약속은 libcamera의 ControlInfoMap, ControlList 문서와 컨트롤 목록을 따랐습니다. 컨트롤의 목록과 이름은 libcamera의 판에 따라 달라져 왔으니, 라즈베리파이 OS의 판에서 다시 확인해야 합니다. {/* 확인 필요: 파이 카메라에서 돌린 컨트롤 목록을 붙일 것. 범위 밖의 값을 넣었을 때의 동작, 넣은 노출이 몇 프레임 뒤의 메타데이터에 나타나는지도 볼 것 */}
+</Note>
+
+## 정리
+
+- `camera->controls()`가 그 카메라가 받는 컨트롤과 범위의 표이고, 쓰기 전에 있는지 찾아본다
+- 값은 `start`에 넘겨 처음부터 주거나, 요청의 `controls()`에 담아 그 프레임부터 준다
+- 넣은 값이 실제로 쓰였는지는 끝난 요청의 메타데이터로 확인한다
+
+## 참고 문서
+
+- [libcamera: controls 이름공간(컨트롤 목록)](https://docs.libcamera.org/master/public-api/namespacelibcamera_1_1controls.html)
+- [libcamera: ControlList 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1ControlList.html)
+- [libcamera: Camera 클래스 (controls, start)](https://docs.libcamera.org/master/public-api/classlibcamera_1_1Camera.html)

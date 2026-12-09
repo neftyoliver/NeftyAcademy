@@ -1,0 +1,104 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '전송이 끝난 뒤 getinfo로 받은 양, 응답 코드, 마지막 URL, 시간 묻기, 정보마다 정해진 형';
+export const terms = ['~curl_off_t', '~curl_easy_getinfo', '~CURLINFO_RESPONSE_CODE'];
+
+perform이 돌아온 뒤에는 그 전송에 대해 물어볼 수 있습니다. 상태 코드, 받은 바이트 수, 걸린 시간 같은 것들입니다. [「명령줄 curl」](#/read/libcurl/ov-tool)에서 `-w`로 찍은 값들이 여기서 나옵니다.
+
+## 묻기
+
+```c pkg=libcurl
+#define _POSIX_C_SOURCE 200809L /* getcwd */
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <curl/curl.h>
+
+int main(void)
+{
+    FILE *f = fopen("hello.txt", "w");
+    if (!f)
+        return 1;
+    fputs("안녕, libcurl\n", f);
+    fclose(f);
+    char cwd[512], url[600];
+    if (!getcwd(cwd, sizeof cwd))
+        return 1;
+    snprintf(url, sizeof url, "file://%s/hello.txt", cwd);
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    CURLcode rc = curl_easy_perform(h);
+    if (rc != CURLE_OK) {
+        fprintf(stderr, "%s\n", curl_easy_strerror(rc));
+        return 1;
+    }
+
+    /* 정보마다 받는 변수의 형이 정해져 있다 */
+    curl_off_t size = 0;
+    long code = 0;
+    char *last = NULL, *type = NULL;
+    curl_easy_getinfo(h, CURLINFO_SIZE_DOWNLOAD_T, &size);
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &last);
+    curl_easy_getinfo(h, CURLINFO_CONTENT_TYPE, &type);
+
+    printf("받은 바이트  %" CURL_FORMAT_CURL_OFF_T "\n", size);
+    printf("응답 코드    %ld\n", code);
+    printf("마지막 URL   ...%s\n", last ? strrchr(last, '/') : "(없음)");
+    printf("내용의 종류  %s\n", type ? type : "(없음)");
+
+    curl_easy_cleanup(h);                   /* last와 type도 여기서 사라진다 */
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+안녕, libcurl
+받은 바이트  16
+응답 코드    0
+마지막 URL   .../hello.txt
+내용의 종류  (없음)
+```
+
+- **넘기는 포인터의 형이 맞아야 한다**: 응답 코드는 `long`, 받은 양은 `curl_off_t`, URL은 `char *`의 주소를 넘깁니다. getinfo도 가변 인자 함수라 형이 틀려도 컴파일러가 잡아 주지 않습니다. 돌려준 값이 `CURLE_OK`일 때만 믿습니다
+- **file://에는 응답 코드가 없다**: 응답 코드는 HTTP, FTP, SMTP, LDAP의 것이라 받은 적이 없으면 0입니다. 내용의 종류도 Content-Type 헤더가 없으니 NULL이 돌아왔습니다
+- **문자열은 libcurl의 것이다**: EFFECTIVE_URL과 CONTENT_TYPE이 돌려준 포인터는 풀지 않습니다. 핸들을 정리하면 함께 사라집니다
+- **curl_off_t는 전용 형식 문자열로 찍는다**: `CURL_FORMAT_CURL_OFF_T`가 기기에 맞는 printf 형식을 담고 있습니다
+
+## 자주 묻는 정보
+
+| 정보 | 형 | 뜻 |
+| --- | --- | --- |
+| `CURLINFO_RESPONSE_CODE` | `long` | 마지막 응답 코드 |
+| `CURLINFO_SIZE_DOWNLOAD_T` | `curl_off_t` | 받은 몸통의 바이트 수 |
+| `CURLINFO_EFFECTIVE_URL` | `char *` | 마지막으로 쓴 URL |
+| `CURLINFO_CONTENT_TYPE` | `char *` | Content-Type 헤더의 값 |
+| `CURLINFO_NAMELOOKUP_TIME_T` | `curl_off_t` | 이름을 풀 때까지 |
+| `CURLINFO_CONNECT_TIME_T` | `curl_off_t` | 연결될 때까지 |
+| `CURLINFO_STARTTRANSFER_TIME_T` | `curl_off_t` | 첫 바이트가 올 때까지 |
+| `CURLINFO_TOTAL_TIME_T` | `curl_off_t` | 전송이 끝날 때까지 |
+
+- **받은 양은 몸통만 센다**: 헤더는 빼고, 그 전송 하나만 셉니다. 다음 전송에서 다시 0부터 셉니다
+- **시간은 모두 시작부터 잰 마이크로초다**: 이름 풀기, 연결, TLS 악수, 첫 바이트, 끝의 순서로 커지는 누적값입니다. 표의 `_T`가 붙은 정수 쪽은 북웜의 7.88에도 모두 있습니다
+- **리다이렉트를 따라가면 달라진다**: 마지막 URL은 처음 건 URL과 달라지고, 전체 시간은 요청마다의 시간을 더한 값이 됩니다([「리다이렉트」](#/read/libcurl/rb-redirect))
+- **`-w`의 이름과 짝이 맞는다**: `%{http_code}`가 RESPONSE_CODE, `%{size_download}`가 SIZE_DOWNLOAD, `%{time_total}`이 TOTAL_TIME입니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1에서 돌린 것이고, 우분투 24.04의 libcurl 8.5.0과 GCC 14에서도 같은 결과가 나왔습니다. 시간 값은 돌릴 때마다 달라서 예제에서 찍지 않았습니다. 정보마다의 형과 뜻은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- perform이 끝난 뒤 `curl_easy_getinfo`로 응답 코드, 받은 양, 마지막 URL, 시간을 묻는다
+- 정보마다 받는 형이 정해져 있고 컴파일러가 확인해 주지 않는다. 돌려받은 문자열은 libcurl의 것이다
+- 시간은 시작부터 잰 마이크로초의 누적값이고, 응답 코드는 받은 적이 없으면 0이다
+
+## 참고 문서
+
+- [curl_easy_getinfo(정보 목록과 시간의 차례)](https://curl.se/libcurl/c/curl_easy_getinfo.html)
+- [CURLINFO_RESPONSE_CODE](https://curl.se/libcurl/c/CURLINFO_RESPONSE_CODE.html)

@@ -1,0 +1,137 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '어느 함수가 메모리를 내주고 누가 풀어야 하는지를 한 표로: 내 것, 나무의 것, 빌린 것';
+export const terms = [];
+
+cJSON을 쓰면서 생기는 버그의 대부분은 메모리의 주인을 잘못 안 데서 옵니다. 안 풀어서 새거나, 남의 것을 풀어서 죽습니다. 규칙은 많지 않습니다. 함수가 돌려준 것이 내 것인지, 나무의 것인지, 잠깐 빌린 것인지만 알면 됩니다. 앞의 장들에 흩어져 있던 것을 여기에 모읍니다.
+
+```c nocheck pkg=libcjson
+// Walk through the calls that hand out memory and the calls that take it
+// back, counting blocks after each step.
+#include <cjson/cJSON.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int in_use, last;
+
+static void *counting_malloc(size_t size)
+{
+    void *p = malloc(size);
+    in_use += p != NULL;
+    return p;
+}
+
+static void counting_free(void *p)
+{
+    in_use -= p != NULL;
+    free(p);
+}
+
+static void step(const char *what, const char *owner)
+{
+    printf("%-30s %+3d", what, in_use - last);
+    if (owner[0] != '\0')
+        printf("  %s", owner);
+    printf("\n");
+    last = in_use;
+}
+
+int main(void)
+{
+    cJSON_Hooks hooks = {counting_malloc, counting_free};
+    cJSON_InitHooks(&hooks);
+
+    cJSON *root = cJSON_Parse("{\"device\": \"node7\", \"temp\": 21.5}");
+    step("cJSON_Parse", "mine: cJSON_Delete(root)");
+    cJSON *temp = cJSON_GetObjectItemCaseSensitive(root, "temp");
+    step("cJSON_GetObjectItem...", "the tree's: do not free");
+    char *text = cJSON_PrintUnformatted(root);
+    step("cJSON_PrintUnformatted", "mine: cJSON_free(text)");
+    cJSON *hum = cJSON_CreateNumber(40);
+    step("cJSON_CreateNumber", "mine until it is added");
+    cJSON_AddItemToObject(root, "hum", hum);
+    step("cJSON_AddItemToObject", "now the tree's (the name was copied)");
+    cJSON *copy = cJSON_Duplicate(root, true);
+    step("cJSON_Duplicate", "mine: cJSON_Delete(copy)");
+    temp = cJSON_DetachItemFromObjectCaseSensitive(root, "temp");
+    step("cJSON_DetachItemFrom...", "mine again: delete it or add it");
+    cJSON_Delete(temp);
+    step("cJSON_Delete(detached)", "");
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "hum");
+    step("cJSON_DeleteItemFrom...", "freed by the call");
+    cJSON_free(text);
+    step("cJSON_free(text)", "");
+    cJSON_Delete(copy);
+    step("cJSON_Delete(copy)", "");
+    cJSON_Delete(root);
+    step("cJSON_Delete(root)", "");
+    printf("blocks still in use: %d\n", in_use);
+    return 0;
+}
+```
+
+```text
+cJSON_Parse                     +6  mine: cJSON_Delete(root)
+cJSON_GetObjectItem...          +0  the tree's: do not free
+cJSON_PrintUnformatted          +1  mine: cJSON_free(text)
+cJSON_CreateNumber              +1  mine until it is added
+cJSON_AddItemToObject           +1  now the tree's (the name was copied)
+cJSON_Duplicate                 +8  mine: cJSON_Delete(copy)
+cJSON_DetachItemFrom...         +0  mine again: delete it or add it
+cJSON_Delete(detached)          -2
+cJSON_DeleteItemFrom...         -2  freed by the call
+cJSON_free(text)                -1
+cJSON_Delete(copy)              -8
+cJSON_Delete(root)              -4
+blocks still in use: 0
+```
+
+보기는 cJSON의 할당 함수를 세는 것으로 바꾸고([「할당자 바꾸기」](#/read/cjson/ow-hooks)), 호출 하나마다 조각의 수가 얼마나 달라졌는지를 찍습니다.
+
+## 한 표로
+
+| 돌려준 함수 | 주인 | 푸는 법 |
+|---|---|---|
+| `cJSON_Parse...`, `cJSON_Create...`, `cJSON_Duplicate` | 나 | `cJSON_Delete` |
+| `cJSON_Print...` | 나 | `cJSON_free` |
+| `cJSON_Detach...` | 나 | `cJSON_Delete`, 또는 다른 곳에 더한다 |
+| `cJSON_GetObjectItem...`, `cJSON_GetArrayItem` | 나무 | 풀지 않는다 |
+
+## 규칙
+
+- **만들거나 읽어서 받은 나무는 내 것이다**: 뿌리를 `cJSON_Delete`에 한 번 줍니다. 아래에 달린 것은 함께 지워집니다([「지우기」](#/read/cjson/ps-delete))
+- **찍어서 받은 글은 내 것이다**: `cJSON_free`로 풉니다. 나무와 따로입니다([「결과 해제」](#/read/cjson/pr-free))
+- **찾아서 받은 것은 빌린 것이다**: 나무 안을 가리키는 포인터입니다. 조각이 늘지 않았습니다. 풀지 않고, 나무를 지운 뒤에는 쓰지 않습니다. `valuestring`과 `string`도 같습니다
+- **더하면 넘어간다**: 더하기가 성공한 값은 그릇의 것입니다. 실패하면 아직 내 것입니다([「더하기」](#/read/cjson/bd-add))
+- **떼면 돌아온다**: 떼어 낸 값은 다시 내 것입니다([「떼어 내기」](#/read/cjson/md-detach))
+- **`Delete`가 붙은 함수는 스스로 지운다**: `cJSON_DeleteItemFrom...`은 빼서 지우기까지 합니다
+- **갈아 끼우면 옛 값이 지워진다**: 옛 값을 가리키던 포인터는 죽습니다([「바꾸기」](#/read/cjson/md-replace))
+- **참조로 넣은 것은 나무가 풀지 않는다**: 가리키는 메모리의 주인은 여전히 따로 있습니다([「참조로 넣기」](#/read/cjson/bd-reference))
+
+## 값 하나의 한살이
+
+값은 언제나 주인이 하나입니다. 만들면 내 것, 더하면 그릇의 것, 떼면 다시 내 것, 지우면 없습니다. 어느 때에든 "이 값을 지금 누가 지우게 되어 있는가"에 답이 하나여야 합니다. 답이 없으면 새고, 둘이면 두 번 지웁니다.
+
+- **주인이 바뀌는 줄에서 실패를 본다**: 더하기가 실패했는데 넘어간 줄 알면 샙니다
+- **빌린 포인터를 오래 들지 않는다**: 구조체나 전역 변수에 넣어 두지 않습니다. 필요한 값은 복사합니다([「구조체로」](#/read/cjson/mp-to-struct))
+- **함수의 약속을 적는다**: 나무를 받는 함수가 그것을 지우는지 안 지우는지, 돌려주는 포인터를 부른 쪽이 지워야 하는지를 주석에 적습니다. C에는 이것을 지켜 주는 장치가 없습니다
+
+## 스레드
+
+cJSON은 나무를 잠그지 않습니다. 한 나무를 두 스레드가 동시에 만지면 안 됩니다. README는 세 가지를 지키면 스레드에서 써도 된다고 적습니다. `cJSON_GetErrorPtr`을 쓰지 않고, `cJSON_InitHooks`는 스레드를 띄우기 전에만 부르고, cJSON 함수가 도는 동안 `setlocale`을 부르지 않는 것입니다.
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 조각의 수는 그 판에서 센 것입니다. 스레드에 관한 것은 README의 Thread Safety에서 읽었고 스레드를 띄워 확인하지는 않았습니다.
+{/* 확인 필요: 여러 스레드에서 서로 다른 나무를 다루는 것이 정말 안전한지는 돌려 보지 않았다. README 의 말을 옮긴 것이다 */}
+</Note>
+
+## 정리
+
+- 읽거나 만들거나 베껴서 받은 나무와 찍어서 받은 글은 내 것이다. 각각 `cJSON_Delete`와 `cJSON_free`로 푼다
+- 찾아서 받은 포인터는 빌린 것이다. 풀지 않는다
+- 더하면 주인이 넘어가고 떼면 돌아온다. 값의 주인은 언제나 하나다
+
+## 참고 문서
+
+- [cJSON 1.7.17: README(Working with the data structure, Thread Safety)](https://github.com/DaveGamble/cJSON/blob/v1.7.17/README.md)
+- [cJSON 1.7.17: cJSON.h](https://github.com/DaveGamble/cJSON/blob/v1.7.17/cJSON.h)

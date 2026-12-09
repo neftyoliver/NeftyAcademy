@@ -1,0 +1,116 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '칩 선택 줄이 하는 일: 장치 고르기, 대화의 처음과 끝, 장치가 여럿일 때의 배선';
+export const terms = [];
+
+SPI에는 주소가 없으므로, 누구와 말하는지는 칩 선택(CS) 줄로 알립니다. 그런데 이 줄은 장치를 고르는 일만 하지 않습니다. 대화가 어디서 시작하고 어디서 끝나는지도 이 줄이 정합니다. SPI 코드가 뜻대로 움직이지 않을 때, 까닭이 여기에 있는 일이 많습니다.
+
+## 고르는 줄
+
+- **장치마다 하나씩**: 클럭과 데이터의 세 줄은 모든 장치가 함께 쓰고, CS만 장치마다 따로 갑니다
+- **대개 LOW가 "너"다**: 쉴 때는 HIGH이고, 말할 장치의 것만 LOW로 내립니다
+- **골라지지 않은 장치는 MISO를 놓는다**: 여러 장치의 MISO가 한 선에 이어져 있으므로, 골라지지 않은 장치는 그 선에서 손을 뗍니다. 그래서 둘을 한꺼번에 고르면 안 됩니다
+- **골라지지 않은 장치는 클럭을 못 본 척한다**: 다른 장치와의 대화가 지나가도 아무 일도 하지 않습니다
+
+## 대화의 처음과 끝
+
+```c
+// 칩 선택이 대화의 처음과 끝을 정한다
+// 같은 바이트도 어디서 끊느냐에 따라 뜻이 다르다
+#include <stdint.h>
+#include <stdio.h>
+
+// 장치 흉내: 칩 선택이 내려간 뒤의 첫 바이트를 레지스터 번호로,
+// 그 뒤의 바이트들을 그 레지스터부터 차례로 쓸 값으로 받는다
+struct device {
+    uint8_t regs[256];
+    bool selected, got_number;
+    uint8_t pointer;
+};
+
+static void cs_low(struct device* d) {
+    d->selected = true;
+    d->got_number = false;    // 대화가 새로 시작된다
+}
+static void cs_high(struct device* d) { d->selected = false; }
+
+static void send(struct device* d, uint8_t byte) {
+    if (!d->selected)
+        return;    // 골라지지 않은 장치는 클럭과 데이터를 못 본 척한다
+    if (!d->got_number) {
+        d->pointer = byte;
+        d->got_number = true;
+    } else {
+        d->regs[d->pointer++] = byte;
+    }
+}
+
+int main(void) {
+    struct device a = {0}, b = {0};
+
+    cs_low(&a);    // 한 대화로 0x10, 0xAA를 보낸다
+    send(&a, 0x10);
+    send(&a, 0xAA);
+    cs_high(&a);
+    printf("one frame:  reg[0x10] = 0x%02X, reg[0xAA] = 0x%02X\n", a.regs[0x10],
+           a.regs[0xAA]);
+
+    cs_low(&b);    // 같은 두 바이트를 대화 둘로 나눠 보낸다
+    send(&b, 0x10);
+    cs_high(&b);
+    cs_low(&b);
+    send(&b, 0xAA);
+    cs_high(&b);
+    printf("two frames: reg[0x10] = 0x%02X, pointer left at 0x%02X\n", b.regs[0x10],
+           b.pointer);
+
+    send(&a, 0x10);    // 칩 선택 없이 보낸 바이트
+    send(&a, 0x55);
+    printf("no select:  reg[0x10] = 0x%02X\n", a.regs[0x10]);
+}
+```
+
+```text
+one frame:  reg[0x10] = 0xAA, reg[0xAA] = 0x00
+two frames: reg[0x10] = 0x00, pointer left at 0xAA
+no select:  reg[0x10] = 0xAA
+```
+
+- **CS가 내려가면 처음부터다**: 장치는 CS가 내려간 뒤의 첫 바이트를 명령이나 레지스터 번호로 받습니다
+- **한 대화로 보내면**: 첫 줄입니다. 0x10이 번호가 되고 0xAA가 그 레지스터에 들어갔습니다
+- **둘로 나눠 보내면**: 둘째 줄입니다. 같은 두 바이트인데, 0xAA가 새 대화의 첫 바이트라 번호로 읽혔습니다. 레지스터에는 아무것도 쓰이지 않았습니다
+- **CS 없이 보내면**: 셋째 줄입니다. 장치는 듣지 않았고, 값은 그대로입니다
+- **끊으면 안 되는 곳에서 끊기지 않게 한다**: 명령과 그 대답은 한 대화 안에 있어야 합니다. `spidev`에서 전송을 어떻게 묶느냐가 바로 이 문제입니다([「전송 여러 개를 한 묶음으로」](#/read/spidev/ap-multi))
+
+## CS가 올라갈 때 일어나는 일
+
+- **하던 일을 버린다**: 대화 도중에 CS가 올라가면 장치는 받던 것을 버리고 처음으로 돌아갑니다. 어긋난 장치를 되돌리는 가장 쉬운 방법이기도 합니다
+- **올라갈 때 일이 벌어지는 장치도 있다**: 받은 값을 CS가 올라가는 순간에 한꺼번에 적용하는 칩이 있습니다. 시프트 레지스터나 DAC가 그렇습니다([「시프트 레지스터」](#/read/spidev/dv-shift))
+- **올려 두어야 하는 시간**: 대화와 대화 사이에 CS를 얼마 동안 HIGH로 두어야 하는지를 데이터시트가 적어 둡니다([「cs_change와 지연」](#/read/spidev/ap-cs-change))
+
+## 장치가 여럿일 때
+
+- **CS 줄이 장치 수만큼 든다**: 장치 넷이면 CS가 넷입니다. I2C라면 줄이 늘지 않을 자리입니다(「I2C」의 [「두 줄: SDA와 SCL」](#/read/i2c-dev/bs-wires))
+- **아무 GPIO나 CS가 된다**: CS는 느리게 움직이는 줄이라 보통의 GPIO로 충분합니다. 라즈베리파이의 드라이버도 CS를 GPIO로 다룹니다([「핀과 CS 줄」](#/read/spidev/pi-pins))
+- **줄줄이 잇는 방식**: 한 장치의 나가는 데이터를 다음 장치의 들어오는 데이터에 이어, CS 하나로 여럿을 한 줄로 다루는 장치가 있습니다. 시프트 레지스터와 일부 LED가 그렇게 씁니다
+- **모드와 속도는 장치마다 다를 수 있다**: 한 버스의 장치들이 서로 다른 모드와 속도를 써도 됩니다. 골라진 장치에 맞춰 컨트롤러가 바꿉니다
+
+## CS가 없는 장치, 늘 골라 둔 장치
+
+- **CS를 GND에 묶어 둔 모듈**: 장치가 하나뿐이라고 CS를 늘 LOW로 묶어 파는 모듈이 있습니다. 대화의 처음을 알릴 길이 없으므로, 한 번 어긋나면 전원을 껐다 켜야 돌아옵니다
+- **그런 장치는 버스를 혼자 쓴다**: 다른 장치와 함께 달 수 없습니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, "첫 바이트가 번호, 나머지가 값"인 장치를 구조체 하나로 흉내 낸 것입니다. 실제 장치가 첫 바이트를 어떻게 읽는지는 칩마다 다릅니다. 칩 선택으로 세 신호선을 여러 칩이 함께 쓴다는 것, 대개 LOW에서 골라진다는 것, 줄줄이 잇는 방식이 있다는 것은 커널 문서 "Overview of Linux kernel SPI support"에서, 라즈베리파이의 드라이버가 CS를 GPIO로 다룬다는 것은 라즈베리파이 문서의 SPI 절에서 확인했습니다. 골라지지 않은 장치가 MISO를 놓는다는 것, CS가 올라가면 처음으로 돌아간다는 것은 SPI 장치의 데이터시트들에 공통으로 적힌 동작을 일반적으로 적은 것이고, 이 책의 뒤쪽에서 칩마다 다시 확인합니다. {/* 확인 필요: MCP3008이나 플래시 메모리의 데이터시트에서 "CS가 HIGH면 출력이 높은 임피던스"와 "CS가 올라가면 대화가 끝난다"는 문장을 확인해 5장과 7장에 적을 것 */}
+</Note>
+
+## 정리
+
+- CS는 장치를 고르는 줄이면서 대화의 처음과 끝을 정하는 줄이다. 내려간 뒤의 첫 바이트부터 새 대화다
+- 같은 바이트들도 한 대화로 보내느냐 둘로 끊어 보내느냐에 따라 장치가 다르게 읽는다
+- 장치마다 CS가 하나씩 들고, 아무 GPIO나 CS로 쓸 수 있다
+
+## 참고 문서
+
+- [커널 문서: Overview of Linux kernel SPI support(칩 선택, 여러 장치)](https://docs.kernel.org/spi/spi-summary.html)
+- [Raspberry Pi 문서: Raspberry Pi computer hardware(SPI의 칩 선택)](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html)

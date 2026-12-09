@@ -1,0 +1,105 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '한 카메라에서 스트림 둘 받기: 미리 보기와 사진, 화면용과 처리용. 요청에 버퍼를 스트림마다 담는다';
+export const terms = ['CameraConfiguration::addConfiguration'];
+
+카메라 하나에서 크기와 포맷이 다른 그림 둘을 한꺼번에 받을 수 있습니다. 화면에는 작은 그림을 띄우면서 큰 그림을 저장하거나, 사람에게 보여 줄 그림과 알고리즘에 넣을 작은 그림을 따로 받는 식입니다. 센서는 한 번 찍고, ISP가 그 한 장을 두 가지로 만들어 냅니다.
+
+## 역할 둘로 구성 받기
+
+```cpp pkg=libcamera nocheck
+#include <iostream>
+#include <memory>
+#include <libcamera/libcamera.h>
+
+using namespace libcamera;
+
+int main()
+{
+    logSetTarget(LoggingTargetNone);
+    auto cm = std::make_unique<CameraManager>();
+    if (cm->start())
+        return 1;
+    if (cm->cameras().empty()) {
+        std::cerr << "카메라가 없다\n";
+        cm->stop();
+        return 1;
+    }
+    {
+        std::shared_ptr<Camera> camera = cm->cameras()[0];
+        if (camera->acquire())
+            return 1;
+        std::unique_ptr<CameraConfiguration> config = camera->generateConfiguration(
+            {StreamRole::VideoRecording, StreamRole::Viewfinder});
+        if (!config || config->size() < 2) {
+            std::cerr << "이 카메라는 스트림 둘을 못 낸다\n";
+            camera->release();
+            return 1;
+        }
+        config->at(0).size = Size(1920, 1080);  /* 저장할 큰 그림 */
+        config->at(0).pixelFormat = formats::YUV420;
+        config->at(1).size = Size(640, 360);    /* 처리할 작은 그림 */
+        config->at(1).pixelFormat = formats::YUV420;
+        if (config->validate() == CameraConfiguration::Invalid ||
+            camera->configure(config.get())) {
+            std::cerr << "구성할 수 없다\n";
+            camera->release();
+            return 1;
+        }
+        for (const StreamConfiguration &sc : *config)
+            std::cout << "스트림: " << sc.toString() << "\n";
+
+        /* 요청 하나에 스트림마다 버퍼 하나씩 담는다 */
+        FrameBufferAllocator allocator(camera);
+        Stream *big = config->at(0).stream();
+        Stream *small = config->at(1).stream();
+        if (allocator.allocate(big) < 0 || allocator.allocate(small) < 0)
+            return 1;
+        std::unique_ptr<Request> request = camera->createRequest();
+        if (!request)
+            return 1;
+        request->addBuffer(big, allocator.buffers(big)[0].get());
+        request->addBuffer(small, allocator.buffers(small)[0].get());
+        std::cout << "요청 하나에 버퍼 " << request->buffers().size() << "개\n";
+
+        request.reset();
+        allocator.free(big);
+        allocator.free(small);
+        camera->release();
+    }
+    cm->stop();
+    return 0;
+}
+```
+
+- **역할의 순서가 스트림의 순서**: `generateConfiguration`에 넘긴 역할의 차례대로 `at(0)`, `at(1)`이 됩니다
+- **스트림마다 따로 잡는다**: 버퍼는 스트림마다 `allocate`합니다. 크기가 다르니 버퍼의 크기도 다릅니다([「FrameBufferAllocator」](#/read/libcamera/bf-allocator))
+- **요청 하나가 한 순간이다**: 한 요청에 담긴 두 버퍼에는 센서의 같은 한 장에서 나온 두 그림이 담깁니다. 요청이 끝나면 `request->buffers()`에서 스트림으로 버퍼를 찾습니다([「Request 만들기」](#/read/libcamera/rq-create))
+- **한쪽만 담아도 된다**: 어떤 요청에는 작은 그림만, 열 번에 한 번은 큰 그림도 담는 식으로 요청마다 다르게 담을 수 있습니다. 담지 않은 스트림은 그 프레임에서 만들어지지 않습니다
+
+## 되는 조합과 안 되는 조합
+
+- **카메라가 정한다**: 스트림을 몇 개까지, 어떤 조합으로 낼 수 있는지는 ISP의 생김새에 달려 있습니다. 라즈베리파이의 카메라는 ISP가 만든 그림 둘에 센서의 원본 하나를 더할 수 있고, USB 웹캠은 하나뿐입니다
+- **validate가 걸러 낸다**: 안 되는 조합이면 스트림이 빠지거나, 값이 고쳐지거나, Invalid가 됩니다. `validate` 뒤에 `config->size()`와 스트림마다의 값을 다시 봅니다([「validate가 고쳐 주는 것」](#/read/libcamera/cf-validate))
+- **둘째 스트림에는 제약이 붙는 일이 많다**: 둘째 그림은 첫째보다 클 수 없다거나, 고를 수 있는 포맷이 적다거나 합니다
+- **원본을 함께 받기**: 역할에 `StreamRole::Raw`를 더하면 ISP를 거친 그림과 센서의 원본을 같은 순간의 것으로 받습니다([「베이어 원본 받기」](#/read/libcamera/rw-bayer))
+
+## 스트림 둘이 아니라도 되는 일
+
+- **작은 그림만 필요하면 하나로**: 스트림을 늘리면 메모리와 ISP의 일이 늡니다. 줄여서 쓸 것 하나만 필요하면 처음부터 그 크기로 하나만 받습니다
+- **가끔만 큰 그림이 필요하면 다시 구성한다**: 미리 보기를 돌리다가 사진을 찍을 때만 멈추고 큰 구성으로 바꾸는 길도 있습니다. 바꾸는 동안 그림이 잠깐 끊깁니다
+
+<Note>
+코드는 우분투 24.04의 libcamera-dev 0.2.0과 GCC 14로 컴파일하고 돌렸습니다. 카메라가 없는 곳이라 "카메라가 없다"에서 끝났습니다. 함수의 약속은 libcamera의 Camera, CameraConfiguration, Request 문서를 따랐습니다. 라즈베리파이의 카메라가 낼 수 있는 스트림의 수와 둘째 스트림의 제약은 파이프라인 핸들러마다 다르고, 직접 확인하지 못했습니다. {/* 확인 필요: 파이 4와 5에서 돌려 두 스트림이 실제로 무엇으로 정해지는지, 둘째 스트림의 제약(크기, 포맷)이 무엇인지, Raw를 더했을 때 size()가 3이 되는지 볼 것 */}
+</Note>
+
+## 정리
+
+- `generateConfiguration`에 역할을 둘 넘기면 스트림 둘짜리 구성이 오고, 스트림마다 크기와 포맷을 따로 정한다
+- 버퍼는 스트림마다 잡고, 요청 하나에 스트림마다 버퍼 하나씩 담으면 같은 순간의 두 그림이 온다
+- 어떤 조합이 되는지는 카메라가 정하므로 `validate` 뒤에 구성을 다시 본다
+
+## 참고 문서
+
+- [libcamera: CameraConfiguration 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1CameraConfiguration.html)
+- [libcamera: Request 클래스](https://docs.libcamera.org/master/public-api/classlibcamera_1_1Request.html)

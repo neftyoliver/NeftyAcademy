@@ -1,0 +1,173 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'MPU-6500을 SPI로: 핀 이름, 읽기 비트, 열네 바이트를 한 번에 읽어 가속도와 각속도로 풀기, 박자';
+export const terms = [];
+
+가속도계와 자이로가 한 칩에 든 IMU는 대개 I2C와 SPI를 다 받습니다. 초에 수백 번에서 수천 번씩 읽는 센서라 SPI 쪽이 잘 맞습니다. 이 쪽은 InvenSense의 MPU-6500을 놓고, [「레지스터 읽고 쓰기 규칙」](#/read/spidev/pt-register)과 [「연속 읽기」](#/read/spidev/pt-burst)가 실제 칩에서 어떻게 쓰이는지 봅니다.
+
+## 배선
+
+| 칩의 핀 | SPI에서 하는 일 | 잇는 곳 |
+|---|---|---|
+| nCS | 칩 선택 | GPIO 8(핀 24) |
+| SCL/SCLK | 클럭 | GPIO 11(핀 23) |
+| SDA/SDI | 받는 데이터 | GPIO 10, MOSI(핀 19) |
+| AD0/SDO | 내보내는 데이터 | GPIO 9, MISO(핀 21) |
+| INT | 새 값이 있다는 알림 | 빈 GPIO, 쓸 때만 |
+
+- **I2C의 핀을 그대로 쓴다**: SCL이 클럭, SDA가 MOSI 자리가 되고, I2C에서 주소를 고르던 AD0이 MISO 자리가 됩니다
+- **전원은 3.3V**: 칩은 1.71V에서 3.6V 사이로 돕니다. 모듈에 전압을 낮추는 부품이 있는지는 모듈의 설명서를 봅니다
+- **클럭은 1MHz까지**: 측정값과 인터럽트 레지스터를 읽을 때만 20MHz까지 된다고 데이터시트가 적습니다. 이 쪽은 1MHz로 둡니다
+
+## 열네 바이트를 풀기
+
+```c
+// MPU-6500에서 한 번에 읽은 열네 바이트를 가속도, 온도, 각속도로 푼다
+#include <stdint.h>
+#include <stdio.h>
+
+// 높은 바이트가 먼저 오는 부호 있는 16비트
+static int16_t be16(const uint8_t* p) {
+    return (int16_t)(p[0] << 8 | p[1]);
+}
+
+int main(void) {
+    // 0x3B부터 열네 바이트를 읽는 대화: 첫 바이트는 번지에 읽기 비트를 더한 것
+    const uint8_t tx[15] = {0x3B | 0x80};
+    // 책상에 평평하게 놓인 센서가 돌려줄 법한 값
+    const uint8_t rx[15] = {0x00, 0x00, 0x40, 0xFF, 0x80, 0x40, 0x00, 0x05,
+                            0x37, 0x00, 0x83, 0xFF, 0x7D, 0x00, 0x00};
+    printf("tx ");
+    for (int i = 0; i < 15; ++i)
+        printf(" %02X", tx[i]);
+    printf("\nrx ");
+    for (int i = 0; i < 15; ++i)
+        printf(" %02X", rx[i]);
+    printf("\n");
+
+    const uint8_t* data = rx + 1;           // 첫 바이트는 번지를 보내는 동안 온 것
+    printf("accel  %7.3f %7.3f %7.3f g\n", be16(data) / 16384.0,
+           be16(data + 2) / 16384.0, be16(data + 4) / 16384.0);
+    printf("temp   %7.2f C\n", be16(data + 6) / 333.87 + 21);
+    printf("gyro   %7.2f %7.2f %7.2f deg/s\n", be16(data + 8) / 131.0,
+           be16(data + 10) / 131.0, be16(data + 12) / 131.0);
+
+    // 흔한 실수 둘: 부호를 잊은 것과 바이트 순서를 뒤집은 것
+    printf("accel y as unsigned:   %7.3f g\n", (data[2] << 8 | data[3]) / 16384.0);
+    printf("accel z, bytes swapped: %6.3f g\n",
+           (int16_t)(data[5] << 8 | data[4]) / 16384.0);
+}
+```
+
+```text
+tx  BB 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+rx  00 00 40 FF 80 40 00 05 37 00 83 FF 7D 00 00
+accel    0.004  -0.008   1.000 g
+temp     25.00 C
+gyro      1.00   -1.00    0.00 deg/s
+accel y as unsigned:     3.992 g
+accel z, bytes swapped:  0.004 g
+```
+
+- **첫 바이트는 번지에 읽기 비트**: 맨 윗비트가 1이면 읽기, 0이면 쓰기입니다. 0x3B를 읽으려면 0xBB를 보냅니다
+- **번지는 칩이 올린다**: 0x3B부터 가속도 여섯 바이트, 온도 두 바이트, 각속도 여섯 바이트가 줄지어 있습니다. 한 대화로 다 읽으면 일곱 값이 같은 순간의 것입니다
+- **값은 부호 있는 16비트, 높은 바이트가 먼저**: 가속도는 16384로, 각속도는 131로 나눕니다. 처음 범위인 ±2g와 초당 ±250도에서의 값입니다
+- **온도는 333.87로 나누고 21을 더한다**: 칩 안에서 잰 온도입니다
+- **부호를 잊으면 -0.008g가 3.992g가 된다**: 아래에서 둘째 줄입니다
+- **바이트를 뒤집으면 1g가 0.004g가 된다**: 맨 아랫줄입니다(「I2C」의 [「바이트 순서 맞추기」](#/read/i2c-dev/rg-endian))
+
+## 코드
+
+```c nocheck frag
+// MPU-6500: 누구인지 묻고, I2C를 끄고, 깨우고, 열네 바이트를 한 대화로 읽는다
+#include <linux/spi/spidev.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+
+struct imu_sample {
+    double accel[3];                        // g
+    double temperature;                     // 섭씨
+    double gyro[3];                         // 초당 도
+};
+
+static int spi_transfer(int fd, const uint8_t* tx, uint8_t* rx, size_t len) {
+    struct spi_ioc_transfer t = {
+        .tx_buf = (uintptr_t)tx,
+        .rx_buf = (uintptr_t)rx,
+        .len = (uint32_t)len,
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0 ? -1 : 0;
+}
+
+// 쓰기: 번지의 맨 윗비트가 0
+static int imu_write(int fd, uint8_t reg, uint8_t value) {
+    const uint8_t tx[2] = {reg & 0x7F, value};
+    return spi_transfer(fd, tx, nullptr, 2);
+}
+
+// 읽기: 번지의 맨 윗비트가 1. len은 14까지
+static int imu_read(int fd, uint8_t reg, uint8_t* data, size_t len) {
+    uint8_t tx[15] = {reg | 0x80}, rx[15];
+    if (len > 14 || spi_transfer(fd, tx, rx, len + 1) < 0)
+        return -1;
+    memcpy(data, rx + 1, len);
+    return 0;
+}
+
+int imu_open(int fd) {
+    uint8_t who;
+    if (imu_read(fd, 0x75, &who, 1) < 0 || who != 0x70)
+        return -1;                          // WHO_AM_I가 MPU-6500이 아니다
+    if (imu_write(fd, 0x6A, 0x10) < 0)      // USER_CTRL: I2C를 끈다
+        return -1;
+    return imu_write(fd, 0x6B, 0x01);       // PWR_MGMT_1: 잠을 풀고 클럭을 고른다
+}
+
+static double be16(const uint8_t* p) {
+    return (int16_t)(p[0] << 8 | p[1]);
+}
+
+// 가속도 셋, 온도, 각속도 셋을 한 순간의 값으로 읽는다
+int imu_sample(int fd, struct imu_sample* s) {
+    uint8_t d[14];
+    if (imu_read(fd, 0x3B, d, 14) < 0)
+        return -1;
+    for (int i = 0; i < 3; ++i) {
+        s->accel[i] = be16(d + 2 * i) / 16384;        // 범위 ±2g
+        s->gyro[i] = be16(d + 8 + 2 * i) / 131;       // 범위 초당 ±250도
+    }
+    s->temperature = be16(d + 6) / 333.87 + 21;
+    return 0;
+}
+```
+
+- **`imu_open`은 먼저 누구인지 묻는다**: 0x75번 레지스터가 0x70이면 MPU-6500입니다. 한 식구인 MPU-9250은 0x71을 돌려줍니다. 0x00이나 0xFF면 배선이나 모드를 봅니다(「I2C」의 [「칩 ID 확인」](#/read/i2c-dev/sn-id))
+- **I2C를 끈다**: 데이터시트는 SPI로 쓸 때 0x6A번 레지스터의 비트 4를 세워, 칩이 도중에 I2C 쪽으로 넘어가지 않게 하라고 적습니다
+- **잠을 푼다**: 0x6B번 레지스터의 비트 6이 잠입니다. 0x01을 쓰면 그 비트를 내리고 클럭을 고릅니다
+- **`imu_read`는 받은 것의 둘째 바이트부터 돌려준다**: 첫 바이트는 번지를 보내는 동안 들어온 것입니다([「명령 바이트와 응답」](#/read/spidev/pt-command))
+- **범위를 바꾸면 나누는 수도 바꾼다**: ±4g에서는 8192, ±8g에서는 4096, ±16g에서는 2048입니다. 각속도는 차례로 65.5, 32.8, 16.4입니다
+
+## 읽는 박자
+
+- **선 위에서는 넉넉하다**: 열다섯 바이트는 1MHz에서 0.12ms입니다
+- **센서의 박자와 내 박자는 따로 간다**: 센서는 제 속도로 새 값을 만듭니다. 그보다 자주 읽으면 같은 값을 두 번 읽고, 드물게 읽으면 값을 건너뜁니다
+- **새 값이 생길 때 읽으려면 INT**: 칩이 새 값마다 INT 핀을 움직이게 하고, 그 줄의 에지를 기다렸다가 읽습니다(「libgpiod」의 [「기다리고 읽기」](#/read/libgpiod/ed-wait))
+- **빠짐없이 받으려면 칩의 FIFO**: 칩 안에 512바이트의 줄이 있어 값을 쌓아 둡니다. 커널의 드라이버가 이것을 씁니다(「IIO」의 [「하드웨어 FIFO」](#/read/iio/im-fifo))
+- **커널에는 이 칩의 드라이버가 있다**: SPI로 붙인 MPU-6500도 받습니다. 맡기면 값이 IIO 장치로 나옵니다(「IIO」의 [「사용자 공간 드라이버와 커널 드라이버」](#/read/iio/wy-userspace))
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 받은 바이트는 센서가 아니라 손으로 적은 것입니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 컴파일만 했습니다. 읽기 비트와 번지 일곱 비트, 높은 비트가 먼저, 클럭이 오를 때 읽는다는 것, 1MHz와 20MHz, 나누는 수(16384부터 2048, 131부터 16.4), 333.87과 21도, FIFO 512바이트, I2C를 끄라는 말은 InvenSense의 MPU-6500 제품 명세(1.3판)에서 확인했습니다. 레지스터의 번지(0x3B, 0x41, 0x43, 0x6A, 0x6B, 0x75), 비트의 자리, WHO_AM_I의 값 0x70과 0x71은 커널 6.12의 inv_mpu_iio.h에서, SPI로 붙는 칩의 이름은 inv_mpu_spi.c에서 읽었습니다. 온도의 식은 명세의 두 숫자로 내가 세운 것이고, 커널의 상수와 맞습니다. 데이터시트는 모드 번호를 적지 않아, 오르는 변에서 읽는다는 말로 모드 0과 3이 맞겠다고 짐작했습니다. 레지스터 설명서(RM-MPU-6500A)는 읽지 못했습니다. {/* 확인 필요: MPU-6500 모듈에서 imu_open이 0x70을 읽는지, 평평하게 놓았을 때 z가 1g 근처인지, 모드 0과 3이 다 되는지 볼 것. 전원을 넣은 뒤의 0x6B 처음 값과 모듈의 전원 전압은 레지스터 설명서와 모듈 설명서로 */}
+</Note>
+
+## 정리
+
+- MPU-6500은 번지의 맨 윗비트가 1이면 읽기이고, 0x3B부터 열네 바이트에 가속도, 온도, 각속도가 줄지어 있다
+- 값은 높은 바이트가 먼저인 부호 있는 16비트이고, 범위에 맞는 수로 나눠 g와 초당 도로 바꾼다
+- 센서의 박자에 맞춰 읽으려면 INT 핀이나 칩의 FIFO를 쓴다
+
+## 참고 문서
+
+- [InvenSense: MPU-6500 제품 명세 1.3판(SPI 인터페이스, 감도, 온도 센서, FIFO)](https://cdn.eicom.ru/media/PDF/8196992.pdf)
+- [리눅스 커널 6.12: drivers/iio/imu/inv_mpu6050/inv_mpu_iio.h(레지스터 번지와 WHO_AM_I 값)](https://github.com/torvalds/linux/blob/v6.12/drivers/iio/imu/inv_mpu6050/inv_mpu_iio.h)
+- [리눅스 커널 6.12: drivers/iio/imu/inv_mpu6050/inv_mpu_spi.c(SPI로 붙는 칩들)](https://github.com/torvalds/linux/blob/v6.12/drivers/iio/imu/inv_mpu6050/inv_mpu_spi.c)

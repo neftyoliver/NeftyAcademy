@@ -1,0 +1,41 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '들어가는 큐와 나오는 큐, QBUF와 DQBUF, 버퍼가 거치는 세 상태, EAGAIN과 V4L2_BUF_FLAG_ERROR';
+export const terms = ['VIDIOC_DQBUF', 'VIDIOC_QBUF', 'V4L2_BUF_FLAG_ERROR'];
+
+스트리밍은 버퍼를 돌려 쓰는 일입니다. 드라이버 쪽에 큐가 둘 있다고 생각하면 쉽습니다. 프로그램이 빈 버퍼를 넣는 큐와, 드라이버가 채운 버퍼를 내놓는 큐입니다.
+
+## 두 큐와 세 상태
+
+- **프로그램의 손에 있다**: 처음 매핑했을 때와 DQBUF로 꺼냈을 때입니다. 이때만 버퍼의 내용을 읽고 써도 됩니다
+- **들어가는 큐에 있다**: QBUF로 넣은 버퍼입니다. 드라이버가 차례로 가져가 채웁니다. 이때 프로그램이 내용을 만지면 안 됩니다
+- **나오는 큐에 있다**: 다 채워진 버퍼입니다. DQBUF로 꺼내면 다시 프로그램의 손으로 옵니다
+- **어느 버퍼가 나왔나**: 캡처에서는 보통 넣은 차례대로 채워져 나오지만, 차례에 기대지 말고 꺼낸 구조체의 `index`로 확인합니다
+
+## 넣고 꺼낼 때
+
+- **QBUF**: `type`, `memory`, `index`를 채워 넣습니다. 이미 큐에 있는 버퍼를 또 넣으면 EINVAL입니다
+- **DQBUF**: `type`과 `memory`만 채워 부르면, 나온 버퍼의 `index`, `bytesused`, `sequence`, `timestamp`, `flags`를 채워 줍니다
+- **기다림**: 장치를 막힘 모드로 열었으면 DQBUF가 프레임이 나올 때까지 기다립니다. O_NONBLOCK으로 열었으면 없을 때 EAGAIN으로 돌아오니 poll로 기다립니다([「poll로 기다리기」](#/read/v4l2/st-poll))
+- **오류 표시**: `flags`에 `V4L2_BUF_FLAG_ERROR`가 있으면 버퍼는 제대로 꺼내졌지만 내용이 깨졌을 수 있다는 뜻입니다. 그 장은 버리고, 버퍼는 평소처럼 다시 넣으면 됩니다
+
+## 돌려주는 빠르기
+
+- **늦게 돌려주면 끊긴다**: 들어가는 큐가 비면 드라이버는 채울 곳이 없어 프레임을 버립니다. 처리가 오래 걸리면 내용을 다른 곳에 옮기고 버퍼는 바로 돌려주거나, 처리를 다른 스레드로 넘깁니다([「프레임을 놓칠 때」](#/read/v4l2/st-drop))
+- **sequence로 안다**: 꺼낸 버퍼의 sequence가 하나씩 늘지 않고 건너뛰면 그 사이의 프레임을 놓친 것입니다([「타임스탬프와 순번」](#/read/v4l2/bf-meta))
+- **전체 흐름**: 넣기, 꺼내기, 다시 넣기를 잇는 프로그램은 [「캡처 루프」](#/read/v4l2/st-loop)에 있습니다
+
+<Note>
+큐와 상태, 플래그의 뜻은 커널 문서의 Streaming I/O와 VIDIOC_QBUF, VIDIOC_DQBUF, Buffers(버퍼 플래그)를 따랐습니다.
+</Note>
+
+## 정리
+
+- 버퍼는 프로그램의 손, 들어가는 큐, 나오는 큐를 돈다
+- QBUF로 빈 버퍼를 넣고 DQBUF로 찬 버퍼를 꺼내며, 손에 있을 때만 내용을 만진다
+- 다 쓴 버퍼는 바로 돌려주고, sequence가 건너뛰면 프레임을 놓친 것이다
+
+## 참고 문서
+
+- [V4L2: ioctl VIDIOC_QBUF, VIDIOC_DQBUF](https://docs.kernel.org/userspace-api/media/v4l/vidioc-qbuf.html)
+- [V4L2: Buffers](https://docs.kernel.org/userspace-api/media/v4l/buffer.html)

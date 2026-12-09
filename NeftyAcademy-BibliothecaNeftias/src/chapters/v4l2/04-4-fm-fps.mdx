@@ -1,0 +1,101 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'VIDIOC_S_PARM의 timeperframe으로 프레임 간격 정하기, 정하는 순서, 실제 속도가 달라지는 까닭';
+export const terms = ['VIDIOC_S_PARM', 'VIDIOC_G_PARM', 'v4l2_streamparm', 'V4L2_CAP_TIMEPERFRAME'];
+
+프레임 속도는 포맷 구조체에 없습니다. `VIDIOC_G_PARM`과 `VIDIOC_S_PARM`이라는 다른 ioctl로 읽고 정합니다. 그리고 V4L2는 "초당 몇 장"이 아니라 "한 장에 몇 초"인 프레임 간격으로 말합니다.
+
+## 간격으로 말한다
+
+```c nocheck
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <linux/videodev2.h>
+
+static int xioctl(int fd, unsigned long req, void *arg)
+{
+    int r;
+    do
+        r = ioctl(fd, req, arg);
+    while (r == -1 && errno == EINTR);
+    return r;
+}
+
+int main(int argc, char **argv)
+{
+    const char *dev = argc > 1 ? argv[1] : "/dev/video0";
+    int fd = open(dev, O_RDWR);
+    if (fd < 0) {
+        perror(dev);
+        return 1;
+    }
+
+    struct v4l2_streamparm parm = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+    if (xioctl(fd, VIDIOC_G_PARM, &parm) < 0) {
+        perror("VIDIOC_G_PARM");
+        return 1;
+    }
+    struct v4l2_fract *tpf = &parm.parm.capture.timeperframe;
+    printf("지금: 한 장에 %u/%u초\n", tpf->numerator, tpf->denominator);
+    if (!(parm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME)) {
+        fprintf(stderr, "이 장치는 프레임 간격을 바꿀 수 없다\n");
+        return 1;
+    }
+
+    tpf->numerator = 1;                         /* 1/15초에 한 장 = 15fps */
+    tpf->denominator = 15;
+    if (xioctl(fd, VIDIOC_S_PARM, &parm) < 0) {
+        perror("VIDIOC_S_PARM");
+        return 1;
+    }
+    /* 드라이버가 고친 값이 같은 구조체에 돌아온다 */
+    printf("정한 뒤: 한 장에 %u/%u초 (%.2ffps)\n", tpf->numerator,
+           tpf->denominator, (double)tpf->denominator / tpf->numerator);
+    close(fd);
+    return 0;
+}
+```
+
+- **분수로 준다**: `timeperframe`은 분자와 분모로 된 `v4l2_fract`입니다. 30fps는 1/30, NTSC의 29.97fps는 1001/30000입니다. 초당 프레임 수로 바꾸려면 분모를 분자로 나눕니다
+- **능력 비트를 먼저 본다**: `capability`에 `V4L2_CAP_TIMEPERFRAME`이 없으면 간격을 바꿀 수 없는 장치입니다
+- **가까운 값으로 고쳐진다**: 장치가 낼 수 없는 간격을 청하면 낼 수 있는 가까운 값으로 고쳐서 돌려줍니다. 포맷과 마찬가지로 돌아온 값을 믿습니다([「VIDIOC_S_FMT와 협상」](#/read/v4l2/fm-set))
+- **0/0은 기본값으로**: 분자와 분모를 0으로 주면 드라이버가 기본 간격으로 되돌립니다
+- **낼 수 있는 간격은 열거로**: 어떤 간격이 되는지는 `VIDIOC_ENUM_FRAMEINTERVALS`가 알려 줍니다. 포맷과 크기마다 다릅니다([「포맷, 크기, 프레임 속도 열거」](#/read/v4l2/qr-enum))
+
+## 순서
+
+1. 포맷을 정한다(`VIDIOC_S_FMT`)
+2. 프레임 간격을 정한다(`VIDIOC_S_PARM`)
+3. 버퍼를 요청하고 스트리밍을 켠다
+
+- **포맷 다음에**: 낼 수 있는 간격은 포맷과 크기에 달려 있어, 포맷을 바꾸면 드라이버가 간격을 그 포맷의 기본값으로 되돌릴 수 있습니다. 그래서 포맷을 정한 뒤에 간격을 정합니다
+- **흘리기 전에**: 스트리밍 중에는 간격을 바꾸지 못하는 드라이버가 많습니다. 버퍼를 요청하기 전에 끝내 둡니다
+
+## 정한 대로 안 나올 때
+
+- **어두우면 느려진다**: 자동 노출이 켜져 있으면, 어두운 곳에서 노출 시간을 늘리느라 프레임 간격을 스스로 늘리는 웹캠이 있습니다. 30fps로 정했는데 15fps가 나옵니다. 이 동작을 켜고 끄는 컨트롤이 따로 있습니다([「밝기, 노출, 초점」](#/read/v4l2/ct-basic))
+- **USB 대역이 모자라면**: 압축하지 않은 큰 프레임은 USB 2.0이 실어 나르지 못해, 드라이버가 처음부터 느린 간격만 줍니다([「USB 대역폭 문제」](#/read/v4l2/uv-bandwidth))
+- **프로그램이 늦으면**: 버퍼를 제때 돌려주지 않으면 장치가 프레임을 버려 받는 속도가 떨어집니다. 장치의 속도와 받는 속도는 버퍼의 순번으로 가릅니다([「타임스탬프와 순번」](#/read/v4l2/bf-meta))
+- **실제 속도는 재서 안다**: 정한 간격은 약속이고, 실제 간격은 꺼낸 버퍼의 timestamp 차이입니다
+
+## 센서를 직접 다룰 때
+
+- **CSI 센서는 다른 길로**: 라즈베리파이의 카메라 센서처럼 서브디바이스로 드러나는 센서는 S_PARM을 받지 않는 것이 보통입니다. 프레임 간격은 센서의 수직 블랭킹(`V4L2_CID_VBLANK`) 컨트롤로 정해지고, 그 셈은 libcamera가 대신 합니다([「서브디바이스」](#/read/v4l2/mc-subdev))
+
+<Note>
+코드는 리눅스(우분투 22.04 aarch64, GCC 11)에서 컴파일만 했고, 장치가 없어 돌린 화면은 싣지 못했습니다. 구조체와 0/0의 뜻은 커널 문서의 VIDIOC_G_PARM, VIDIOC_S_PARM을 따랐습니다. 포맷을 바꾸면 간격이 되돌아가는 것과 스트리밍 중에 못 바꾸는 것은 드라이버마다 다릅니다. {/* 확인 필요: 웹캠에서 돌린 화면(지금 값, 15fps로 정한 뒤의 값)을 붙일 것. uvcvideo가 스트리밍 중 S_PARM에 EBUSY를 주는지, 포맷을 바꾸면 간격이 기본값으로 가는지도 돌려 볼 것 */}
+</Note>
+
+## 정리
+
+- 프레임 속도는 `VIDIOC_S_PARM`의 `timeperframe`에 한 장의 시간을 분수로 넣어 정하고, 드라이버가 고친 값을 다시 읽는다
+- 포맷을 정한 뒤, 버퍼를 요청하기 전에 정한다
+- 자동 노출, USB 대역, 프로그램의 늦음 때문에 실제 속도는 달라질 수 있으니 timestamp로 잰다
+
+## 참고 문서
+
+- [V4L2: ioctl VIDIOC_G_PARM, VIDIOC_S_PARM](https://docs.kernel.org/userspace-api/media/v4l/vidioc-g-parm.html)
+- [V4L2: ioctl VIDIOC_ENUM_FRAMEINTERVALS](https://docs.kernel.org/userspace-api/media/v4l/vidioc-enum-frameintervals.html)

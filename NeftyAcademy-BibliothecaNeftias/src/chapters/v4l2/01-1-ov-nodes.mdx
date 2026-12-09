@@ -1,0 +1,49 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '/dev/video와 subdev, media 노드, 번호 대신 /dev/v4l/by-id, video 그룹, 웹캠의 노드 둘';
+export const terms = [];
+
+리눅스에서 카메라는 파일처럼 보입니다. 커널의 V4L2(Video4Linux2) 틀에 붙은 드라이버가 `/dev` 아래에 노드를 만들고, 프로그램은 그 노드를 열어 ioctl로 말을 겁니다.
+
+## 노드의 종류
+
+- **/dev/videoN**: 영상 장치입니다. 프레임을 받는 캡처, 내보내는 출력, 코덱 같은 메모리에서 메모리로 가는 장치 모두 이 이름입니다([「캡처, 출력, M2M」](#/read/v4l2/ov-kinds))
+- **/dev/v4l-subdevN**: 센서, 수신기, ISP의 한 부분 같은 서브디바이스입니다. 드라이버가 드러낼 때만 생깁니다([「서브디바이스」](#/read/v4l2/mc-subdev))
+- **/dev/mediaN**: 미디어 컨트롤러입니다. 여러 노드가 어떻게 이어져 있는지 그래프로 알려 줍니다([「엔티티, 패드, 링크」](#/read/v4l2/mc-graph))
+- **그 밖에**: `/dev/vbiN`, `/dev/radioN`, `/dev/swradioN`, `/dev/v4l-touchN`도 같은 틀의 노드입니다
+
+## 번호는 믿지 않는다
+
+- **번호는 붙는 차례**: 드라이버가 먼저 올라온 차례로 0, 1, 2가 붙습니다. 장치를 꽂는 차례나 부팅마다 바뀔 수 있습니다
+- **이름으로 찾는다**: udev가 `/dev/v4l/by-id/`(장치의 이름과 일련번호)와 `/dev/v4l/by-path/`(꽂힌 자리)에 바뀌지 않는 링크를 만들어 둡니다. 프로그램의 설정에는 이 링크를 적습니다
+- **둘러보기**: `v4l2-ctl --list-devices`가 장치마다 노드를 묶어 보여 줍니다([「v4l2-ctl」](#/read/v4l2/tl-ctl))
+
+```sh
+ls -l /dev/video* /dev/v4l/by-id/
+v4l2-ctl --list-devices
+```
+
+## 웹캠 하나에 노드 둘
+
+- **영상 노드와 메타데이터 노드**: 요즘 커널의 UVC 드라이버는 웹캠 하나에 영상을 주는 노드와 메타데이터를 주는 노드를 하나씩 만듭니다. 영상을 받으려면 device_caps에 `VIDEO_CAPTURE`가 있는 쪽을 엽니다([「VIDIOC_QUERYCAP」](#/read/v4l2/qr-cap))
+- **라즈베리파이의 CSI 카메라는 더 많다**: 센서, CSI-2 수신기, ISP마다 노드가 생깁니다. 이것들을 이어 쓰는 일은 libcamera가 맡습니다([「V4L2, libcamera, GStreamer의 자리」](#/read/v4l2/ov-stack))
+
+## 권한
+
+- **video 그룹**: 노드는 보통 root와 video 그룹의 것입니다. 일반 사용자로 열려면 video 그룹에 넣습니다(`sudo usermod -aG video 사용자`, 다시 로그인)
+- **서비스로 돌릴 때**: systemd 서비스라면 `SupplementaryGroups=video`로 그룹을 줍니다
+
+<Note>
+노드 이름과 udev 링크는 커널 문서와 systemd의 udev 규칙(60-persistent-v4l.rules)을 따랐습니다. 이 쪽의 명령은 카메라가 붙은 장치에서 돌려 보아야 하며, 출력은 싣지 않았습니다.
+</Note>
+
+## 정리
+
+- 카메라는 /dev/videoN 노드로 보이고, 복잡한 장치는 /dev/v4l-subdevN과 /dev/mediaN을 함께 만든다
+- 번호는 바뀔 수 있으니 /dev/v4l/by-id나 by-path의 링크로 장치를 찾는다
+- 웹캠 하나에 노드가 둘이면 VIDEO_CAPTURE가 있는 쪽을 열고, 사용자는 video 그룹에 둔다
+
+## 참고 문서
+
+- [V4L2: Opening and Closing Devices](https://docs.kernel.org/userspace-api/media/v4l/open.html)
+- [Linux Media Subsystem: V4L2 userspace API](https://docs.kernel.org/userspace-api/media/v4l/v4l2.html)

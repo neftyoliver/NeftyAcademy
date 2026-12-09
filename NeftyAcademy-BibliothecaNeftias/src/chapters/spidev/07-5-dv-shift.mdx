@@ -1,0 +1,153 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '74HC595로 출력 핀 늘리기: 세 줄로 여덟 출력, CS가 올라갈 때 한꺼번에 바뀜, 줄지어 잇기';
+export const terms = [];
+
+74HC595는 명령도 레지스터도 없는 SPI 장치입니다. [「보내면서 동시에 받는다」](#/read/spidev/bs-duplex)에서 본 시프트 레지스터가 칩 하나로 나와 있는 것입니다. 보낸 여덟 비트가 그대로 출력 핀 여덟 개의 높낮이가 됩니다. GPIO가 모자랄 때 줄 셋으로 출력을 여덟 개씩 늘립니다.
+
+## 배선
+
+| 칩의 핀 | 번호 | 하는 일 | 잇는 곳 |
+|---|---|---|---|
+| SER | 14 | 비트가 들어온다 | GPIO 10, MOSI(핀 19) |
+| SRCLK | 11 | 오를 때 한 칸 민다 | GPIO 11(핀 23) |
+| RCLK | 12 | 오를 때 출력으로 옮긴다 | GPIO 8, CE0(핀 24) |
+| OE | 13 | 낮으면 출력을 낸다 | GND |
+| SRCLR | 10 | 낮으면 지운다 | 3.3V |
+| QA~QH | 15, 1~7 | 출력 여덟 | LED나 다른 회로 |
+| QH' | 9 | 밀려 나온 비트 | 다음 칩의 SER |
+| VCC, GND | 16, 8 | 전원 | 3.3V, GND |
+
+- **MISO가 없다**: 칩은 받기만 합니다
+- **RCLK를 CS에 잇는 것이 요령이다**: CS는 대화가 끝날 때 올라갑니다. 그 오르는 변이 마침 "출력으로 옮겨라"는 신호가 됩니다
+- **전원은 2V에서 6V**: 3.3V로 돌리면 출력도 3.3V입니다
+
+## 밀고, 옮기고
+
+```c
+// 74HC595를 모형으로 본다: 클럭마다 한 칸씩 밀고, CS가 올라갈 때 출력으로 옮긴다
+#include <stdint.h>
+#include <stdio.h>
+
+struct hc595 {
+    uint8_t shift;                          // 미는 쪽 여덟 칸: 비트 0이 QA
+    uint8_t outputs;                        // 핀으로 나가는 여덟 칸
+};
+
+// SRCLK가 오를 때: SER의 비트가 첫 칸으로 들어오고, 끝 칸의 비트가 QH'로 나간다
+static int hc595_clock(struct hc595* c, int ser) {
+    const int out = c->shift >> 7;
+    c->shift = (uint8_t)(c->shift << 1 | ser);
+    return out;
+}
+
+static void show(const struct hc595* chips, int count) {
+    for (int k = 0; k < count; ++k)
+        printf("%s shift %02X outputs %02X", k ? "," : "", chips[k].shift,
+               chips[k].outputs);
+    printf("\n");
+}
+
+// 칩 count개가 줄지어 있다. 바이트들을 윗비트부터 보내고, 끝에 CS를 올린다
+static void chain_write(struct hc595* chips, int count, const uint8_t* bytes,
+                        int len) {
+    for (int i = 0; i < len; ++i) {
+        for (int bit = 7; bit >= 0; --bit) {
+            int carry = bytes[i] >> bit & 1;
+            for (int k = 0; k < count; ++k) // 앞 칩의 QH'가 뒤 칩의 SER
+                carry = hc595_clock(&chips[k], carry);
+        }
+    }
+    printf("  CS still low: ");
+    show(chips, count);
+    for (int k = 0; k < count; ++k)         // RCLK가 오를 때 한꺼번에 옮긴다
+        chips[k].outputs = chips[k].shift;
+    printf("  CS goes high: ");
+    show(chips, count);
+}
+
+int main(void) {
+    struct hc595 one[1] = {0};
+    printf("one chip, byte 16\n");
+    chain_write(one, 1, (uint8_t[]){0x16}, 1);
+    printf("  QA..QH:      ");
+    for (int pin = 0; pin < 8; ++pin)
+        printf(" %d", one[0].outputs >> pin & 1);
+    printf("\n");
+
+    struct hc595 two[2] = {0};
+    printf("two chips, bytes 0F then 16\n");
+    chain_write(two, 2, (uint8_t[]){0x0F, 0x16}, 2);
+}
+```
+
+```text
+one chip, byte 16
+  CS still low:  shift 16 outputs 00
+  CS goes high:  shift 16 outputs 16
+  QA..QH:       0 1 1 0 1 0 0 0
+two chips, bytes 0F then 16
+  CS still low:  shift 16 outputs 00, shift 0F outputs 00
+  CS goes high:  shift 16 outputs 16, shift 0F outputs 0F
+```
+
+- **칩 안에 여덟 칸이 두 줄 있다**: 클럭마다 미는 줄과, 핀으로 나가는 줄입니다. 미는 동안 핀은 바뀌지 않습니다
+- **CS가 올라갈 때 여덟 출력이 한꺼번에 바뀐다**: 비트가 지나가는 모습이 핀에 비치지 않습니다
+- **윗비트가 먼저 들어가 가장 멀리 간다**: 보낸 바이트의 비트 7이 QH에, 비트 0이 QA에 놓입니다. 0x16은 QB, QC, QE를 켭니다
+- **줄지어 이으면 먼저 보낸 바이트가 먼 칩에 간다**: 앞 칩의 QH'를 뒤 칩의 SER에 잇고 SRCLK와 RCLK는 함께 씁니다. 두 바이트를 보내면 첫 바이트가 뒤 칩에, 둘째가 앞 칩에 놓입니다. 칩을 더 달아도 줄은 셋 그대로입니다
+
+## 코드
+
+```c nocheck frag
+// 74HC595에 출력 값을 보낸다. 읽을 수는 없어서 지금 값은 프로그램이 들고 있다
+#include <linux/spi/spidev.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+
+// 칩 하나에 한 바이트씩. 대화가 끝나 CS가 올라갈 때 출력이 한꺼번에 바뀐다
+int shift_write(int fd, const uint8_t* bytes, size_t count) {
+    struct spi_ioc_transfer t = {
+        .tx_buf = (uintptr_t)bytes,
+        .len = (uint32_t)count,
+    };
+    return ioctl(fd, SPI_IOC_MESSAGE(1), &t) < 0 ? -1 : 0;
+}
+
+// 출력 하나만 바꾼다: 들고 있던 값에서 그 비트만 고쳐 통째로 다시 보낸다
+int shift_set(int fd, uint8_t* state, unsigned pin, int on) {
+    if (on)
+        *state |= (uint8_t)(1u << pin);
+    else
+        *state &= (uint8_t)~(1u << pin);
+    return shift_write(fd, state, 1);
+}
+```
+
+- **보내는 것이 전부다**: 모드 0으로 열고 바이트를 보내면 끝입니다
+- **읽을 수 없으니 값을 들고 있는다**: 핀 하나만 바꾸려 해도 여덟을 다 다시 보내야 합니다. 지금 값은 프로그램이 기억합니다
+- **줄지은 칩에는 칩 수만큼 보낸다**: 덜 보내면 먼 칩에는 앞 칩에 있던 옛 값이 밀려 들어갑니다
+
+## 알아 둘 것
+
+- **전원을 넣은 직후의 출력은 정해져 있지 않다**: 데이터시트에 그 값이 없습니다. 그것이 문제가 되는 회로에서는 OE를 GND 대신 GPIO에 잇고, 첫 값을 보낸 뒤에 내립니다
+- **출력 전류는 작다**: 데이터시트의 값은 5V에서 6mA입니다. LED에는 저항을 달고, 큰 것은 트랜지스터로 몹니다(「libgpiod」의 [「릴레이와 트랜지스터 몰기」](#/read/libgpiod/out-relay))
+- **클럭은 느려도 된다**: 칩이 받는 클럭은 2V에서 5MHz, 4.5V에서 25MHz입니다. 3.3V의 값은 적혀 있지 않아 1MHz로 둡니다
+- **빠르게 깜빡이는 일에는 맞지 않는다**: 핀 하나를 바꿀 때마다 `ioctl`을 한 번 부릅니다([「호출 한 번의 값」](#/read/spidev/pf-overhead))
+- **커널에 맡기면 GPIO 칩이 된다**: 커널에 이 칩의 드라이버가 있어, 출력들이 보통의 GPIO 줄처럼 보입니다. 라즈베리파이의 오버레이 문서에는 이것을 켜는 항목이 없어 장치 트리를 따로 써야 합니다
+- **입력을 늘리는 짝도 있다**: 핀 여덟의 높낮이를 한 바이트로 읽어 오는 칩(74HC165)입니다. 이 쪽에서는 다루지 않습니다
+
+<Note>
+첫 보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 칩의 기능표를 옮긴 모형입니다. 둘째 코드는 조각이라 우분투 24.04의 GCC 14와 clang에서 컴파일만 했습니다. 핀 번호, 두 클럭이 오르는 변에서 일한다는 것, OE와 SRCLR의 뜻, 전압의 범위, 6mA, 클럭의 한도는 Texas Instruments의 SN74HC595 데이터시트(SCLS041J)에서 확인했습니다. 비트 7이 QH에 놓인다는 것은 기능표("첫 칸이 SER를 받고 다른 칸은 앞 칸의 것을 받는다")에서 끌어낸 것이고, 먼저 보낸 바이트가 끝의 칩에 간다는 것은 커널 6.12의 gpio-74x164.c에 적힌 설명과 같습니다. 전원을 넣은 직후의 출력에 대해서는 데이터시트에 말이 없다는 것까지만 확인했습니다. {/* 확인 필요: 74HC595에 LED 여덟 개를 달고 0x16을 보내 QB, QC, QE가 켜지는지, 칩 둘을 이었을 때 첫 바이트가 뒤 칩에 가는지, 3.3V 전원에서 1MHz로 문제없는지 볼 것. 전원을 넣은 직후 LED가 어떻게 보이는지도 */}
+</Note>
+
+## 정리
+
+- 74HC595는 MOSI, SCLK, CS 세 줄로 받은 여덟 비트를 출력 핀 여덟 개에 내놓는다
+- 비트는 클럭마다 밀려 들어가고, CS가 올라가는 순간에 출력이 한꺼번에 바뀐다
+- 칩을 줄지어 이으면 줄은 그대로 두고 출력만 늘고, 먼저 보낸 바이트가 가장 먼 칩에 놓인다
+
+## 참고 문서
+
+- [Texas Instruments: SN74HC595 데이터시트 SCLS041J(핀, 기능표, 타이밍)](https://www.ti.com/lit/gpn/sn74hc595)
+- [리눅스 커널 6.12: drivers/gpio/gpio-74x164.c(줄지은 칩과 바이트의 순서)](https://github.com/torvalds/linux/blob/v6.12/drivers/gpio/gpio-74x164.c)

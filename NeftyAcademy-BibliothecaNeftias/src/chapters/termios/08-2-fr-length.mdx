@@ -1,0 +1,160 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '이진 메시지의 틀: 시작 표지와 길이와 검사 바이트, 어긋났을 때 다시 맞추기, 길이를 믿기 전에';
+export const terms = [];
+
+이진 데이터에는 줄 끝 글자를 쓸 수 없습니다. 어떤 값이든 내용에 나올 수 있기 때문입니다. 그래서 메시지 앞에 길이를 적습니다. 받는 쪽은 길이를 읽고 그만큼을 내용으로 받습니다. 간단하지만, 바이트 하나가 빠지면 그 뒤가 모두 어긋난다는 약점이 있어 다시 맞추는 장치를 함께 둡니다.
+
+## 틀의 모양
+
+| 자리 | 크기 | 뜻 |
+|---|---|---|
+| 시작 표지 | 1바이트, 0xA5 | 여기서 틀이 시작한다 |
+| 길이 | 1바이트 | 내용의 바이트 수 |
+| 내용 | 길이만큼 | 아무 값이나 |
+| 검사 바이트 | 1바이트 | 길이와 내용을 모두 XOR한 값 |
+
+```c
+// 길이를 앞에 붙인 틀: 시작 표지, 길이, 내용, 검사 바이트. 어긋나면 다시 맞춘다
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { START = 0xA5, MAX_PAYLOAD = 16 };
+
+static uint8_t check(const uint8_t* bytes, size_t count) {
+    uint8_t x = 0;
+    for (size_t i = 0; i < count; ++i)
+        x ^= bytes[i];                      // 길이와 내용을 모두 XOR한 값
+    return x;
+}
+
+// 내용을 틀에 담는다. 틀 전체의 길이를 돌려준다
+static size_t frame_build(uint8_t* out, const uint8_t* payload, uint8_t len) {
+    out[0] = START;
+    out[1] = len;
+    memcpy(out + 2, payload, len);
+    out[2 + len] = check(out + 1, 1u + len);
+    return 3u + len;
+}
+
+typedef struct {
+    uint8_t data[64];
+    size_t used;
+} Rx;
+
+static void rx_drop(Rx* rx, size_t count) {
+    memmove(rx->data, rx->data + count, rx->used - count);
+    rx->used -= count;
+}
+
+// 모아 둔 바이트에서 틀 하나를 꺼낸다. 꺼냈으면 true, 더 받아야 하면 false
+static bool frame_take(Rx* rx, uint8_t* payload, uint8_t* len) {
+    for (;;) {
+        size_t skip = 0;
+        while (skip < rx->used && rx->data[skip] != START)
+            ++skip;                         // 시작 표지가 나올 때까지 버린다
+        if (skip > 0) {
+            printf("  skipped %zu bytes\n", skip);
+            rx_drop(rx, skip);
+        }
+        if (rx->used < 2)
+            return false;
+        const uint8_t n = rx->data[1];
+        if (n > MAX_PAYLOAD) {              // 말이 안 되는 길이: 가짜 표지였다
+            rx_drop(rx, 1);
+            continue;
+        }
+        if (rx->used < 3u + n)
+            return false;                   // 아직 다 오지 않았다
+        if (check(rx->data + 1, 1u + n) != rx->data[2 + n]) {
+            printf("  bad check byte, looking for the next start\n");
+            rx_drop(rx, 1);                 // 표지 하나만 버리고 다시 찾는다
+            continue;
+        }
+        *len = n;
+        memcpy(payload, rx->data + 2, n);
+        rx_drop(rx, 3u + n);
+        return true;
+    }
+}
+
+int main(void) {
+    uint8_t wire[64];
+    size_t w = 0;
+    wire[w++] = 0x00;                       // 잡음 두 바이트
+    wire[w++] = 0xFF;
+    w += frame_build(wire + w, (const uint8_t[]){0x01, 0x02, 0x03}, 3);
+    w += frame_build(wire + w, (const uint8_t[]){0xA5, 0x10}, 2);  // 내용 속의 표지
+    const size_t damaged = w;
+    w += frame_build(wire + w, (const uint8_t[]){0x55, 0x66}, 2);
+    wire[damaged + 2] ^= 0x01;              // 선에서 비트 하나가 뒤집혔다
+    w += frame_build(wire + w, (const uint8_t[]){0x77}, 1);
+
+    Rx rx = {0};
+    const size_t cuts[] = {4, 9, 1, w - 14};       // read가 돌려준 덩어리의 크기
+    size_t at = 0;
+    for (int i = 0; i < 4; ++i) {
+        printf("got %zu bytes\n", cuts[i]);
+        memcpy(rx.data + rx.used, wire + at, cuts[i]);
+        rx.used += cuts[i];
+        at += cuts[i];
+        uint8_t payload[MAX_PAYLOAD], len;
+        while (frame_take(&rx, payload, &len)) {
+            printf("  frame:");
+            for (uint8_t k = 0; k < len; ++k)
+                printf(" %02X", payload[k]);
+            printf("\n");
+        }
+    }
+}
+```
+
+```text
+got 4 bytes
+  skipped 2 bytes
+got 9 bytes
+  frame: 01 02 03
+  frame: A5 10
+got 1 bytes
+got 8 bytes
+  bad check byte, looking for the next start
+  skipped 4 bytes
+  frame: 77
+```
+
+## 읽는 순서
+
+- **모으는 일과 꺼내는 일을 나눈다**: 받은 덩어리는 `Rx`의 뒤에 붙이기만 하고, `frame_take`가 그 안에서 완성된 틀을 찾습니다. 다 오지 않았으면 더 받으라고 돌려보냅니다([「조각나서 들어온다」](#/read/termios/rd-partial))
+- **시작 표지까지 버린다**: 첫 덩어리의 잡음 두 바이트가 그렇게 버려졌습니다. 표지가 없으면 어디서부터 길이로 읽을지 알 수 없습니다
+- **길이가 말이 되는지 본다**: 정해 둔 가장 긴 내용보다 크면 가짜 표지로 보고 한 바이트만 버립니다. 이 검사가 없으면 깨진 길이 255 하나가 뒤의 틀 여럿을 삼킵니다
+- **검사 바이트가 맞아야 틀이다**: 넷째 덩어리에서 비트 하나가 뒤집힌 틀이 걸러졌습니다
+- **틀리면 표지 하나만 버린다**: 틀 전체를 버리면 그 안에서 시작한 진짜 틀까지 잃습니다. 한 바이트만 버리고 다음 표지를 다시 찾습니다. 보기에서 망가진 틀의 나머지 네 바이트가 버려지고 다음 틀이 살아났습니다
+
+## 표지는 내용에도 나온다
+
+- **0xA5는 내용에 나와도 된다**: 둘째 틀의 내용이 0xA5로 시작하지만 제대로 읽혔습니다. 틀 안에 있는 동안에는 길이를 따라가므로 표지를 찾지 않습니다
+- **어긋난 뒤에는 가짜 표지에 속을 수 있다**: 다시 맞추는 동안 내용 속의 0xA5를 시작으로 잡으면, 길이와 검사 바이트가 우연히 맞지 않는 한 걸러집니다. 한 바이트짜리 XOR은 256번에 한 번은 우연히 맞습니다
+- **더 튼튼하게 하는 법이 셋 있다**: 표지를 두 바이트로 늘리거나, 검사 값을 CRC로 바꾸거나, 내용에서 표지 값을 아예 없앱니다([「체크섬과 CRC」](#/read/termios/fr-checksum), [「SLIP과 COBS」](#/read/termios/fr-cobs))
+
+## 틀을 정할 때
+
+- **길이가 두 바이트면 순서를 적어 둔다**: 낮은 바이트를 먼저 보내는지 높은 바이트를 먼저 보내는지를 약속에 적습니다. 두 쪽이 다르게 알면 길이 3이 768로 읽힙니다
+- **길이가 무엇을 세는지 적어 둔다**: 내용만인지, 검사 바이트까지인지, 틀 전체인지가 약속마다 다릅니다
+- **가장 긴 길이를 정한다**: 받는 쪽의 버퍼 크기가 되고, 가짜 표지를 걸러내는 문턱이 됩니다
+- **틀 사이의 침묵도 쓸 수 있다**: 바이트가 한동안 오지 않으면 받다 만 틀을 버리고 처음부터 다시 찾습니다([「상태 기계로 파싱하기」](#/read/termios/fr-state))
+- **종류와 번호를 내용의 앞에 둔다**: 틀은 경계만 정합니다. 그 안이 무슨 메시지인지는 내용의 첫 바이트들이 말합니다([「요청과 응답, 재시도」](#/read/termios/pr-request))
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 선 위의 바이트를 배열에 지어 놓고 네 덩어리로 나눠 먹인 것입니다. 포트에서 받은 것이 아닙니다. 틀의 모양과 표지의 값 0xA5는 설명하려고 제가 정한 것이고, 어떤 규격의 것이 아닙니다. 이런 모양의 틀은 여러 장치의 통신 약속에서 흔히 보입니다. "256번에 한 번"은 한 바이트 검사 값이 가질 수 있는 가짓수에서 나온 어림입니다. {/* 확인 필요: 진짜 UART 둘을 이어 한쪽에서 이 틀을 쉬지 않고 보내며 선을 잠깐씩 뽑았다 꽂았을 때, frame_take가 몇 틀 안에 다시 맞추는지와 가짜 틀을 받아들이는 일이 있는지 볼 것 */}
+</Note>
+
+## 정리
+
+- 이진 메시지는 시작 표지, 길이, 내용, 검사 바이트의 틀에 담아 길이로 경계를 정한다
+- 받는 쪽은 표지를 찾고, 길이가 말이 되는지 보고, 검사 바이트가 맞을 때에만 틀로 받아들인다
+- 틀리면 한 바이트만 버리고 다음 표지를 찾아 다시 맞춘다
+
+## 참고 문서
+
+- [리눅스 설명서: read(2)(바란 것보다 적게 돌려줄 수 있다)](https://man7.org/linux/man-pages/man2/read.2.html)

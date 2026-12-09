@@ -1,0 +1,154 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '/sys/class/pwm의 모양과 export: 채널을 내놓고 거두기, EBUSY와 ENODEV, 프로그램이 끝나도 남는 것';
+export const terms = [];
+
+커널은 PWM을 `/sys/class/pwm` 아래의 파일로 내놓습니다. 파일에 숫자를 적으면 설정이 바뀌고, 읽으면 지금 값이 나옵니다. 셸에서 `echo`와 `cat`만으로 다룰 수 있는 인터페이스입니다. 채널은 처음부터 보이지 않고, 쓰겠다고 알려야 파일이 생깁니다. 이 쪽은 그 첫 걸음을 봅니다.
+
+## 디렉터리의 모양
+
+```text
+/sys/class/pwm/
+  pwmchip0/
+    npwm          채널의 수(읽기만)
+    export        채널 번호를 적으면 pwmN이 생긴다(쓰기만)
+    unexport      채널 번호를 적으면 pwmN이 사라진다(쓰기만)
+    pwm0/         export한 뒤에 생긴다
+      period  duty_cycle  enable  polarity  capture
+```
+
+```sh
+cd /sys/class/pwm/pwmchip0
+cat npwm              # 2. 5에서는 4
+echo 0 > export       # 채널 0을 내놓는다
+ls pwm0               # period, duty_cycle, enable, polarity 같은 파일이 생겼다
+echo 0 > unexport     # 거둔다
+```
+
+- **칩 하나가 디렉터리 하나다**: PWM을 만드는 하드웨어마다 `pwmchipN`이 생깁니다. 번호는 등록된 순서입니다([「라즈베리파이 5의 RP1 PWM」](#/read/pwm/hw-pi5))
+- **채널 번호는 칩 안에서 0부터다**: `npwm`이 2면 0과 1입니다. GPIO 번호가 아닙니다([「하드웨어 PWM 채널과 핀」](#/read/pwm/hw-channels))
+- **`pwmchip`이 없으면 오버레이부터 본다**: 드라이버가 켜지지 않은 것입니다([「dtoverlay로 켜기」](#/read/pwm/hw-overlay))
+- **값을 적는 파일은 `pwm0` 안에 있다**: 다음 두 쪽에서 봅니다([「period와 duty_cycle」](#/read/pwm/sy-period), [「enable과 polarity」](#/read/pwm/sy-enable))
+
+## 받는 것과 오류
+
+```c
+// export와 unexport가 받는 값과 돌려주는 오류를 커널의 규칙대로 흉내 낸다
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+enum { NPWM = 2 };          // 칩의 채널 수. npwm 파일이 알려 주는 값이다
+
+typedef struct {
+    bool in_use;            // 누군가(sysfs이든 커널의 드라이버이든) 쓰고 있다
+    bool exported;          // sysfs로 내놓았다. pwmN 디렉터리가 있다
+} Channel;
+
+static Channel channels[NPWM];
+
+// 커널이 숫자를 읽는 법: 0x면 16진, 0으로 시작하면 8진, 끝의 줄바꿈 하나는 봐준다
+static int parse(const char* text, unsigned* value) {
+    if (text[0] < '0' || text[0] > '9')
+        return -EINVAL;
+    char* end;
+    errno = 0;
+    const unsigned long v = strtoul(text, &end, 0);
+    if (*end == '\n')
+        ++end;
+    if (*end != '\0')
+        return -EINVAL;
+    if (errno == ERANGE || v > UINT_MAX)
+        return -ERANGE;
+    *value = (unsigned)v;
+    return 0;
+}
+
+static int do_export(const char* text) {
+    unsigned n;
+    const int bad = parse(text, &n);
+    if (bad)
+        return bad;
+    if (n >= NPWM)
+        return -ENODEV;
+    if (channels[n].in_use)
+        return -EBUSY;
+    channels[n] = (Channel){.in_use = true, .exported = true};
+    return 0;
+}
+
+static int do_unexport(const char* text) {
+    unsigned n;
+    const int bad = parse(text, &n);
+    if (bad)
+        return bad;
+    if (n >= NPWM || !channels[n].exported)
+        return -ENODEV;
+    channels[n] = (Channel){0};
+    return 0;
+}
+
+static void run(const char* file, const char* text) {
+    const int r = file[0] == 'e' ? do_export(text) : do_unexport(text);
+    const char* const result = r == 0         ? "ok"
+                               : r == -EBUSY  ? "EBUSY"
+                               : r == -ENODEV ? "ENODEV"
+                                              : "EINVAL";
+    printf("echo %-4s > %-8s  %s\n", text, file, result);
+}
+
+int main(void) {
+    channels[1].in_use = true;      // 채널 1은 커널의 다른 드라이버가 쓰고 있다
+    run("export", "0");
+    run("export", "0");
+    run("export", "1");
+    run("export", "2");
+    run("export", "pwm0");
+    run("unexport", "1");
+    run("unexport", "0");
+    run("unexport", "0");
+}
+```
+
+```text
+echo 0    > export    ok
+echo 0    > export    EBUSY
+echo 1    > export    EBUSY
+echo 2    > export    ENODEV
+echo pwm0 > export    EINVAL
+echo 1    > unexport  ENODEV
+echo 0    > unexport  ok
+echo 0    > unexport  ENODEV
+```
+
+- **커널의 규칙을 옮겨 적은 것이다**: 채널이 둘인 칩을 흉내 내고, 채널 1은 커널의 다른 드라이버가 쓰고 있다고 두었습니다. 오류는 셸에서 `echo`가 실패할 때 보이는 것과 같은 것입니다
+- **이미 내놓은 채널을 또 내놓으면 `EBUSY`다**: 프로그램을 두 번째 돌릴 때 흔히 만납니다. `pwm0` 디렉터리가 이미 있으면 그대로 쓰면 됩니다
+- **커널이 쓰는 채널도 `EBUSY`다**: 팬이나 LED의 드라이버가 잡고 있는 채널은 sysfs로 가져올 수 없습니다([「커널의 열 관리에 맡기기」](#/read/pwm/fn-thermal))
+- **없는 번호는 `ENODEV`, 숫자가 아니면 `EINVAL`이다**: 내놓지 않은 채널을 거두려 해도 `ENODEV`입니다
+- **0으로 시작하는 수는 8진수로 읽힌다**: 커널은 `0x`로 시작하면 16진, 0으로 시작하면 8진으로 봅니다. 자리를 맞추려고 앞에 0을 붙이지 않습니다
+
+## 내놓은 채널은 남는다
+
+- **프로그램의 것이 아니다**: export는 파일을 여는 것과 다릅니다. 프로그램이 끝나도 `pwm0`은 남고, 켜 둔 신호도 계속 나옵니다
+- **끝낼 때 끄고 거둔다**: 거두면 드라이버가 채널을 놓습니다. 라즈베리파이의 두 드라이버는 그때 출력을 멈춥니다([「enable과 polarity」](#/read/pwm/sy-enable))
+- **다시 켜면 처음이다**: export한 것은 다시 부팅하면 사라집니다. 프로그램은 시작할 때마다 내놓습니다
+- **`capture`는 재는 기능이다**: 들어오는 PWM의 주기와 폭을 읽는 파일인데, 라즈베리파이의 PWM 드라이버에는 그 기능이 없습니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸고, 커널의 규칙을 옮겨 적은 모형입니다. 진짜 sysfs에 적어 본 것이 아닙니다. 디렉터리의 모양과 파일의 뜻은 리눅스 커널 6.12의 PWM 문서와 ABI 문서(sysfs-class-pwm)에서, export와 unexport가 돌려주는 오류와 거둘 때 드라이버의 `free`를 부른다는 것은 라즈베리파이 커널 rpi-6.12.y의 drivers/pwm/core.c에서, 숫자를 읽는 규칙은 커널 6.12의 lib/kstrtox.c에서 읽었습니다. `free`에서 출력을 멈춘다는 것은 pwm-bcm2835.c와 pwm-rp1.c에서 읽었습니다.
+{/* 확인 필요: 라즈베리파이에서 셸의 명령과 출력(npwm의 값, pwm0 안의 파일 목록, 오류 글)을 보지 못했다. unexport한 뒤 핀이 어떤 상태로 남는지도 보지 못했다 */}
+</Note>
+
+## 정리
+
+- `/sys/class/pwm/pwmchipN/export`에 채널 번호를 적으면 `pwmN` 디렉터리가 생기고, `unexport`에 적으면 사라진다
+- 이미 내놓았거나 커널이 쓰는 채널은 `EBUSY`, 없는 번호는 `ENODEV`다
+- 내놓은 채널과 켜 둔 신호는 프로그램이 끝나도 남으므로 끝낼 때 끄고 거둔다
+
+## 참고 문서
+
+- [리눅스 커널 6.12: Documentation/driver-api/pwm.rst(Using PWMs with the sysfs interface)](https://github.com/torvalds/linux/blob/v6.12/Documentation/driver-api/pwm.rst)
+- [리눅스 커널 6.12: Documentation/ABI/testing/sysfs-class-pwm](https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-class-pwm)
+- [라즈베리파이 커널 rpi-6.12.y: drivers/pwm/core.c(export_store, unexport_store)](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/pwm/core.c)
+- [리눅스 커널 6.12: lib/kstrtox.c(진법을 고르는 규칙)](https://github.com/torvalds/linux/blob/v6.12/lib/kstrtox.c)

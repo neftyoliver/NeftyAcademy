@@ -1,0 +1,127 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '써넣은 프레임을 카메라처럼 내주는 가상 장치 v4l2loopback과 시험 무늬를 주는 vivid';
+export const terms = [];
+
+카메라가 없는 곳에서 캡처 프로그램을 시험하고 싶을 때, 또는 프로그램이 만든 영상을 다른 프로그램에 카메라인 척 넘기고 싶을 때 가상 영상 장치를 씁니다. 리눅스에는 성격이 다른 둘이 있습니다.
+
+| | v4l2loopback | vivid |
+| --- | --- | --- |
+| 어디에 있나 | 커널 밖의 모듈(따로 깐다) | 커널에 든 시험용 드라이버 |
+| 프레임은 누가 만드나 | 다른 프로그램이 써넣는다 | 드라이버가 시험 무늬를 만든다 |
+| 주로 쓰는 곳 | 영상을 다른 프로그램에 넘기기 | V4L2 프로그램과 API를 시험하기 |
+
+## v4l2loopback
+
+노드 하나를 한쪽에서는 출력 장치로 열어 프레임을 써넣고, 다른 쪽에서는 캡처 장치로 열어 그 프레임을 받습니다.
+
+```sh
+sudo apt install v4l2loopback-dkms
+sudo modprobe v4l2loopback video_nr=10 card_label="가상 카메라" \
+    exclusive_caps=1
+v4l2-ctl --list-devices
+```
+
+- **dkms가 커널에 맞춰 빌드한다**: 커널 밖의 모듈이라 커널을 올리면 다시 빌드되어야 합니다. dkms 꾸러미가 그것을 맡습니다. 커널 머리 파일 꾸러미가 깔려 있어야 합니다
+- **video_nr**: 만들 노드의 번호입니다. 10을 주면 `/dev/video10`이 생깁니다
+- **exclusive_caps=1**: 써넣는 프로그램이 붙기 전에는 출력 장치로만, 붙은 뒤에는 캡처 장치로만 보이게 합니다. 캡처와 출력 능력이 함께 보이면 카메라로 쳐 주지 않는 프로그램(브라우저 같은 것)이 있어서 켭니다
+
+### 써넣기
+
+```sh
+ffmpeg -re -f lavfi -i testsrc=size=640x480:rate=30 \
+    -pix_fmt yuyv422 -f v4l2 /dev/video10
+```
+
+- **ffmpeg이 가장 쉽다**: 시험 무늬든 파일이든 화면이든, ffmpeg이 읽을 수 있는 것을 `-f v4l2`로 가상 장치에 흘려 넣습니다. `-re`는 제 속도로 넣으라는 뜻입니다
+- **프로그램에서는 write로**: 출력 포맷을 정하고 프레임을 `write`로 한 장씩 씁니다
+
+```c nocheck
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+#include <linux/videodev2.h>
+
+int main(int argc, char **argv)
+{
+    enum { W = 640, H = 480, SIZE = W * H * 2 };
+    const char *dev = argc > 1 ? argv[1] : "/dev/video10";
+    int fd = open(dev, O_WRONLY);
+    if (fd < 0) {
+        perror(dev);
+        return 1;
+    }
+    struct v4l2_format fmt = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT};
+    fmt.fmt.pix.width = W;
+    fmt.fmt.pix.height = H;
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+    fmt.fmt.pix.field = V4L2_FIELD_NONE;
+    fmt.fmt.pix.bytesperline = W * 2;
+    fmt.fmt.pix.sizeimage = SIZE;
+    if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+        perror("VIDIOC_S_FMT");
+        return 1;
+    }
+
+    uint8_t *frame = malloc(SIZE);
+    if (!frame)
+        return 1;
+    for (int n = 0; n < 300; n++) {             /* 30fps로 10초 */
+        for (int i = 0; i < SIZE; i += 4) {
+            frame[i] = frame[i + 2] = (uint8_t)(16 + (i / 4 + n * 4) % 220);
+            frame[i + 1] = frame[i + 3] = 128;  /* 색 없이 밝기만 흐른다 */
+        }
+        if (write(fd, frame, SIZE) != SIZE) {
+            perror("write");
+            break;
+        }
+        nanosleep(&(struct timespec){0, 33333333}, NULL);   /* 1/30초 */
+    }
+    free(frame);
+    close(fd);
+    return 0;
+}
+```
+
+- **출력 장치로 연다**: 버퍼 형이 `V4L2_BUF_TYPE_VIDEO_OUTPUT`입니다. 써넣는 쪽이 정한 포맷이 받는 쪽에 보이는 포맷이 됩니다
+- **write 한 번이 한 장**: 한 장의 바이트 수만큼을 한 번에 씁니다
+- **받는 쪽은 평범한 캡처**: 다른 터미널에서 [「캡처 루프」](#/read/v4l2/st-loop)의 프로그램에 `/dev/video10`을 주면 이 프레임이 나옵니다. 카메라 없이 캡처 코드를 처음부터 끝까지 돌려 볼 수 있습니다
+
+## vivid
+
+```sh
+sudo modprobe vivid
+v4l2-ctl --list-devices
+```
+
+- **시험 무늬가 나오는 가짜 카메라**: 색 막대와 움직이는 글자가 든 프레임을 드라이버가 만들어 냅니다. 프레임마다 순번과 시각이 찍혀 있어 놓친 프레임을 눈으로 볼 수 있습니다
+- **온갖 기능을 흉내 낸다**: 여러 입력, 여러 평면 포맷, 많은 픽셀 포맷과 컨트롤, 이벤트, 일부러 프레임을 놓치거나 깨뜨리는 컨트롤까지 가지고 있습니다. 웹캠으로는 만나기 어려운 경우를 시험할 때 씁니다([「v4l2-compliance」](#/read/v4l2/tl-compliance))
+- **배포판 커널에 없을 수 있다**: 시험용이라 빼고 빌드한 커널도 있습니다. `modprobe`가 못 찾는다고 하면 그 커널에는 없는 것입니다
+
+## 어디에 쓰나
+
+- **캡처 프로그램의 시험**: 카메라를 달 수 없는 서버에서 캡처 코드의 자동 시험을 돌립니다
+- **처리한 영상을 넘기기**: 카메라에서 받은 프레임에 무언가를 그려 넣고 가상 장치에 써넣으면, 화상 회의 프로그램이 그것을 카메라로 씁니다
+- **카메라 하나를 여럿이 쓰기**: 한 프로그램이 카메라를 쥐고 가상 장치 여럿에 나눠 써넣으면 여러 프로그램이 함께 받습니다
+- **libcamera의 영상을 V4L2로**: 라즈베리파이 카메라의 영상을 V4L2만 아는 프로그램에 넘길 때도 씁니다
+
+<Note>
+써넣는 프로그램은 리눅스(우분투 22.04 aarch64, GCC 11)에서 컴파일만 했습니다. 이 책을 쓴 곳에서는 커널 모듈을 올릴 권한이 없어 v4l2loopback도 vivid도 돌려 보지 못했습니다. 모듈의 매개변수는 v4l2loopback의 README를, vivid의 기능은 커널 문서를 따랐습니다. {/* 확인 필요: 라즈베리파이나 리눅스 PC에서 v4l2loopback을 올려 써넣는 프로그램과 캡처 루프를 맞물려 돌려 볼 것. 라즈베리파이 OS의 꾸러미 이름과 vivid가 그 커널에 있는지, ffmpeg 명령이 그대로 도는지도 볼 것. 이것이 되면 이 책의 장치 코드를 모두 돌려 화면을 채울 수 있음 */}
+</Note>
+
+## 정리
+
+- v4l2loopback은 한 프로그램이 써넣은 프레임을 다른 프로그램이 카메라처럼 받게 하는 가상 장치다
+- 써넣는 쪽은 출력 포맷을 정하고 `write`로 한 장씩 쓰며, ffmpeg의 `-f v4l2`로도 넣는다
+- vivid는 드라이버가 시험 무늬를 만들어 주는 가짜 카메라로, V4L2의 여러 기능을 장치 없이 시험할 때 쓴다
+
+## 참고 문서
+
+- [v4l2loopback 저장소](https://github.com/v4l2loopback/v4l2loopback)
+- [커널 문서: The Virtual Video Test Driver (vivid)](https://docs.kernel.org/admin-guide/media/vivid.html)
+- [V4L2: Video Output Interface](https://docs.kernel.org/userspace-api/media/v4l/dev-output.html)

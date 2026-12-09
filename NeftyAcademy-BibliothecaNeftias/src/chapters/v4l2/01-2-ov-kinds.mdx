@@ -1,0 +1,38 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '캡처는 장치에서 메모리로, 출력은 메모리에서 장치로, M2M은 두 큐를 가진 한 노드, 버퍼 형의 이름';
+export const terms = [];
+
+V4L2 장치는 데이터가 흐르는 방향으로 나뉩니다. 프레임이 장치에서 프로그램으로 오는지, 프로그램에서 장치로 가는지, 둘 다인지에 따라 쓰는 버퍼 형과 순서가 달라집니다.
+
+## 세 가지 방향
+
+- **캡처(capture)**: 장치에서 메모리로 옵니다. 카메라, 영상 수신 카드가 그렇습니다. 버퍼 형은 `V4L2_BUF_TYPE_VIDEO_CAPTURE`입니다
+- **출력(output)**: 메모리에서 장치로 갑니다. 영상 출력 장치가 그렇습니다. 버퍼 형은 `V4L2_BUF_TYPE_VIDEO_OUTPUT`입니다
+- **M2M(memory-to-memory)**: 한 노드에 큐가 둘 있습니다. 프로그램이 OUTPUT 큐에 넣은 것을 장치가 처리해 CAPTURE 큐로 돌려줍니다. 하드웨어 인코더와 디코더, 크기를 바꾸는 장치가 그렇습니다([「M2M 장치의 두 큐」](#/read/v4l2/mm-idea))
+
+## 이름이 헷갈리는 곳
+
+- **출력은 장치 쪽에서 본 말**: M2M에서 프로그램이 장치에 주는 원본이 OUTPUT이고, 장치가 내놓은 결과가 CAPTURE입니다. 인코더라면 날것의 프레임을 OUTPUT에 넣고 H.264를 CAPTURE에서 꺼냅니다
+- **_MPLANE이 붙은 형**: 평면마다 버퍼가 따로인 포맷은 `V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE`처럼 `_MPLANE` 형을 씁니다. 라즈베리파이의 코덱과 ISP 노드는 이쪽을 씁니다([「평면 하나와 여러 개」](#/read/v4l2/fm-planes))
+- **메타데이터**: 프레임이 아닌 정보(노출 통계, 웹캠의 타임스탬프 정보 등)는 `V4L2_BUF_TYPE_META_CAPTURE` 형으로 따로 옵니다
+
+## 어떤 노드인지 알기
+
+- **device_caps를 본다**: `V4L2_CAP_VIDEO_CAPTURE`, `V4L2_CAP_VIDEO_OUTPUT`, `V4L2_CAP_VIDEO_M2M`과 그 `_MPLANE` 짝이 이 노드의 방향을 알려 줍니다([「VIDIOC_QUERYCAP」](#/read/v4l2/qr-cap))
+- **방향이 순서를 정한다**: 캡처는 빈 버퍼를 넣고 찬 버퍼를 꺼내고, 출력은 찬 버퍼를 넣고 다 쓴 버퍼를 꺼냅니다. M2M은 두 큐에서 이 둘을 함께 합니다
+
+<Note>
+버퍼 형과 장치 종류의 이름은 커널 문서의 V4L2 장치 인터페이스와 `<linux/videodev2.h>`(linux-libc-dev 6.8)를 따랐습니다.
+</Note>
+
+## 정리
+
+- 캡처는 장치에서 메모리로, 출력은 메모리에서 장치로, M2M은 한 노드의 두 큐로 오간다
+- M2M에서는 프로그램이 넣는 원본이 OUTPUT, 장치가 내놓는 결과가 CAPTURE다
+- 평면이 여럿인 포맷은 `_MPLANE` 형을 쓰고, 노드의 방향은 device_caps로 안다
+
+## 참고 문서
+
+- [V4L2: Interfaces](https://docs.kernel.org/userspace-api/media/v4l/devices.html)
+- [V4L2: Video Memory-To-Memory Interface](https://docs.kernel.org/userspace-api/media/v4l/dev-mem2mem.html)

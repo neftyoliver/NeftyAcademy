@@ -1,0 +1,129 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '로직 분석기로 I2C를 보는 법: 물리기, sigrok으로 받아 풀기, 풀린 한 줄을 읽고 견주기';
+export const terms = [];
+
+프로그램은 보냈다고 하고 장치는 듣지 않을 때, 선 위에 실제로 무엇이 지나갔는지를 보면 답이 나옵니다. 로직 분석기는 두 선의 높낮이를 길게 받아 두었다가, I2C의 약속대로 풀어 바이트로 적어 줍니다. 파형의 모양을 보는 일은 오실로스코프의 몫이고, 분석기는 내용을 봅니다(「오실로스코프 읽기」의 [「로직 분석기를 쓸 때」](#/read/scope/bs-logic)).
+
+## 물리기
+
+- **선 셋이면 된다**: 분석기의 채널 둘을 SDA와 SCL에, GND를 보드의 GND에 잇습니다. 전원은 잇지 않습니다
+- **전압을 본다**: 분석기의 입력이 버스의 전압(3.3V)을 받아들이는지, 그 전압을 HIGH로 읽는지 확인합니다
+- **샘플링 속도는 네 배 넘게**: 100kHz의 버스에는 1MS/s 넘게, 400kHz에는 2MS/s 넘게 잡습니다. 모자라면 없는 비트가 생기거나 있는 비트가 빠집니다
+- **분석기도 버스의 짐이다**: 채널을 물리면 그 선과 입력의 용량이 버스에 더해집니다. 물렸더니 고장이 사라지거나 생겼다면 버스가 한도 가까이에 있는 것입니다([「풀업과 배선 길이」](#/read/i2c-dev/tr-pullup))
+
+## 받아서 풀기
+
+```sh
+sigrok-cli --scan                                    # 분석기가 보이는가
+sigrok-cli -d fx2lafw --config samplerate=1m --time 3s -o capture.sr
+sigrok-cli -i capture.sr -P i2c:scl=D0:sda=D1        # I2C로 풀어 찍는다
+sigrok-cli --protocol-decoders i2c --show            # 해독기의 채널과 옵션
+```
+
+- **sigrok**: 여러 분석기를 다루는 공개 소프트웨어입니다. `sigrok-cli`가 명령이고 PulseView가 화면입니다. 화면에서는 파형 아래에 풀린 바이트가 나란히 보입니다
+- **`-d`가 장치의 드라이버다**: `fx2lafw`는 싼 USB 분석기에 널리 쓰이는 것입니다. 내 장치의 이름은 `--scan`이 알려 줍니다
+- **받는 동안 프로그램을 돌린다**: 받기를 시작하고, 그 3초 안에 문제의 전송이 일어나게 합니다
+- **`-P`가 해독기다**: 어느 채널이 SCL이고 어느 채널이 SDA인지 알려 줍니다. 채널의 이름은 장치마다 다르므로 `--show`로 봅니다
+- **파일로 남긴다**: 받은 것을 저장해 두면, 고친 뒤의 것과 나란히 견줄 수 있습니다
+
+## 풀린 한 줄을 읽기
+
+```c
+// 로직 분석기가 적어 준 한 줄(S, Sr, P, 바이트, A, N)을 전송의 뜻으로 풀어 쓴다
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void explain(const char* capture) {
+    printf("%s\n", capture);
+    char copy[128];
+    strncpy(copy, capture, sizeof copy - 1);
+    copy[sizeof copy - 1] = '\0';
+
+    bool expect_address = false, in_data = false;
+    for (char* token = strtok(copy, " "); token; token = strtok(nullptr, " ")) {
+        if (strcmp(token, "S") == 0 || strcmp(token, "Sr") == 0) {
+            if (in_data)
+                printf("\n");
+            printf("  %s: ", token[1] ? "repeated start" : "start");
+            expect_address = true;
+            in_data = false;
+        } else if (strcmp(token, "P") == 0) {
+            printf("%sstop\n", in_data ? "\n  " : "  ");
+            in_data = false;
+        } else if (strcmp(token, "A") == 0) {
+            // ACK는 정상이라 적지 않는다
+        } else if (strcmp(token, "N") == 0) {
+            if (!in_data)
+                printf(": NO ANSWER\n");    // 주소 바이트 바로 뒤의 NACK
+        } else {
+            unsigned byte = (unsigned)strtoul(token, nullptr, 16);
+            if (expect_address) {
+                // 첫 바이트의 위 일곱 비트가 주소, 맨 아랫비트가 방향이다
+                printf("0x%02X %s", byte >> 1, byte & 1 ? "read" : "write");
+                expect_address = false;
+            } else {
+                printf(" %02X", byte);
+                in_data = true;
+            }
+        }
+    }
+}
+
+int main(void) {
+    explain("S EC A D0 A Sr ED A 60 N P");     // 레지스터 0xD0 읽기
+    explain("S EC A F4 A 25 A P");             // 레지스터 0xF4에 0x25 쓰기
+    explain("S EC A D0 A P S ED A 60 N P");    // 같은 읽기를 전송 둘로
+    explain("S EE N P");                       // 없는 주소
+}
+```
+
+```text
+S EC A D0 A Sr ED A 60 N P
+  start: 0x76 write D0
+  repeated start: 0x76 read 60
+  stop
+S EC A F4 A 25 A P
+  start: 0x76 write F4 25
+  stop
+S EC A D0 A P S ED A 60 N P
+  start: 0x76 write D0
+  stop
+  start: 0x76 read 60
+  stop
+S EE N P
+  start: 0x77 write: NO ANSWER
+  stop
+```
+
+- **첫 바이트는 주소가 아니라 주소 바이트다**: 분석기는 선에 지나간 여덟 비트를 그대로 적습니다. 0xEC는 주소 0x76에 쓰기, 0xED는 같은 주소에서 읽기입니다. 0x76을 찾다가 0xEC를 보고 틀렸다고 여기는 일이 많습니다([「7비트 주소와 충돌」](#/read/i2c-dev/bs-address))
+- **주소 뒤의 N은 대답이 없다는 것**: 마지막 보기입니다. 프로그램은 0x77을 불렀고 아무도 대답하지 않았습니다
+- **읽기의 마지막 N은 정상이다**: 첫 보기의 `60 N`은 컨트롤러가 "그만 받겠다"고 알리는 것입니다. 오류가 아닙니다
+- **`Sr`과 `P S`를 가린다**: 첫째와 셋째 보기는 같은 바이트가 오가지만, 셋째는 사이에 정지가 끼어 전송 둘입니다. 반복 시작이 있어야 하는 장치라면 여기서 갈립니다([「레지스터 읽기 패턴」](#/read/i2c-dev/rg-read))
+
+## 무엇과 견주나
+
+- **데이터시트의 그림과**: 데이터시트에는 읽기와 쓰기의 순서가 그림으로 있습니다. 받은 것을 그 그림 옆에 놓고 한 칸씩 맞춰 봅니다
+- **프로그램이 보냈다고 믿는 것과**: 코드가 보내려던 바이트와 선에 지나간 바이트가 다르면 프로그램의 문제입니다. 같은데 장치가 뜻대로 움직이지 않으면 데이터시트를 잘못 읽은 것입니다
+- **명령이 만든 전송과**: 같은 일을 `i2ctransfer`로 했을 때의 것을 받아 내 프로그램의 것과 견줍니다([「i2ctransfer」](#/read/i2c-dev/tl-transfer))
+- **시간을 본다**: 전송과 전송 사이가 얼마인지도 보입니다. 쓴 뒤에 기다려야 하는 장치에 너무 빨리 다음 전송이 갔는지를 여기서 봅니다
+
+## 분석기가 못 보는 것
+
+- **문턱 위냐 아래냐만 본다**: 변이 느리게 눕거나, LOW가 다 내려가지 않거나, 어중간한 전압에 머무는 것은 분석기에 보이지 않습니다. 풀린 내용이 가끔 이상하다면 모양을 볼 차례입니다(「오실로스코프 읽기」의 [「I2C: 시작, 주소, ACK」](#/read/scope/bs-i2c))
+- **받는 동안만 본다**: 하루에 한 번 생기는 고장은 길게 받아야 잡힙니다. 프로그램이 오류를 만났을 때 GPIO 하나를 흔들게 해 두고, 그 핀도 함께 받아 그 자리를 찾습니다
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 맥의 clang에서 돌렸습니다. 넣은 줄들은 제가 손으로 적은 것이고, 분석기가 찍어 준 것이 아닙니다. sigrok이 찍는 꼴과도 다릅니다. `sigrok-cli`의 `--scan`, `-d`, `--config samplerate=`, `--time`, `-o`, `-i`, `-P`, `--protocol-decoders ... --show`는 sigrok 위키의 sigrok-cli 쪽에 실린 보기에서 확인했습니다. 그 쪽에는 I2C 해독기에 채널을 정해 주는 보기가 없어서, `-P i2c:scl=D0:sda=D1`은 SPI의 보기(`-P spi:...:miso=1:mosi=5`)에서 꼴을 옮긴 것입니다. 해독기의 채널 이름이 `scl`과 `sda`인지, 장치의 채널 이름이 `D0`인지는 확인하지 못했습니다. 샘플링 속도의 "네 배"는 「오실로스코프 읽기」의 책에서 Saleae의 글로 확인한 것입니다. 분석기를 실제로 물려 받아 보지는 못했습니다. {/* 확인 필요: fx2lafw 분석기로 BME280의 칩 ID 읽기를 받아 sigrok-cli -P i2c 가 찍는 실제 출력의 꼴을 보고, 채널을 정하는 옵션의 이름을 --protocol-decoders i2c --show 로 확인할 것. 이 쪽의 보기 줄을 그 실제 출력에 맞게 고칠지도 정할 것 */}
+</Note>
+
+## 정리
+
+- 채널 둘과 GND를 물리고, 버스 속도의 네 배가 넘는 속도로 받아 I2C 해독기로 푼다
+- 풀린 첫 바이트는 주소를 한 비트 밀고 방향을 붙인 것이고, 주소 뒤의 NACK과 읽기 끝의 NACK은 뜻이 다르다
+- 받은 것을 데이터시트의 그림, 프로그램이 보내려던 것, 명령이 만든 전송과 견준다
+
+## 참고 문서
+
+- [sigrok 위키: Sigrok-cli(장치 고르기, 받기, 해독기 돌리기의 보기)](https://sigrok.org/wiki/Sigrok-cli)

@@ -1,0 +1,96 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'COOKIEFILE ""로 쿠키 엔진 켜기, 받은 쿠키가 저절로 가기, COOKIELIST로 보고 지우기, COOKIEJAR';
+export const terms = ['CURLOPT_COOKIEFILE', 'CURLOPT_COOKIELIST', 'CURLOPT_COOKIEJAR'];
+
+쿠키는 서버가 `Set-Cookie`로 맡겨 두고, 다음 요청부터 `Cookie`로 돌려받는 작은 값입니다. 로그인한 세션을 이어 가는 데 흔히 씁니다. libcurl의 쿠키 엔진을 켜면 받은 쿠키를 기억했다가 맞는 요청에 저절로 실어 보냅니다. 시험 서버의 `/cookies/set?이름=값`은 쿠키를 맡기고, `/cookies`는 받은 Cookie 헤더를 돌려줍니다.
+
+## 엔진 켜기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <string.h>
+#include <curl/curl.h>
+
+/* 쿠키 한 줄은 탭으로 나뉜 일곱 칸이다.
+   도메인, 하위 도메인까지인가, 경로, https 전용인가, 만료, 이름, 값 */
+static void print_cookie(const char *line)
+{
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", line);
+    char *field[7] = {0};
+    int n = 0;
+    for (char *p = strtok(buf, "\t"); p && n < 7; p = strtok(NULL, "\t"))
+        field[n++] = p;
+    if (n == 7)
+        printf("  %s %s %s=%s\n", field[0], field[2], field[5], field[6]);
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    const char *set = "http://127.0.0.1:8765/cookies/set?session=abc&lang=ko";
+    const char *show = "http://127.0.0.1:8765/cookies";
+
+    curl_easy_setopt(h, CURLOPT_COOKIEFILE, "");       /* 쿠키 엔진을 켠다 */
+    curl_easy_setopt(h, CURLOPT_URL, set);
+    curl_easy_perform(h);
+    curl_easy_setopt(h, CURLOPT_URL, show);
+    curl_easy_perform(h);                       /* 받은 쿠키가 저절로 간다 */
+
+    struct curl_slist *list = NULL;
+    curl_easy_getinfo(h, CURLINFO_COOKIELIST, &list);
+    printf("엔진이 아는 쿠키:\n");
+    for (struct curl_slist *c = list; c; c = c->next)
+        print_cookie(c->data);
+    curl_slist_free_all(list);                          /* 이 목록은 내가 푼다 */
+
+    curl_easy_setopt(h, CURLOPT_COOKIELIST, "ALL");    /* 모두 지운다 */
+    curl_easy_perform(h);
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+set
+session=abc; lang=ko
+엔진이 아는 쿠키:
+  127.0.0.1 / session=abc
+  127.0.0.1 / lang=ko
+-
+```
+
+- **COOKIEFILE에 빈 문자열을 주면 엔진만 켠다**: 읽어 올 파일 없이 메모리에서만 쿠키를 다룹니다. 첫 요청에서 받은 두 쿠키가 둘째 요청에 `session=abc; lang=ko`로 실려 갔습니다
+- **엔진이 아는 쿠키는 CURLINFO_COOKIELIST로 본다**: 넷스케이프 쿠키 파일의 꼴로 한 줄씩, 탭으로 나뉜 일곱 칸이 옵니다. 돌려받은 목록은 내가 `curl_slist_free_all`로 풉니다
+- **COOKIELIST에 명령을 주면 지운다**: `ALL`은 모두, `SESS`는 만료가 없는 세션 쿠키만 지웁니다. 지운 뒤의 요청에는 Cookie 헤더가 없어서 서버가 `-`를 돌려주었습니다
+- **엔진은 핸들마다 따로다**: 다른 핸들과 쿠키를 나누려면 share 인터페이스를 씁니다([「share 인터페이스」](#/read/libcurl/ru-share))
+
+## 파일에 남기기
+
+- **COOKIEJAR는 정리할 때 쓴다**: 파일 이름을 걸면 `curl_easy_cleanup` 때 엔진이 아는 쿠키를 그 파일에 씁니다. 그 전에 쓰게 하려면 COOKIELIST에 `FLUSH`를 줍니다
+- **쓰기에 실패해도 알려 주지 않는다**: 폴더가 없거나 권한이 없어 COOKIEJAR를 쓰지 못해도 libcurl은 오류를 돌려줄 수 없습니다. VERBOSE에서만 경고가 보이니, 처음 한 번은 파일이 생겼는지 확인합니다
+- **다음 실행에서는 COOKIEFILE로 읽는다**: COOKIEJAR는 쓰기만 합니다. 같은 파일 이름을 두 옵션에 모두 걸어 두는 것이 흔한 꼴입니다
+- **쿠키 파일은 비밀이다**: 세션 쿠키가 있으면 그 파일만으로 로그인한 것처럼 행세할 수 있습니다. 권한을 좁혀 둡니다
+- **한 번만 보낼 쿠키는 CURLOPT_COOKIE**: 엔진 없이 `이름=값; 이름=값` 문자열을 Cookie 헤더로 그대로 보냅니다
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 쿠키 엔진, COOKIEJAR가 실패를 알리지 못한다는 것, COOKIELIST의 명령은 libcurl 8.7.1의 설명서를 따랐습니다.
+</Note>
+
+## 정리
+
+- `CURLOPT_COOKIEFILE`에 `""`를 주면 쿠키 엔진이 켜지고, 받은 쿠키가 맞는 요청에 저절로 간다
+- `CURLINFO_COOKIELIST`로 보고(목록은 내가 푼다), `CURLOPT_COOKIELIST`의 ALL, SESS, FLUSH로 지우거나 쓴다
+- COOKIEJAR는 정리할 때 파일에 쓰고 실패를 알리지 않는다. 다음 실행은 COOKIEFILE로 읽고, 쿠키 파일은 비밀로 다룬다
+
+## 참고 문서
+
+- [CURLOPT_COOKIEFILE](https://curl.se/libcurl/c/CURLOPT_COOKIEFILE.html)
+- [CURLOPT_COOKIEJAR](https://curl.se/libcurl/c/CURLOPT_COOKIEJAR.html)
+- [CURLOPT_COOKIELIST](https://curl.se/libcurl/c/CURLOPT_COOKIELIST.html)

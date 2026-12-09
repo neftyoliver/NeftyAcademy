@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SMTP로 경보 메일 보내기: MAIL_FROM과 MAIL_RCPT, 읽기 콜백으로 내주는 편지, STARTTLS';
+export const terms = ['CURLOPT_MAIL_RCPT', 'CURLOPT_USE_SSL', 'CURLUSESSL_ALL'];
+
+온도가 너무 오르거나 디스크가 차면 기기가 메일로 알려 주게 할 수 있습니다. libcurl은 SMTP로 메일을 보냅니다. 편지 자체(헤더와 몸통)는 우리가 글로 만들고, libcurl은 그것을 메일 서버에 건네는 일을 합니다.
+
+## 보내기
+
+```c pkg=libcurl norun
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <curl/curl.h>
+
+static const char mail[] =
+    "Date: Sun, 29 Nov 2026 09:00:00 +0900\r\n"
+    "From: pi-01 <pi-01@example.com>\r\n"
+    "To: Nefty <nefty@example.com>\r\n"
+    "Subject: [pi-01] temperature alert\r\n"
+    "\r\n"                                  /* 헤더와 몸통 사이의 빈 줄 */
+    "Room temperature is 35.2 C (limit 30.0 C).\r\n";
+
+struct src {
+    const char *p;
+    size_t left;
+};
+
+static size_t feed(char *buf, size_t size, size_t nitems, void *userdata)
+{
+    struct src *s = userdata;
+    size_t n = size * nitems;
+    if (n > s->left)
+        n = s->left;
+    memcpy(buf, s->p, n);
+    s->p += n;
+    s->left -= n;
+    return n;
+}
+
+int main(void)
+{
+    const char *pass = getenv("SMTP_PASS");     /* 암호는 코드 밖에서 */
+    if (!pass)
+        return 1;
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    struct curl_slist *rcpt = curl_slist_append(NULL, "<nefty@example.com>");
+    if (!rcpt)
+        return 1;
+    struct src s = {mail, sizeof mail - 1};
+
+    curl_easy_setopt(h, CURLOPT_URL, "smtp://smtp.example.com:587");
+    curl_easy_setopt(h, CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);  /* STARTTLS 꼭 */
+    curl_easy_setopt(h, CURLOPT_USERNAME, "pi-01@example.com");
+    curl_easy_setopt(h, CURLOPT_PASSWORD, pass);
+    curl_easy_setopt(h, CURLOPT_MAIL_FROM, "<pi-01@example.com>");
+    curl_easy_setopt(h, CURLOPT_MAIL_RCPT, rcpt);
+    curl_easy_setopt(h, CURLOPT_READFUNCTION, feed);
+    curl_easy_setopt(h, CURLOPT_READDATA, &s);
+    curl_easy_setopt(h, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
+
+    CURLcode rc = curl_easy_perform(h);
+    printf("보냄: %d (%s)\n", (int)rc, curl_easy_strerror(rc));
+
+    curl_slist_free_all(rcpt);
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return rc == CURLE_OK ? 0 : 1;
+}
+```
+
+- **봉투와 편지는 따로다**: `CURLOPT_MAIL_FROM`과 `CURLOPT_MAIL_RCPT`는 서버에 건네는 봉투이고, 편지 안의 From과 To는 받는 사람이 보는 글입니다. 실제로 가는 곳은 봉투의 받는 사람(RCPT)입니다
+- **받는 사람이 여럿이면**: `curl_slist_append`로 목록에 더합니다. 숨은 참조는 봉투에만 넣고 편지의 헤더에는 적지 않습니다
+- **편지는 읽기 콜백으로**: 업로드처럼 `CURLOPT_UPLOAD`와 읽기 콜백으로 내줍니다([「읽기 콜백」](#/read/libcurl/sn-read))
+- **줄 끝은 `\r\n`, 헤더와 몸통 사이에 빈 줄**: 메일의 꼴입니다. Date와 From은 꼭 있어야 하는 헤더입니다
+
+## 서버와 인증
+
+- **포트 587과 STARTTLS**: `smtp://서버:587`로 붙은 뒤 TLS로 올립니다. `CURLOPT_USE_SSL`을 `CURLUSESSL_ALL`로 두면 TLS가 안 될 때 보내지 않고 64(CURLE_USE_SSL_FAILED)로 실패합니다. `CURLUSESSL_TRY`는 TLS 없이도 보내 버리니 쓰지 않습니다
+- **포트 465**: `smtps://서버:465`는 처음부터 TLS입니다
+- **앱 암호**: 큰 메일 서비스는 계정의 암호 대신 따로 만든 앱 암호나 OAuth 토큰을 요구하는 일이 많습니다. 기기에 넣는 암호는 설정 파일이나 환경으로 주고, 그 계정은 경보 전용으로 둡니다
+- **EHLO 이름**: 주소의 경로가 EHLO에 실을 이름이 됩니다(`smtp://서버:587/pi-01.local`). 비워 두면 기기의 호스트 이름을 씁니다
+
+## 한글과 첨부
+
+- **한글 제목과 몸통**: 헤더에는 아스키 글자만 쓸 수 있어서, 한글 제목은 RFC 2047의 꼴(`=?UTF-8?B?`와 `?=` 사이에 base64)로 프로그램이 직접 바꿔 적어야 합니다. MIME API(`curl_mime_*`)가 맡아 주는 것은 몸통의 인코딩과 첨부까지입니다
+- **MIME API**: `curl_mime_init`으로 부분을 만들고 `curl_mime_encoder`로 base64나 quoted-printable을 고른 뒤 `CURLOPT_MIMEPOST`로 넘기면, 몸통 인코딩과 첨부를 libcurl이 맡습니다. 폼 올리기와 같은 API입니다([「폼과 파일 올리기」](#/read/libcurl/sn-form))
+
+## 기기에서는
+
+- **경보가 쏟아지지 않게**: 같은 경보는 한 번 보낸 뒤 얼마 동안 다시 보내지 않습니다. 메일 서버는 짧은 시간에 많이 보내는 계정을 막습니다
+- **못 보낸 경보**: 망이 없을 때는 쌓아 두었다가 보냅니다([「보낼 것 쌓아 두기」](#/read/libcurl/dv-queue))
+- **휴대폰 알림이 더 맞을 때도 있다**: 급한 경보라면 메신저나 푸시 서비스의 HTTP API로 보내는 편이 빠릅니다
+
+<Note>
+맥에는 메일 서버가 없어 이 코드는 컴파일만 했습니다. 주소를 `smtp://127.0.0.1:2525/pi-01.local`로 바꾸고 TLS와 인증 줄을 뺀 채로 우분투 24.04의 libcurl 8.5.0과 간단한 가짜 SMTP 서버로 돌려서, EHLO, MAIL FROM, RCPT TO, DATA, QUIT과 편지 내용이 그대로 가는 것을 확인했습니다. TLS와 인증은 실제 메일 서버에서 확인해야 합니다.
+</Note>
+
+## 정리
+
+- 봉투는 MAIL_FROM과 MAIL_RCPT로 주고, 편지는 `\r\n` 줄 끝과 빈 줄로 헤더와 몸통을 나눠 읽기 콜백으로 내준다
+- 587에서는 `CURLUSESSL_ALL`로 STARTTLS를 강제하고, 암호는 코드 밖에서 받는다
+- 한글과 첨부는 MIME API에 맡기고, 경보는 쏟아지지 않게 간격을 둔다
+
+## 참고 문서
+
+- [CURLOPT_MAIL_RCPT](https://curl.se/libcurl/c/CURLOPT_MAIL_RCPT.html)
+- [CURLOPT_USE_SSL](https://curl.se/libcurl/c/CURLOPT_USE_SSL.html)
+- [RFC 5322: 메일의 꼴](https://www.rfc-editor.org/rfc/rfc5322)

@@ -1,0 +1,105 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'FOLLOWLOCATION, MAXREDIRS와 47번, REDIRECT_URL과 REDIRECT_COUNT, 프로토콜 좁히기, 암호 지키기';
+export const terms = ['CURLOPT_MAXREDIRS', 'CURLINFO_REDIRECT_URL', 'CURLOPT_REDIR_PROTOCOLS_STR', 'CURLOPT_UNRESTRICTED_AUTH', 'CURLOPT_FOLLOWLOCATION'];
+
+서버는 3xx 상태와 `Location` 헤더로 "여기가 아니라 저기로 가라"고 알려 줍니다. libcurl은 기본으로 따라가지 않고 3xx를 그대로 돌려줍니다. 시험 서버의 `/redirect/N`은 N번 302로 돌린 뒤 `/redirect/0`에서 200을 줍니다.
+
+## 따라가기
+
+```c pkg=libcurl httpd
+#include <stdio.h>
+#include <curl/curl.h>
+
+static size_t discard(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr, (void)userdata;
+    return size * nmemb;
+}
+
+static void report(CURL *h, CURLcode rc)
+{
+    long code = 0, count = 0;
+    char *last = NULL, *next = NULL;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_getinfo(h, CURLINFO_REDIRECT_COUNT, &count);
+    curl_easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &last);
+    curl_easy_getinfo(h, CURLINFO_REDIRECT_URL, &next);
+    printf("  결과 %d, 상태 %ld, 따라간 횟수 %ld\n", (int)rc, code, count);
+    printf("  마지막 URL %s\n", last ? last : "-");
+    printf("  다음 URL   %s\n", next ? next : "-");
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    CURL *h = curl_easy_init();
+    if (!h)
+        return 1;
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, discard);
+    curl_easy_setopt(h, CURLOPT_URL, "http://127.0.0.1:8765/redirect/3");
+
+    printf("따라가지 않을 때\n");
+    report(h, curl_easy_perform(h));
+
+    printf("따라갈 때\n");
+    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    report(h, curl_easy_perform(h));
+
+    printf("끝이 2번일 때\n");
+    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 2L);
+    CURLcode rc = curl_easy_perform(h);
+    printf("  %s\n", curl_easy_strerror(rc));
+    report(h, rc);
+
+    curl_easy_cleanup(h);
+    curl_global_cleanup();
+    return 0;
+}
+```
+
+```text
+따라가지 않을 때
+  결과 0, 상태 302, 따라간 횟수 0
+  마지막 URL http://127.0.0.1:8765/redirect/3
+  다음 URL   http://127.0.0.1:8765/redirect/2
+따라갈 때
+  결과 0, 상태 200, 따라간 횟수 3
+  마지막 URL http://127.0.0.1:8765/redirect/0
+  다음 URL   -
+끝이 2번일 때
+  Number of redirects hit maximum amount
+  결과 47, 상태 302, 따라간 횟수 2
+  마지막 URL http://127.0.0.1:8765/redirect/1
+  다음 URL   http://127.0.0.1:8765/redirect/0
+```
+
+- **따라가지 않으면 갈 곳을 알려 준다**: `CURLINFO_REDIRECT_URL`이 Location을 온전한 URL로 풀어 줍니다. 서버가 상대 경로(`/redirect/2`)를 보냈어도 호스트까지 붙었습니다. 따라갈지 말지를 직접 판단하고 싶을 때 씁니다
+- **FOLLOWLOCATION을 켜면 끝까지 간다**: 마지막 응답의 상태와 몸통이 돌아오고, `CURLINFO_REDIRECT_COUNT`로 몇 번 돌았는지, EFFECTIVE_URL로 어디서 끝났는지 압니다
+- **MAXREDIRS를 넘으면 47이다**: `CURLE_TOO_MANY_REDIRECTS`입니다. 끝에 걸린 뒤에도 REDIRECT_URL에는 다음에 갈 곳이 남아 있습니다. 기본값은 30이고, 8.3.0 전에는 끝이 없었습니다
+
+## 안전하게 따라가기
+
+- **따라갈 프로토콜을 좁힌다**: 기본으로 HTTP, HTTPS, FTP, FTPS로 따라갈 수 있습니다. `CURLOPT_REDIR_PROTOCOLS_STR`에 `"https"`만 주면 HTTPS에서 HTTP로 내려가는 리다이렉트를 막습니다(7.85.0부터, 그전에는 `CURLOPT_REDIR_PROTOCOLS`)
+- **암호는 다른 호스트로 가지 않는다**: libcurl은 처음 URL의 호스트에만 이름과 암호, Authorization 헤더를 보냅니다. `CURLOPT_UNRESTRICTED_AUTH`를 켜면 이 보호가 풀리니, 서버를 온전히 믿을 때만 씁니다
+- **POST는 GET으로 바뀔 수 있다**: 301, 302, 303을 따라갈 때 libcurl은 POST를 GET으로 바꿉니다. 307, 308은 메서드를 그대로 둡니다. POST를 그대로 두려면 `CURLOPT_POSTREDIR`을 겁니다
+- **CUSTOMREQUEST와는 함께 쓰지 않는 편이 낫다**: 이름을 바꾼 메서드가 리다이렉트의 판단을 덮어씁니다([「PUT, PATCH, DELETE」](#/read/libcurl/sn-put))
+
+<Note>
+출력은 맥의 libcurl 8.7.1과 시험 서버로 돌린 것입니다. 리다이렉트의 기본 프로토콜, 메서드가 바뀌는 규칙, 암호를 처음 호스트에만 보내는 것은 libcurl 8.7.1의 설명서(CURLOPT_FOLLOWLOCATION, CURLOPT_REDIR_PROTOCOLS_STR, CURLOPT_UNRESTRICTED_AUTH)를 따랐습니다.
+</Note>
+
+## 정리
+
+- libcurl은 기본으로 따라가지 않는다. 갈 곳은 REDIRECT_URL로 알고, 따라가려면 FOLLOWLOCATION을 켠다
+- MAXREDIRS를 넘으면 47이다. 몇 번 돌았는지는 REDIRECT_COUNT, 어디서 끝났는지는 EFFECTIVE_URL로 본다
+- 따라갈 프로토콜은 REDIR_PROTOCOLS_STR로 좁히고, 암호는 처음 호스트에만 가게 둔다
+
+## 참고 문서
+
+- [CURLOPT_FOLLOWLOCATION](https://curl.se/libcurl/c/CURLOPT_FOLLOWLOCATION.html)
+- [CURLINFO_REDIRECT_URL](https://curl.se/libcurl/c/CURLINFO_REDIRECT_URL.html)
+- [CURLOPT_REDIR_PROTOCOLS_STR](https://curl.se/libcurl/c/CURLOPT_REDIR_PROTOCOLS_STR.html)
+- [CURLOPT_UNRESTRICTED_AUTH](https://curl.se/libcurl/c/CURLOPT_UNRESTRICTED_AUTH.html)
