@@ -1,0 +1,126 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'yyjson: 빠르게 읽고 찍는 C 라이브러리, 못 고치는 문서와 고치는 문서, 64비트 정수, 엄한 검사';
+export const terms = ['yyjson_read_opts', 'yyjson_doc', 'yyjson_mut_doc', 'yyjson_obj_get', 'yyjson_mut_write'];
+
+cJSON은 값마다 `malloc`을 부르고 실수를 찍을 때 여러 번 고쳐 적습니다. 작은 메시지에서는 티가 나지 않지만, 메가바이트 단위의 글을 자주 읽고 찍으면 그것이 시간의 큰 몫이 됩니다([「속도」](#/read/cjson/lm-speed)). yyjson은 그 자리를 겨눈 라이브러리입니다. C로 적혀 있고, cJSON처럼 헤더 하나와 소스 하나를 프로젝트에 넣으면 되고, 사용권도 MIT입니다. 같은 측정값을 읽고 답을 짓는 코드는 이렇게 됩니다.
+
+```c nocheck nocompile
+// Read the reading and build a reply with yyjson.
+#include "yyjson.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void)
+{
+    const char *text = "{\"device\": \"node7\", \"temp\": 21.5, \"seq\": 12}";
+    yyjson_read_err err;
+    // The text is not changed unless the in-situ flag is given, hence the cast.
+    yyjson_doc *doc = yyjson_read_opts((char *)text, strlen(text), 0, NULL, &err);
+    if (doc == NULL) {
+        printf("read error %u at byte %zu: %s\n", err.code, err.pos, err.msg);
+        return 1;
+    }
+
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *device = yyjson_obj_get(root, "device");
+    yyjson_val *temp = yyjson_obj_get(root, "temp");
+    yyjson_val *seq = yyjson_obj_get(root, "seq");
+    if (!yyjson_is_str(device) || !yyjson_is_num(temp) || !yyjson_is_int(seq)) {
+        printf("bad reading\n");
+        yyjson_doc_free(doc);
+        return 1;
+    }
+    printf("device %s, temp %.1f, seq %lld\n", yyjson_get_str(device),
+           yyjson_get_num(temp), (long long)yyjson_get_sint(seq));
+
+    // What was read cannot be changed. The reply is a second, mutable document.
+    yyjson_mut_doc *out = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *reply = yyjson_mut_obj(out);
+    yyjson_mut_doc_set_root(out, reply);
+    yyjson_mut_obj_add_strcpy(out, reply, "device", yyjson_get_str(device));
+    yyjson_mut_obj_add_bool(out, reply, "ok", true);
+    yyjson_mut_obj_add_sint(out, reply, "next", yyjson_get_sint(seq) + 1);
+
+    char *json = yyjson_mut_write(out, 0, NULL);
+    if (json != NULL) {
+        printf("reply: %s\n", json);
+        free(json);
+    }
+    yyjson_mut_doc_free(out); // every value of the document goes with it
+    yyjson_doc_free(doc);
+    return 0;
+}
+```
+
+```text
+device node7, temp 21.5, seq 12
+reply: {"device":"node7","ok":true,"next":13}
+```
+
+## 문서가 두 가지다
+
+- **읽은 것은 못 고친다**: `yyjson_read`가 돌려주는 `yyjson_doc`과 그 안의 `yyjson_val`은 읽기만 됩니다. 값들을 촘촘히 붙여 두려고 그렇게 만들었습니다
+- **지을 때에는 고칠 수 있는 문서를 쓴다**: `yyjson_mut_doc`과 `yyjson_mut_val`입니다. 함수 이름에 `mut`이 들어갑니다. 읽은 것을 고치려면 `yyjson_doc_mut_copy`로 베껴서 고칩니다
+- **값은 문서의 것이다**: 값을 하나씩 지우지 않습니다. 문서를 `yyjson_doc_free`나 `yyjson_mut_doc_free`로 놓으면 그 안의 모든 값과 문자열이 함께 갑니다. cJSON에서 헷갈리던 "누가 지우나"가 문서 하나로 줄어듭니다([「누가 지우나」](#/read/cjson/ow-rules))
+- **꺼낸 문자열은 문서 안을 가리킨다**: 문서를 놓은 뒤에는 쓸 수 없습니다. 보기에서 답에 넣을 때 `strcpy`가 붙은 함수를 쓴 것은 그래서입니다. 붙지 않은 `yyjson_mut_obj_add_str`은 포인터만 적어 둡니다
+- **모든 함수가 `NULL`을 받는다**: 없는 이름을 찾으면 `NULL`이 오고, 그것을 다시 넘겨도 죽지 않습니다
+- **타입이 안 맞으면 말없이 0이나 `NULL`이 온다**: 수에 `yyjson_get_str`을 부르면 `NULL`, 문자열에 `yyjson_get_num`을 부르면 0입니다. 실수 21.5에 `yyjson_get_int`를 부르면 21이 아니라 0이 옵니다. 그래서 타입은 `yyjson_is_str` 같은 함수로 먼저 묻습니다
+- **같은 이름이 둘이면 앞의 것을 준다**: `yyjson_obj_get`은 처음 만난 것을 줍니다. 객체의 크기는 2로 셉니다
+
+## 수
+
+- **정수는 64비트로 읽는다**: 음이 아닌 정수는 `uint64_t`, 음수는 `int64_t`에 담깁니다. `yyjson_get_uint`와 `yyjson_get_sint`로 꺼냅니다. cJSON에서 깨지던 큰 정수가 그대로 남습니다([「큰 정수」](#/read/cjson/nm-int64))
+- **64비트를 넘는 정수는 `double`이 된다**: 거절하지 않습니다. 18446744073709551615는 정수로, 그보다 1 큰 수는 실수 1.8446744073709552e+19로 읽혔습니다. 넘는 수를 글자 그대로 받고 싶으면 `YYJSON_READ_BIGNUM_AS_RAW`를 줍니다
+- **실수가 무한대가 되면 거절한다**: `1e400` 같은 것입니다
+- **`yyjson_get_num`은 무엇이든 `double`로 준다**: 정수인지 실수인지 가릴 필요가 없을 때 씁니다
+
+## 받는 글
+
+- **기본은 엄하다**: 돌려 보니 `012`, `1.`, `.5`, `+1`, `NaN`, `tru`, 작은따옴표, 주석, 끝의 쉼표, 문자열 안의 날 탭, 깨진 UTF-8, 값 뒤에 남은 글, 빈 글을 모두 거절했습니다
+- **느슨하게 하려면 플래그를 준다**: 주석(`YYJSON_READ_ALLOW_COMMENTS`), 끝의 쉼표(`YYJSON_READ_ALLOW_TRAILING_COMMAS`), 값 뒤에 남은 글(`YYJSON_READ_STOP_WHEN_DONE`)을 하나씩 켭니다. 사람이 고치는 설정 파일에 쓸 만합니다([「설정 파일로 쓰기」](#/read/cjson/config))
+- **오류에 바이트 자리와 까닭이 있다**: `yyjson_read_err`의 `code`, `msg`, `pos`입니다. `[1, 2,]`에는 5번째 바이트에서 `trailing comma is not allowed`가, `[012]`에는 `number with leading zero is not allowed`가 왔습니다
+- **깊이의 한계가 기본으로는 없다**: 십만 겹으로 싼 배열을 읽었고 스택이 넘치지 않았습니다. 깊은 글은 그만큼 메모리를 쓰므로, 밖에서 온 글은 길이로 막습니다([「믿을 수 없는 입력」](#/read/cjson/vl-untrusted))
+- **길이를 받는다**: 0으로 끝나지 않은 버퍼를 그대로 읽습니다
+- **JSON Pointer와 Patch가 들어 있다**: cJSON에서는 따로 넣던 것입니다([「JSON Pointer」](#/read/cjson/ut-pointer))
+
+## 속도와 값
+
+15장의 재는 프로그램을 yyjson으로 옮겨, 같은 가상 머신에서 cJSON과 나란히 돌렸습니다([「속도」](#/read/cjson/lm-speed)).
+
+| 하는 일 | cJSON 1.7.17 | yyjson 0.13.0 |
+|---|---|---|
+| 측정값 하나를 읽고 놓기 | 1초에 250만에서 410만 번 | 1,970만 번 |
+| 짓고 찍고 놓기 | 130만에서 190만 번 | 1,370만 번 |
+| 수 둘을 바꿔 버퍼에 찍기 | 190만에서 290만 번 | 2,560만 번 |
+| 수 십만 개(0.9MB) 읽기 | 1초에 67에서 86MB | 1,150MB |
+| 수 십만 개 찍기 | 21에서 24MB | 530에서 640MB |
+
+- **작은 메시지에서도 다섯 배에서 열 배다**: 큰 글에서는 읽기가 열다섯 배, 찍기가 스물다섯 배쯤이었습니다. 저장소의 README가 내세우는 수(트위터의 JSON 파일을 읽을 때 1초에 1.72GB와 0.32GB)보다 차이가 크게 나온 것은, 잰 글이 실수뿐이어서입니다. cJSON이 실수를 읽고 찍는 데 특히 느립니다
+- **값 하나가 16바이트다**: 고칠 수 있는 문서의 값은 24바이트입니다. 측정값 하나는 값 일곱 개로 읽힙니다. cJSON은 값 하나가 64바이트이고 값마다 따로 할당합니다([「메모리」](#/read/cjson/lm-memory))
+- **이름과 번호로 찾는 것은 빠르지 않다**: 객체가 처음부터 따라가는 꼴입니다. 이름이 만 개인 객체에서 만 번 찾는 데 0.165초로 cJSON(0.17초)과 같았습니다. 같은 객체를 차례로 도는 데에는 0.00005초였습니다. 여럿을 꺼낼 때에는 찾지 말고 돕니다([「배열 돌기」](#/read/cjson/ac-array))
+- **할당자를 바꿀 수 있다**: 미리 잡은 버퍼 하나에서만 쓰게 하는 풀 할당자(`yyjson_alc_pool_init`)가 들어 있습니다. 측정값 하나를 읽는 데 필요한 크기를 `yyjson_read_max_memory_usage`에 물으니 828바이트였고, 2048바이트짜리 버퍼로는 읽혔고 64바이트짜리로는 `failed to allocate memory`로 거절되었습니다([「할당자 바꾸기」](#/read/cjson/ow-hooks))
+- **지은 크기가 훨씬 크다**: 소스가 `yyjson.c` 11,480줄과 `yyjson.h` 8,467줄입니다. x86-64에서 지은 코드가 `-O2`로 242KB, `-Os`로 200KB였습니다. 우분투의 cJSON 라이브러리는 25KB입니다. 플래시가 작은 곳에서는 이것이 먼저 걸립니다
+
+## 고를 때
+
+- **글이 크거나 잦을 때**: 로그 파일, 큰 설정, 게이트웨이가 모아 보내는 묶음입니다
+- **정수를 온전히 지켜야 할 때**
+- **1초에 몇 번 오가는 작은 측정값이면 바꿀 까닭이 없다**: cJSON으로 이미 1초에 수백만 번을 읽습니다. 열 배 빨라져도 달라지는 것이 없고, 지은 크기만 여덟 배가 됩니다
+
+<Note>
+공식 저장소의 0.13.0 꼬리표에서 `yyjson.h`와 `yyjson.c`를 받아 GCC 14로 지어 돌린 출력입니다(보기는 clang 18로도 컴파일했습니다). 받는 글과 거절하는 글, 수, 같은 이름, `NULL`과 타입이 안 맞을 때, JSON Pointer, 풀 할당자, 깊이는 따로 돌려 보았습니다. 속도는 클라우드의 가상 머신(x86-64)에서 `-O2`로 두 번씩 잰 것이고, cJSON 쪽은 그 사이에도 값이 꽤 흔들렸습니다. 라즈베리파이에서는 재지 않았습니다. README의 수는 만든 사람이 서버용 CPU(EPYC 7R32)에서 잰 것입니다. 이 블록은 책을 짓는 곳에 yyjson이 없어서 컴파일 검사에서 빼 두었습니다.
+{/* 확인 필요: 라즈베리파이(arm64)에서 같은 다섯 가지를 재고 지은 크기를 볼 것. cJSON 의 값 하나 64바이트는 lm-memory 쪽의 수를 옮긴 것이니 그 쪽과 맞는지 볼 것 */}
+</Note>
+
+## 정리
+
+- yyjson은 읽은 문서와 고칠 수 있는 문서를 가른다. 값은 문서의 것이고 문서를 놓으면 함께 간다
+- 정수를 64비트로 읽고, 기본으로 글을 엄하게 가리며, 느슨한 것은 플래그로 하나씩 켠다
+- 큰 글을 자주 읽고 찍을 때 바꿀 값이 있다. 작은 측정값에서는 cJSON으로 넉넉하다
+
+## 참고 문서
+
+- [yyjson: README](https://github.com/ibireme/yyjson)
+- [yyjson: API](https://ibireme.github.io/yyjson/doc/doxygen/html/api.html)

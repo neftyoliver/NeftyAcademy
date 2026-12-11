@@ -1,0 +1,139 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '재기: 문장이 훑은 행과 정렬 횟수와 걸음 수 세기, 느린 문장만 골라 적기, 시간보다 일의 양';
+export const terms = [];
+
+고치기 전에 잽니다. 그리고 얼마나 걸렸는지보다 무엇을 했는지를 먼저 봅니다. 시간은 기계마다 다르고 돌릴 때마다 다르지만, 문장이 훑은 행의 수는 어디서나 같습니다. SQLite는 문장마다 그 수를 세고 있습니다.
+
+```c nocheck pkg=sqlite3
+// Counts what each statement did, and logs the statements that take too long.
+#include <sqlite3.h>
+#include <stdio.h>
+
+static long long slow_ns = 50 * 1000000LL;   // log statements slower than 50 ms
+
+// Called when a statement finishes. `elapsed` points at nanoseconds.
+static int on_profile(unsigned kind, void *unused, void *stmt, void *elapsed)
+{
+    (void)kind;
+    (void)unused;
+    long long ns = *(sqlite3_int64 *)elapsed;
+    if (ns >= slow_ns) {
+        char *sql = sqlite3_expanded_sql(stmt);   // with the bound values put in
+        printf("  slow: %s\n", sql);              // a real log adds ns / 1000000
+        sqlite3_free(sql);
+    }
+    return 0;
+}
+
+static void run(sqlite3 *db, const char *sql, int device)
+{
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        printf("%s: %s\n", sql, sqlite3_errmsg(db));
+        return;
+    }
+    sqlite3_bind_int(stmt, 1, device);   // ignored when there is no ?1
+    int rows = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW)
+        rows += 1;
+    printf("%s\n  rows %d, rows scanned %d, sorts %d, steps %d\n", sql, rows,
+           sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_FULLSCAN_STEP, 0),
+           sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_SORT, 0),
+           sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0));
+    sqlite3_finalize(stmt);
+}
+
+int main(void)
+{
+    sqlite3 *db;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(db,
+        "CREATE TABLE readings (ts INTEGER NOT NULL, device INTEGER NOT NULL,"
+        " temp INTEGER, PRIMARY KEY (ts, device)) WITHOUT ROWID;"
+        "WITH RECURSIVE n(i) AS"
+        " (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 99999)"
+        "INSERT INTO readings"
+        " SELECT 1796860000 + (i / 20) * 10, i % 20, 2000 + (i * 7) % 1500 FROM n",
+        NULL, NULL, NULL);
+    sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE, on_profile, NULL);
+
+    run(db, "SELECT count(*) FROM readings WHERE ts >= 1796909000", 0);
+    run(db, "SELECT count(*) FROM readings WHERE device = ?1", 7);
+    run(db, "SELECT ts FROM readings WHERE temp > 3490 ORDER BY temp, ts", 0);
+
+    sqlite3_exec(db, "CREATE INDEX readings_device ON readings (device, ts)",
+                 NULL, NULL, NULL);
+    slow_ns = 0;   // for the demonstration: log everything
+    run(db, "SELECT count(*) FROM readings WHERE device = ?1", 7);
+    sqlite3_close(db);
+    return 0;
+}
+```
+
+```text
+SELECT count(*) FROM readings WHERE ts >= 1796909000
+  rows 1, rows scanned 0, sorts 0, steps 4011
+SELECT count(*) FROM readings WHERE device = ?1
+  rows 1, rows scanned 99999, sorts 0, steps 305011
+SELECT ts FROM readings WHERE temp > 3490 ORDER BY temp, ts
+  rows 600, rows scanned 99999, sorts 1, steps 304810
+  slow: SELECT count(*) FROM readings WHERE device = 7
+SELECT count(*) FROM readings WHERE device = ?1
+  rows 1, rows scanned 0, sorts 0, steps 15013
+```
+
+## 문장이 한 일
+
+- **`sqlite3_stmt_status`가 그 문장이 한 일을 센 수를 돌려준다**: 문장을 다 돌리고 `sqlite3_finalize` 앞에서 묻습니다. 마지막 인자를 1로 주면 묻고 나서 0으로 되돌립니다
+- **`SQLITE_STMTSTATUS_FULLSCAN_STEP`은 인덱스 없이 넘긴 행의 수다**: 첫 질의는 키로 찾아서 0이고, 둘째는 한 행을 세려고 십만 행을 넘겼습니다. 0이 아닌 큰 수가 나오는 문장이 인덱스를 생각해 볼 문장입니다([「인덱스」](#/read/sqlite/sc-index))
+- **`SQLITE_STMTSTATUS_SORT`는 정렬한 횟수다**: 셋째 질의에서 1입니다. 인덱스의 차례로 답할 수 없어서 따로 줄을 세웠다는 뜻이고, 행이 많으면 임시 파일을 씁니다([「임시 파일」](#/read/sqlite/fl-tmp))
+- **`SQLITE_STMTSTATUS_VM_STEP`은 SQLite의 가상 기계가 밟은 걸음 수다**: 일의 양에 가장 가까운 수입니다. 인덱스를 만든 뒤에 둘째 질의가 305,011걸음에서 15,013걸음이 되었습니다. 스무 배입니다
+- **이 수들은 기계가 달라도 같다**: 그래서 고친 것이 나아졌는지를 견줄 때, 그리고 시험에서 "이 질의는 훑지 않는다"를 지킬 때 씁니다([「EXPLAIN QUERY PLAN」](#/read/sqlite/qp-explain))
+
+## 느린 문장만 적기
+
+- **`sqlite3_trace_v2`에 `SQLITE_TRACE_PROFILE`을 주면 문장이 끝날 때마다 불린다**: 걸린 시간이 나노초로 옵니다. 그 연결의 모든 문장이 거쳐 가므로 프로그램을 고치지 않고도 무엇이 느린지 알 수 있습니다
+- **문턱을 넘은 것만 적는다**: 예제는 50ms입니다. 마지막 질의는 보이려고 문턱을 0으로 내려 적게 한 것입니다. 문장이 끝나는 순간에 불리므로 적힌 줄이 결과보다 먼저 나왔습니다
+- **`sqlite3_expanded_sql`은 묶은 값을 넣은 문장을 준다**: `?1` 자리에 7이 들어가 있습니다. 어떤 값에서 느렸는지를 알 수 있습니다
+- **값이 로그에 남는다는 것도 뜻한다**: 남으면 안 되는 값을 묶는 문장이 있으면 `sqlite3_sql`로 값 없는 문장을 적습니다
+- **여는 함수에서 건다**: 모든 연결에 걸립니다([「PRAGMA」](#/read/sqlite/tn-pragma))
+
+## 그 밖에 잴 수 있는 것
+
+| 알고 싶은 것 | 묻는 곳 |
+|---|---|
+| 쪽 캐시에 있던 횟수와 없던 횟수 | `sqlite3_db_status`의 `SQLITE_DBSTATUS_CACHE_HIT`, `_MISS` |
+| 그 연결이 쓴 쪽의 수 | `sqlite3_db_status`의 `SQLITE_DBSTATUS_CACHE_WRITE` |
+| SQLite가 쓰고 있는 메모리 | `sqlite3_memory_used`, `sqlite3_memory_highwater` |
+| 질의가 어떻게 돌지 | `EXPLAIN QUERY PLAN`, 셸의 `.eqp on` |
+| 셸에서 걸린 시간 | 셸의 `.timer on` |
+
+- **쓴 쪽의 수는 플래시에서 가장 먼저 볼 수다**: 고치기 앞과 뒤에 묻습니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes))
+- **캐시의 수는 시간과 함께 본다**: 없던 횟수가 많아도 느리지 않을 수 있습니다([「캐시와 mmap」](#/read/sqlite/tn-cache))
+
+## 시간을 잴 때
+
+- **여러 번 돌린다**: 처음 한 번은 캐시가 비어 있어 느립니다. 이 책은 세 번에서 다섯 번 돌려 가장 짧은 것이나 범위를 적었습니다
+- **`CLOCK_MONOTONIC`으로 잰다**: 벽시계는 도중에 고쳐질 수 있습니다([「시각 저장」](#/read/sqlite/ts-time))
+- **쓸 기계에서 잰다**: 이 책의 시간은 맥 미니와 가상 머신의 것입니다. 보드의 프로세서와 SD 카드에서는 열 배, 백 배가 달라집니다. 견준 것의 차례는 대개 그대로지만 믿을 수 있는 것은 거기서 잰 수뿐입니다
+- **바꾸는 것은 하나씩 한다**: 두 가지를 한꺼번에 바꾸면 무엇이 들은 것인지 모릅니다
+
+<Note>
+예제는 우분투 24.04(패키지의 3.45.1, gcc-14와 clang-18)와 맥(소스로 지은 3.45.1)에서 같은 출력을 냈습니다. 걸음 수까지 같았습니다. 걸음 수는 SQLite의 판이 바뀌면 달라질 수 있습니다. 실제 걸린 시간으로 느린 문장이 적히는 것(문턱 50ms)은 예제에서 일어나지 않았습니다. 십만 행을 훑는 데 몇 ms밖에 걸리지 않아서입니다.
+{/* 확인 필요: 라즈베리파이에서 같은 예제의 실제 시간. 문턱에 걸리는 문장이 적히는 것 */}
+</Note>
+
+## 정리
+
+- `sqlite3_stmt_status`로 문장이 훑은 행, 정렬한 횟수, 걸음 수를 센다. 기계가 달라도 같은 수라서 견주기에 좋다
+- `sqlite3_trace_v2`로 느린 문장만 골라 적는다. 값이 들어간 문장이 적힌다는 것을 알고 쓴다
+- 시간은 여러 번, 쓸 기계에서, 하나씩 바꿔 가며 잰다
+
+## 참고 문서
+
+- [SQLite: Prepared Statement Status](https://www.sqlite.org/c3ref/stmt_status.html)
+- [SQLite: SQL Trace Hook](https://www.sqlite.org/c3ref/trace_v2.html)
+- [SQLite: Database Connection Status](https://www.sqlite.org/c3ref/db_status.html)
+- [SQLite: Memory Allocator Statistics](https://www.sqlite.org/c3ref/memory_highwater.html)

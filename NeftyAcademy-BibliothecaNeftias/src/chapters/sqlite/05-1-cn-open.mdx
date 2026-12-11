@@ -1,0 +1,136 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'sqlite3_open_v2: 여는 플래그 셋, 파일을 실제로 건드리는 때, 못 쓰게 열리는 경우, 연 뒤에 할 일';
+export const terms = [];
+
+C에서 SQLite를 쓰는 첫걸음은 데이터베이스 파일을 여는 것입니다. 열면 `sqlite3 *` 하나를 받습니다. 이것을 연결이라 부릅니다. 그 뒤의 모든 함수가 이 연결을 받습니다. 여는 함수는 `sqlite3_open`과 `sqlite3_open_v2` 둘이고, 어떻게 열지를 정할 수 있는 뒤의 것을 씁니다.
+
+```c nocheck pkg=sqlite3
+// Open a database file in several ways and see which ones are refused, and when.
+#include <sqlite3.h>
+#include <stdio.h>
+#include <sys/stat.h>
+
+static long size_of(const char *path)
+{
+    struct stat info;
+    return stat(path, &info) == 0 ? (long)info.st_size : -1;
+}
+
+static void try_open(const char *label, const char *path, int flags,
+                     const char *sql)
+{
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(path, &db, flags, NULL);
+    printf("%-22s open: %s\n", label, rc == SQLITE_OK ? "ok" : sqlite3_errmsg(db));
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+        printf("%-22s use:  %s\n", "", rc == SQLITE_OK ? "ok" : sqlite3_errmsg(db));
+    }
+    sqlite3_close(db);   // needed even when the open failed
+}
+
+int main(void)
+{
+    const int rw = SQLITE_OPEN_READWRITE;
+    const char *count = "SELECT count(*) FROM sqlite_schema";
+    remove("new.db");
+
+    try_open("missing, read-write", "new.db", rw, count);
+    try_open("missing, create", "new.db", rw | SQLITE_OPEN_CREATE, count);
+    printf("%-22s size: %ld\n", "", size_of("new.db"));
+    try_open("empty, create table", "new.db", rw, "CREATE TABLE t (a)");
+    printf("%-22s size: %ld\n", "", size_of("new.db"));
+    try_open("read-only, insert", "new.db", SQLITE_OPEN_READONLY,
+             "INSERT INTO t VALUES (1)");
+    try_open("no such directory", "nowhere/new.db", rw | SQLITE_OPEN_CREATE,
+             count);
+
+    FILE *note = fopen("note.txt", "w");
+    if (note != NULL) {
+        fputs("This is a text file, not a database.\n", note);
+        fclose(note);
+    }
+    try_open("a text file", "note.txt", rw, count);
+    try_open("in memory", ":memory:", rw, "CREATE TABLE t (a)");
+    try_open("URI, read-only", "file:new.db?mode=ro", rw | SQLITE_OPEN_URI,
+             "INSERT INTO t VALUES (1)");
+    remove("new.db");
+    remove("note.txt");
+    return 0;
+}
+```
+
+```text
+missing, read-write    open: unable to open database file
+missing, create        open: ok
+                       use:  ok
+                       size: 0
+empty, create table    open: ok
+                       use:  ok
+                       size: 8192
+read-only, insert      open: ok
+                       use:  attempt to write a readonly database
+no such directory      open: unable to open database file
+a text file            open: ok
+                       use:  file is not a database
+in memory              open: ok
+                       use:  ok
+URI, read-only         open: ok
+                       use:  attempt to write a readonly database
+```
+
+## 플래그
+
+| 플래그 | 뜻 |
+|---|---|
+| `SQLITE_OPEN_READONLY` | 읽기만. 파일이 없으면 실패 |
+| `SQLITE_OPEN_READWRITE` | 읽고 쓰기. 파일이 없으면 실패 |
+| 위의 것에 `SQLITE_OPEN_CREATE`를 더함 | 읽고 쓰기. 없으면 만듦 |
+
+- **셋 가운데 하나를 꼭 준다**: 플래그는 `|`로 더합니다. 넷째 인자는 `NULL`을 줍니다. 파일을 다루는 층을 바꿔 끼울 때 쓰는 자리입니다
+- **`sqlite3_open`은 셋째와 같다**: 경로를 잘못 적으면 빈 데이터베이스가 새로 생기고, 프로그램은 "표가 없다"는 엉뚱한 오류를 냅니다. 있어야 하는 파일을 열 때에는 `CREATE`를 빼서, 없으면 여는 자리에서 바로 실패하게 합니다
+- **실패해도 닫는다**: 실패했을 때에도 연결이 만들어져 있고, 왜 실패했는지를 `sqlite3_errmsg`가 그 연결에서 읽습니다. 읽은 뒤에 `sqlite3_close`로 닫습니다. 메모리가 모자라 연결조차 못 만들었으면 `NULL`이 오는데, 두 함수 모두 `NULL`을 받아도 괜찮습니다
+
+## 파일을 건드리는 때
+
+- **여는 것만으로는 파일을 읽지 않는다**: 글자 파일을 주어도 여는 것은 성공했습니다. 데이터베이스가 아니라는 것은 첫 문장을 돌릴 때 압니다. 여는 것이 성공했다고 파일이 멀쩡한 것이 아닙니다
+- **만드는 것도 미뤄진다**: `CREATE`로 열고 읽기만 했더니 0바이트짜리 파일이 생겼습니다. 표를 만든 뒤에야 8192바이트가 되었습니다. 0바이트짜리 파일도 올바른 빈 데이터베이스입니다
+- **없는 폴더는 만들어 주지 않는다**: 폴더가 없으면 `unable to open database file`입니다. 파일이 없을 때와 메시지가 같으니, 이 오류를 보면 경로를 처음부터 따라가 봅니다
+
+## 쓰지 못하게 열리는 경우
+
+- **`READONLY`로 연 연결에 쓰면 그 문장이 실패한다**: `attempt to write a readonly database`입니다
+- **쓸 권한이 없는 파일은 `READWRITE`로 열어도 읽기 전용으로 열린다**: 여는 것은 성공합니다. 권한이 없는 사용자로 돌려 보니 여는 것은 `SQLITE_OK`였고 첫 `INSERT`에서 위의 오류가 났습니다. 연 직후에 `sqlite3_db_readonly(db, "main")`이 1을 주는지로 알 수 있습니다
+- **파일은 쓸 수 있는데 폴더를 쓸 수 없어도 못 쓴다**: SQLite는 쓰기 전에 같은 폴더에 저널 파일을 만듭니다. 폴더에 쓸 권한이 없으면 `INSERT`가 같은 메시지로 실패합니다. 이때 `sqlite3_db_readonly`는 0이라서 미리 알 수 없습니다. 데이터베이스를 둘 폴더는 그 프로그램이 쓸 수 있는 곳이어야 합니다([「롤백 저널」](#/read/sqlite/du-journal))
+
+## 파일이 아닌 것
+
+- **`":memory:"`는 메모리에만 있는 데이터베이스다**: 닫으면 사라집니다. 시험할 때와 잠깐 쓰는 셈에 좋습니다. 연결마다 따로이므로 두 번 열면 서로 다른 데이터베이스입니다
+- **`SQLITE_OPEN_URI`를 더하면 경로 자리에 `file:` 주소를 쓸 수 있다**: 뒤에 붙인 `mode=ro`가 읽기 전용으로 엽니다. 여는 방법을 설정 파일의 글자 하나로 정하고 싶을 때 씁니다
+
+## 연 뒤에 할 일
+
+연결마다 따로 정해지고 파일에는 남지 않는 것들이 있습니다. 열 때마다 다시 해 줍니다.
+
+- **기다리는 시간을 정한다**: `sqlite3_busy_timeout(db, 5000)`입니다. 하지 않으면 다른 프로그램이 쓰는 중일 때 기다리지 않고 바로 실패합니다([「SQLITE_BUSY」](#/read/sqlite/cc-busy))
+- **외래 키 검사를 켠다**: 기본은 꺼져 있습니다([「외래 키」](#/read/sqlite/sc-foreign))
+- **연결은 하나를 오래 쓴다**: 문장마다 열고 닫으면 그때마다 스키마를 다시 읽습니다. 프로그램이 뜰 때 열어 끝날 때 닫습니다
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. 권한이 없는 파일과 폴더의 경우는 `setpriv`로 사용자를 바꿔 따로 돌려 보았고 예제에는 넣지 않았습니다. 관리자로 돌리면 권한이 막지 않아서 다르게 나오기 때문입니다. 폴더에 쓸 수 없을 때의 확장 코드는 1544(`SQLITE_READONLY_DIRECTORY`)였습니다.
+{/* 확인 필요: 읽기 전용으로 마운트한 파일 시스템(보드에서 흔한 꼴)에 있는 파일을 READWRITE 로 열었을 때의 결과를 돌려 볼 것 */}
+</Note>
+
+## 정리
+
+- `sqlite3_open_v2`에 `READONLY`, `READWRITE`, `READWRITE | CREATE` 가운데 하나를 준다. 있어야 하는 파일에는 `CREATE`를 뺀다
+- 여는 것이 성공해도 파일은 아직 읽지 않았다. 데이터베이스가 아닌 것, 못 쓰는 것은 첫 문장에서 드러난다
+- 실패해도 `sqlite3_close`를 부른다. 연 뒤에는 기다리는 시간과 외래 키를 연결마다 정한다
+
+## 참고 문서
+
+- [SQLite: Opening A New Database Connection](https://www.sqlite.org/c3ref/open.html)
+- [SQLite: Flags For File Open Operations](https://www.sqlite.org/c3ref/c_open_autoproxy.html)
+- [SQLite: Uniform Resource Identifiers](https://www.sqlite.org/uri.html)
+- [SQLite: Determine if a database is read-only](https://www.sqlite.org/c3ref/db_readonly.html)

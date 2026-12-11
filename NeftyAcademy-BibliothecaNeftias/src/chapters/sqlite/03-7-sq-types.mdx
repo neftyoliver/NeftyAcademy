@@ -1,0 +1,182 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '타입 친화성: 타입은 값에 붙는다, 열의 타입이 하는 일, 이름으로 정해지는 규칙, 견주기와 정렬';
+export const terms = [];
+
+다른 데이터베이스에서는 정수 열에 글자를 넣으면 거절됩니다. SQLite는 받아 줍니다. 타입이 열이 아니라 값 하나하나에 붙어 있기 때문입니다. 열에 적은 타입은 "되도록 이 꼴로 바꿔 담겠다"는 뜻일 뿐이고, 이것을 타입 친화성이라 합니다. C의 타입에 익숙한 사람이 SQLite에서 가장 자주 걸려 넘어지는 곳입니다.
+
+```sql
+CREATE TABLE t (i INTEGER, r REAL, s TEXT, n NUMERIC, b BLOB);
+INSERT INTO t VALUES ('12',  '12',  12,    '12',   '12');
+INSERT INTO t VALUES ('1.5', 3,     1.5,   '1.50', 1.5);
+INSERT INTO t VALUES (2.0,   2,     2.0,   2.0,    2.0);
+INSERT INTO t VALUES ('abc', 'abc', 'abc', 'abc',  'abc');
+SELECT typeof(i), typeof(r), typeof(s), typeof(n), typeof(b) FROM t;
+SELECT quote(i), quote(r), quote(s), quote(n), quote(b) FROM t;
+```
+
+```text
+typeof(i)  typeof(r)  typeof(s)  typeof(n)  typeof(b)
+---------  ---------  ---------  ---------  ---------
+integer    real       text       integer    text
+real       real       text       real       real
+integer    real       text       integer    real
+text       text       text       text       text
+quote(i)  quote(r)  quote(s)  quote(n)  quote(b)
+--------  --------  --------  --------  --------
+12        12.0      '12'      12        '12'
+1.5       3.0       '1.5'     1.5       1.5
+2         2.0       '2.0'     2         2.0
+'abc'     'abc'     'abc'     'abc'     'abc'
+```
+
+## 값의 타입, 열의 친화성
+
+- **값의 타입은 다섯이다**: `NULL`, `INTEGER`, `REAL`, `TEXT`, `BLOB`입니다. `typeof`가 알려 줍니다
+- **수처럼 생긴 글자는 수 열에서 수가 된다**: `'12'`가 `INTEGER` 열에서 정수 12가 되었습니다. CSV에서 온 글자가 수로 들어가던 것이 이 덕입니다([「CSV 들이고 내기」](#/read/sqlite/cl-import))
+- **바꿀 수 없는 것은 그대로 들어간다**: 넷째 행의 `'abc'`가 모든 열에 글자로 들어갔습니다. 오류가 없습니다. `INTEGER` 열에서 꺼낸 값이 정수라고 믿을 수 없습니다
+- **`INTEGER` 열도 실수를 받는다**: `'1.5'`는 실수 1.5로 들어갔습니다. 2.0처럼 정수로 떨어지는 실수만 정수가 됩니다
+- **`REAL` 열은 정수를 실수로 바꾼다**: 3이 3.0이 되었습니다
+- **`TEXT` 열은 수를 글자로 바꾼다**: 12가 `'12'`가 되었습니다. 수를 `TEXT` 열에 담으면 정렬과 견주기가 글자의 차례로 됩니다
+- **`BLOB` 열은 아무것도 바꾸지 않는다**: 준 대로 담습니다
+
+## 이름으로 정해지는 친화성
+
+SQLite는 열의 타입 자리에 무엇을 적어도 받습니다. 그리고 그 이름에 든 글자로 친화성을 정합니다.
+
+| 이름에 든 글자 | 친화성 |
+|---|---|
+| `INT` | INTEGER |
+| `CHAR`, `CLOB`, `TEXT` | TEXT |
+| `BLOB`, 또는 타입을 안 적음 | BLOB |
+| `REAL`, `FLOA`, `DOUB` | REAL |
+| 그 밖의 모든 것 | NUMERIC |
+
+위에서부터 먼저 맞는 것이 이깁니다. 다른 데이터베이스에서 쓰던 이름을 적으면 이런 일이 생깁니다.
+
+```sql
+CREATE TABLE odd (a STRING, b BOOLEAN, c DATETIME, d VARCHAR(5),
+                  e FLOATING POINT, f);
+INSERT INTO odd VALUES ('007', 'true', '2026-12-10', 'longer than five',
+                        '1e3', '007');
+SELECT quote(a), quote(b), quote(c), quote(d), quote(e), quote(f) FROM odd;
+SELECT typeof(a), typeof(b), typeof(c), typeof(d), typeof(e), typeof(f) FROM odd;
+```
+
+```text
+quote(a)  quote(b)  quote(c)      quote(d)            quote(e)  quote(f)
+--------  --------  ------------  ------------------  --------  --------
+7         'true'    '2026-12-10'  'longer than five'  1000      '007'
+typeof(a)  typeof(b)  typeof(c)  typeof(d)  typeof(e)  typeof(f)
+---------  ---------  ---------  ---------  ---------  ---------
+integer    text       text       text       integer    text
+```
+
+- **`STRING`은 글자 열이 아니다**: 표의 어느 줄에도 안 맞아 `NUMERIC`이 됩니다. `'007'`이 정수 7이 되어 앞의 0이 사라졌습니다. 일련번호나 우편번호를 이런 열에 넣으면 값이 망가집니다. 글자 열은 `TEXT`라고 적습니다
+- **`BOOLEAN`과 `DATETIME`이라는 타입은 없다**: 둘 다 `NUMERIC`입니다. `'true'`는 글자로 남았습니다. 참·거짓은 1과 0으로 넣습니다
+- **`VARCHAR(5)`의 길이는 지켜지지 않는다**: 열여섯 글자가 그대로 들어갔습니다
+- **`FLOATING POINT`는 정수 열이다**: `POINT`에 `INT`가 들어 있어서입니다. `'1e3'`이 정수 1000이 되었습니다
+- **타입을 안 적은 열은 준 대로 담는다**: `'007'`이 그대로입니다
+
+## 견주기와 정렬
+
+```sql
+SELECT 9.5 < 21.7 AS numbers, '9.5' < '21.7' AS texts, 9.5 < '21.7' AS mixed;
+CREATE TABLE mixed (v);
+INSERT INTO mixed VALUES (10), ('9'), (2.5), (NULL), (x'00'), ('abc');
+SELECT quote(v) AS value, typeof(v) AS type FROM mixed ORDER BY v;
+```
+
+```text
+numbers  texts  mixed
+-------  -----  -----
+1        0      1
+value  type
+-----  -------
+NULL   null
+2.5    real
+10     integer
+'9'    text
+'abc'  text
+X'00'  blob
+```
+
+- **글자끼리는 글자의 차례로 견준다**: `'9.5'`가 `'21.7'`보다 뒤입니다
+- **수와 글자를 견주면 늘 수가 작다**: 값을 보지 않습니다
+- **정렬의 차례는 `NULL`, 수, 글자, `BLOB`이다**: 정수와 실수는 섞여서 크기대로 섭니다. 한 열에 수와 글자가 섞여 있으면 10이 `'9'`보다 앞에 옵니다
+
+```sql
+SELECT count(*) FROM readings WHERE ts = '1796860000';
+SELECT 1796860000 = '1796860000';
+SELECT count(*) FROM mixed WHERE v = 9;
+SELECT count(*) FROM mixed WHERE v = '10';
+```
+
+```text
+2
+0
+0
+0
+```
+
+- **친화성이 있는 열과 견주면 상대가 그 꼴로 바뀐다**: `ts`가 `INTEGER` 열이라 글자 `'1796860000'`이 수로 바뀌어 두 행이 맞았습니다
+- **값끼리 견주면 바뀌지 않는다**: 둘째 줄은 같은 수와 글자인데 0입니다
+- **타입을 안 적은 열도 바뀌지 않는다**: `mixed`에는 글자 `'9'`와 정수 10이 있지만, 수 9로도 글자 `'10'`으로도 찾지 못했습니다. 타입을 적지 않은 열에 수와 글자를 섞어 넣으면 찾을 때마다 타입을 맞춰야 합니다
+
+## 셈
+
+```sql
+SELECT 7 / 2 AS a, 7 / 2.0 AS b, 7 % 2 AS c, 1 = 1 AS d, TRUE AS e,
+       typeof(1e3) AS f, typeof(9223372036854775807) AS g,
+       typeof(9223372036854775808) AS h;
+```
+
+```text
+a  b    c  d  e  f     g        h
+-  ---  -  -  -  ----  -------  ----
+3  3.5  1  1  1  real  integer  real
+```
+
+- **정수끼리 나누면 정수다**: C와 같습니다. 평균을 손으로 낼 때 한쪽에 `1.0`을 곱합니다
+- **참과 거짓은 1과 0이다**: `TRUE`와 `FALSE`는 1과 0의 다른 이름입니다
+- **64비트 정수를 넘는 수는 실수가 된다**: 오류 없이 정밀도를 잃습니다
+
+## 막는 법
+
+```sql
+CREATE TABLE s (i INTEGER, r REAL, t TEXT) STRICT;
+INSERT INTO s VALUES ('12', 3, 12);
+SELECT typeof(i), typeof(r), typeof(t) FROM s;
+INSERT INTO s VALUES ('abc', 1, 'x');
+CREATE TABLE s2 (a STRING) STRICT;
+```
+
+```text
+typeof(i)  typeof(r)  typeof(t)
+---------  ---------  ---------
+integer    real       text
+Runtime error near line 4: cannot store TEXT value in INTEGER column s.i (19)
+Parse error near line 5: unknown datatype for s2.a: "STRING"
+```
+
+- **표 끝에 `STRICT`를 붙이면 타입이 안 맞는 값을 거절한다**: 3.37부터 있습니다([「STRICT 표」](#/read/sqlite/sc-strict))
+- **잃는 것 없이 바꿀 수 있는 값은 여전히 바꿔 담는다**: `'12'`는 정수로, 12는 글자로 들어갔습니다
+- **타입의 이름도 정해진 것만 받는다**: `STRING`이라 적은 표는 만들어지지 않습니다
+- **C에서는 꺼낼 때 타입을 물을 수 있다**: `sqlite3_column_type`입니다. 남이 만든 파일을 읽을 때 씁니다([「column」](#/read/sqlite/sm-column))
+
+<Note>
+출력은 우분투 24.04의 `sqlite3` 3.45.1에서 얻었습니다. 표가 나온 것은 `-column -header`로, 수만 나온 것은 `-list`로 돌렸습니다. `quote`는 값을 SQL에 적는 꼴로 보여 주는 함수라서, 글자에는 작은따옴표가 붙어 나옵니다. 친화성의 표는 SQLite 문서의 규칙을 옮긴 것이고, 그 가운데 다섯 가지 이름을 위에서 돌려 보았습니다.
+{/* 확인 필요: 친화성 규칙 가운데 CLOB, DOUB, BLOB 이 든 이름은 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- 타입은 값에 붙는다. 열의 타입은 바꿔 담으려는 꼴일 뿐이고, 못 바꾸는 값도 받는다
+- 열의 타입은 `INTEGER`, `REAL`, `TEXT`, `BLOB`만 적는다. `STRING`, `BOOLEAN` 같은 이름은 뜻밖의 친화성이 된다
+- 타입이 안 맞는 값을 막으려면 `STRICT` 표를 쓴다
+
+## 참고 문서
+
+- [SQLite: Datatypes In SQLite](https://www.sqlite.org/datatype3.html)
+- [SQLite: STRICT Tables](https://www.sqlite.org/stricttables.html)
+- [SQLite: Quirks, Caveats, and Gotchas](https://www.sqlite.org/quirks.html)

@@ -1,0 +1,140 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SAVEPOINT: 트랜잭션 안에 되돌아갈 자리 두기, 묶음에서 실패한 하나만 버리기';
+export const terms = [];
+
+트랜잭션은 겹쳐 쓸 수 없고, `ROLLBACK`은 전부를 되돌립니다. 그런데 묶음 가운데 하나만 버리고 싶을 때가 있습니다. 메시지 백 개를 한 트랜잭션으로 넣는데 하나가 잘못되었다고 아흔아홉을 버리기는 아깝습니다. `SAVEPOINT`가 트랜잭션 안에 되돌아갈 자리를 만듭니다. 메시지 하나가 두 가지를 바꾸는 예제입니다. 측정값을 넣고 장치의 마지막 시각을 고칩니다.
+
+```c nocheck pkg=sqlite3
+// A batch of messages in one transaction. A message that fails is undone by
+// itself, and the rest of the batch goes on.
+#include <sqlite3.h>
+#include <stdio.h>
+
+struct message {
+    const char *device;
+    int ts;
+    double temp;
+};
+
+static int run(sqlite3 *db, const char *sql)
+{
+    return sqlite3_exec(db, sql, NULL, NULL, NULL);
+}
+
+// Two changes for one message: the reading, and the device's latest time.
+static int store(sqlite3_stmt *insert, sqlite3_stmt *update,
+                 const struct message *m)
+{
+    sqlite3_bind_int(insert, 1, m->ts);
+    sqlite3_bind_text(insert, 2, m->device, -1, SQLITE_STATIC);
+    sqlite3_bind_double(insert, 3, m->temp);
+    sqlite3_step(insert);
+    int rc = sqlite3_reset(insert);
+    if (rc != SQLITE_OK)
+        return rc;
+    sqlite3_bind_int(update, 1, m->ts);
+    sqlite3_bind_text(update, 2, m->device, -1, SQLITE_STATIC);
+    sqlite3_step(update);
+    return sqlite3_reset(update);
+}
+
+static void show(sqlite3 *db, const char *label)
+{
+    sqlite3_stmt *q;
+    sqlite3_prepare_v2(db,
+                       "SELECT (SELECT count(*) FROM readings),"
+                       " (SELECT latest FROM devices)", -1, &q, NULL);
+    if (sqlite3_step(q) == SQLITE_ROW)
+        printf("%s: %d readings, latest %d\n", label, sqlite3_column_int(q, 0),
+               sqlite3_column_int(q, 1));
+    sqlite3_finalize(q);
+}
+
+int main(void)
+{
+    sqlite3 *db;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK)
+        return 1;
+    run(db, "CREATE TABLE readings (ts INTEGER, device TEXT, temp REAL);"
+            "CREATE TABLE devices (id TEXT PRIMARY KEY,"
+            " latest INTEGER CHECK (latest % 60 = 0));"
+            "INSERT INTO devices VALUES ('node7', 0)");
+    sqlite3_stmt *insert, *update;
+    sqlite3_prepare_v2(db, "INSERT INTO readings VALUES (?, ?, ?)", -1, &insert,
+                       NULL);
+    sqlite3_prepare_v2(db, "UPDATE devices SET latest = ? WHERE id = ?", -1,
+                       &update, NULL);
+
+    const struct message batch[] = {
+        {"node7", 1796860020, 21.5},
+        {"node7", 1796860085, 21.7},   // not on a whole minute: CHECK fails
+        {"node7", 1796860140, 21.6},
+    };
+    run(db, "BEGIN IMMEDIATE");
+    for (int i = 0; i < 3; i++) {
+        run(db, "SAVEPOINT message");
+        if (store(insert, update, &batch[i]) != SQLITE_OK) {
+            printf("message %d: %s\n", i, sqlite3_errmsg(db));
+            show(db, "  before undoing it");
+            run(db, "ROLLBACK TO message");
+        }
+        run(db, "RELEASE message");
+    }
+    run(db, "COMMIT");
+    show(db, "after COMMIT");
+    sqlite3_finalize(insert);
+    sqlite3_finalize(update);
+    sqlite3_close(db);
+    return 0;
+}
+```
+
+```text
+message 1: CHECK constraint failed: latest % 60 = 0
+  before undoing it: 2 readings, latest 1796860020
+after COMMIT: 2 readings, latest 1796860140
+```
+
+## 세 문장
+
+| 문장 | 하는 일 |
+|---|---|
+| `SAVEPOINT 이름` | 지금을 되돌아갈 자리로 표시함 |
+| `ROLLBACK TO 이름` | 그 자리 뒤에 한 일을 되돌림. 자리는 남음 |
+| `RELEASE 이름` | 자리를 없앰. 그 뒤에 한 일은 바깥 트랜잭션의 것이 됨 |
+
+- **둘째 메시지는 반만 되었다가 통째로 사라졌다**: 측정값은 들어갔고 시각 고치기가 거절되었습니다. 되돌리기 전에는 측정값이 둘이었습니다. `ROLLBACK TO` 뒤에 셋째 메시지가 들어가 끝에 둘이 남았으니, 둘째의 측정값은 없어진 것입니다
+- **바깥 트랜잭션은 살아 있다**: 첫째와 셋째 메시지가 커밋되었습니다. 그냥 `ROLLBACK`이었으면 첫째도 사라졌을 것입니다
+- **`ROLLBACK TO` 뒤에도 `RELEASE`를 한다**: 되돌려도 자리는 남습니다. 예제는 성공하든 실패하든 `RELEASE`를 지나갑니다. 없애지 않으면 같은 이름의 자리가 메시지마다 쌓입니다
+- **`RELEASE`는 커밋이 아니다**: 디스크에 남는 것은 바깥의 `COMMIT` 때입니다. 그 전에 전원이 나가면 놓아준 것까지 모두 사라집니다
+
+## 겹치기
+
+- **자리 안에 자리를 둘 수 있다**: 이름을 달리해서 겹칩니다
+- **바깥 자리로 되돌리면 안쪽 자리도 없어진다**: `a` 안에 `b`를 두고 `ROLLBACK TO a`를 했더니, `RELEASE b`가 `no such savepoint`로 실패했습니다
+- **함수가 자기 일을 자리로 싼다**: `BEGIN`을 겹칠 수 없어서 생기는 문제가 이것으로 풀립니다. 함수는 들어올 때 `SAVEPOINT`, 나갈 때 `RELEASE`나 `ROLLBACK TO`를 하고, 부른 쪽이 트랜잭션 안에 있든 없든 똑같이 돕니다
+- **트랜잭션 밖에서 `SAVEPOINT`를 하면 트랜잭션이 시작된다**: 가장 바깥 자리를 `RELEASE`하면 커밋됩니다. 돌려 보니 `SAVEPOINT` 뒤에 `sqlite3_get_autocommit`이 0, 마지막 `RELEASE` 뒤에 1이었습니다
+- **다만 그렇게 시작한 트랜잭션은 `BEGIN IMMEDIATE`가 아니다**: 쓰기 잠금을 미리 잡지 않습니다. 가장 바깥은 `BEGIN IMMEDIATE`로 열고, 그 안에서 자리를 씁니다([「BEGIN과 COMMIT」](#/read/sqlite/tx-begin))
+
+## 쓸 곳
+
+- **묶음에서 나쁜 것 하나를 건너뛸 때**: 위의 예제입니다. 버린 메시지는 따로 적어 둡니다. 말없이 버리면 왜 값이 비는지 나중에 알 수 없습니다
+- **해 보고 물릴 때**: 한 가지 방법으로 넣어 보고, 거절되면 되돌린 뒤에 다른 방법으로 넣습니다
+- **문장 하나가 실패한 것에는 필요 없다**: 실패한 문장은 스스로 자기 일을 되돌립니다. 자리가 필요한 것은 한 단위가 문장 여럿일 때입니다([「되돌리기」](#/read/sqlite/tx-rollback))
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. 겹친 자리, 트랜잭션 밖의 `SAVEPOINT`, `ROLLBACK TO` 뒤에 자리가 남는 것은 따로 돌려 보았습니다. 자리를 많이 쌓았을 때의 비용은 재지 않았습니다.
+{/* 확인 필요: 메시지 수천 개에 SAVEPOINT 를 하나씩 두었을 때 한 트랜잭션의 시간이 얼마나 느는지 잴 것 */}
+</Note>
+
+## 정리
+
+- `SAVEPOINT`는 트랜잭션 안에 되돌아갈 자리를 둔다. `ROLLBACK TO`가 그 뒤의 일만 되돌린다
+- 되돌린 뒤에도 자리는 남는다. 성공하든 실패하든 `RELEASE`로 없앤다
+- 디스크에 남는 것은 바깥의 `COMMIT` 때다. `RELEASE`는 커밋이 아니다
+
+## 참고 문서
+
+- [SQLite: Savepoints](https://www.sqlite.org/lang_savepoint.html)
+- [SQLite: Transaction](https://www.sqlite.org/lang_transaction.html)

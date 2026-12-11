@@ -1,0 +1,129 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '묶으면 빨라지는 이유: 커밋 한 번에 일어나는 일, 동기화의 수 세기, 묶는 크기와 잃을 수 있는 양';
+export const terms = [];
+
+같은 천 행을 두 가지로 넣어 봅니다. 한 번은 행마다 따로 커밋되게, 한 번은 모두를 한 트랜잭션으로 넣습니다.
+
+```c nocheck pkg=sqlite3
+// Insert the same rows one transaction each, then all in one transaction.
+#define _POSIX_C_SOURCE 200809L
+#include <sqlite3.h>
+#include <stdio.h>
+#include <time.h>
+
+static double seconds(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+static void insert_rows(sqlite3 *db, int rows)
+{
+    sqlite3_stmt *insert;
+    sqlite3_prepare_v2(db, "INSERT INTO readings VALUES (?, 'node7', ?)", -1,
+                       &insert, NULL);
+    for (int i = 0; i < rows; i++) {
+        sqlite3_bind_int(insert, 1, 1796860000 + i);
+        sqlite3_bind_double(insert, 2, 20.0 + i % 50 / 10.0);
+        sqlite3_step(insert);
+        sqlite3_reset(insert);
+    }
+    sqlite3_finalize(insert);
+}
+
+int main(void)
+{
+    enum { rows = 1000 };
+    remove("speed.db");
+    sqlite3 *db;
+    if (sqlite3_open("speed.db", &db) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(db, "CREATE TABLE readings (ts INTEGER, device TEXT, temp REAL)",
+                 NULL, NULL, NULL);
+
+    double start = seconds();
+    insert_rows(db, rows);   // no BEGIN: every row is its own transaction
+    double each = seconds() - start;
+
+    start = seconds();
+    sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+    insert_rows(db, rows);
+    sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+    double together = seconds() - start;
+
+    printf("%d rows, one transaction each: %.3f s, %.0f rows a second\n", rows,
+           each, rows / each);
+    printf("%d rows, one transaction:      %.3f s, %.0f rows a second\n", rows,
+           together, rows / together);
+    sqlite3_close(db);
+    remove("speed.db");
+    return 0;
+}
+```
+
+세 번 돌린 결과입니다.
+
+| 넣는 법 | 걸린 시간 | 초마다 |
+|---|---|---|
+| 행마다 트랜잭션 하나 | 0.43에서 0.47초 | 2,100에서 2,300행 |
+| 모두 한 트랜잭션 | 0.001초 | 약 백만 행 |
+
+수백 배 차이입니다. 행을 넣는 일 자체는 같습니다. 다른 것은 커밋의 횟수입니다.
+
+## 커밋 한 번에 일어나는 일
+
+커밋은 "이제 전원이 나가도 이 변경은 남는다"는 약속입니다. 약속을 지키려면 운영체제가 들고 있는 것을 저장 장치에 실제로 내려보내고, 다 내려갔다는 답을 기다려야 합니다. 이것이 동기화(`fsync`)입니다. `strace`로 `INSERT` 하나가 커밋될 때의 시스템 호출을 보았습니다.
+
+| 차례 | 하는 일 | 동기화 |
+|---|---|---|
+| 1 | 저널 파일을 만들고, 바꿀 쪽의 원래 내용을 적음 | 저널 |
+| 2 | 저널 파일이 생겼다는 것을 폴더에 남김 | 폴더 |
+| 3 | 저널의 머리에 쪽 수를 적음 | 저널 |
+| 4 | 데이터베이스 파일의 쪽을 새 내용으로 덮어씀 | 데이터베이스 |
+| 5 | 저널 파일을 지움 | 없음 |
+
+- **행 하나를 넣는 데 동기화가 네 번이다**: 쓰기는 열 번, 파일 만들기와 지우기가 한 번씩입니다
+- **동기화가 시간을 다 쓴다**: 메모리의 표에 행을 넣는 것은 1µs가 안 걸립니다. 동기화는 저장 장치가 답할 때까지 기다립니다. SD 카드에서는 이것이 ms 단위라고 알려져 있습니다
+- **백 행을 한 트랜잭션으로 넣어도 네 번이다**: 세어 보니 동기화 4번, 쓰기 10번으로 한 행일 때와 같았습니다. 행마다 따로 넣으면 400번입니다
+
+## 저널 방식과 동기화 수준
+
+같은 백 행을 행마다 커밋하면서 설정을 바꿔 세었습니다.
+
+| 설정 | 동기화 | 쓰기 |
+|---|---|---|
+| 롤백 저널, `synchronous=FULL` (기본) | 400 | 1,000 |
+| WAL, `synchronous=FULL` | 100 | 200 |
+| WAL, `synchronous=NORMAL` | 0 | 200 |
+
+- **WAL은 커밋마다 한 번이다**: 저널을 만들고 지우는 대신 파일 하나의 끝에 덧붙이기만 합니다([「WAL」](#/read/sqlite/du-wal))
+- **WAL에 `NORMAL`이면 커밋할 때 동기화하지 않는다**: 쌓인 것을 본 파일로 옮길 때 몰아서 합니다. 전원이 나가면 마지막 몇 커밋이 없던 일이 될 수 있지만 파일이 깨지지는 않습니다([「synchronous」](#/read/sqlite/du-sync))
+- **설정으로 줄이는 것과 묶어서 줄이는 것은 따로다**: 둘 다 할 수 있습니다
+
+## 얼마나 묶나
+
+- **묶은 만큼 잃을 수 있다**: 커밋하기 전에 전원이 나가면 그 트랜잭션에 든 것이 모두 사라집니다. 일 분 치를 묶으면 최대 일 분 치를 잃습니다
+- **시간으로 끊는다**: "백 행마다"보다 "일 초마다 또는 백 행마다 가운데 먼저 오는 쪽"이 낫습니다. 측정값이 드문드문 올 때 마지막 몇 행이 커밋되지 않은 채 오래 머무는 일이 없습니다
+- **잃어도 되는 양으로 크기를 정한다**: 일 초에 한 번 재는 온도라면 십 초 치를 잃어도 대개 괜찮습니다. 문이 열렸다는 알림은 하나도 잃으면 안 되니 바로 커밋합니다. 표마다, 값의 종류마다 다르게 합니다
+- **묶는 동안 다른 연결은 쓰지 못한다**: 트랜잭션을 열어 둔 채 다음 값을 기다리지 않습니다. 값을 메모리에 모았다가, 넣을 때 열고 바로 닫습니다([「모아서 쓰기」](#/read/sqlite/fl-batch))
+- **플래시 메모리의 수명에도 같다**: 커밋 하나가 적어도 쪽 몇 개를 다시 씁니다. 덜 커밋하면 덜 씁니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes))
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14의 `-O2`로 지어 돌렸습니다. 시간은 클라우드 가상 머신의 디스크에서 잰 것입니다. 이 디스크는 동기화가 실제 저장 장치까지 내려가는지 알 수 없어서(`nobarrier`로 마운트되어 있습니다), SD 카드에서는 행마다 커밋하는 쪽이 이보다 훨씬 느립니다. 그래서 시간보다 호출의 수를 보아야 합니다. 호출의 수는 `strace`로 센 것이고 저장 장치와 상관없습니다. 예제의 출력은 돌릴 때마다 달라 표로 옮겼습니다.
+{/* 확인 필요: 라즈베리파이의 SD 카드에서 같은 프로그램으로 두 방법의 시간을 잴 것. SD 카드의 fsync 한 번이 몇 ms 인지 잴 것 */}
+</Note>
+
+## 정리
+
+- 커밋은 저장 장치의 답을 기다리는 일이다. 롤백 저널에서는 커밋 한 번에 동기화가 네 번이다
+- 여러 행을 한 트랜잭션에 넣으면 동기화의 수가 행의 수가 아니라 커밋의 수를 따른다
+- 묶은 만큼 정전에 잃을 수 있다. 잃어도 되는 양으로 묶는 크기를 정한다
+
+## 참고 문서
+
+- [SQLite: Atomic Commit In SQLite](https://www.sqlite.org/atomiccommit.html)
+- [SQLite: Frequently Asked Questions](https://www.sqlite.org/faq.html)
+- [SQLite: Write-Ahead Logging](https://www.sqlite.org/wal.html)
+- [SQLite: PRAGMA synchronous](https://www.sqlite.org/pragma.html)

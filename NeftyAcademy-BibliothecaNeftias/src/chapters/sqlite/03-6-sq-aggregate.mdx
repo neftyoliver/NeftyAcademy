@@ -1,0 +1,149 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '모으는 함수와 GROUP BY: 세기와 평균, 장치마다·시간마다 묶기, WHERE와 HAVING, 빈 묶음과 NULL';
+export const terms = [];
+
+측정값은 한 행씩 보는 일보다 모아서 보는 일이 많습니다. 몇 개인지, 평균이 얼마인지, 가장 높았던 것이 무엇인지를 묻습니다. 행을 모두 프로그램으로 꺼내 와서 셈할 수도 있지만, 데이터베이스에게 셈을 시키면 결과 한 행만 건너옵니다.
+
+```sql
+SELECT count(*) AS n, count(rh) AS n_rh, avg(temp) AS avg_temp,
+       min(temp) AS low, max(temp) AS high
+  FROM readings;
+```
+
+```text
+n  n_rh  avg_temp  low   high
+-  ----  --------  ----  ----
+5  4     20.22     18.1  21.7
+```
+
+## 모으는 함수
+
+- **여러 행을 받아 값 하나를 낸다**: `count`, `sum`, `avg`, `min`, `max`입니다
+- **`count(*)`는 행을 세고 `count(열)`은 `NULL`이 아닌 값을 센다**: 행은 다섯인데 습도는 넷입니다
+- **다른 함수들도 `NULL`을 건너뛴다**: 평균은 값이 있는 행만으로 냅니다. 0으로 치지 않습니다
+- **`count(DISTINCT device)`는 서로 다른 값을 센다**
+
+## 묶어서 모으기
+
+```sql
+SELECT device, count(*) AS n, round(avg(temp), 2) AS avg_temp,
+       round(max(temp) - min(temp), 2) AS spread
+  FROM readings
+ GROUP BY device;
+```
+
+```text
+device  n  avg_temp  spread
+------  -  --------  ------
+node7   3  21.6      0.2
+node9   2  18.15     0.1
+```
+
+- **`GROUP BY`는 그 열의 값이 같은 행끼리 묶는다**: 묶음마다 결과가 한 행입니다
+- **실수의 셈은 `round`로 다듬는다**: 다듬지 않으면 21.7에서 21.5를 뺀 값이 `0.199999999999999`로 나옵니다
+
+## 시간마다 묶기
+
+십 분마다 잰 값 열여덟 개를 한 시간씩 묶습니다.
+
+```sql
+SELECT datetime(ts / 3600 * 3600, 'unixepoch') AS hour,
+       count(*) AS n, round(avg(temp), 2) AS avg_temp, max(temp) AS high
+  FROM day
+ GROUP BY ts / 3600
+ ORDER BY hour;
+```
+
+```text
+hour                 n  avg_temp  high
+-------------------  -  --------  ----
+2026-12-09 23:00:00  2  21.25     22.5
+2026-12-10 00:00:00  6  21.33     23.0
+2026-12-10 01:00:00  6  21.75     23.0
+2026-12-10 02:00:00  4  21.13     22.5
+```
+
+- **식으로도 묶을 수 있다**: 정수끼리의 나눗셈은 나머지를 버립니다. 초를 3600으로 나누면 같은 시간에 잰 것이 같은 수가 됩니다
+- **다시 3600을 곱하면 그 시간의 시작이다**: 이것을 날짜로 바꿔 보였습니다
+- **첫 묶음과 끝 묶음은 덜 찼다**: 23시 46분에 재기 시작해서 첫 시간에는 둘뿐입니다. 평균을 견줄 때에는 개수도 함께 봅니다
+- **날마다는 86400으로 나눈다**: 다만 세계 협정시의 날입니다. 이곳의 날로 묶으려면 시차를 더한 뒤에 나눕니다([「줄여서 보관」](#/read/sqlite/ts-rollup))
+
+## WHERE와 HAVING
+
+```sql
+SELECT device, count(*) AS n
+  FROM readings
+ WHERE temp > 18.1
+ GROUP BY device
+HAVING count(*) >= 2;
+```
+
+```text
+device  n
+------  -
+node7   3
+```
+
+- **`WHERE`는 묶기 전에 행을 거른다**: 18.1도인 행이 먼저 빠졌습니다
+- **`HAVING`은 묶은 뒤에 묶음을 거른다**: 남은 것이 하나뿐인 `node9`가 빠졌습니다. 모으는 함수는 `HAVING`에만 쓸 수 있습니다
+- **행으로 거를 수 있는 것은 `WHERE`에 둔다**: 묶을 행이 줄어 빨라집니다
+
+## 빈 묶음
+
+기록이 없는 장치로 물었습니다.
+
+```sql
+SELECT count(*) AS n, sum(temp) AS sum, total(temp) AS total,
+       avg(temp) AS avg, max(temp) AS high
+  FROM readings
+ WHERE device = 'node8';
+```
+
+```text
+n  sum   total  avg   high
+-  ----  -----  ----  ----
+0  NULL  0.0    NULL  NULL
+```
+
+- **`GROUP BY`가 없으면 행이 없어도 결과가 한 행 나온다**: C에서 결과가 있는지만 보고 값을 꺼내면 안 됩니다
+- **`count`는 0이고 나머지는 `NULL`이다**: `sqlite3_column_double`은 `NULL`을 0.0으로 읽어 줍니다. 그러면 "기록이 없음"이 "0도"가 됩니다. 개수를 함께 꺼내 0인지 먼저 봅니다([「column」](#/read/sqlite/sm-column))
+- **`total`은 `sum`과 같되 빈 묶음에서 0.0을 준다**
+
+## 가장 높았던 때
+
+```sql
+SELECT device, ts, max(temp) AS high FROM readings GROUP BY device;
+SELECT device, ts, avg(temp) AS avg FROM readings GROUP BY device;
+```
+
+```text
+device  ts          high
+------  ----------  ----
+node7   1796860060  21.7
+node9   1796860000  18.2
+device  ts          avg
+------  ----------  -----
+node7   1796860000  21.6
+node9   1796860000  18.15
+```
+
+- **`max`나 `min`과 함께 적은 다른 열은 그 값이 있던 행의 것이다**: 첫 결과의 `ts`는 가장 높았던 때입니다. SQLite만의 약속입니다. 다른 데이터베이스에서는 오류이거나 아무 행의 값입니다
+- **다른 함수와 함께면 아무 행의 것이다**: 둘째 결과의 `ts`는 평균과 아무 상관이 없습니다. 오류도 나지 않습니다. 묶지 않은 열을 결과에 적을 때에는 이것이 뜻이 있는 값인지를 따져 봅니다
+
+<Note>
+출력은 우분투 24.04의 `sqlite3` 3.45.1을 `-column -header`로 돌려 얻었습니다. 빈 묶음의 출력에는 `-nullvalue NULL`을 더했습니다. 시간마다 묶은 표의 값은 재어서 얻은 것이 아니라 식으로 만들어 넣은 것입니다. `sqlite3_column_double`이 `NULL`을 0.0으로 주는 것은 문서에서 읽은 것이고 이 쪽에서 돌려 보지는 않았습니다.
+{/* 확인 필요: sqlite3_column_double 이 NULL 에서 0.0 을 주는 것을 sm-column 을 쓸 때 돌려서 볼 것 */}
+</Note>
+
+## 정리
+
+- 모으는 함수는 `NULL`을 건너뛴다. `count(*)`만 행을 센다
+- `GROUP BY`로 장치마다, `ts / 3600`으로 시간마다 묶는다. `WHERE`는 묶기 전에, `HAVING`은 묶은 뒤에 거른다
+- 행이 없으면 `count`는 0, 나머지는 `NULL`이다. 개수를 먼저 본다
+
+## 참고 문서
+
+- [SQLite: Built-in Aggregate Functions](https://www.sqlite.org/lang_aggfunc.html)
+- [SQLite: SELECT](https://www.sqlite.org/lang_select.html)
+- [SQLite: Date And Time Functions](https://www.sqlite.org/lang_datefunc.html)

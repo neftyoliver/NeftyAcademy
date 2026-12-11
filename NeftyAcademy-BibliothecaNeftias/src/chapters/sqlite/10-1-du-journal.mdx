@@ -1,0 +1,170 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '롤백 저널: 고치기 전의 쪽을 옆 파일에 적기, 쓰다 죽은 뒤의 되살리기, 저널을 지우면 생기는 일';
+export const terms = [];
+
+SQLite는 전원이 언제 나가도 데이터베이스가 "트랜잭션 전"이거나 "트랜잭션 후"이고 그 사이의 모습이 아니게 합니다. 파일의 쪽 여러 개를 고치는 도중에 꺼질 수 있는데도 그렇습니다. 방법은 단순합니다. 쪽을 고치기 전에 원래 내용을 옆의 파일에 먼저 적어 둡니다. 그 파일이 롤백 저널이고, 이름은 데이터베이스 파일 이름에 `-journal`을 붙인 것입니다. 큰 트랜잭션의 한가운데에서 프로그램을 죽이고, 다시 열어 봅니다. 쓰는 쪽은 자식 프로세스로 띄워서 커밋 없이 끝내고, 부모가 그 뒤에 파일을 엽니다. 크기의 -1은 파일이 없다는 뜻입니다.
+
+```c nocheck pkg=sqlite3
+// Die in the middle of a large transaction, then see what the next program
+// to open the file finds.
+#define _POSIX_C_SOURCE 200809L
+#include <sqlite3.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static long size_of(const char *path)
+{
+    struct stat info;
+    return stat(path, &info) == 0 ? (long)info.st_size : -1;
+}
+
+static void report(const char *when)
+{
+    printf("%s: hot.db %ld bytes, hot.db-journal %ld bytes\n", when,
+           size_of("hot.db"), size_of("hot.db-journal"));
+    fflush(stdout);
+}
+
+static void ask(sqlite3 *db, const char *sql)
+{
+    sqlite3_stmt *query;
+    if (sqlite3_prepare_v2(db, sql, -1, &query, NULL) == SQLITE_OK &&
+        sqlite3_step(query) == SQLITE_ROW)
+        printf("  %s -> %s\n", sql, sqlite3_column_text(query, 0));
+    else
+        printf("  %s -> failed: %s\n", sql, sqlite3_errmsg(db));
+    sqlite3_finalize(query);
+}
+
+// The writer: commits 20000 rows, then dies while changing all of them.
+static void write_and_die(void)
+{
+    sqlite3 *db;
+    if (sqlite3_open("hot.db", &db) != SQLITE_OK)
+        _exit(1);
+    sqlite3_exec(db,
+                 "PRAGMA cache_size = 20;"   // a small cache, as on a board
+                 "CREATE TABLE readings (ts INTEGER, note TEXT);"
+                 "WITH RECURSIVE n(i) AS"
+                 " (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)"
+                 "INSERT INTO readings SELECT i, 'committed' FROM n;",
+                 NULL, NULL, NULL);
+    report("20000 rows stored ");
+    sqlite3_exec(db,
+                 "BEGIN;"
+                 "UPDATE readings SET note = 'changed, but never committed';",
+                 NULL, NULL, NULL);
+    report("inside transaction");
+    _exit(0);   // no COMMIT, no close: as if the program had been killed
+}
+
+int main(void)
+{
+    remove("hot.db");
+    remove("hot.db-journal");
+    pid_t writer = fork();
+    if (writer == 0)
+        write_and_die();
+    waitpid(writer, NULL, 0);
+
+    report("found on disk     ");
+    sqlite3 *db;
+    if (sqlite3_open("hot.db", &db) != SQLITE_OK)
+        return 1;
+    ask(db, "SELECT count(*) FROM readings WHERE note = 'committed'");
+    ask(db, "SELECT count(*) FROM readings WHERE note <> 'committed'");
+    ask(db, "PRAGMA integrity_check");
+    sqlite3_close(db);
+    report("after reading     ");
+    remove("hot.db");
+    return 0;
+}
+```
+
+```text
+20000 rows stored : hot.db 393216 bytes, hot.db-journal -1 bytes
+inside transaction: hot.db 778240 bytes, hot.db-journal 400912 bytes
+found on disk     : hot.db 778240 bytes, hot.db-journal 400912 bytes
+  SELECT count(*) FROM readings WHERE note = 'committed' -> 20000
+  SELECT count(*) FROM readings WHERE note <> 'committed' -> 0
+  PRAGMA integrity_check -> ok
+after reading     : hot.db 393216 bytes, hot.db-journal -1 bytes
+```
+
+## 쓰는 차례
+
+- **고칠 쪽의 원래 내용을 저널에 적는다**: 저널이 400,912바이트입니다. 이만 행을 모두 고쳤으니 데이터베이스의 쪽이 거의 다 들어갔습니다
+- **저널이 저장 장치에 내려간 뒤에 데이터베이스 파일을 고친다**: 차례가 중요합니다. 원래 내용이 안전해지기 전에는 본 파일을 건드리지 않습니다
+- **데이터베이스 파일이 내려간 뒤에 저널을 지운다**: 저널이 사라지는 순간이 커밋입니다. 파일 하나를 지우는 것은 되었거나 안 되었거나 둘 중 하나라서, 커밋도 그렇습니다
+- **예제는 커밋 전에 본 파일이 이미 바뀌었다**: 캐시를 작게 잡아서, 메모리에 다 들고 있지 못하고 중간에 내려 쓴 것입니다. 파일이 778,240바이트로 늘어 있습니다. 보드처럼 메모리가 적은 곳에서 큰 트랜잭션을 하면 이렇게 됩니다
+
+## 다시 열었을 때
+
+- **남아 있는 저널을 보고 원래대로 되돌린다**: 다음에 그 파일을 여는 연결이 첫 문장을 돌릴 때 저널의 쪽을 본 파일에 도로 써넣습니다. 고쳐진 행이 0이고, 파일이 393,216바이트로 돌아왔고, 저널이 사라졌습니다
+- **프로그램이 할 일은 없다**: 되살리는 코드를 짜지 않습니다. 그냥 엽니다
+- **읽기만 하려는 연결도 써야 한다**: 되돌리는 것은 쓰는 일입니다. 같은 파일을 `SQLITE_OPEN_READONLY`로 열어 질의하니 8로 실패했고 확장 코드가 776(`SQLITE_READONLY_ROLLBACK`)이었습니다. 쓸 수 있는 연결이 한 번 열어 주어야 합니다
+- **언제 죽었느냐에 따라 결과는 둘뿐이다**: 저널을 지우기 전이면 전부 되돌려지고, 지운 뒤면 전부 남습니다
+
+## 저널은 데이터베이스의 일부다
+
+같은 자리에서 죽인 뒤에, 다시 열기 전에 저널 파일을 지워 보았습니다.
+
+| 다시 열기 전에 | 보이는 행 | `PRAGMA integrity_check` |
+|---|---|---|
+| 아무것도 안 함 | 20,000 (모두 원래 값) | `ok` |
+| 저널을 지움 | 10,739 (원래 값 2,014, 고쳐진 값 8,725) | `Rowid ... out of order`가 수십 줄 |
+| `.db`만 다른 곳에 복사해 그것을 엶 | 10,739 | 같은 오류 |
+
+- **저널이 없으면 반쯤 고쳐진 파일이 그대로 데이터베이스가 된다**: 행의 절반이 사라졌고 나무가 어긋났습니다. 되돌릴 길이 없습니다
+- **"쓸데없어 보이는 파일"을 지우는 스크립트가 이 일을 한다**: 정리 스크립트, 백업 스크립트, 손으로 하는 `rm`이 모두 그렇습니다. `-journal`, `-wal`, `-shm`으로 끝나는 파일은 건드리지 않습니다
+- **`cp`로 `.db`만 복사한 것은 백업이 아니다**: 복사한 순간에 쓰는 중이었으면 위의 셋째 줄이 됩니다. 원래 파일은 멀쩡히 되살아나는데 복사본만 깨져 있어서, 되살려야 할 때에야 알게 됩니다([「백업 API」](#/read/sqlite/bk-api))
+- **파일 이름을 바꾸거나 옮길 때에도 같다**: 저널은 이름으로 짝을 찾습니다. 데이터베이스 파일만 옮기면 짝을 잃습니다
+
+## 저널에 드는 것
+
+| 한 일 | 저널의 크기 |
+|---|---|
+| 4.2MB 파일에 행 하나 넣기 | 4,616바이트 |
+| 같은 파일에서 행의 절반 고치기 | 4.2MB |
+
+- **고친 쪽의 수만큼 커진다**: 작은 트랜잭션에서는 쪽 하나 남짓입니다. 표 전체를 고치면 파일만큼 커집니다. 그만큼의 빈 자리가 같은 폴더에 있어야 합니다
+- **폴더에 쓸 수 있어야 한다**: 저널을 만들고 지우는 것은 폴더를 고치는 일입니다([「sqlite3_open_v2」](#/read/sqlite/cn-open))
+- **커밋 한 번에 동기화가 네 번이다**: 저널, 폴더, 저널, 데이터베이스의 차례입니다([「묶으면 빨라지는 이유」](#/read/sqlite/tx-speed))
+
+## 저널을 다루는 방식
+
+`PRAGMA journal_mode`로 바꿉니다. 행 하나를 넣는 커밋 한 번의 시스템 호출을 세었습니다.
+
+| 방식 | 커밋할 때 저널을 | 동기화 | 쓰기 |
+|---|---|---|---|
+| `DELETE` (기본) | 지움 | 4 | 10 |
+| `TRUNCATE` | 길이를 0으로 | 5 | 10 |
+| `PERSIST` | 머리만 지움 | 5 | 11 |
+| `MEMORY` | 메모리에만 둠 | 1 | 2 |
+| `OFF` | 만들지 않음 | 1 | 2 |
+| `WAL` | 다른 방식 | 1 | 2 |
+
+- **`MEMORY`와 `OFF`는 빠르지만 지켜 주지 않는다**: 저널이 디스크에 없으니, 쓰는 도중에 꺼지면 위의 표의 둘째 줄이 됩니다. `OFF`는 `ROLLBACK`도 못 합니다. 잃어도 되는 임시 데이터베이스에만 씁니다
+- **`TRUNCATE`와 `PERSIST`는 파일을 만들고 지우는 일을 아끼려는 것이다**: 여기 리눅스의 ext4에서는 동기화가 오히려 한 번 많았습니다. 파일 시스템에 따라 다르니 재 보고 고릅니다
+- **`WAL`은 저널을 거꾸로 쓴다**: 원래 내용을 옆에 적는 대신 새 내용을 옆에 적습니다. 보드에서는 대개 이쪽을 씁니다([「WAL」](#/read/sqlite/du-wal))
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. 저널을 지우는 경우와 `.db`만 복사하는 경우, 읽기 전용으로 여는 경우는 쓰는 쪽과 여는 쪽을 따로 띄워 돌려 보았습니다. 쓰는 쪽을 `_exit`로 끝낸 것이라 운영체제는 살아 있었고, 이미 쓴 것은 모두 디스크에 갔습니다. 진짜 정전에서는 저널조차 다 내려가지 못한 때에 꺼질 수 있는데, 그때를 위한 것이 저널을 먼저 동기화하는 차례입니다. 그것은 여기서 시험하지 못했습니다([「정전 시험」](#/read/sqlite/du-power)). 시스템 호출은 `strace`로 백 번의 커밋을 세어 나눈 것입니다.
+{/* 확인 필요: 실제 전원 차단으로 같은 시험을 할 것. TRUNCATE·PERSIST 의 동기화 수를 f2fs 나 SD 카드의 ext4 에서도 셀 것 */}
+</Note>
+
+## 정리
+
+- 쪽을 고치기 전에 원래 내용을 `-journal` 파일에 적는다. 쓰다가 죽으면 다음에 여는 연결이 그것으로 되돌린다
+- 저널 파일은 데이터베이스의 일부다. 지우거나, `.db`만 복사하거나 옮기면 데이터베이스가 깨진다
+- 저널은 고친 쪽의 수만큼 커진다. 같은 폴더에 그만큼의 자리와 쓸 권한이 있어야 한다
+
+## 참고 문서
+
+- [SQLite: Atomic Commit In SQLite](https://www.sqlite.org/atomiccommit.html)
+- [SQLite: Temporary Files Used By SQLite](https://www.sqlite.org/tempfiles.html)
+- [SQLite: How To Corrupt An SQLite Database File](https://www.sqlite.org/howtocorrupt.html)
+- [SQLite: PRAGMA journal_mode](https://www.sqlite.org/pragma.html)

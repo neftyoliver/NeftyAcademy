@@ -1,0 +1,256 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Protobuf: 이름과 타입은 .proto에 두고 번호와 값만 싣기. 바이트 읽는 법, 모르는 필드, 잘린 메시지';
+export const terms = [];
+
+CBOR과 MessagePack의 메시지는 스스로를 설명합니다. 이름이 실려 있고, 값마다 타입이 적혀 있습니다. Protobuf는 그 설명을 메시지 밖으로 뺍니다. 어떤 필드가 있고 타입이 무엇인지를 `.proto` 파일에 적어 양쪽이 나눠 갖고, 선에는 필드의 번호와 값만 싣습니다.
+
+```text
+syntax = "proto3";
+
+message Reading {
+  string device = 1;
+  double temp = 2;
+  uint32 seq = 3;
+}
+```
+
+보통은 이 파일에서 도구가 코드를 만들어 줍니다. 여기서는 바이트가 어떻게 생겼는지 보려고 손으로 적고 읽습니다. cJSON은 쓰지 않습니다. 나무가 아니라 구조체와 바로 오갑니다.
+
+```c
+// A reading as Protobuf: write the bytes by hand, read them back, skip the unknown.
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// message Reading { string device = 1; double temp = 2; uint32 seq = 3; }
+typedef struct {
+    char device[16];
+    double temp;
+    uint32_t seq;
+} reading;
+
+typedef struct {
+    uint8_t data[64];
+    size_t used;
+    bool failed;
+} bytes;
+
+static void put(bytes *b, const void *src, size_t n)
+{
+    if (b->failed || n > sizeof b->data - b->used) {
+        b->failed = true;
+        return;
+    }
+    memcpy(b->data + b->used, src, n);
+    b->used += n;
+}
+
+// 7 bits to a byte, low bits first; the top bit says "more follows".
+static void varint(bytes *b, uint64_t n)
+{
+    do {
+        uint8_t byte = (uint8_t)(n & 0x7f) | (n > 0x7f ? 0x80 : 0);
+        put(b, &byte, 1);
+        n >>= 7;
+    } while (n > 0);
+}
+
+// Every field starts with (number << 3 | wire type). A zero value is left out.
+static void encode(bytes *b, const reading *r)
+{
+    if (r->device[0] != '\0') {
+        varint(b, 1 << 3 | 2); // wire type 2: a length, then that many bytes
+        varint(b, strlen(r->device));
+        put(b, r->device, strlen(r->device));
+    }
+    if (r->temp != 0) {
+        uint64_t bits;
+        memcpy(&bits, &r->temp, 8);
+        uint8_t le[8];
+        for (int i = 0; i < 8; i++)
+            le[i] = (uint8_t)(bits >> (8 * i));
+        varint(b, 2 << 3 | 1); // wire type 1: 8 bytes, low byte first
+        put(b, le, 8);
+    }
+    if (r->seq != 0) {
+        varint(b, 3 << 3 | 0); // wire type 0: a varint
+        varint(b, r->seq);
+    }
+}
+
+typedef struct {
+    const uint8_t *at, *end;
+} reader;
+
+static bool read_varint(reader *r, uint64_t *n)
+{
+    *n = 0;
+    for (int shift = 0; shift < 64 && r->at < r->end; shift += 7) {
+        uint8_t byte = *r->at++;
+        *n |= (uint64_t)(byte & 0x7f) << shift;
+        if ((byte & 0x80) == 0)
+            return true;
+    }
+    return false; // ran off the end, or longer than ten bytes
+}
+
+static bool decode(const uint8_t *data, size_t size, reading *out)
+{
+    reader r = {data, data + size};
+    *out = (reading){0}; // a field that is not sent keeps its zero value
+    while (r.at < r.end) {
+        uint64_t key, n = 0;
+        if (!read_varint(&r, &key))
+            return false;
+        unsigned field = (unsigned)(key >> 3), wire = key & 7;
+        if (wire == 0) {
+            if (!read_varint(&r, &n))
+                return false;
+            if (field == 3)
+                out->seq = (uint32_t)n;
+            continue;
+        }
+        // The other wire types carry a size: fixed, or sent in front as a varint.
+        if (wire == 1)
+            n = 8;
+        else if (wire == 5)
+            n = 4;
+        else if (wire != 2 || !read_varint(&r, &n))
+            return false; // 3 and 4 are the old "groups"; 6 and 7 do not exist
+        if (n > (uint64_t)(r.end - r.at))
+            return false;
+        if (field == 1 && wire == 2) {
+            if (n >= sizeof out->device)
+                return false;
+            memcpy(out->device, r.at, (size_t)n);
+        } else if (field == 2 && wire == 1) {
+            uint64_t bits = 0;
+            for (int i = 7; i >= 0; i--)
+                bits = bits << 8 | r.at[i];
+            memcpy(&out->temp, &bits, 8);
+        }
+        r.at += n; // known or not, step over it
+    }
+    return true;
+}
+
+static void show(const char *label, const uint8_t *data, size_t size)
+{
+    reading r;
+    printf("%-9s %2zu bytes  ", label, size);
+    for (size_t i = 0; i < size; i++)
+        printf("%02x", data[i]);
+    if (decode(data, size, &r))
+        printf("\n          -> device \"%s\", temp %.1f, seq %u\n", r.device,
+               r.temp, (unsigned)r.seq);
+    else
+        printf("\n          -> rejected\n");
+}
+
+int main(void)
+{
+    reading first = {"node7", 21.5, 12}, later = {"node7", 21.5, 300};
+    reading zero = {"node7", 0, 0};
+    bytes a = {0}, b = {0}, c = {0};
+    encode(&a, &first);
+    encode(&b, &later);
+    encode(&c, &zero);
+    show("seq 12", a.data, a.used);
+    show("seq 300", b.data, b.used);
+    show("zeros", c.data, c.used);
+
+    // From a newer sender: seq first, then a field 4 (4 bytes) and a field 5 (text)
+    // that this reader has never heard of.
+    static const uint8_t newer[] = {
+        0x18, 0x0d,                         // 3: 13
+        0x25, 0xa4, 0x70, 0x6d, 0x40,       // 4: four bytes
+        0x0a, 0x05, 'n', 'o', 'd', 'e', '7', // 1: "node7"
+        0x2a, 0x02, 'o', 'k',               // 5: "ok"
+        0x11, 0, 0, 0, 0, 0, 0, 0x36, 0x40, // 2: 22.0
+    };
+    show("newer", newer, sizeof newer);
+    show("cut by 1", a.data, a.used - 1);
+    show("cut by 2", a.data, a.used - 2);
+    return 0;
+}
+```
+
+```text
+seq 12    18 bytes  0a056e6f646537110000000000803540180c
+          -> device "node7", temp 21.5, seq 12
+seq 300   19 bytes  0a056e6f64653711000000000080354018ac02
+          -> device "node7", temp 21.5, seq 300
+zeros      7 bytes  0a056e6f646537
+          -> device "node7", temp 0.0, seq 0
+newer     27 bytes  180d25a4706d400a056e6f6465372a026f6b110000000000003640
+          -> device "node7", temp 22.0, seq 13
+cut by 1  17 bytes  0a056e6f64653711000000000080354018
+          -> rejected
+cut by 2  16 bytes  0a056e6f646537110000000000803540
+          -> device "node7", temp 21.5, seq 0
+```
+
+## 바이트 읽기
+
+| 바이트 | 뜻 |
+|---|---|
+| `0a` | 1번 필드, 꼴 2: 길이와 바이트들 |
+| `05 6e 6f 64 65 37` | 길이 5, `node7` |
+| `11` | 2번 필드, 꼴 1: 8바이트 |
+| `00 00 00 00 00 80 35 40` | 21.5, 낮은 바이트부터 |
+| `18` | 3번 필드, 꼴 0: varint |
+| `0c` | 12 |
+
+- **필드마다 앞에 `번호 << 3 | 꼴`이 온다**: 이름은 어디에도 없습니다. 같은 측정값이 JSON으로 39바이트, CBOR로 33바이트, 여기서는 18바이트입니다
+- **varint는 7비트씩 끊어 적는다**: 127까지는 한 바이트입니다. 300은 `ac 02` 두 바이트가 됐습니다. 작은 수가 많을수록 줄어듭니다
+- **0인 값은 적지 않는다**: 셋째 줄에서 온도와 번호가 빠져 7바이트입니다. 읽는 쪽은 "0이 왔다"와 "안 왔다"를 가릴 수 없습니다. 가려야 하는 필드에는 `.proto`에서 `optional`을 붙입니다
+
+## 모르는 필드와 순서
+
+- **모르는 번호는 건너뛴다**: 넷째 줄은 4번과 5번이 더 든 메시지입니다. 꼴이 길이를 알려 주므로 뜻을 몰라도 넘어갈 수 있습니다. 옛 프로그램이 새 메시지를 읽는 길이 이것입니다([「버전과 스키마」](#/read/mosquitto/pl-schema))
+- **순서를 믿지 않는다**: 넷째 줄은 3번이 맨 앞에 옵니다. 읽는 쪽은 번호를 보고 자리를 찾습니다
+- **번호가 곧 약속이다**: 이름은 바꿔도 되지만 번호와 타입은 못 바꿉니다
+
+## 잘린 메시지
+
+- **끝을 알리는 표시가 없다**: 메시지 전체의 길이도, 닫는 괄호도 없습니다. 바이트가 끝나면 메시지가 끝난 것입니다
+- **필드 사이에서 잘리면 모른다**: 2바이트를 자른 마지막 줄은 틀린 데 없는 메시지로 읽혔고 번호가 0이 됐습니다. 1바이트를 자른 것은 값이 없어 거절됐습니다
+- **길이는 바깥에서 지킨다**: MQTT나 길이를 앞에 붙인 틀처럼 메시지의 경계를 알려 주는 것 위에 실어 보냅니다. 흐르는 바이트 위에 그대로 이어 붙이지 않습니다
+
+## JSON과 견주어
+
+- **구조체와 오가는 코드가 필요 없어진다**: 도구가 `.proto`에서 구조체와 읽고 쓰는 함수를 만들어 줍니다. 손으로 적던 [「구조체로」](#/read/cjson/mp-to-struct)와 [「구조체에서」](#/read/cjson/mp-from-struct)의 일입니다. C에서는 nanopb와 protobuf-c가 그 일을 합니다
+- **타입까지만 본다**: 범위는 여전히 내가 봅니다([「범위」](#/read/cjson/vl-range))
+- **눈으로 읽을 수 없다**: `.proto`가 있어야 뜻을 압니다. 없이 보면 번호와 날것의 값뿐입니다
+
+```sh
+protoc --decode=Reading reading.proto < reading.pb
+protoc --decode_raw < reading.pb
+```
+
+```text
+device: "node7"
+temp: 21.5
+seq: 12
+1: "node7"
+2: 0x4035800000000000
+3: 12
+```
+
+<Note>
+보기는 우분투 24.04의 GCC 14와 clang 18로 주소 검사기를 켜고 지어 돌렸습니다. 손으로 적은 바이트는 `protoc` 3.21.12의 `--encode`가 낸 것과 세 경우 모두 같았고, 넷째 줄의 바이트는 4번과 5번 필드를 더한 `.proto`로 `--decode`했을 때 뜻대로 읽혔습니다. `reading.pb`는 첫 줄의 16진수를 `xxd -r -p`로 되돌린 파일입니다. nanopb와 protobuf-c는 돌려 보지 않았습니다.
+{/* 확인 필요: nanopb 로 같은 .proto 에서 C 코드를 만들어 이 바이트와 맞는지 볼 것. 지은 크기도 잴 것 */}
+</Note>
+
+## 정리
+
+- Protobuf는 이름과 타입을 `.proto`에 두고, 선에는 `번호 << 3 | 꼴`과 값만 싣는다
+- 모르는 번호는 건너뛰고 순서를 믿지 않는다. 0인 값은 실리지 않는다
+- 메시지에 끝 표시가 없다. 필드 사이에서 잘린 것은 알 수 없으므로 길이를 바깥에서 지킨다
+
+## 참고 문서
+
+- [Protocol Buffers: Encoding](https://protobuf.dev/programming-guides/encoding/)
+- [Protocol Buffers: Language Guide (proto 3)](https://protobuf.dev/programming-guides/proto3/)
+- [nanopb](https://github.com/nanopb/nanopb)

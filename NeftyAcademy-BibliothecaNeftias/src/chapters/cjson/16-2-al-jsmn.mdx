@@ -1,0 +1,133 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'jsmn: 나무를 만들지 않고 글 위의 자리만 적는 토큰, 할당 없이 읽기, 내 몫으로 남는 일';
+export const terms = ['jsmn_parse', 'jsmn_init', 'jsmntok_t', 'JSMN_STRICT', 'JSMN_PARENT_LINKS'];
+
+cJSON은 값마다 메모리를 잡아 나무를 만듭니다. 44바이트짜리 측정값 하나에 여덟 조각, 282바이트를 달라고 합니다([「메모리」](#/read/cjson/lm-memory)). 힙이 없거나, 있어도 쓰고 싶지 않은 곳에서는 이것이 걸립니다. jsmn은 반대쪽 끝에 있습니다. 아무것도 잡지 않고 아무것도 베끼지 않습니다. 글을 한 번 훑어, 값마다 "어디서 어디까지가 무슨 종류"인지만 내가 준 배열에 적습니다. 이 한 칸을 토큰이라고 부릅니다.
+
+```c nocheck nocompile
+// Find one value in a reading with jsmn: no allocation, tokens point into the text.
+#include "jsmn.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Is this token a string holding exactly this name?
+static bool is_name(const char *text, const jsmntok_t *tok, const char *name)
+{
+    size_t len = (size_t)(tok->end - tok->start);
+    return tok->type == JSMN_STRING && strlen(name) == len &&
+           memcmp(text + tok->start, name, len) == 0;
+}
+
+// How many tokens does the value at tok take, itself included?
+static int span(const jsmntok_t *tok)
+{
+    int used = 1;
+    for (int i = 0; i < tok->size; i++)
+        used += span(tok + used);
+    return used;
+}
+
+int main(void)
+{
+    const char *text = "{\"device\": \"node7\", \"temp\": 21.5, \"seq\": 12}";
+    jsmn_parser parser;
+    jsmntok_t tok[16]; // all the memory jsmn will use
+
+    jsmn_init(&parser);
+    int count = jsmn_parse(&parser, text, strlen(text), tok, 16);
+    if (count < 1 || tok[0].type != JSMN_OBJECT) {
+        printf("not an object: %d\n", count);
+        return 1;
+    }
+    for (int i = 0; i < count; i++) {
+        const jsmntok_t *t = &tok[i];
+        printf("%d: type %d, %2d..%2d, size %d  %.*s\n", i, t->type, t->start,
+               t->end, t->size, t->end - t->start, text + t->start);
+    }
+
+    // Walk the names of the top object. A name's size is 1: its value.
+    int at = 1;
+    for (int n = 0; n < tok[0].size && at + 1 < count; n++) {
+        const jsmntok_t *name = &tok[at], *value = &tok[at + 1];
+        char buf[32];
+        int len = value->end - value->start;
+        if (is_name(text, name, "temp") && value->type == JSMN_PRIMITIVE &&
+            len < (int)sizeof buf) {
+            memcpy(buf, text + value->start, (size_t)len);
+            buf[len] = '\0'; // strtod needs the 0 that the text does not have here
+            char *end;
+            double temp = strtod(buf, &end);
+            if (end != buf && *end == '\0')
+                printf("temp = %.1f\n", temp);
+        }
+        at += span(name);
+    }
+    return 0;
+}
+```
+
+```text
+0: type 1,  0..44, size 3  {"device": "node7", "temp": 21.5, "seq": 12}
+1: type 4,  2.. 8, size 1  device
+2: type 4, 12..17, size 0  node7
+3: type 4, 21..25, size 1  temp
+4: type 8, 28..32, size 0  21.5
+5: type 4, 35..38, size 1  seq
+6: type 8, 41..43, size 0  12
+temp = 21.5
+```
+
+토큰은 일곱 개입니다. 타입의 수는 1이 객체, 2가 배열, 4가 문자열, 8이 그 밖의 값입니다. 그 뒤가 글 안에서의 자리, `size`, 그리고 그 자리의 글입니다.
+
+## 토큰
+
+- **토큰은 수 넷이다**: 타입, 시작, 끝, `size`입니다. 64비트에서도 16바이트입니다. 이 글을 읽는 데 든 메모리는 스택의 112바이트가 전부입니다
+- **자리는 글 안의 번호다**: `start`는 첫 글자, `end`는 마지막 글자의 다음입니다. 문자열은 따옴표를 뺀 안쪽입니다
+- **값은 글에 그대로 있다**: 토큰은 가리키기만 합니다. 그래서 토큰을 쓰는 동안 글이 살아 있어야 합니다
+- **`size`는 바로 아래에 딸린 것의 수다**: 배열은 값의 수, 객체는 이름의 수입니다. 이름에는 그 값이 딸려서 1이 됩니다
+- **순서는 글에 나온 순서다**: 그릇 다음에 그 안의 것들이 이어집니다. 값 하나를 건너뛰려면 그 밑에 딸린 토큰을 모두 세어야 합니다. 보기의 `span`이 그 일을 합니다
+- **종류는 넷뿐이다**: 수, `true`, `false`, `null`은 한 종류로 묶여 있습니다. 첫 글자를 보고 가립니다
+
+## 부르는 법
+
+- **함수가 둘이다**: `jsmn_init`이 읽는 자리를 처음으로 돌리고, `jsmn_parse`가 읽습니다
+- **돌려주는 것은 쓴 토큰의 수다**: 음수면 오류입니다. `JSMN_ERROR_NOMEM`(-1)은 토큰이 모자람, `JSMN_ERROR_INVAL`(-2)은 글이 틀림, `JSMN_ERROR_PART`(-3)는 글이 덜 옴입니다
+- **토큰 자리에 `NULL`을 주면 세기만 한다**: 몇 개가 필요한지 먼저 알아볼 수 있습니다. 다만 이때에는 괄호의 짝을 보지 않습니다. `[1, 2}`는 읽으면 -2인데 세기만 하면 3이 옵니다
+- **글이 덜 왔으면 이어서 부를 수 있다**: -3을 받은 뒤에 같은 파서에 더 긴 글을 주고 다시 부르면 멈춘 곳부터 이어 읽습니다. 소켓에서 조금씩 받을 때 씁니다
+- **이어 읽을 때에는 `JSMN_STRICT`를 켠다**: 기본으로는 수가 끊긴 자리에서 둘로 나뉩니다. `21.5`의 가운데에서 끊긴 글을 먼저 주고 이어서 전체를 주었더니 토큰이 여덟 개가 되고 `21`과 `.5`가 따로 나왔습니다. `JSMN_STRICT`를 정하면 값 뒤에 쉼표나 괄호가 올 때까지 그 값을 끝난 것으로 치지 않아서 일곱 개입니다
+- **헤더 하나가 전부다**: `jsmn.h`에 구현까지 들어 있습니다. 여러 파일에서 쓸 때에는 한 파일을 뺀 나머지에서 `JSMN_HEADER`를 먼저 정해 선언만 받습니다. `JSMN_STATIC`은 함수를 그 파일 안으로 가둡니다
+
+## 내 몫으로 남는 일
+
+- **이름은 바이트로 견준다**: 길이를 먼저 보고 `memcmp`로 견줍니다. 토큰은 0으로 끝나지 않습니다
+- **수는 내가 바꾼다**: 자리를 잘라 `strtod`나 `strtol`에 줍니다. 끝에 0이 없으므로 보기처럼 작은 버퍼에 옮기거나 길이를 받는 함수를 씁니다
+- **이스케이프를 풀어 주지 않는다**: `\n`과 `é`가 글에 적힌 그대로 남습니다. 푼 글이 필요하면 직접 풉니다([「이스케이프」](#/read/cjson/sg-escape))
+- **검사가 느슨하다**: 돌려 보니 기본으로는 `[tru]`, `[12abc]`, `[012]`, 쉼표가 빠진 `[1 2]`, 끝에 쉼표가 남은 `[1, 2,]`, 콜론이 빠진 객체, 따옴표 없는 이름, 문자열 안의 날 탭과 줄 바꿈, 깨진 UTF-8, 값 뒤에 남은 글을 모두 받았습니다. 거절한 것은 짝이 안 맞는 괄호와 `\q` 같은 없는 이스케이프(-2), 닫히지 않은 글(-3)입니다
+- **`JSMN_STRICT`는 조금만 죈다**: 콜론이 빠진 객체와 따옴표 없는 이름을 -2로 거절하고, 값 뒤에 남은 글에는 -3을 줍니다. `[tru]`, `[12abc]`, `[012]`, 빠진 쉼표, 제어 글자, 깨진 UTF-8은 여전히 받습니다. 밖에서 온 글이면 꺼낸 값을 스스로 살펴야 합니다([「믿을 수 없는 입력」](#/read/cjson/vl-untrusted))
+- **깊이의 한계가 없다**: 한계는 토큰의 수가 대신합니다. 천 겹으로 싼 배열을 토큰 천 개로 읽었습니다. 토큰이 모자라면 -1입니다
+- **위로 올라가는 길은 따로 켠다**: `JSMN_PARENT_LINKS`를 정하면 토큰마다 부모의 번호가 붙습니다. 토큰이 20바이트가 됩니다
+
+## 언제 쓰나
+
+- **힙 없이 읽어야 할 때**: 마이크로컨트롤러, 부트로더, 인터럽트 가까이의 코드입니다
+- **큰 글에서 몇 가지만 꺼낼 때**: 글의 수십 배가 아니라 토큰 수만큼만 듭니다
+- **짓고 찍는 기능은 없다**: 읽기만 합니다. 보낼 글은 `snprintf`로 짓거나 다른 라이브러리로 짓습니다
+- **라즈베리파이처럼 메모리가 넉넉한 곳에서는 cJSON이 편하다**: 이름으로 찾기, 타입 확인, 문자열 풀기를 스스로 적지 않아도 됩니다
+
+<Note>
+공식 저장소의 `jsmn.h`(master, 커밋 25647e6, 2021년 10월)를 받아 GCC 14와 clang 18로 지어 돌린 출력입니다. 주소와 정의되지 않은 동작을 보는 검사기를 켜고도 돌렸습니다. 느슨하게 받는 것들, `JSMN_STRICT`에서 달라지는 것, 끊긴 수가 나뉘는 것, `JSMN_HEADER`와 `JSMN_STATIC`으로 두 파일에서 쓰는 것은 따로 돌려 보았습니다. 토큰은 16바이트, `JSMN_PARENT_LINKS`를 정하면 20바이트였고, x86-64에서 `-Os`로 지은 jsmn의 코드는 1,210바이트였습니다. jsmn은 판 번호를 헤더에 적지 않습니다. 저장소에는 v1.1.0이라는 꼬리표가 있습니다. 이 블록은 책을 짓는 곳에 jsmn이 없어서 컴파일 검사에서 빼 두었습니다.
+{/* 확인 필요: ARM(라즈베리파이, Cortex-M)에서 지은 크기를 잴 것. v1.1.0 꼬리표의 헤더와 master 가 여기서 본 동작에서 다른지는 보지 않았다 */}
+</Note>
+
+## 정리
+
+- jsmn은 값마다 종류와 자리만 적은 토큰을 내가 준 배열에 채운다. 메모리를 잡지 않는다
+- 이름 견주기, 수 바꾸기, 이스케이프 풀기, 값 건너뛰기는 내가 적는다
+- 검사가 느슨하고 읽기만 한다. 힙이 없는 곳과 큰 글에서 조금만 꺼낼 때 쓴다
+
+## 참고 문서
+
+- [jsmn: README](https://github.com/zserge/jsmn)
+- [jsmn: jsmn.h](https://github.com/zserge/jsmn/blob/master/jsmn.h)

@@ -1,0 +1,115 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '용량 가늠: 표마다 차지한 바이트 재기, 한 행의 크기, 하루치와 일 년치 셈, 넘지 못할 크기 정하기';
+export const terms = [];
+
+카드를 고르기 전에, 보관 기간을 정하기 전에 셈을 해 봅니다. 셈은 간단합니다. 한 행의 바이트에 하루의 행 수와 날 수를 곱하고, SQLite가 곁에 두는 파일들을 더합니다. 한 행의 바이트는 어림하지 말고 잽니다.
+
+아래 보기의 파일에는 다섯 장치가 일 분마다 보낸 열흘치와 그것을 시간별로 줄인 표가 들어 있습니다.
+
+```sql
+SELECT name, count(*) AS pages, sum(pgsize) AS bytes,
+       sum(ncell) AS cells, sum(unused) AS unused_bytes
+FROM dbstat
+GROUP BY name
+ORDER BY bytes DESC;
+```
+
+```text
+name                        pages  bytes    cells  unused_bytes
+--------------------------  -----  -------  -----  ------------
+readings                    323    1323008  72000  109536
+hourly                      9      36864    1200   9400
+sqlite_schema               1      4096     4      3384
+sqlite_autoindex_devices_1  1      4096     5      4029
+devices                     1      4096     5      4028
+```
+
+- **`dbstat`는 쪽마다 한 행을 돌려주는 가상 표다**: 이름으로 묶으면 표와 인덱스마다의 쪽 수와 바이트가 나옵니다
+- **컴파일 옵션이 있어야 한다**: `SQLITE_ENABLE_DBSTAT_VTAB`입니다. 우분투의 패키지에는 들어 있고 소스를 그대로 지은 것에는 없습니다([「컴파일 옵션」](#/read/sqlite/st-options)). 없으면 `PRAGMA page_count`에 `PRAGMA page_size`를 곱해 파일 전체만 봅니다
+- **`unused`는 쪽 안에 남은 빈 자리다**: `readings`는 8%가 비어 있습니다. 쪽이 꽉 차지 않는 만큼 어림보다 커집니다
+- **`sqlite_autoindex_devices_1`은 `UNIQUE`가 만든 인덱스다**: 적지 않은 인덱스도 자리를 차지합니다([「제약」](#/read/sqlite/sc-constraints))
+
+```sql
+SELECT (SELECT sum(pgsize) FROM dbstat WHERE name = 'readings') * 1.0
+       / (SELECT count(*) FROM readings) AS bytes_per_reading,
+       (SELECT sum(pgsize) FROM dbstat WHERE name = 'hourly') * 1.0
+       / (SELECT count(*) FROM hourly) AS bytes_per_hourly_row;
+```
+
+```text
+bytes_per_reading  bytes_per_hourly_row
+-----------------  --------------------
+18.3751111111111   30.72
+```
+
+## 한 행의 크기
+
+- **값의 바이트에 열마다 하나, 행마다 넷쯤을 더한다**: `readings`의 한 행은 시각 4, 장치 1, 온도 2, 습도 2로 값이 아홉 바이트이고, 열 넷과 행의 머리를 더하면 열일곱입니다. 잰 값은 18.4였습니다. 쪽의 빈 자리 때문입니다
+- **정수는 크기에 따라 다르다**: 0과 1은 0바이트, 127까지 1, 32,767까지 2, 8,388,607까지 3, 21억까지 4, 그 위로 6과 8입니다. 실수는 8, 글자와 BLOB은 길이만큼입니다
+- **장치 수에 따라서도 달라진다**: 장치가 쉰 개일 때는 19.4였습니다. 어림은 어림으로 두고, 실제와 같은 값을 만 행쯤 넣어 재는 것이 가장 확실합니다
+
+## 하루치와 일 년치
+
+장치 쉰 개가 십 초마다 보내면 하루에 432,000행입니다. 줄인 표는 하루에 1,200행입니다.
+
+| 표 | 하루 | 삼십 일 | 일 년 |
+|---|---|---|---|
+| `readings`, 한 행 19.4바이트 | 8.4MB | 251MB | 3.1GB |
+| `hourly`, 한 행 30.7바이트 | 0.04MB | 1.1MB | 13MB |
+
+- **원래 행은 기간을 정하고, 줄인 표는 계속 둔다**: 삼십 일치 원래 행에 십 년치 시간별 표를 더해도 400MB가 안 됩니다([「줄여서 보관」](#/read/sqlite/ts-rollup))
+- **주기를 늘리면 그대로 줄어든다**: 십 초를 일 분으로 하면 여섯 분의 일입니다. 필요한 것보다 자주 재고 있지 않은지 먼저 봅니다
+
+## 곁에 두는 것
+
+- **WAL 파일**: 기본으로 천 쪽, 4MB쯤까지 자란 뒤에 체크포인트가 돕니다. 데이터가 3.6MB일 때 `-wal`이 4.1MB였습니다. 오래 읽는 연결이 있으면 그보다 훨씬 커집니다([「WAL」](#/read/sqlite/du-wal))
+- **`-shm` 파일**: 32KB였습니다
+- **임시 파일**: 인덱스 없는 정렬, `CREATE INDEX`, `VACUUM`이 만듭니다([「임시 파일」](#/read/sqlite/fl-tmp))
+- **`VACUUM`을 돌릴 것이면 파일만큼 더**: 돌리지 않기로 하면 이 자리는 필요 없습니다([「오래된 것 지우기」](#/read/sqlite/ts-retention))
+- **백업을 같은 카드에 둘 것이면 그만큼 더**: 뒤의 장에서 다룹니다([「백업 API」](#/read/sqlite/bk-api))
+
+## 넘지 못할 크기 정하기
+
+```sql
+PRAGMA max_page_count = 400;
+INSERT INTO readings
+SELECT ts + 10 * 86400, device, temp, hum FROM readings;
+SELECT count(*) AS n, (SELECT page_count FROM pragma_page_count) AS pages
+FROM readings;
+```
+
+```text
+max_page_count
+--------------
+400
+Runtime error near line 2: database or disk is full (13)
+n      pages
+-----  -----
+72000  335
+```
+
+- **`PRAGMA max_page_count`는 파일이 넘지 못할 쪽 수다**: 335쪽인 파일에 400을 주고 72,000행을 더 넣으려 하자 13(`SQLITE_FULL`)이 왔습니다. 문장 전체가 되돌려져 행 수와 쪽 수가 그대로입니다
+- **트랜잭션 안에서 13을 받으면 트랜잭션이 통째로 되돌려진다**: C로 돌려 보니 `sqlite3_get_autocommit`이 1로 돌아와 있었고, 들어간 행은 그 앞의 커밋까지였습니다. 다시 `BEGIN`부터 합니다([「되돌리기」](#/read/sqlite/tx-rollback))
+- **꽉 찬 뒤에도 지울 수는 있다**: 가장 오래된 십분의 일을 지우자 98쪽이 비었고 21,000행이 더 들어갔습니다. "13을 받으면 오래된 것을 지우고 다시 넣는다"를 프로그램에 넣어 둘 수 있습니다
+- **연결마다 준다**: 파일에 남지 않습니다. 새로 연 연결에서는 기본값인 4,294,967,294였습니다. 쓰는 프로그램이 열 때마다 줍니다
+- **지금 크기보다 작게는 줄 수 없다**: 같은 파일에 300을 주자 335가 돌아왔습니다
+- **카드가 정말 꽉 차기 전에 이 한도에 먼저 닿게 한다**: 파일 시스템이 꽉 차면 SQLite만이 아니라 로그도, 다른 프로그램도 함께 멈춥니다
+
+<Note>
+SQL 보기들은 우분투 24.04(패키지의 3.45.1)와 맥(소스로 지은 3.45.1에 `dbstat`를 켠 것)에서 같은 출력을 냈습니다. 한도에 닿는 시험은 C로 따로 짜서 WAL과 롤백 저널 두 모드로 두 곳에서 돌렸고 결과가 같았습니다. 한 행의 크기를 어림하는 규칙은 파일 형식 문서의 것을 간추린 것이고, 잰 값과 맞는지는 이 표들로만 보았습니다. 파일 시스템이 실제로 꽉 찼을 때 SQLite가 무엇을 돌려주는지는 해 보지 못했습니다. SD 카드가 적힌 용량만큼 쓸 수 있는지, 얼마나 쓰면 닳는지도 여기서는 잴 수 없습니다.
+{/* 확인 필요: 꽉 찬 파일 시스템에서의 SQLITE_FULL 과 SQLITE_IOERR. 라즈베리파이 SD 카드의 실제 쓸 수 있는 용량 */}
+</Note>
+
+## 정리
+
+- 한 행의 바이트는 실제 같은 값을 넣어 잰다. `dbstat`가 있으면 표마다, 없으면 쪽 수에 쪽 크기를 곱해 본다
+- 하루의 행 수와 날 수를 곱하고, WAL과 임시 파일과 백업의 자리를 더한다
+- `PRAGMA max_page_count`로 한도를 정해 두면 넘을 때 13이 온다. 연결마다 주고, 13을 받으면 오래된 것을 지운다
+
+## 참고 문서
+
+- [SQLite: The DBSTAT Virtual Table](https://www.sqlite.org/dbstat.html)
+- [SQLite: Database File Format](https://www.sqlite.org/fileformat2.html)
+- [SQLite: PRAGMA max_page_count, journal_size_limit](https://www.sqlite.org/pragma.html)
+- [SQLite: Limits In SQLite](https://www.sqlite.org/limits.html)

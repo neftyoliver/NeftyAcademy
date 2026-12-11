@@ -1,0 +1,160 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Jansson: 정수와 실수를 가르는 수, 해시 표로 된 객체, 참조 횟수, 한 번에 꺼내는 json_unpack';
+export const terms = ['json_loads', 'json_unpack_ex', 'json_pack', 'json_decref', 'json_int_t'];
+
+cJSON이 맞지 않는 일이 있습니다. 큰 정수를 그대로 지켜야 하거나, 이름이 많은 객체에서 자주 찾거나, 받은 글을 더 엄하게 가려야 할 때입니다. C에서 그다음으로 널리 쓰이는 것이 Jansson입니다. 데비안과 우분투, 라즈베리파이 OS에 패키지(`libjansson-dev`)가 있고, 사용권은 cJSON과 같은 MIT입니다. 같은 측정값을 Jansson으로 읽어 봅니다.
+
+```c nocheck nocompile
+// Read a reading with Jansson, pull the fields out in one call, and build a reply.
+#include <jansson.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void try_load(const char *text, size_t flags)
+{
+    json_error_t err;
+    json_t *value = json_loads(text, flags, &err);
+    if (value == NULL) {
+        printf("%-24s %s\n", text, err.text);
+        return;
+    }
+    char *out = json_dumps(value, JSON_COMPACT);
+    printf("%-24s %s\n", text, out);
+    free(out);
+    json_decref(value);
+}
+
+int main(void)
+{
+    const char *text = "{\"device\": \"node7\", \"temp\": 21.5, \"seq\": 12}";
+    json_error_t err;
+    json_t *root = json_loads(text, 0, &err);
+    if (root == NULL) {
+        printf("line %d, column %d: %s\n", err.line, err.column, err.text);
+        return 1;
+    }
+
+    // One call checks the types and copies the values out.
+    const char *device;
+    double temp;
+    json_int_t seq;
+    if (json_unpack_ex(root, &err, 0, "{s:s, s:F, s:I}", "device", &device,
+                       "temp", &temp, "seq", &seq) != 0) {
+        printf("bad reading: %s\n", err.text);
+        json_decref(root);
+        return 1;
+    }
+    printf("device %s, temp %.1f, seq %" JSON_INTEGER_FORMAT "\n", device, temp,
+           seq);
+    const json_t *seq_value = json_object_get(root, "seq"); // borrowed, not ours
+    const json_t *temp_value = json_object_get(root, "temp");
+    printf("seq is %s, temp is %s\n",
+           json_is_integer(seq_value) ? "an integer" : "a real",
+           json_is_integer(temp_value) ? "an integer" : "a real");
+
+    int wrong;
+    if (json_unpack_ex(root, &err, 0, "{s:i}", "device", &wrong) != 0)
+        printf("device as a number: %s\n", err.text);
+    if (json_unpack_ex(root, &err, 0, "{s:F}", "humidity", &temp) != 0)
+        printf("humidity: %s\n", err.text);
+
+    // Build the reply from C values. device still points into root here.
+    json_t *reply =
+        json_pack("{s:s, s:b, s:I}", "device", device, "ok", 1, "next", seq + 1);
+    char *out = json_dumps(reply, JSON_COMPACT);
+    printf("reply: %s\n\n", out);
+    free(out);
+    json_decref(reply);
+    json_decref(root); // device is gone with it
+
+    try_load("[9007199254740993]", 0);
+    try_load("[9223372036854775808]", 0);
+    try_load("[0.30000000000000004]", 0);
+    try_load("[1e400]", 0);
+    try_load("[012]", 0);
+    try_load("{\"a\": 1} x", 0);
+    try_load("{\"a\": 1, \"a\": 2}", 0);
+    try_load("{\"a\": 1, \"a\": 2}", JSON_REJECT_DUPLICATES);
+    return 0;
+}
+```
+
+```text
+device node7, temp 21.5, seq 12
+seq is an integer, temp is a real
+device as a number: Expected integer, got string
+humidity: Object item not found: humidity
+reply: {"device":"node7","ok":true,"next":13}
+
+[9007199254740993]       [9007199254740993]
+[9223372036854775808]    too big integer near '9223372036854775808'
+[0.30000000000000004]    [0.30000000000000004]
+[1e400]                  real number overflow near '1e400'
+[012]                    invalid token near '0'
+{"a": 1} x               end of file expected near 'x'
+{"a": 1, "a": 2}         {"a":2}
+{"a": 1, "a": 2}         duplicate object key near '"a"'
+```
+
+## cJSON과 다른 점
+
+| | cJSON | Jansson |
+|---|---|---|
+| 수 | 모두 `double` | 정수(`json_int_t`)와 실수를 가른다 |
+| 객체 | 이어진 줄, 처음부터 견준다 | 해시 표 |
+| 지우기 | 맨 위에서 한 번 | 값마다 참조 횟수 |
+| 받는 글 | 너그럽다 | 엄하다 |
+
+- **정수가 정수로 남는다**: 소수점과 지수가 없는 수는 `long long`에 담깁니다. `9007199254740993`이 그대로 돌아왔습니다. cJSON에서는 이 값이 바뀝니다([「큰 정수」](#/read/cjson/nm-int64))
+- **담지 못하는 수는 거절한다**: 64비트를 넘는 정수와 `double`을 넘는 실수(`1e400`)는 읽기가 실패합니다. 조용히 다른 값이 되지 않습니다
+- **실수는 17자리까지 찍는다**: `0.30000000000000004`가 그대로 나왔습니다([「자릿수」](#/read/cjson/nm-precision))
+- **이름으로 찾는 것이 빠르다**: 이름 만 개짜리 객체에서 만 번 찾는 데 0.001초였습니다. cJSON은 같은 일에 0.17초였습니다([「객체에서 찾기」](#/read/cjson/ac-object))
+- **넣은 순서는 지켜진다**: 해시 표이지만 돌 때에는 넣은 순서대로 나옵니다
+
+## 읽기
+
+- **`json_loads`가 글을 읽는다**: 둘째 인자는 플래그, 셋째는 오류를 받을 구조체입니다. 길이를 아는 버퍼는 `json_loadb`로 읽습니다
+- **오류에 줄과 칸이 들어 있다**: `json_error_t`의 `line`, `column`, `position`, `text`입니다. 설정 파일처럼 사람이 고칠 글에서 쓸모가 있습니다
+- **맨 위는 객체나 배열이어야 한다**: 수나 문자열 하나만 있는 글은 `JSON_DECODE_ANY`를 주어야 받습니다
+- **앞에 0이 붙은 수와 뒤에 남은 글을 거절한다**: cJSON은 둘 다 받습니다([「숫자, 유니코드, 중복 키」](#/read/cjson/js-pitfalls)). 뒤에 남은 글을 두려면 `JSON_DISABLE_EOF_CHECK`를 줍니다
+- **같은 이름이 둘이면 뒤의 것이 남는다**: `JSON_REJECT_DUPLICATES`를 주면 거절합니다. cJSON은 앞의 것을 주고, 거절하게 할 길은 없습니다
+
+## 꺼내기와 짓기
+
+- **`json_unpack_ex`가 타입을 보고 값을 옮긴다**: 꼴을 적은 문자열 하나로 찾기, 타입 확인, 옮기기를 한 번에 합니다. `s`는 문자열, `i`는 `int`, `I`는 `json_int_t`, `f`는 실수, `F`는 정수든 실수든 `double`로, `b`는 참과 거짓입니다
+- **어긋나면 무엇이 어긋났는지 말한다**: 보기에서 타입이 다른 것과 이름이 없는 것이 저마다 다른 말로 나왔습니다. cJSON에서 손으로 적던 검사가 한 줄로 줄어듭니다([「필수 항목」](#/read/cjson/vl-required))
+- **꺼낸 문자열은 나무 안을 가리킨다**: `device`는 복사본이 아닙니다. 나무를 놓은 뒤에는 쓸 수 없습니다
+- **`json_pack`이 같은 꼴로 짓는다**: C의 값을 받아 새 값을 돌려줍니다. 중간에 실패해도 그때까지 지은 것을 스스로 지웁니다
+- **범위는 보지 않는다**: 꼴과 타입까지입니다. 온도가 말이 되는 값인지는 여전히 내가 봅니다
+
+## 참조 횟수
+
+- **값마다 세는 수가 있다**: 새로 받은 값은 1입니다. `json_decref`가 하나 줄이고, 0이 되면 지웁니다. 그릇을 지우면 안에 든 값도 하나씩 줄어듭니다
+- **빌린 것과 새것을 가린다**: `json_object_get`이 주는 것은 빌린 것입니다. 줄이지 않습니다. `json_loads`, `json_pack`, `json_dumps`가 주는 것은 새것이라 내가 놓습니다
+- **오래 쥐려면 올린다**: 빌린 값에 `json_incref`를 부르면 그릇이 지워져도 남습니다. cJSON에서는 떼어 내거나 베껴야 하던 일입니다([「누가 지우나」](#/read/cjson/ow-rules))
+- **`_new`로 끝나는 함수는 가져간다**: `json_object_set_new(obj, "k", json_integer(1))`처럼 만든 값을 바로 넘깁니다. `_new`가 없는 `json_object_set`은 수를 올리고 넣으므로 내 몫을 따로 놓아야 합니다
+- **`json_dumps`의 글은 `free`로 푼다**
+
+## 고를 때
+
+- **cJSON으로 넉넉하면 cJSON을 쓴다**: 파일 둘이고 배울 것이 적습니다. 작은 측정값을 주고받는 데에는 차이가 없습니다
+- **Jansson이 나은 때**: 64비트 번호나 시각을 정수로 주고받을 때, 이름이 많은 객체를 다룰 때, 바깥에서 온 글을 엄하게 가려야 할 때, 같은 값을 여러 곳에서 쥐어야 할 때입니다
+- **값이 더 무겁다**: 보기의 측정값 하나에 510바이트를 달라고 했습니다. cJSON은 282바이트였습니다([「메모리」](#/read/cjson/lm-memory))
+
+<Note>
+이 글을 쓴 곳(우분투 24.04)에는 Jansson의 공유 라이브러리(`libjansson4` 2.14)만 있고 헤더가 없었습니다. 그래서 문서의 선언을 손으로 옮겨 적은 헤더로 보기를 짓고, 패키지의 라이브러리에 이어 GCC 14와 clang 18로 주소 검사기를 켜고 돌렸습니다. 출력과 수치는 그렇게 얻은 것입니다. 찾는 시간과 바이트 수는 같은 가상 머신에서 따로 잰 값입니다. 2.14는 2021년 9월에 나온 판이고, 2026년 1월에 2.15.0이 나왔습니다. 새 판은 돌려 보지 않았습니다.
+{/* 확인 필요: libjansson-dev 를 설치한 곳에서 진짜 jansson.h 로 이 보기를 다시 지어 돌릴 것. 라즈베리파이 OS 의 패키지 판도 볼 것 */}
+</Note>
+
+## 정리
+
+- Jansson은 정수와 실수를 가르고, 담지 못하는 수와 어긋난 글을 거절한다
+- `json_unpack_ex`와 `json_pack`이 꼴을 적은 문자열 하나로 꺼내고 짓는다
+- 값마다 참조 횟수가 있다. 빌린 것은 두고, 새것과 `_new`에 넘기지 않은 것은 `json_decref`로 놓는다
+
+## 참고 문서
+
+- [Jansson: API Reference](https://jansson.readthedocs.io/en/latest/apiref.html)
+- [Jansson: RFC Conformance](https://jansson.readthedocs.io/en/latest/conformance.html)
+- [Jansson: Changes](https://jansson.readthedocs.io/en/latest/changes.html)

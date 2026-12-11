@@ -1,0 +1,106 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '표 설계: 측정값을 쌓는 표의 열과 기본 키 정하기, 키의 차례가 플래시 쓰기와 질의에 주는 차이';
+export const terms = [];
+
+앞 장들은 `readings (ts, device, temp)`에 장치 이름을 글자로, 온도를 실수로 넣어 왔습니다. 몇 행일 때에는 아무래도 좋습니다. 장치 쉰 개가 십 초마다 보내면 하루에 사십삼만 행이고, 이때부터는 표를 어떻게 짜느냐가 파일의 크기와 플래시에 쓰는 양을 가릅니다. 이 쪽에서 정한 표를 이 장의 끝까지 씁니다.
+
+```sql
+CREATE TABLE devices (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE readings (
+    ts     INTEGER NOT NULL,   -- seconds since 1970-01-01 UTC
+    device INTEGER NOT NULL REFERENCES devices (id),
+    temp   INTEGER,            -- hundredths of a degree Celsius
+    hum    INTEGER,            -- hundredths of a percent
+    PRIMARY KEY (ts, device)
+) WITHOUT ROWID;
+
+INSERT INTO devices VALUES (1, 'node7'), (2, 'node9');
+INSERT INTO readings VALUES (1796860000, 1, 2150, 4120),
+                            (1796860000, 2, 1820, 5530),
+                            (1796860010, 1, 2152, 4118),
+                            (1796860010, 2, 1819, NULL);
+
+SELECT name, datetime(ts, 'unixepoch') AS utc,
+       temp / 100.0 AS temp, hum / 100.0 AS hum
+FROM readings JOIN devices ON devices.id = readings.device
+ORDER BY ts, name;
+```
+
+```text
+name   utc                  temp   hum
+-----  -------------------  -----  -----
+node7  2026-12-09 23:46:40  21.5   41.2
+node9  2026-12-09 23:46:40  18.2   55.3
+node7  2026-12-09 23:46:50  21.52  41.18
+node9  2026-12-09 23:46:50  18.19
+```
+
+## 열
+
+아래 숫자는 장치 쉰 개가 십 초마다 보낸 백만 번의 측정을 넣고 파일 크기를 측정 수로 나눈 것입니다.
+
+- **시각은 정수 초로 적는다**: 네 바이트입니다. 다음 쪽에서 다룹니다([「시각 저장」](#/read/sqlite/ts-time))
+- **장치는 번호로 적고 이름은 다른 표에 둔다**: 이름 `node07`을 행마다 적으면 측정 하나에 19.2바이트이던 것이 24.8바이트가 됩니다. 이름이 길수록 더 벌어집니다
+- **값은 정수로 적는다**: 21.52도를 2152로 넣고 읽을 때 `temp / 100.0`으로 나눕니다. 실수는 여덟 바이트이고(소수 부분이 없는 값만 정수처럼 작게 들어갑니다) 정수는 값의 크기에 따라 한 바이트에서 세 바이트입니다. 온도와 습도를 실수로 넣으면 19.2바이트가 32.0바이트가 됩니다
+- **재는 것마다 열을 하나씩 둔다**: `(device, kind, ts, value)`처럼 종류를 열로 두고 값 하나에 한 행을 쓰면 34.6바이트이고 쓰는 쪽도 두 배입니다. 키가 행마다 되풀이되기 때문입니다. 재는 것의 종류가 장치마다 다르고 자주 늘 때에만 그렇게 합니다
+- **못 잰 값은 `NULL`로 둔다**: 0이나 -999 같은 약속한 값을 넣으면 평균이 조용히 틀립니다. `avg`와 `min`은 `NULL`을 건너뜁니다([「모으기」](#/read/sqlite/sq-aggregate))
+
+## 키의 차례
+
+같은 열에 키만 달리하여 쟀습니다. 일 분에 한 번, 삼백 행씩 커밋했습니다.
+
+| 표 | 측정 하나의 바이트 | 커밋마다 쓴 쪽 | 한 장치의 한 시간 |
+|---|---|---|---|
+| 기본 키 없음, 인덱스 없음 | 20.1 | 4.5 | 11.2ms |
+| 기본 키 없음, 인덱스 `(device, ts)` | 36.8 | 91.4 | 0.058ms |
+| 기본 키 `(device, ts)`, `WITHOUT ROWID` | 19.2 | 91.3 | 0.007ms |
+| 기본 키 `(ts, device)`, `WITHOUT ROWID` | 19.4 | 6.6 | 0.253ms |
+
+- **`(device, ts)`는 커밋마다 장치 수만큼 쪽을 고친다**: 표가 키의 차례로 놓이므로 장치마다 자기 행들의 끝이 따로 있습니다. 쉰 군데의 끝에 여섯 행씩 넣느라 91쪽, 37만 바이트쯤을 씁니다. `(ts, device)`는 새 행이 모두 표의 끝에 붙어서 6.6쪽입니다. 열네 배 차이이고, 플래시에서는 이것이 곧 수명입니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes))
+- **넣는 시간도 따라간다**: 백만 행에 0.60초와 6.5초였습니다
+- **장치가 적으면 차이도 작다**: 장치가 다섯이면 10.3쪽과 2.8쪽이고, 하나면 같습니다
+- **`(ts, device)`에서 한 장치만 고르면 그 시간의 모든 장치를 지나간다**: 한 시간에 0.253ms, 하루에 8ms였습니다. `(device, ts)`의 0.007ms보다 느리지만 화면 하나를 그리기에는 넉넉합니다
+- **모든 장치의 최근 십 분은 `(ts, device)`가 빠르다**: 0.17ms입니다. 나머지 셋은 표나 인덱스 전체를 훑어 11ms에서 15ms였습니다
+- **그래서 기록기의 표는 `(ts, device)`로 한다**: 쓰기는 하루 종일 일어나고 읽기는 가끔입니다. 한 장치의 긴 기간을 자주 그려야 하면 원래 표에 인덱스를 더하지 말고 줄인 표에서 읽습니다([「줄여서 보관」](#/read/sqlite/ts-rollup))
+- **`WITHOUT ROWID`로 표와 인덱스를 하나로 한다**: 그러지 않으면 기본 키가 인덱스로 따로 생겨 둘째 줄처럼 크기가 두 배가 됩니다([「기본 키와 rowid」](#/read/sqlite/sc-keys))
+
+## 장치마다 가장 최근 값
+
+```sql
+SELECT name,
+       (SELECT temp FROM readings
+        WHERE device = devices.id
+        ORDER BY ts DESC LIMIT 1) / 100.0 AS latest_temp
+FROM devices;
+```
+
+```text
+name   latest_temp
+-----  -----------
+node7  21.52
+node9  18.19
+```
+
+- **장치마다 뒤에서부터 하나를 찾는다**: 쉰 장치에 0.042ms였습니다. `GROUP BY device`에 `max(ts)`로 쓰면 표 전체를 훑어 97ms입니다
+- **오래 소식이 없는 장치가 있으면 느려진다**: `(ts, device)`에서는 그 장치의 행을 만날 때까지 거슬러 갑니다. 맨 처음에만 보내고 멈춘 장치 하나에 12ms가 걸렸습니다. `AND ts >= ?`로 거슬러 갈 끝을 정해 주면 0.25ms이고, 그 안에 없으면 `NULL`이 나옵니다. 소식이 끊긴 장치를 찾는 질의로도 씁니다
+
+<Note>
+캣박스 맥 미니(Apple M6, macOS 27.2)에서 소스로 지은 SQLite 3.45.1로 쟀습니다. WAL 모드, `synchronous = NORMAL`, 쪽 크기 4096입니다. 바이트와 쪽 수는 우분투 24.04(패키지의 3.45.1)에서도 한 자리까지 같았습니다. 시간은 이 맥의 것입니다. 우분투 가상 머신에서는 질의가 두세 배 걸렸고 넣는 시간은 0.75초와 3.0초였습니다. 두 SQL 보기의 출력은 두 곳에서 같았습니다. 값은 온도가 20.00에서 34.99, 습도가 30.00에서 69.99 사이를 도는 지어낸 것입니다. 값이 127 아래이면 한 바이트, 32767 아래이면 두 바이트라서 값의 크기에 따라 한 행의 크기가 달라집니다.
+{/* 확인 필요: 라즈베리파이와 SD 카드에서 넣는 시간과 질의 시간. 장치 수백 개일 때 (device, ts) 의 커밋마다 쪽 수 */}
+</Note>
+
+## 정리
+
+- 시각은 정수 초, 장치는 번호, 값은 정수로 적고 재는 것마다 열을 둔다. 측정 하나가 19바이트쯤이다
+- 기본 키는 `(ts, device)`에 `WITHOUT ROWID`로 한다. `(device, ts)`는 한 장치를 찾기에는 빠르지만 커밋마다 장치 수만큼 쪽을 쓴다
+- 장치마다 가장 최근 값은 장치마다 뒤에서부터 하나를 찾고, 거슬러 갈 끝을 정해 준다
+
+## 참고 문서
+
+- [SQLite: Clustered Indexes and the WITHOUT ROWID Optimization](https://www.sqlite.org/withoutrowid.html)
+- [SQLite: Database File Format](https://www.sqlite.org/fileformat2.html)
+- [SQLite: CREATE TABLE](https://www.sqlite.org/lang_createtable.html)

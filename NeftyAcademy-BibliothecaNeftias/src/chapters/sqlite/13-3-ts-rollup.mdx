@@ -1,0 +1,122 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '줄여서 보관: 시간마다 개수, 최소, 최대, 합만 남기는 표, 평균 대신 합과 개수를 적는 까닭';
+export const terms = [];
+
+십 초마다 잰 값을 일 년 뒤에 십 초 단위로 볼 일은 없습니다. 원래 행은 며칠만 두고, 그보다 오래된 것은 시간마다 한 행으로 줄여 남깁니다. 줄인 표는 작아서 오래 두어도 되고, 긴 기간의 그림을 빨리 그려 줍니다.
+
+아래 보기의 `readings`에는 두 시간 동안 십 분마다 잰 값이 들어 있습니다. 장치 1은 열두 번 가운데 한 번을 못 재서 `NULL`이고, 장치 2는 둘째 시간에 두 번만 보냈습니다.
+
+```sql
+CREATE TABLE hourly (
+    hour     INTEGER NOT NULL,   -- start of the hour, seconds since 1970 UTC
+    device   INTEGER NOT NULL,
+    n        INTEGER NOT NULL,   -- readings that had a temperature
+    temp_min INTEGER,
+    temp_max INTEGER,
+    temp_sum INTEGER,
+    PRIMARY KEY (hour, device)
+) WITHOUT ROWID;
+
+INSERT INTO hourly
+SELECT ts - ts % 3600, device, count(temp), min(temp), max(temp), sum(temp)
+FROM readings
+WHERE ts >= 1796857200 AND ts < 1796864400
+GROUP BY 1, 2
+ON CONFLICT (hour, device) DO UPDATE SET
+    n = excluded.n, temp_min = excluded.temp_min,
+    temp_max = excluded.temp_max, temp_sum = excluded.temp_sum;
+
+SELECT datetime(hour, 'unixepoch') AS hour_utc, device, n,
+       temp_min, temp_max, temp_sum
+FROM hourly;
+```
+
+```text
+hour_utc             device  n  temp_min  temp_max  temp_sum
+-------------------  ------  -  --------  --------  --------
+2026-12-09 23:00:00  1       5  2100      2150      10640
+2026-12-09 23:00:00  2       6  1800      1825      10875
+2026-12-10 00:00:00  1       6  2160      2210      13110
+2026-12-10 00:00:00  2       2  2400      2500      4900
+```
+
+- **`ts - ts % 3600`이 그 시간의 시작이다**: `GROUP BY 1, 2`는 결과의 첫째와 둘째 열, 곧 시간과 장치로 묶으라는 뜻입니다
+- **`count(temp)`는 `NULL`을 세지 않는다**: 장치 1의 첫 시간이 6이 아니라 5입니다. `count(*)`로 적으면 평균이 틀립니다
+- **`ON CONFLICT`로 다시 돌릴 수 있게 한다**: 같은 문장을 한 번 더 돌려도 네 행 그대로였습니다. 늦게 도착한 값을 하나 넣고 다시 돌리자 그 시간의 개수가 2에서 3으로 고쳐졌습니다. `excluded`는 넣으려던 새 값입니다([「넣기」](#/read/sqlite/sq-insert))
+
+## 평균이 아니라 합과 개수
+
+```sql
+SELECT device,
+       round(avg(temp_sum * 1.0 / n) / 100, 2) AS average_of_averages,
+       round(sum(temp_sum) * 1.0 / sum(n) / 100, 2) AS average,
+       min(temp_min) / 100.0 AS lowest, max(temp_max) / 100.0 AS highest
+FROM hourly
+GROUP BY device;
+```
+
+```text
+device  average_of_averages  average  lowest  highest
+------  -------------------  -------  ------  -------
+1       21.57                21.59    21.0    22.1
+2       21.31                19.72    18.0    25.0
+```
+
+원래 행에서 바로 구한 평균은 이렇습니다.
+
+```sql
+SELECT device, round(avg(temp) / 100, 2) AS from_readings
+FROM readings
+GROUP BY device;
+```
+
+```text
+device  from_readings
+------  -------------
+1       21.59
+2       19.72
+```
+
+- **평균의 평균은 평균이 아니다**: 장치 2는 첫 시간에 여섯 번, 둘째 시간에 두 번 쟀습니다. 시간별 평균 둘을 다시 평균 내면 21.31도이고 참값은 19.72도입니다. 두 번 잰 시간이 여섯 번 잰 시간과 같은 무게를 받기 때문입니다
+- **합과 개수는 더할 수 있다**: 시간별 행을 더해 날짜별을 만들고, 날짜별을 더해 달별을 만들어도 평균이 맞습니다. 최소와 최대도 다시 `min`, `max`를 하면 됩니다
+- **중앙값은 이렇게 줄일 수 없다**: 시간별 중앙값들에서 하루의 중앙값을 구할 길이 없습니다. 필요하면 원래 행이 있을 때 구해서 적어 둡니다
+
+## 돌리는 때
+
+장치 쉰 개가 십 초마다 보낸 백만 행(쉰여섯 시간)을 일 분마다 커밋하며 넣었습니다.
+
+| 줄이는 방법 | 넣는 데 걸린 시간 | 쓴 쪽 |
+|---|---|---|
+| 줄이지 않음 | 0.62초 | 21,921 |
+| 행마다 트리거로 | 1.20초 | 25,378 |
+| 시간이 끝날 때 위의 문장으로 | 0.79초 | 22,118 |
+
+- **트리거는 행마다 줄인 표를 고친다**: 늘 최신이지만 넣는 시간이 두 배이고 쓰는 쪽이 16% 늡니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes))
+- **시간이 끝날 때 한 번 돌리면 거의 공짜다**: 한 번에 3ms, 3.5쪽이었습니다. 쓰는 쪽은 1%가 늘었습니다
+- **지금 시간의 값은 아직 줄인 표에 없다**: 화면은 끝난 시간을 `hourly`에서, 지금 시간을 `readings`에서 읽어 `UNION ALL`로 붙입니다
+- **어디까지 줄였는지 적어 둔다**: 꺼졌다 켜지면 그 시각부터 다시 돌립니다. 줄이는 문장과 이 표시를 고치는 문장을 한 트랜잭션에 넣습니다([「BEGIN과 COMMIT」](#/read/sqlite/tx-begin))
+- **지우기 전에 줄인다**: 오래된 행을 지우는 일도 같은 트랜잭션에 넣으면, 줄이지 않은 행이 지워지는 일이 없습니다([「오래된 것 지우기」](#/read/sqlite/ts-retention))
+
+## 얻는 것
+
+- **크기**: 백만 행이 19.4MB이고 줄인 표는 2,850행, 82KB였습니다. 한 행이 29바이트쯤입니다
+- **긴 기간의 질의**: 마지막 하루를 시간별로 평균 내는 데 `readings`에서 42ms, `hourly`에서 0.035ms였습니다. 한 장치의 날짜별 평균은 12ms와 0.031ms였습니다
+- **한 장치의 긴 기간도 여기서 읽는다**: 앞 쪽에서 원래 표의 키를 `(ts, device)`로 정하며 미뤄 둔 질의입니다. 줄인 표는 한 시간에 장치 수만큼만 늘어나므로 느려질 일이 없습니다([「표 설계」](#/read/sqlite/ts-schema))
+
+<Note>
+SQL 보기들은 우분투 24.04(패키지의 3.45.1)와 맥(소스로 지은 3.45.1)에서 같은 출력을 냈습니다. 표의 숫자는 캣박스 맥 미니(Apple M6)에서 WAL 모드, `synchronous = NORMAL`로 잰 것입니다. 쪽 수와 크기는 우분투에서도 같았고, 시간은 우분투 가상 머신에서 0.69초, 1.96초, 1.16초였습니다. 트리거와 한 문장이 만든 `hourly`는 행 수와 합이 같았습니다. 트리거에는 `WHEN new.temp IS NOT NULL`을 붙였습니다. 인자 둘인 `min(a, b)`는 하나가 `NULL`이면 `NULL`을 돌려주기 때문입니다.
+{/* 확인 필요: 라즈베리파이에서 시간별로 줄이는 한 문장이 걸리는 시간 */}
+</Note>
+
+## 정리
+
+- 오래된 값은 시간마다 개수, 최소, 최대, 합으로 줄여 따로 둔다. 평균은 적지 않고 읽을 때 합을 개수로 나눈다
+- 줄이는 문장은 `ON CONFLICT`로 적어 몇 번을 돌려도 같은 답이 되게 하고, 시간이 끝날 때 한 번 돌린다
+- 긴 기간의 질의는 줄인 표에서 읽는다
+
+## 참고 문서
+
+- [SQLite: UPSERT](https://www.sqlite.org/lang_upsert.html)
+- [SQLite: Built-in Aggregate Functions](https://www.sqlite.org/lang_aggfunc.html)
+- [SQLite: CREATE TRIGGER](https://www.sqlite.org/lang_createtrigger.html)

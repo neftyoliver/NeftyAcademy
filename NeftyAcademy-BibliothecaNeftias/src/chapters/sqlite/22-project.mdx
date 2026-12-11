@@ -1,0 +1,232 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '끝까지 만들어 보기: 여는 함수, 스키마의 판, 모아서 쓰기, 줄이고 지우기를 엮은 센서 기록기';
+export const terms = [];
+
+이 책에서 따로따로 본 것들을 한 프로그램으로 엮습니다. 다섯 장치의 온도와 습도를 십 초마다 받아 일 분마다 모아 쓰고, 한 시간이 끝날 때마다 그 시간을 한 행으로 줄이고 두 시간보다 오래된 것을 지웁니다. 몇 번을 돌려도 같은 출력이 나오도록 센서와 시계는 흉내 낸 것입니다. 세 시간 십 분을 돌립니다.
+
+```c nocheck pkg=sqlite3
+// A sensor logger: the pieces of this book in one small program.
+// The sensors and the clock are simulated, so every run prints the same.
+#include <sqlite3.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { DEVICES = 5, PERIOD = 10, FLUSH_EVERY = 60, KEEP = 2 * 3600,
+       ROOM = 10 * DEVICES * FLUSH_EVERY / PERIOD };
+
+struct reading {
+    long long ts;
+    int device, temp, hum;
+};
+
+static struct reading pending[ROOM];   // ten minutes' worth
+static int pending_count;
+
+static int run(sqlite3 *db, const char *sql)
+{
+    char *message = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &message);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "%s\n", message);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);   // if one was open
+    }
+    sqlite3_free(message);
+    return rc;
+}
+
+static void show(sqlite3 *db, const char *sql)
+{
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+        return;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        for (int i = 0; i < sqlite3_column_count(stmt); i++)
+            printf("%s%s", i ? "  " : "",
+                   (const char *)sqlite3_column_text(stmt, i));
+        printf("\n");
+    }
+    sqlite3_finalize(stmt);
+}
+
+static int open_db(const char *path, sqlite3 **db)
+{
+    int rc = sqlite3_open_v2(path, db,
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_busy_timeout(*db, 5000);
+    if (rc == SQLITE_OK)
+        rc = run(*db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
+                      "PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY");
+    return rc;
+}
+
+// Brings a new file up to the schema this program expects.
+static int migrate(sqlite3 *db)
+{
+    sqlite3_stmt *stmt;
+    int version = -1;
+    if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &stmt, NULL)
+            == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW)
+        version = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    if (version == 1)
+        return SQLITE_OK;
+    if (version != 0)
+        return SQLITE_ERROR;   // a file from a newer program: do not touch it
+    return run(db,
+        "BEGIN IMMEDIATE;"
+        "CREATE TABLE devices (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);"
+        "CREATE TABLE readings (ts INTEGER NOT NULL CHECK (ts > 1700000000),"
+        " device INTEGER NOT NULL REFERENCES devices (id), temp INTEGER,"
+        " hum INTEGER, PRIMARY KEY (ts, device)) WITHOUT ROWID;"
+        "CREATE TABLE hourly (hour INTEGER NOT NULL, device INTEGER NOT NULL,"
+        " n INTEGER NOT NULL, temp_min INTEGER, temp_max INTEGER,"
+        " temp_sum INTEGER, PRIMARY KEY (hour, device)) WITHOUT ROWID;"
+        "INSERT INTO devices VALUES (1, 'node1'), (2, 'node2'), (3, 'node3'),"
+        " (4, 'node4'), (5, 'node5');"
+        "PRAGMA user_version = 1;"
+        "COMMIT");
+}
+
+// Writes what is pending in one transaction. If that fails, the readings
+// stay in memory and go out with the next attempt.
+static int flush(sqlite3 *db, sqlite3_stmt *insert)
+{
+    int rc = run(db, "BEGIN IMMEDIATE");
+    for (int i = 0; rc == SQLITE_OK && i < pending_count; i++) {
+        sqlite3_bind_int64(insert, 1, pending[i].ts);
+        sqlite3_bind_int(insert, 2, pending[i].device);
+        sqlite3_bind_int(insert, 3, pending[i].temp);
+        sqlite3_bind_int(insert, 4, pending[i].hum);
+        sqlite3_step(insert);
+        rc = sqlite3_reset(insert);
+    }
+    if (rc == SQLITE_OK)
+        rc = run(db, "COMMIT");
+    if (rc == SQLITE_OK)
+        pending_count = 0;
+    else
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return rc;
+}
+
+// Once an hour, in one transaction: summarise the hour that has just ended,
+// then delete readings older than KEEP. Only our own numbers go into the text.
+static int every_hour(sqlite3 *db, long long hour)
+{
+    char sql[640];
+    snprintf(sql, sizeof sql,
+        "BEGIN IMMEDIATE;"
+        "INSERT INTO hourly SELECT ts - ts %% 3600, device, count(temp),"
+        " min(temp), max(temp), sum(temp) FROM readings"
+        " WHERE ts >= %lld AND ts < %lld GROUP BY 1, 2"
+        " ON CONFLICT (hour, device) DO UPDATE SET n = excluded.n,"
+        " temp_min = excluded.temp_min, temp_max = excluded.temp_max,"
+        " temp_sum = excluded.temp_sum;"
+        "DELETE FROM readings WHERE ts < %lld;"
+        "COMMIT", hour, hour + 3600, hour + 3600 - KEEP);
+    return run(db, sql);
+}
+
+int main(void)
+{
+    remove("logger.db");   // start from nothing, so the run can be repeated
+    sqlite3 *db;
+    sqlite3_stmt *insert;
+    if (open_db("logger.db", &db) != SQLITE_OK || migrate(db) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO readings"
+                               " VALUES (?1, ?2, ?3, ?4)", -1, &insert, NULL)
+            != SQLITE_OK)
+        return 1;
+
+    long long start = 1796860800;   // 2026-12-10 00:00:00 UTC
+    for (long long now = start; now < start + 3 * 3600 + 600; now += PERIOD) {
+        int k = (int)((now - start) / PERIOD);
+        for (int device = 1; device <= DEVICES; device++) {
+            if (pending_count == ROOM) {   // full: the oldest one is lost
+                memmove(pending, pending + 1, sizeof pending - sizeof pending[0]);
+                pending_count -= 1;
+            }
+            pending[pending_count++] = (struct reading){
+                now, device, 2000 + (k * 7 + device * 31) % 900,
+                4000 + (k * 3) % 2000 };
+        }
+        if ((now + PERIOD) % FLUSH_EVERY == 0)
+            flush(db, insert);
+        if ((now + PERIOD) % 3600 == 0)
+            every_hour(db, now + PERIOD - 3600);
+    }
+    flush(db, insert);
+    sqlite3_finalize(insert);
+
+    show(db, "SELECT 'readings', count(*), datetime(min(ts), 'unixepoch'),"
+             " datetime(max(ts), 'unixepoch') FROM readings");
+    show(db, "SELECT datetime(hour, 'unixepoch'), name, n,"
+             " round(temp_sum / 100.0 / n, 2), temp_min / 100.0, temp_max / 100.0"
+             " FROM hourly JOIN devices ON devices.id = hourly.device"
+             " WHERE device <= 2 ORDER BY hour, device");
+    run(db, "PRAGMA optimize");
+    sqlite3_close(db);
+    remove("logger.db");
+    return 0;
+}
+```
+
+```text
+readings  3900  2026-12-10 01:00:00  2026-12-10 03:09:50
+2026-12-10 00:00:00  node1  360  24.32  20.02  28.99
+2026-12-10 00:00:00  node2  360  24.41  20.02  28.98
+2026-12-10 01:00:00  node1  360  24.35  20.01  28.98
+2026-12-10 01:00:00  node2  360  24.31  20.0  28.97
+2026-12-10 02:00:00  node1  360  24.48  20.0  28.99
+2026-12-10 02:00:00  node2  360  24.46  20.02  28.99
+```
+
+- **원래 행은 두 시간 십 분치, 3,900행이 남았다**: 0시대의 행은 3시에 지워졌습니다
+- **지워진 0시대도 줄인 표에는 남아 있다**: 시간마다 장치마다 360번, 평균과 최소와 최대입니다. 출력은 두 장치만 보였습니다
+
+## 어디서 온 조각인가
+
+| 조각 | 하는 일 | 다룬 쪽 |
+|---|---|---|
+| `open_db` | 기다리는 시간, WAL, 외래 키 | [「PRAGMA」](#/read/sqlite/tn-pragma) |
+| `migrate` | `user_version`을 보고 표 만들기 | [「스키마 바꾸기」](#/read/sqlite/sc-migrate) |
+| `readings`의 키 | `(ts, device)`, `WITHOUT ROWID` | [「표 설계」](#/read/sqlite/ts-schema) |
+| `pending`과 `flush` | 일 분치를 한 트랜잭션으로 | [「모아서 쓰기」](#/read/sqlite/fl-batch) |
+| `every_hour`의 앞 문장 | 시간별로 줄이기 | [「줄여서 보관」](#/read/sqlite/ts-rollup) |
+| `every_hour`의 뒤 문장 | 오래된 것 지우기 | [「오래된 것 지우기」](#/read/sqlite/ts-retention) |
+
+- **판이 0이면 새 파일이다**: 표를 만들고 판을 1로 올리는 것이 한 트랜잭션입니다. 도중에 꺼지면 다음에 켤 때 다시 0에서 시작합니다. 모르는 판이면 손대지 않고 그만둡니다
+- **`flush`가 실패하면 값은 메모리에 남는다**: 다음 일 분에 함께 나갑니다. 십 분치가 차면 가장 오래된 것부터 잃습니다. 얼마까지 쥐고 있을지는 정해 두어야 하는 것입니다
+- **`INSERT OR IGNORE`로 넣는다**: 실패한 묶음을 다시 넣을 때, 그리고 시계가 뒤로 가서 같은 키가 올 때 묶음 전체가 실패하지 않습니다([「시각 저장」](#/read/sqlite/ts-time))
+- **줄이기와 지우기가 한 트랜잭션이다**: 줄이지 않은 행이 지워질 수 없습니다
+- **`every_hour`는 문장을 글자로 만든다**: 들어가는 것이 이 프로그램이 셈한 정수뿐이어서입니다. 바깥에서 온 값이 하나라도 있으면 값의 자리에 묶습니다([「SQL 주입」](#/read/sqlite/sm-injection))
+- **`run`은 실패하면 `ROLLBACK`을 부른다**: 여러 문장을 한 번에 넘겼을 때 가운데서 실패하면 트랜잭션이 열린 채 남기 때문입니다([「sqlite3_exec」](#/read/sqlite/cn-exec))
+
+## 진짜 기록기가 되려면
+
+- **센서와 시계를 진짜로 바꾼다**: 고리를 십 초마다 도는 것으로 하고 `now`를 `time(NULL)`로 받습니다
+- **끌 때 `flush`를 부른다**: `SIGTERM`을 받으면 고리를 나오게 합니다. 보기의 끝부분이 그 뒤에 할 일입니다. 받지 못하고 꺼지면 잃는 것은 마지막 일 분입니다([「정전 시험」](#/read/sqlite/du-power))
+- **켤 때 밀린 시간을 줄인다**: 꺼져 있던 동안 끝난 시간이 있으면 `every_hour`를 그 시간들에 돌립니다. 여러 번 돌려도 같은 답이 되게 짜 두었으므로 넉넉히 돌려도 됩니다
+- **파일의 한도를 정한다**: `PRAGMA max_page_count`를 주고, 13을 받으면 지우는 기간을 당깁니다([「용량 가늠」](#/read/sqlite/ts-size))
+- **밖으로 보낸다**: 어디까지 보냈는지의 표시를 두고 보내는 프로세스를 따로 둡니다([「보낼 것 표」](#/read/sqlite/sy-outbox))
+- **백업한다**: 하루에 한 번 `.backup`으로 만들어 다른 기계로 보내고, 복사본을 검사합니다([「백업 API」](#/read/sqlite/bk-api))
+- **보드에서 잰다**: 일 분에 몇 쪽을 쓰는지, 한 번 쓰는 데 얼마나 걸리는지를 그 카드에서 봅니다([「재기」](#/read/sqlite/tn-measure))
+
+<Note>
+예제는 우분투 24.04(패키지의 3.45.1, gcc-14와 clang-18, 주소와 정의되지 않은 동작 검사를 켬)와 맥(소스로 지은 3.45.1)에서 같은 출력을 냈습니다. 돌려 본 것은 이 흉내 낸 세 시간 십 분입니다. `flush`가 실패하는 길, 모르는 판의 파일을 만나는 길, 신호를 받고 끄는 것은 이 프로그램으로는 돌려 보지 않았습니다. 앞의 쪽들에서 조각마다 본 것입니다. 진짜 센서와 보드에서는 돌려 보지 못했습니다.
+{/* 확인 필요: 라즈베리파이에서 진짜 센서로 하루 이상 돌려 볼 것. 돌리는 도중에 전원을 끊어 볼 것 */}
+</Note>
+
+## 정리
+
+- 여는 함수, 스키마의 판, 모아서 쓰는 버퍼, 시간마다의 줄이기와 지우기가 기록기의 뼈대다
+- 실패한 쓰기는 메모리에 쥐고 다시 하고, 다시 해도 탈이 없게 문장을 짠다
+- 한도, 보내기, 백업, 그리고 그 보드에서 재는 일이 남는다
+
+## 참고 문서
+
+- [SQLite: C-language Interface Specification](https://www.sqlite.org/c3ref/intro.html)
+- [SQLite: Appropriate Uses For SQLite](https://www.sqlite.org/whentouse.html)
+- [SQLite: How SQLite Is Tested](https://www.sqlite.org/testing.html)

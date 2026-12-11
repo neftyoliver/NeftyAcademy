@@ -1,0 +1,98 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'sqlite3 셸로 CSV 들이고 내기: .import의 두 가지 길, 모두 글자가 되는 함정, 빈칸과 NULL, 내보내기';
+export const terms = [];
+
+이미 텍스트 파일로 쌓아 둔 측정값이 있거나, 표 계산 프로그램에서 열어 볼 파일이 필요할 때가 있습니다. `sqlite3` 셸이 CSV를 읽어 표에 넣고, 표를 CSV로 내 줍니다. 코드를 짤 것이 없습니다. 다만 들일 때 타입이 어떻게 되는지를 알고 써야 합니다. 이런 파일로 해 봅니다.
+
+```text
+ts,device,temp,rh
+1796860000,node7,21.5,40.2
+1796860060,node7,21.7,40.0
+1796860120,node7,21.6,
+1796860180,"node 8, attic",9.5,61.5
+```
+
+## 표가 없을 때
+
+```text
+sqlite> .import --csv day.csv day
+sqlite> .schema day
+CREATE TABLE IF NOT EXISTS "day"(
+"ts" TEXT, "device" TEXT, "temp" TEXT, "rh" TEXT);
+sqlite> SELECT max(temp), typeof(temp) FROM day;
+9.5|text
+```
+
+- **없는 표면 만들어 준다**: 첫 줄을 열 이름으로 씁니다
+- **모든 열이 글자가 된다**: 셸은 값이 수인지 모릅니다. 가장 높은 온도를 물었더니 9.5가 나왔습니다. 글자로 견주면 `9`가 `2`보다 뒤라서입니다. 수로 다룰 데이터를 이렇게 들이면 정렬과 견주기가 조용히 틀립니다([「타입 친화성」](#/read/sqlite/sq-types))
+- **잠깐 들여다볼 때에만 이 길을 쓴다**
+
+## 표를 먼저 만들 때
+
+```text
+sqlite> CREATE TABLE readings (ts INTEGER, device TEXT, temp REAL, rh REAL);
+sqlite> .import --csv --skip 1 day.csv readings
+sqlite> SELECT max(temp), typeof(temp) FROM readings;
+21.7|real
+sqlite> SELECT ts, quote(rh), typeof(rh) FROM readings WHERE ts = 1796860120;
+1796860120|''|text
+sqlite> UPDATE readings SET rh = NULL WHERE rh = '';
+```
+
+- **타입을 적은 표를 먼저 만든다**: 그러면 수처럼 생긴 글자가 들어가면서 수로 바뀝니다. 이번에는 21.7이 나왔습니다
+- **`--skip 1`로 첫 줄을 건너뛴다**: 표가 이미 있으면 첫 줄도 데이터로 여깁니다. 건너뛰지 않으면 `ts`, `device`라는 글자가 든 행이 하나 들어갑니다
+- **빈칸은 `NULL`이 아니라 빈 문자열이다**: 셋째 줄의 습도가 `''`로 들어갔습니다. 수여야 할 열에 글자가 섞인 것입니다. 들인 뒤에 `UPDATE`로 `NULL`로 바꿉니다
+- **따옴표로 싼 칸은 쉼표를 품을 수 있다**: `"node 8, attic"`이 한 칸으로 들어갑니다
+- **칸 수가 안 맞는 줄은 알려 주고 넘어간다**: 남는 칸은 버리고 모자란 칸은 `NULL`로 채웁니다. 멈추지 않으므로 화면의 말을 읽어야 합니다
+- **통째로 한 묶음이다**: 십만 줄(2.7MB)을 들이는 데 0.07초쯤이었습니다
+
+## 내보내기
+
+```text
+sqlite> .headers on
+sqlite> .mode csv
+sqlite> .once out.csv
+sqlite> SELECT * FROM readings;
+```
+
+```sh
+sqlite3 -csv -header readings.db \
+  "SELECT ts, temp FROM readings WHERE device = 'node7'"
+```
+
+```text
+ts,temp
+1796860000,21.5
+1796860060,21.7
+1796860120,21.6
+```
+
+- **셸 안에서는 `.mode csv`와 `.once`를 쓴다**: 다음 문장 하나의 결과가 파일로 갑니다
+- **명령줄에서는 `-csv -header`를 쓴다**: `>`로 파일에 받습니다. 스크립트에서 날마다 떠낼 때 이 꼴입니다
+- **필요한 칸만 따옴표로 싼다**: 쉼표나 따옴표가 든 값만 쌉니다
+- **`NULL`은 빈칸으로 나간다**: 다시 들이면 빈 문자열이 됩니다. 들이고 내는 사이에 `NULL`과 빈 문자열의 구분이 사라집니다
+- **실수는 짧게 나간다**: `.dump`와 달리 21.7이 `21.7`로 나갑니다
+- **줄 끝이 서로 다르다**: 셸 안의 `.mode csv`는 줄을 CR LF로 끝내고, 명령줄의 `-csv`는 LF로 끝냅니다. 십만 행을 `-csv`로 내보냈더니 들인 파일과 바이트까지 같았고, `.mode csv`로 낸 것은 줄마다 한 바이트씩 컸습니다
+
+## 다른 구분자
+
+- **탭으로 나눈 파일은 `.mode tabs`를 먼저 치고 `.import`한다**: `--csv`는 빼고 `.import --skip 1 파일 표`로 들입니다
+- **그 밖의 글자는 `.separator`로 정한다**: `.mode csv` 다음에 `.separator ";"`를 치고 들입니다. 순서를 바꾸면 `.mode csv`가 구분자를 쉼표로 되돌립니다
+- **소수점이 쉼표인 수는 글자로 남는다**: 세미콜론으로 나눈 파일에는 `21,5`처럼 적힌 수가 흔합니다. 이것은 수로 바뀌지 않습니다. 들이기 전에 점으로 고쳐야 합니다
+
+<Note>
+출력은 우분투 24.04의 `sqlite3` 3.45.1에서 얻었습니다. `.import`의 `--csv`와 `--skip`은 3.32부터 있습니다. 그보다 옛 판에서는 `.mode csv`를 먼저 치고 `.import 파일 표`로 들입니다. 시간은 클라우드의 가상 머신에서 잰 값(0.06에서 0.07초)이고 라즈베리파이의 SD 카드에서는 재지 않았습니다. 탭과 세미콜론으로 나눈 파일은 두 줄짜리로만 들여 보았습니다.
+{/* 확인 필요: 라즈베리파이의 SD 카드에서 십만 줄을 들이는 시간을 잴 것 */}
+</Note>
+
+## 정리
+
+- `.import --csv`는 표가 없으면 만들지만 모든 열을 글자로 만든다. 수로 다룰 것은 표를 먼저 만들고 `--skip 1`로 들인다
+- CSV의 빈칸은 빈 문자열로 들어온다. 들인 뒤에 `NULL`로 바꾼다
+- 내보낼 때에는 `.mode csv`와 `.once`, 또는 명령줄의 `-csv -header`를 쓴다
+
+## 참고 문서
+
+- [SQLite: Command Line Shell For SQLite](https://www.sqlite.org/cli.html)
+- [RFC 4180: Common Format and MIME Type for CSV Files](https://www.rfc-editor.org/rfc/rfc4180.html)

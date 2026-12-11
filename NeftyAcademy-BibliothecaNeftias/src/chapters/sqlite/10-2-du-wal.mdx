@@ -1,0 +1,166 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'WAL: 새 내용을 옆 파일에 덧붙이기, 서로 막지 않는 읽기와 쓰기, 체크포인트, WAL이 커지는 경우';
+export const terms = [];
+
+롤백 저널은 원래 내용을 옆에 적어 두고 본 파일을 고칩니다. WAL(write-ahead log)은 거꾸로 합니다. 본 파일은 그대로 두고, 새 내용을 `-wal` 파일의 끝에 덧붙입니다. 읽는 쪽은 본 파일과 WAL을 함께 봅니다. WAL에 쌓인 것은 나중에 한꺼번에 본 파일로 옮깁니다. 이 옮기는 일이 체크포인트입니다. 커밋이 파일 끝에 덧붙이기 한 번이라 빠르고, 읽는 쪽과 쓰는 쪽이 서로를 막지 않습니다. 보드의 기록기는 대개 이 방식으로 돌립니다.
+
+```c nocheck pkg=sqlite3
+// Write-ahead logging: one connection writes while another is reading.
+#include <sqlite3.h>
+#include <stdio.h>
+#include <sys/stat.h>
+
+static long size_of(const char *path)
+{
+    struct stat info;
+    return stat(path, &info) == 0 ? (long)info.st_size : -1;
+}
+
+static void sizes(const char *when)
+{
+    printf("%-22s wal.db %ld, wal.db-wal %ld, wal.db-shm %ld\n", when,
+           size_of("wal.db"), size_of("wal.db-wal"), size_of("wal.db-shm"));
+}
+
+static int count(sqlite3 *db)
+{
+    sqlite3_stmt *query;
+    int rows = -1;
+    if (sqlite3_prepare_v2(db, "SELECT count(*) FROM readings", -1, &query,
+                           NULL) == SQLITE_OK &&
+        sqlite3_step(query) == SQLITE_ROW)
+        rows = sqlite3_column_int(query, 0);
+    sqlite3_finalize(query);
+    return rows;
+}
+
+static int show_mode(void *unused, int columns, char **values, char **names)
+{
+    (void)unused, (void)columns, (void)names;
+    printf("journal mode: %s\n", values[0]);
+    return 0;
+}
+
+int main(void)
+{
+    remove("wal.db");
+    sqlite3 *writer, *reader;
+    if (sqlite3_open("wal.db", &writer) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(writer, "PRAGMA journal_mode = WAL", show_mode, NULL, NULL);
+    sqlite3_exec(writer,
+                 "CREATE TABLE readings (ts INTEGER, temp REAL);"
+                 "INSERT INTO readings VALUES (1796860000, 21.5);"
+                 "INSERT INTO readings VALUES (1796860060, 21.7);",
+                 NULL, NULL, NULL);
+    sizes("three commits:");
+
+    if (sqlite3_open("wal.db", &reader) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(reader, "BEGIN", NULL, NULL, NULL);
+    printf("reader sees %d rows and keeps its transaction open\n", count(reader));
+
+    int rc = sqlite3_exec(writer, "INSERT INTO readings VALUES (1796860120, 21.6)",
+                          NULL, NULL, NULL);
+    printf("writer inserts meanwhile: result %d\n", rc);
+    printf("reader still sees %d rows, writer sees %d\n", count(reader),
+           count(writer));
+    sqlite3_exec(reader, "COMMIT", NULL, NULL, NULL);
+    printf("reader, after ending its transaction, sees %d\n", count(reader));
+
+    int in_log = 0, moved = 0;
+    sqlite3_wal_checkpoint_v2(writer, NULL, SQLITE_CHECKPOINT_TRUNCATE, &in_log,
+                              &moved);
+    sizes("after a checkpoint:");
+    sqlite3_close(reader);
+    sqlite3_close(writer);
+    sizes("after closing:");
+    remove("wal.db");
+    return 0;
+}
+```
+
+```text
+journal mode: wal
+three commits:         wal.db 4096, wal.db-wal 16512, wal.db-shm 32768
+reader sees 2 rows and keeps its transaction open
+writer inserts meanwhile: result 0
+reader still sees 2 rows, writer sees 3
+reader, after ending its transaction, sees 3
+after a checkpoint:    wal.db 8192, wal.db-wal 0, wal.db-shm 32768
+after closing:         wal.db 8192, wal.db-wal -1, wal.db-shm -1
+```
+
+## 켜기
+
+- **`PRAGMA journal_mode = WAL`로 바꾼다**: 바뀐 방식의 이름을 한 행으로 돌려줍니다. `wal`이 아니면 바뀌지 않은 것입니다
+- **파일에 남는다**: 한 번 바꾸면 그 뒤에 여는 모든 연결이 WAL로 엽니다. 연결마다 다시 할 필요는 없지만, 뜰 때마다 돌려도 해가 없습니다
+- **옆에 파일이 둘 생긴다**: `-wal`이 쌓이는 곳이고, `-shm`은 연결들이 WAL의 어디를 봐야 하는지를 나누어 보는 메모리입니다. `-shm`은 다시 만들 수 있지만 `-wal`에는 데이터가 들어 있습니다
+- **표를 만들고 두 행을 넣었는데 본 파일은 4096바이트다**: 모두 WAL에 있습니다. 체크포인트 뒤에 본 파일이 8192바이트가 되고 WAL이 비었습니다
+
+## 읽기와 쓰기
+
+- **읽는 중에 쓸 수 있다**: 읽는 연결이 트랜잭션을 열어 둔 동안 쓰는 연결의 `INSERT`가 0으로 성공했습니다. 롤백 저널에서는 이때 쓰는 쪽이 `database is locked`를 받습니다([「step」](#/read/sqlite/sm-step))
+- **쓰는 중에 읽을 수 있다**: 읽는 쪽은 WAL에서 자기가 시작한 때까지만 봅니다
+- **읽는 쪽은 시작한 때의 모습을 끝까지 본다**: 그 사이에 커밋된 행이 보이지 않았고, 자기 트랜잭션을 끝내고 나서야 보였습니다. 여러 질의로 보고서 하나를 만들 때, 질의들이 같은 순간의 데이터를 보게 하려면 `BEGIN`으로 묶습니다
+- **쓰는 쪽은 여전히 한 번에 하나다**: 두 연결이 함께 쓸 수는 없습니다([「잠금」](#/read/sqlite/cc-locks))
+
+## 체크포인트
+
+- **WAL이 1000쪽을 넘으면 커밋한 연결이 스스로 옮긴다**: 기본값입니다. `PRAGMA wal_autocheckpoint`로 바꿉니다. 그 커밋은 다른 커밋보다 오래 걸립니다
+- **옮긴 뒤에도 WAL 파일은 줄지 않는다**: 처음부터 다시 덮어씁니다. 재어 보니 커밋 천 번 뒤로는 4,128,272바이트에서 더 커지지 않았습니다
+- **파일까지 비우려면 `TRUNCATE`로 체크포인트한다**: `sqlite3_wal_checkpoint_v2`나 `PRAGMA wal_checkpoint(TRUNCATE)`입니다. `PRAGMA journal_size_limit`으로 남겨 둘 크기를 정할 수도 있습니다
+- **마지막 연결이 닫을 때 모두 옮기고 두 파일을 지운다**: 깨끗하게 닫힌 데이터베이스는 `.db` 하나입니다
+- **체크포인트는 본 파일에 쓰고 동기화한다**: 커밋 때 아낀 동기화를 여기서 몰아서 합니다([「synchronous」](#/read/sqlite/du-sync))
+
+## WAL이 끝없이 커지는 경우
+
+읽는 연결 하나가 트랜잭션을 열어 둔 채로 있는 동안 이만 번 커밋했습니다.
+
+| 읽는 연결 | 본 파일 | WAL |
+|---|---|---|
+| 없음 | 1.2MB | 4.1MB |
+| 트랜잭션을 연 채로 있음 | 4,096바이트 | 84.8MB |
+
+- **체크포인트는 읽는 연결이 보고 있는 곳을 넘어서 옮기지 못한다**: 그 연결이 옛 모습을 보고 있어서, 그 뒤의 쪽을 본 파일에 덮어쓸 수 없습니다. 옮기지 못한 WAL은 다시 쓰이지 못하고 계속 덧붙습니다
+- **`BEGIN`을 하고 잊은 연결, 읽다 만 문장이 이 일을 한다**: 끝까지 읽지 않고 되감지도 않은 `SELECT` 하나로 충분합니다. 디스크가 찰 때까지 아무 오류가 없습니다
+- **읽는 트랜잭션을 짧게 한다**: 읽고, 되감고, 끝냅니다. 읽는 연결이 끝내자 체크포인트가 모두 옮겼고 WAL이 비워졌습니다
+- **WAL의 크기를 살핀다**: 기록기가 `-wal` 파일의 크기를 가끔 보고, 정한 크기를 넘으면 로그에 남기게 합니다
+
+## 죽었을 때
+
+커밋 오백 번을 하고 체크포인트 없이 프로그램을 죽였습니다.
+
+| 다시 열기 전에 | 보이는 것 |
+|---|---|
+| 아무것도 안 함 | 오백 행 모두 |
+| `-wal` 파일을 지움 | 표조차 없음 |
+| `.db`만 복사해 그것을 엶 | 표조차 없음 |
+
+- **커밋한 것이 WAL에만 있을 수 있다**: 죽었을 때 본 파일은 4096바이트, WAL은 2MB였습니다. 다시 여는 연결이 WAL을 읽어 이어 갑니다
+- **`-wal`을 지우면 커밋한 것이 사라진다**: 깨지는 것이 아니라 없어집니다. 오류도 없습니다. 롤백 저널의 저널보다 더 조심해야 하는 파일입니다([「깨지는 경우들」](#/read/sqlite/du-corrupt))
+- **커밋하지 않은 것은 그냥 무시된다**: WAL에 덧붙어 있어도 커밋 표시가 없는 것은 읽지 않습니다. 되돌리는 일이 따로 없습니다
+
+## 쓸 수 없는 곳
+
+- **네트워크 파일 시스템**: `-shm`이 같은 기계의 프로세스들이 함께 쓰는 메모리이기 때문입니다. 모든 연결이 한 기계에 있어야 합니다
+- **읽기 전용 매체**: 읽기만 해도 `-shm`을 만들어야 합니다
+- **옛 SQLite가 열어야 하는 파일**: 3.7.0보다 옛것은 WAL 파일을 열지 못합니다. 지금은 문제 될 일이 드뭅니다
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. WAL이 커지는 것과 죽었을 때의 표는 따로 짠 프로그램으로 돌린 것입니다. 죽인 것은 `_exit`라서 운영체제는 살아 있었습니다. 네트워크 파일 시스템과 읽기 전용 매체에서는 돌려 보지 않았고 문서의 설명을 옮겼습니다. `PRAGMA journal_size_limit`은 1MB로 정하고 돌려 보았는데 끝에 잰 WAL이 2.4MB였습니다. 이 한도가 언제 적용되는지를 더 살펴야 해서 수를 본문에 넣지 않았습니다.
+{/* 확인 필요: journal_size_limit 이 WAL 을 언제 자르는지(체크포인트 뒤 다음 쓰기 때로 알고 있다) 돌려서 볼 것. 읽기 전용으로 마운트한 곳의 WAL 파일을 열어 볼 것. 실제 전원 차단 뒤의 WAL 되살리기는 du-power 에서 */}
+</Note>
+
+## 정리
+
+- WAL은 새 내용을 `-wal` 파일에 덧붙이고, 체크포인트 때 본 파일로 옮긴다. 읽는 쪽과 쓰는 쪽이 서로 막지 않는다
+- 읽는 트랜잭션이 열려 있으면 체크포인트가 그 뒤를 옮기지 못해 WAL이 계속 커진다. 읽는 트랜잭션을 짧게 한다
+- 커밋한 데이터가 `-wal`에만 있을 수 있다. 지우거나 `.db`만 복사하면 사라진다
+
+## 참고 문서
+
+- [SQLite: Write-Ahead Logging](https://www.sqlite.org/wal.html)
+- [SQLite: Checkpoint a database](https://www.sqlite.org/c3ref/wal_checkpoint_v2.html)
+- [SQLite: WAL-mode File Format](https://www.sqlite.org/walformat.html)

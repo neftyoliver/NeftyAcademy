@@ -1,0 +1,118 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SQLite가 맞는 일과 아닌 일: 보드 안의 저장소로는 맞고, 쓰는 쪽이 많거나 네트워크 너머면 아니다';
+export const terms = [];
+
+SQLite는 큰 데이터베이스 서버를 줄여 놓은 것이 아닙니다. 푸는 문제가 다릅니다. 만드는 쪽의 말로는 SQLite가 겨루는 상대는 데이터베이스 서버가 아니라 `fopen`입니다. 프로그램이 제 파일에 제 데이터를 적던 자리를 대신합니다. 그래서 맞는 일과 맞지 않는 일이 꽤 또렷이 갈립니다. 가르는 선 하나를 먼저 돌려 봅니다. 쓰는 쪽은 한 번에 하나뿐입니다.
+
+```c nocheck pkg=sqlite3
+// One writer at a time: a second connection has to wait its turn.
+#include <sqlite3.h>
+#include <stdio.h>
+
+static void run(sqlite3 *db, const char *who, const char *sql)
+{
+    int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+    const char *result = rc == SQLITE_OK ? "ok" : sqlite3_errmsg(db);
+    printf("%-6s %-42s %s\n", who, sql, result);
+}
+
+static int rows(sqlite3 *db)
+{
+    sqlite3_stmt *query;
+    int n = -1;
+    const char *sql = "SELECT count(*) FROM log";
+    if (sqlite3_prepare_v2(db, sql, -1, &query, NULL) == SQLITE_OK &&
+        sqlite3_step(query) == SQLITE_ROW)
+        n = sqlite3_column_int(query, 0);
+    sqlite3_finalize(query);
+    return n;
+}
+
+int main(void)
+{
+    remove("shared.db");
+    sqlite3 *first, *second; // two connections stand in for two programs
+    if (sqlite3_open("shared.db", &first) != SQLITE_OK ||
+        sqlite3_open("shared.db", &second) != SQLITE_OK)
+        return 1;
+
+    run(first, "first", "CREATE TABLE log (line TEXT)");
+    run(first, "first", "BEGIN IMMEDIATE");
+    run(first, "first", "INSERT INTO log VALUES ('from first')");
+    run(second, "second", "INSERT INTO log VALUES ('from second')");
+    printf("       second can still read: %d rows\n", rows(second));
+    run(first, "first", "COMMIT");
+    run(second, "second", "INSERT INTO log VALUES ('from second')");
+    printf("       rows now: %d\n", rows(second));
+
+    sqlite3_close(first);
+    sqlite3_close(second);
+    return 0;
+}
+```
+
+```text
+first  CREATE TABLE log (line TEXT)               ok
+first  BEGIN IMMEDIATE                            ok
+first  INSERT INTO log VALUES ('from first')      ok
+second INSERT INTO log VALUES ('from second')     database is locked
+       second can still read: 0 rows
+first  COMMIT                                     ok
+second INSERT INTO log VALUES ('from second')     ok
+       rows now: 2
+```
+
+- **쓰는 연결은 한 번에 하나다**: 첫째가 쓰는 동안 둘째의 쓰기는 `database is locked`로 돌아왔습니다. 기다렸다가 다시 하면 됩니다. 넷째 줄과 일곱째 줄입니다
+- **읽는 쪽은 막히지 않았다**: 첫째가 아직 끝내지 않은 행은 보이지 않고, 끝낸 것까지만 보입니다
+- **기다리는 일은 SQLite에 맡길 수 있다**: 보기는 일부러 바로 실패하게 두었습니다. 얼마 동안 다시 해 보라고 정해 두는 길이 있습니다([「SQLITE_BUSY」](#/read/sqlite/cc-busy))
+
+## 맞는 일
+
+| 일 | 까닭 |
+|---|---|
+| 보드가 잰 값을 쌓아 두기 | 관리할 사람 없이 돈다. 꺼져도 깨지지 않는다 |
+| 네트워크가 끊긴 동안 모아 두기 | 보낼 것을 표에 두었다가 이어지면 보낸다 |
+| 프로그램의 설정과 상태 | 고치는 도중에 꺼져도 반쯤 고쳐진 채로 남지 않는다 |
+| 보드에서 꺼내 PC에서 살피기 | 파일 하나를 복사하면 된다 |
+
+- **보드 한 대 안의 일이면 거의 맞는다**: 쓰는 프로그램이 하나나 둘이고, 데이터가 그 보드의 저장 장치에 있을 때입니다
+- **읽는 쪽은 여럿이어도 된다**: 기록하는 프로그램 하나와 그것을 읽어 보여 주는 프로그램 여럿은 흔하고 잘 맞는 짜임입니다([「프로세스 여럿」](#/read/sqlite/cc-processes))
+- **크기는 걱정할 일이 드물다**: 파일 하나가 281테라바이트까지 됩니다. 보드에서는 저장 장치가 먼저 찹니다([「용량 가늠」](#/read/sqlite/ts-size))
+
+## 맞지 않는 일
+
+| 일 | 까닭 |
+|---|---|
+| 여러 기계가 같은 데이터에 쓰기 | 파일을 네트워크 너머로 함께 열게 된다 |
+| 쓰는 쪽이 아주 많은 일 | 쓰기는 한 줄로 선다 |
+| 네트워크 파일 시스템 위의 파일 | 잠금이 믿을 만하지 않으면 깨진다 |
+
+- **보드 여러 대의 값을 한곳에 모으는 일은 서버의 몫이다**: 보드마다 제 SQLite에 쌓고, 모은 것은 MQTT나 HTTP로 서버에 보냅니다. 서버 쪽에서 무엇을 쓸지는 다른 문제입니다
+- **NFS나 SMB 위에 데이터베이스 파일을 두지 않는다**: SQLite는 파일 잠금으로 차례를 지킵니다. 네트워크 파일 시스템의 잠금은 어긋나는 일이 있고, 그러면 두 쪽이 같은 자리를 함께 고쳐 파일이 상합니다. SQLite가 막을 수 없는 일입니다([「깨지는 경우들」](#/read/sqlite/du-corrupt))
+- **쓰기가 몰려도 대개는 견딘다**: 쓰기 하나는 보통 몇 밀리초에서 몇십 밀리초입니다. 줄을 서도 금방 차례가 옵니다. 그것으로 모자랄 만큼 몰리는 일이면 서버를 씁니다
+
+## 고르는 물음
+
+1. 데이터가 프로그램과 다른 기계에 있습니까? 그렇다면 서버를 씁니다
+2. 동시에 쓰는 쪽이 많습니까? 그렇다면 서버를 씁니다
+3. 데이터가 테라바이트에 가깝습니까? 그렇다면 서버를 씁니다
+4. 셋 다 아니면 SQLite를 씁니다
+
+보드 안에서 쌓고 꺼내는 일은 넷째로 떨어집니다.
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, SQLite 3.45.1로 주소 검사기를 켜고 지어 돌렸습니다. 한 프로그램 안의 연결 둘로 두 프로그램을 흉내 냈습니다. 맞는 일과 맞지 않는 일, 281테라바이트라는 한계, 고르는 물음은 SQLite의 「Appropriate Uses For SQLite」에서 옮겼습니다. 네트워크 파일 시스템에서 깨지는 것은 돌려 보지 않았습니다.
+{/* 확인 필요: 라즈베리파이의 SD 카드에서 쓰기 하나가 실제로 몇 밀리초인지 잴 것(du-sync, tx-speed 에서). "몇 밀리초에서 몇십 밀리초" 는 문서의 말이다 */}
+</Note>
+
+## 정리
+
+- SQLite는 프로그램이 제 파일에 적던 자리를 대신한다. 보드 한 대 안에서 쌓고 꺼내는 일에 맞는다
+- 쓰는 연결은 한 번에 하나다. 읽는 쪽은 여럿이어도 된다
+- 데이터가 다른 기계에 있거나, 쓰는 쪽이 아주 많거나, 네트워크 파일 시스템 위라면 서버를 쓴다
+
+## 참고 문서
+
+- [SQLite: Appropriate Uses For SQLite](https://www.sqlite.org/whentouse.html)
+- [SQLite: How To Corrupt An SQLite Database File](https://www.sqlite.org/howtocorrupt.html)

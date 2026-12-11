@@ -1,0 +1,112 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'VACUUM INTO: 한 문장으로 차곡차곡 다시 쓴 복사본 만들기, 백업 API와 견주기, .dump, 쓰는 양';
+export const terms = [];
+
+`VACUUM INTO '파일'`은 데이터베이스를 새 파일에 처음부터 차곡차곡 다시 씁니다. 원래 파일은 건드리지 않습니다. 한 문장이라서 C에서는 `sqlite3_exec` 한 번, 셸에서는 한 줄입니다. 3.27부터 있습니다.
+
+아래 보기의 파일은 [「오래된 것 지우기」](#/read/sqlite/ts-retention)에서 사흘치를 지운 그 파일입니다. 324쪽 가운데 95쪽이 비어 있습니다.
+
+```sql
+PRAGMA page_count;
+PRAGMA freelist_count;
+
+VACUUM INTO 'vac-copy.db';
+
+ATTACH 'vac-copy.db' AS copy;
+PRAGMA copy.page_count;
+PRAGMA copy.freelist_count;
+SELECT (SELECT count(*) FROM readings) AS rows,
+       (SELECT count(*) FROM copy.readings) AS rows_in_copy;
+```
+
+```text
+page_count
+----------
+324
+freelist_count
+--------------
+95
+page_count
+----------
+211
+freelist_count
+--------------
+0
+rows   rows_in_copy
+-----  ------------
+50405  50405
+```
+
+- **복사본에는 빈 쪽이 없다**: 324쪽이던 것이 211쪽이 되었고 행 수는 같습니다. 덜 찬 쪽들도 채워서 씁니다
+- **읽기 트랜잭션 하나로 돈다**: 그래서 복사본은 한 시점의 모습입니다. WAL 모드에서는 그동안에도 다른 연결이 쓸 수 있습니다
+
+같은 이름으로 한 번 더 돌리면 이렇게 됩니다.
+
+```sql
+VACUUM INTO 'vac-copy.db';
+```
+
+```text
+Runtime error near line 1: output file already exists
+```
+
+- **있는 파일에는 쓰지 않는다**: 지난 백업을 실수로 덮을 일이 없습니다. 파일 이름에 날짜를 넣거나, 임시 이름으로 만들고 이름을 바꿉니다
+
+## 백업 API와 견주면
+
+19MB, 구십만 행, 빈 쪽이 472개인 파일을 두 가지로 복사했습니다.
+
+| 견준 것 | `.backup` | `VACUUM INTO` |
+|---|---|---|
+| 걸린 시간 | 66ms | 68ms |
+| 복사본의 크기 | 19.4MB | 15.3MB |
+| gzip으로 줄인 뒤 | 5.79MB | 5.80MB |
+| 복사본의 빈 쪽 | 472 | 0 |
+| 복사본의 저널 모드 | `wal` | `delete` |
+
+- **쓰는 프로그램이 있어도 한 번에 끝난다**: 2ms마다 커밋하는 기록기 옆에서 136ms였고 기록기의 커밋은 한 번도 거절되지 않았습니다. 다시 시작하는 일이 없습니다([「백업 API」](#/read/sqlite/bk-api))
+- **복사본이 작지만 압축하면 같다**: 빈 쪽은 압축하면 거의 사라지기 때문입니다. 보내기 전에 압축할 것이면 크기로는 얻는 것이 없습니다
+- **복사본은 WAL 모드가 아니다**: 백업 API의 복사본은 `wal` 그대로인데 이쪽은 `delete`였습니다. 되돌려서 쓸 때 `PRAGMA journal_mode = WAL`을 다시 줍니다([「WAL」](#/read/sqlite/du-wal))
+- **쪽 크기를 바꿔 복사할 수 있다**: `PRAGMA page_size = 8192` 뒤에 돌리자 복사본의 쪽 크기가 8192였습니다
+- **롤백 저널에서는 도는 동안 쓰지 못한다**: 백업 API를 한 번에 돌릴 때와 같습니다
+- **어느 쪽을 쓰나**: 프로그램 안에서 진행을 보며 하려면 백업 API, 한 줄로 끝내려면 `VACUUM INTO`입니다. 둘 다 온전한 복사본을 줍니다
+
+## .dump
+
+셸의 `.dump`는 파일을 다시 만들어 내는 SQL 문장들을 글자로 내놓습니다.
+
+| 견준 것 | `.backup` | `.dump` |
+|---|---|---|
+| 만드는 시간 | 66ms | 216ms |
+| 크기 | 19.4MB | 48.4MB |
+| gzip으로 줄인 뒤 | 5.79MB | 6.71MB |
+| 되돌리는 시간 | 파일을 놓으면 끝 | 0.62초 |
+
+- **평소의 백업으로는 느리고 크다**: 되돌릴 때에는 구십만 개의 `INSERT`를 다시 돌려야 합니다
+- **다른 판이나 다른 데이터베이스로 옮길 때 쓴다**: 글자라서 어디서든 읽습니다. 사람이 읽고 견줄 수도 있습니다
+- **깨진 파일에서 건질 때에도 쓴다**: 읽을 수 있는 데까지 읽어 줍니다([「깨지는 경우들」](#/read/sqlite/du-corrupt))
+
+## 백업이 쓰는 양
+
+- **백업 한 번은 파일 전체를 한 번 쓰는 것이다**: 19MB짜리 파일을 하루에 한 번 백업하면 하루에 19MB를 씁니다. 같은 기록기가 하루에 새로 넣는 것은 8.4MB였습니다([「용량 가늠」](#/read/sqlite/ts-size))
+- **자주 할수록 기록보다 백업이 플래시를 닳게 한다**: 한 시간마다 하면 하루에 466MB입니다. 같은 카드에 두는 백업은 하루에 한 번이면 넉넉합니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes))
+- **잃어도 되는 양을 줄이려면 백업을 늘리지 말고 밖으로 보낸다**: 새로 생긴 행만 보내는 편이 훨씬 적게 씁니다([「보낼 것 표」](#/read/sqlite/sy-outbox))
+- **몇 개를 둘지 정해 둔다**: 가장 오래된 것을 지우는 일까지가 백업입니다. 자리가 차서 새 백업이 실패하는 날이 가장 필요한 날일 수 있습니다
+
+<Note>
+SQL 보기는 우분투 24.04(패키지의 3.45.1)와 맥(소스로 지은 3.45.1)에서 같은 출력을 냈습니다. 표의 크기와 쪽 수, 저널 모드는 두 곳에서 같았고, 시간은 캣박스 맥 미니(Apple M6)에서 셸을 띄우는 시간까지 넣어 잰 것입니다. 우분투 가상 머신에서는 35ms, 68ms, 336ms, 되돌리기 2.1초였습니다. gzip은 파이썬의 `gzip` 모듈, 6단계입니다. 하루 466MB는 19.4MB에 24를 곱한 셈이고 재어 본 것이 아닙니다.
+{/* 확인 필요: SD 카드에서의 백업 시간. zstd 처럼 다른 압축을 썼을 때의 크기 */}
+</Note>
+
+## 정리
+
+- `VACUUM INTO '파일'` 한 문장이 한 시점의 복사본을 빈 쪽 없이 만든다. 다시 시작하는 일이 없고, 있는 파일은 덮지 않는다
+- 복사본은 WAL 모드가 아니므로 되돌려 쓸 때 다시 정한다. `.dump`는 옮기거나 건질 때 쓴다
+- 백업 한 번은 파일 전체를 한 번 쓴다. 같은 카드에는 가끔만 하고, 잃을 양은 밖으로 보내서 줄인다
+
+## 참고 문서
+
+- [SQLite: VACUUM](https://www.sqlite.org/lang_vacuum.html)
+- [SQLite: Command Line Shell For SQLite](https://www.sqlite.org/cli.html)
+- [SQLite: Using the SQLite Online Backup API](https://www.sqlite.org/backup.html)

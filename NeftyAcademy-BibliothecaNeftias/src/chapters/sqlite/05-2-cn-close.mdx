@@ -1,0 +1,114 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '연결 닫기: 남은 문장이 닫기를 막는다, 커밋하지 않은 것은 되돌려진다, 닫지 않고 끝나면 남는 것';
+export const terms = [];
+
+다 쓴 연결은 `sqlite3_close`로 닫습니다. 한 줄이지만 알아 둘 것이 둘 있습니다. 닫기가 실패할 수 있다는 것, 그리고 닫을 때 끝내지 않은 일이 사라진다는 것입니다.
+
+```c nocheck pkg=sqlite3
+// Closing: what stops it, and what happens to work that was not committed.
+#include <sqlite3.h>
+#include <stdio.h>
+
+static int count_rows(sqlite3 *db)
+{
+    sqlite3_stmt *query;
+    int rows = -1;
+    if (sqlite3_prepare_v2(db, "SELECT count(*) FROM t", -1, &query, NULL) ==
+            SQLITE_OK && sqlite3_step(query) == SQLITE_ROW)
+        rows = sqlite3_column_int(query, 0);
+    sqlite3_finalize(query);
+    return rows;
+}
+
+int main(void)
+{
+    remove("close.db");
+    sqlite3 *db;
+    if (sqlite3_open("close.db", &db) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(db, "CREATE TABLE t (a); INSERT INTO t VALUES (1)", NULL, NULL,
+                 NULL);
+
+    // A statement that is still alive keeps the connection from closing.
+    sqlite3_stmt *forgotten;
+    sqlite3_prepare_v2(db, "SELECT a FROM t", -1, &forgotten, NULL);
+    int rc = sqlite3_close(db);
+    printf("close with a live statement: %d\n  %s\n", rc, sqlite3_errmsg(db));
+    for (sqlite3_stmt *s = sqlite3_next_stmt(db, NULL); s != NULL;
+         s = sqlite3_next_stmt(db, s))
+        printf("  still alive: %s\n", sqlite3_sql(s));
+    sqlite3_finalize(forgotten);
+
+    // Close in the middle of a transaction.
+    sqlite3_exec(db, "BEGIN; INSERT INTO t VALUES (2); INSERT INTO t VALUES (3)",
+                 NULL, NULL, NULL);
+    printf("rows before close: %d\n", count_rows(db));
+    rc = sqlite3_close(db);
+    printf("close: %d\n", rc);
+
+    if (sqlite3_open("close.db", &db) != SQLITE_OK)
+        return 1;
+    printf("rows after reopening: %d\n", count_rows(db));
+    printf("close: %d, close(NULL): %d\n", sqlite3_close(db), sqlite3_close(NULL));
+    remove("close.db");
+    return 0;
+}
+```
+
+```text
+close with a live statement: 5
+  unable to close due to unfinalized statements or unfinished backups
+  still alive: SELECT a FROM t
+rows before close: 3
+close: 0
+rows after reopening: 1
+close: 0, close(NULL): 0
+```
+
+## 닫기가 실패할 때
+
+- **끝내지 않은 문장이 있으면 닫히지 않는다**: `sqlite3_close`가 5(`SQLITE_BUSY`)를 돌려주고 연결은 열린 채로 남습니다. 결과를 보지 않고 넘어가면 연결과 파일이 프로그램이 끝날 때까지 새어 나갑니다
+- **준비한 문장은 모두 `sqlite3_finalize`로 끝낸다**: 그 뒤에 닫습니다. 문장을 준비하는 법은 [「prepare」](#/read/sqlite/sm-prepare)에서 봅니다
+- **무엇이 남았는지는 `sqlite3_next_stmt`로 찾는다**: 연결에 달린 문장을 하나씩 줍니다. `sqlite3_sql`이 그 문장의 SQL을 줍니다. 닫기가 실패했을 때 이것을 찍어 두면 어디서 끝내기를 빠뜨렸는지 바로 압니다
+- **`sqlite3_close(NULL)`은 아무 일도 하지 않는다**: 그래서 여는 데 실패한 연결도, 아직 열지 않은 연결도 같은 자리에서 닫을 수 있습니다. 정리하는 코드를 한 군데에 모으기 좋습니다
+
+## sqlite3_close_v2
+
+- **문장이 남아 있어도 성공한다**: 연결은 더 쓸 수 없는 상태가 되고, 남은 문장이 모두 끝날 때 실제로 닫힙니다. 돌려 보니 0을 돌려주었고, 남아 있던 문장은 그 뒤에도 행을 내주었습니다
+- **쓰레기 수집이 있는 언어를 위한 것이다**: 무엇이 먼저 치워질지 모르는 곳에서 씁니다. C에서는 `sqlite3_close`를 쓰고 실패를 버그로 다룹니다. 끝내기를 빠뜨린 문장을 알려 주기 때문입니다
+
+## 끝내지 않은 트랜잭션
+
+- **`COMMIT`하지 않고 닫으면 되돌려진다**: 두 행을 넣고 닫았더니 다시 열었을 때 한 행뿐입니다. 닫기는 0으로 성공했습니다. 경고가 없습니다
+- **닫기 전에는 넣은 것이 보였다**: 같은 연결에서는 세 행으로 세어졌습니다. 프로그램 안에서 잘 되는 것처럼 보이다가 다시 띄우면 없어지는 버그가 이렇게 생깁니다([「BEGIN과 COMMIT」](#/read/sqlite/tx-begin))
+
+## 닫지 않고 끝났을 때
+
+전원이 나가거나 프로그램이 죽으면 닫기는 불리지 않습니다. 트랜잭션 안에서 프로그램을 끝내 보았습니다.
+
+| 저널 방식 | 남은 파일 | 다시 열었을 때 |
+|---|---|---|
+| 롤백 저널 | `c2.db-journal` | 커밋한 한 행만 있음 |
+| WAL | `c2.db-wal`, `c2.db-shm` | 커밋한 한 행만 있음. 닫을 때 두 파일이 사라짐 |
+
+- **데이터베이스는 깨지지 않는다**: 커밋한 것은 남고 커밋하지 않은 것은 없습니다. 닫기는 이것을 지키는 장치가 아닙니다. 지키는 것은 저널입니다([「롤백 저널」](#/read/sqlite/du-journal))
+- **옆에 파일이 남는다**: 이 파일들도 데이터베이스의 일부입니다. 지우거나 떼어 놓고 `.db`만 복사하면 안 됩니다([「깨지는 경우들」](#/read/sqlite/du-corrupt))
+- **그래도 닫는다**: 깨끗하게 닫으면 옆의 파일이 정리되고, WAL에 쌓인 것이 본 파일로 옮겨집니다. 신호를 받아 끝날 때에도 닫고 끝나게 짭니다
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. `sqlite3_close_v2`와 닫지 않고 끝내는 경우는 따로 작은 프로그램으로 돌려 본 것을 글로 옮겼습니다. 프로그램을 `_exit`로 끝낸 것이라 전원이 나간 것과 같지는 않습니다. 운영체제가 살아 있어서 이미 쓴 것은 디스크에 갑니다.
+{/* 확인 필요: 실제로 전원을 끊었을 때 남는 파일과 다시 열었을 때의 결과는 du-power 에서 볼 것 */}
+</Note>
+
+## 정리
+
+- 준비한 문장을 모두 끝낸 뒤에 `sqlite3_close`를 부르고, 돌려주는 값을 본다. 5가 오면 문장이 남은 것이다
+- 커밋하지 않은 것은 닫을 때 말없이 되돌려진다
+- 닫지 않고 끝나도 데이터베이스는 깨지지 않지만, 옆에 남는 파일도 데이터베이스의 일부다
+
+## 참고 문서
+
+- [SQLite: Closing A Database Connection](https://www.sqlite.org/c3ref/close.html)
+- [SQLite: Find the next prepared statement](https://www.sqlite.org/c3ref/next_stmt.html)
+- [SQLite: Temporary Files Used By SQLite](https://www.sqlite.org/tempfiles.html)

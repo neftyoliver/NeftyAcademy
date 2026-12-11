@@ -1,0 +1,202 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'EXPLAIN QUERY PLAN: 질의가 어떻게 돌지 미리 보기, SCAN과 SEARCH, 임시 정렬, 맞댈 때의 차례';
+export const terms = [];
+
+SQL은 무엇을 원하는지만 적고, 어떻게 찾을지는 SQLite가 정합니다. 그 정한 것이 질의 계획입니다. 같은 결과를 내는 질의가 0.1ms에 끝나기도 하고 1초가 걸리기도 하는데, 그 차이는 계획에 있습니다. 질의 앞에 `EXPLAIN QUERY PLAN`을 붙이면 질의를 돌리지 않고 계획만 보여 줍니다. 장치 열 대의 측정값 십만 행과 `(device, ts)` 인덱스가 있는 데서 봅니다.
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT ts, temp FROM readings WHERE temp > 24.5;
+EXPLAIN QUERY PLAN
+SELECT ts, temp FROM readings WHERE device = 'node7' AND ts > 1797000000;
+EXPLAIN QUERY PLAN
+SELECT ts FROM readings WHERE device = 'node7' AND ts > 1797000000;
+```
+
+```text
+QUERY PLAN
+`--SCAN readings
+QUERY PLAN
+`--SEARCH readings USING INDEX readings_device_ts (device=? AND ts>?)
+QUERY PLAN
+`--SEARCH readings USING COVERING INDEX readings_device_ts (device=? AND ts>?)
+```
+
+## 한 표를 읽는 세 가지
+
+| 계획 | 뜻 | 드는 일 |
+|---|---|---|
+| `SCAN 표` | 표의 모든 행을 읽음 | 행의 수만큼 |
+| `SEARCH 표 USING INDEX` | 인덱스로 찾고, 행은 표에서 읽음 | 맞는 행의 수만큼 |
+| `SEARCH 표 USING COVERING INDEX` | 인덱스만 읽음 | 그보다 적게 |
+
+- **괄호 안이 인덱스에서 쓰인 조건이다**: `(device=? AND ts>?)`는 두 열을 다 썼다는 뜻입니다. `(device=?)`만 나오면 시각의 조건은 찾은 뒤에 하나씩 걸러 낸 것입니다
+- **`COVERING`은 표를 안 읽었다는 말이다**: 셋째 질의는 `ts`만 꺼내는데 그것이 인덱스에 들어 있습니다. 온도까지 꺼내는 둘째 질의는 인덱스에서 찾은 뒤에 행마다 표로 한 번씩 더 갑니다
+- **`SCAN`이 늘 나쁜 것은 아니다**: 표가 작거나, 어차피 거의 모든 행이 필요하면 훑는 것이 맞습니다. 문제는 행이 계속 늘어나는 표를 자주 훑는 것입니다
+
+## 정렬과 묶기
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT ts, temp FROM readings WHERE device = 'node7' ORDER BY ts DESC LIMIT 5;
+EXPLAIN QUERY PLAN
+SELECT ts, temp FROM readings WHERE device = 'node7' ORDER BY temp DESC LIMIT 5;
+EXPLAIN QUERY PLAN
+SELECT device, count(*) FROM readings GROUP BY device;
+EXPLAIN QUERY PLAN
+SELECT ts / 3600, avg(temp) FROM readings GROUP BY ts / 3600;
+```
+
+```text
+QUERY PLAN
+`--SEARCH readings USING INDEX readings_device_ts (device=?)
+QUERY PLAN
+|--SEARCH readings USING INDEX readings_device_ts (device=?)
+`--USE TEMP B-TREE FOR ORDER BY
+QUERY PLAN
+`--SCAN readings USING COVERING INDEX readings_device_ts
+QUERY PLAN
+|--SCAN readings
+`--USE TEMP B-TREE FOR GROUP BY
+```
+
+- **`USE TEMP B-TREE`는 결과를 따로 모아 정렬한다는 말이다**: 맞는 행을 모두 읽기 전에는 첫 행이 나오지 않고, `LIMIT 5`가 있어도 다 읽습니다
+- **인덱스의 차례와 같으면 정렬하지 않는다**: 첫 질의는 시각의 차례가 인덱스에 이미 있어서 끝에서 다섯 개만 읽습니다. 온도로 정렬하는 둘째 질의는 그 장치의 만 행을 모두 읽어 정렬합니다
+- **`GROUP BY`도 같다**: 장치로 묶는 것은 인덱스의 차례 그대로 읽으며 셉니다. 식으로 묶는 넷째 질의는 임시 나무를 만듭니다
+
+재어 보니 훑는 질의들이 4에서 16ms, 인덱스의 끝에서 읽는 질의가 1ms 미만이었습니다.
+
+## 맞댈 때
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT d.place, r.temp
+  FROM readings AS r JOIN devices AS d ON d.id = r.device
+ WHERE r.device = 'node7' AND r.ts = 1797000040;
+EXPLAIN QUERY PLAN
+SELECT d.place, n.text
+  FROM devices AS d JOIN notes AS n ON n.device = d.id;
+EXPLAIN QUERY PLAN
+SELECT m.label, r.device, r.temp
+  FROM readings AS r JOIN marks AS m ON m.ts = r.ts;
+```
+
+```text
+QUERY PLAN
+|--SEARCH d USING INDEX sqlite_autoindex_devices_1 (id=?)
+`--SEARCH r USING INDEX readings_device_ts (device=? AND ts=?)
+QUERY PLAN
+|--SCAN n
+`--SEARCH d USING INDEX sqlite_autoindex_devices_1 (id=?)
+QUERY PLAN
+|--SCAN r
+|--BLOOM FILTER ON m (ts=?)
+`--SEARCH m USING AUTOMATIC COVERING INDEX (ts=?)
+```
+
+- **위에서 아래로가 고리의 바깥에서 안이다**: 첫 줄의 표를 한 행씩 읽으면서, 그 행마다 둘째 줄의 표에서 짝을 찾습니다
+- **SQL에 적은 차례가 아니다**: 첫 질의는 `readings`를 먼저 적었지만 `devices`가 바깥입니다. SQLite가 덜 드는 쪽을 고릅니다
+- **안쪽 표는 `SEARCH`여야 한다**: 안쪽이 `SCAN`이면 바깥 행마다 안쪽 표를 다 읽습니다. 행의 수를 곱한 만큼 듭니다
+- **`AUTOMATIC INDEX`는 SQLite가 그 질의 동안만 쓸 인덱스를 만든다는 말이다**: 셋째 질의는 양쪽 다 `ts`에 쓸 인덱스가 없습니다. 돌릴 때마다 인덱스를 새로 만들고 버립니다. 이 질의는 5ms였고, 이 기능을 끄고 돌리니 1.16초였습니다. 자주 도는 질의에 이것이 보이면 진짜 인덱스를 만듭니다
+
+## 프로그램에서 확인하기
+
+계획은 질의의 결과처럼 행으로 옵니다. 넷째 열이 위에서 본 글입니다. 프로그램이 쓰는 질의를 모두 넣어 보고, 훑거나 따로 정렬하는 것을 알려 주는 함수를 짤 수 있습니다.
+
+```c nocheck pkg=sqlite3
+// Ask SQLite how it will run each of the program's queries, and complain
+// about the ones that read a whole table.
+#include <sqlite3.h>
+#include <stdio.h>
+#include <string.h>
+
+static int check_plan(sqlite3 *db, const char *sql)
+{
+    char *explain = sqlite3_mprintf("EXPLAIN QUERY PLAN %s", sql);
+    sqlite3_stmt *plan;
+    int rc = sqlite3_prepare_v2(db, explain, -1, &plan, NULL);
+    sqlite3_free(explain);
+    if (rc != SQLITE_OK) {
+        printf("cannot plan: %s\n", sqlite3_errmsg(db));
+        return 1;
+    }
+    int warnings = 0;
+    printf("%s\n", sql);
+    while (sqlite3_step(plan) == SQLITE_ROW) {
+        const char *detail = (const char *)sqlite3_column_text(plan, 3);
+        int slow = strncmp(detail, "SCAN", 4) == 0 ||
+                   strstr(detail, "TEMP B-TREE") != NULL ||
+                   strstr(detail, "AUTOMATIC") != NULL;
+        printf("  %s %s\n", slow ? "!!" : "ok", detail);
+        warnings += slow;
+    }
+    sqlite3_finalize(plan);
+    return warnings;
+}
+
+int main(void)
+{
+    sqlite3 *db;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(db,
+                 "CREATE TABLE readings (ts INTEGER NOT NULL,"
+                 " device TEXT NOT NULL, temp REAL);"
+                 "CREATE INDEX readings_device_ts ON readings (device, ts);",
+                 NULL, NULL, NULL);
+
+    const char *queries[] = {
+        "SELECT ts, temp FROM readings WHERE device = ? ORDER BY ts DESC LIMIT 1",
+        "SELECT avg(temp) FROM readings WHERE device = ? AND ts >= ?",
+        "SELECT device, max(temp) FROM readings WHERE ts >= ? GROUP BY device",
+        "SELECT ts FROM readings WHERE device = ? ORDER BY temp DESC LIMIT 3",
+    };
+    int warnings = 0;
+    for (size_t i = 0; i < sizeof queries / sizeof queries[0]; i++)
+        warnings += check_plan(db, queries[i]);
+    printf("%d things to look at\n", warnings);
+    sqlite3_close(db);
+    return 0;
+}
+```
+
+```text
+SELECT ts, temp FROM readings WHERE device = ? ORDER BY ts DESC LIMIT 1
+  ok SEARCH readings USING INDEX readings_device_ts (device=?)
+SELECT avg(temp) FROM readings WHERE device = ? AND ts >= ?
+  ok SEARCH readings USING INDEX readings_device_ts (device=? AND ts>?)
+SELECT device, max(temp) FROM readings WHERE ts >= ? GROUP BY device
+  !! SCAN readings USING INDEX readings_device_ts
+SELECT ts FROM readings WHERE device = ? ORDER BY temp DESC LIMIT 3
+  ok SEARCH readings USING INDEX readings_device_ts (device=?)
+  !! USE TEMP B-TREE FOR ORDER BY
+2 things to look at
+```
+
+- **빈 표에서도 계획이 나온다**: 행이 없어도 스키마만 있으면 됩니다. 시험할 때 돌려, 새로 넣은 질의가 인덱스 없이 도는 것을 일찍 찾습니다
+- **셋째 질의는 인덱스를 쓰는데도 `SCAN`이다**: 시각만으로 거르는 것이라 인덱스를 처음부터 끝까지 읽습니다. 이름에 `INDEX`가 있다고 빠른 것이 아닙니다
+- **계획의 글은 판마다 조금씩 다르다**: 사람이 읽으라고 만든 것입니다. 글자를 견주는 검사는 SQLite를 올릴 때 다시 봅니다
+
+## 셸에서
+
+- **`.eqp on`을 켜 두면 질의마다 계획이 먼저 나온다**: 손으로 이것저것 해 볼 때 씁니다([「점 명령」](#/read/sqlite/cl-dot))
+- **`.expert`는 다음 질의에 쓸 만한 인덱스를 권해 준다**: 온도로 거르는 질의를 주니 `CREATE INDEX ... ON readings('temp')`를 권했습니다. 권한 것을 그대로 만들지 말고, 넣을 때 치를 값과 견주어 봅니다([「인덱스」](#/read/sqlite/sc-index))
+- **`EXPLAIN`만 붙이면 SQLite가 실제로 돌릴 명령들이 나온다**: 계획보다 훨씬 자세하고 길어서, 보통은 볼 일이 없습니다
+
+<Note>
+출력과 시간은 우분투 24.04의 `sqlite3` 3.45.1에서 얻었고, C 예제는 GCC 14와 Clang 18로 지어 돌렸습니다. 시간은 클라우드 가상 머신에서 셸의 `.timer`로 한 번씩 잰 것입니다. 계획의 글은 3.45.1의 것이고 다른 판에서는 다를 수 있습니다.
+{/* 확인 필요: 라즈베리파이 OS 의 판(3.40, 3.46)에서 같은 질의의 계획 글이 같은지 볼 것. BLOOM FILTER 줄은 3.38 부터 나온다고 기억하나 확인하지 않았다 */}
+</Note>
+
+## 정리
+
+- `EXPLAIN QUERY PLAN`을 질의 앞에 붙이면 돌리지 않고 계획만 본다. `SCAN`은 훑기, `SEARCH`는 찾기다
+- `USE TEMP B-TREE`는 따로 정렬한다는 뜻이고, `AUTOMATIC INDEX`는 돌릴 때마다 인덱스를 만든다는 뜻이다
+- 맞댈 때에는 위의 줄이 바깥 고리다. 안쪽 표가 `SEARCH`인지를 본다
+
+## 참고 문서
+
+- [SQLite: EXPLAIN QUERY PLAN](https://www.sqlite.org/eqp.html)
+- [SQLite: Query Planning](https://www.sqlite.org/queryplanner.html)
+- [SQLite: The SQLite Query Optimizer Overview](https://www.sqlite.org/optoverview.html)

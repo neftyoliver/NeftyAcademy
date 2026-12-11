@@ -1,0 +1,151 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '외래 키: 다른 표에 있는 값만 받기, 연결마다 켜야 한다는 것, 지울 때의 동작, 자식 열의 인덱스';
+export const terms = [];
+
+측정값의 `device`는 장치의 표에 있는 `id`여야 합니다. 없는 장치의 측정값은 맞댈 때 말없이 빠지고, 어디서 온 값인지 알 길이 없습니다. 이 규칙을 표에 적는 것이 외래 키입니다. 그런데 SQLite에서는 적어 두기만 해서는 아무 일도 일어나지 않습니다.
+
+```sql
+CREATE TABLE devices (
+  id    TEXT PRIMARY KEY NOT NULL,
+  place TEXT NOT NULL
+);
+CREATE TABLE readings (
+  ts     INTEGER NOT NULL,
+  device TEXT    NOT NULL REFERENCES devices (id),
+  temp   REAL
+);
+INSERT INTO devices VALUES ('node7', 'living room'), ('node9', 'cellar');
+INSERT INTO readings VALUES (1796860000, 'node7', 21.5);
+INSERT INTO readings VALUES (1796860000, 'node8', 9.5);
+SELECT count(*) FROM readings;
+```
+
+```text
+2
+```
+
+- **`REFERENCES 표 (열)`이 외래 키다**: 이 열의 값은 저 표의 저 열에 있어야 한다는 뜻입니다. 가리키는 쪽을 자식, 가리켜지는 쪽을 부모라 합니다
+- **그런데 없는 장치가 들어갔다**: `node8`은 장치의 표에 없는데 오류 없이 두 행이 되었습니다
+
+## 켜야 한다
+
+```sql
+PRAGMA foreign_keys;
+PRAGMA foreign_keys = ON;
+PRAGMA foreign_keys;
+INSERT INTO readings VALUES (1796860060, 'node8', 9.6);
+DELETE FROM devices WHERE id = 'node7';
+UPDATE devices SET id = 'node70' WHERE id = 'node7';
+DELETE FROM devices WHERE id = 'node9';
+SELECT count(*) FROM devices;
+```
+
+```text
+0
+1
+Runtime error near line 4: FOREIGN KEY constraint failed (19)
+Runtime error near line 5: FOREIGN KEY constraint failed (19)
+Runtime error near line 6: FOREIGN KEY constraint failed (19)
+1
+```
+
+- **외래 키 검사는 기본이 꺼짐이다**: 옛 파일과의 호환 때문입니다. `PRAGMA foreign_keys`가 0을 줍니다
+- **`PRAGMA foreign_keys = ON`으로 켠다**: 켠 뒤에는 없는 장치의 측정값이 거절됩니다
+- **연결마다 켠다**: 파일에 남는 설정이 아닙니다. 연결을 열 때마다 다시 해야 합니다. 한 프로그램만 켜고 다른 프로그램이 안 켜면, 안 켠 쪽이 어긋난 값을 넣습니다. 셸도 연결입니다. 손으로 고칠 때에도 먼저 켭니다
+- **트랜잭션 안에서는 바꿀 수 없다**: `BEGIN` 뒤에 `PRAGMA foreign_keys = OFF`를 돌려 보니 아무 말 없이 무시되었습니다. 연 직후에 켭니다([「sqlite3_open_v2」](#/read/sqlite/cn-open))
+- **부모 쪽도 지켜진다**: 측정값이 있는 `node7`은 지워지지도 이름이 바뀌지도 않았습니다. 측정값이 없는 `node9`는 지워졌습니다
+- **메시지가 짧다**: `FOREIGN KEY constraint failed`뿐이고 어느 표의 어느 키인지 말해 주지 않습니다. 확장 코드는 787입니다
+
+## 이미 어긋난 것 찾기
+
+```sql
+PRAGMA foreign_key_check;
+SELECT rowid, * FROM readings WHERE rowid = 2;
+```
+
+```text
+table     rowid  parent   fkid
+--------  -----  -------  ----
+readings  2      devices  0
+rowid  ts          device  temp
+-----  ----------  ------  ----
+2      1796860000  node8   9.5
+```
+
+- **켜기 전에 들어간 것은 그대로 있다**: 켠다고 있던 행을 살펴보지 않습니다
+- **`PRAGMA foreign_key_check`가 어긋난 행을 모두 찾아 준다**: 어느 표의 몇 번 행이 어느 부모를 못 찾는지를 줍니다. 외래 키를 뒤늦게 켜기로 했을 때, 그리고 꺼 둔 채로 표를 고친 뒤에 돌립니다
+
+## 부모를 지우고 고칠 때
+
+```sql
+PRAGMA foreign_keys = ON;
+DELETE FROM readings WHERE device = 'node8';
+CREATE TABLE notes (
+  device TEXT REFERENCES devices (id) ON DELETE CASCADE ON UPDATE CASCADE,
+  text   TEXT NOT NULL
+);
+CREATE TABLE alarms (
+  device TEXT REFERENCES devices (id) ON DELETE SET NULL ON UPDATE CASCADE,
+  what   TEXT NOT NULL
+);
+INSERT INTO devices VALUES ('node12', 'porch');
+INSERT INTO notes VALUES ('node12', 'battery changed');
+INSERT INTO alarms VALUES ('node12', 'low battery');
+UPDATE devices SET id = 'node13' WHERE id = 'node12';
+SELECT * FROM notes;
+DELETE FROM devices WHERE id = 'node13';
+SELECT count(*) AS notes_left FROM notes;
+SELECT * FROM alarms;
+```
+
+```text
+device  text
+------  ---------------
+node13  battery changed
+notes_left
+----------
+0
+device  what
+------  -----------
+NULL    low battery
+```
+
+| 적는 것 | 부모가 지워지면 |
+|---|---|
+| 아무것도 안 적음 | 자식이 있으면 거절 |
+| `ON DELETE CASCADE` | 자식도 함께 지움 |
+| `ON DELETE SET NULL` | 자식의 열을 `NULL`로 |
+
+- **`ON UPDATE`도 같은 꼴이다**: 장치의 이름을 바꾸니 메모의 `device`가 따라 바뀌었습니다
+- **`CASCADE`는 조심해서 쓴다**: 장치 한 행을 지우는 문장이 측정값 수십만 행을 함께 지웁니다. 딸린 것이 뜻을 잃는 표(메모)에만 쓰고, 남겨야 하는 기록(측정값)에는 아무것도 적지 않아 거절되게 둡니다
+- **부모의 열은 기본 키나 `UNIQUE`여야 한다**: 아니면 표는 만들어지지만 넣을 때 `foreign key mismatch`로 실패합니다
+
+## 자식 열의 인덱스
+
+장치 201대와 한 장치의 측정값 백만 행이 있는 데서, 측정값이 없는 장치 200대를 지웠습니다.
+
+| 자식 열의 인덱스 | 걸린 시간 |
+|---|---|
+| 없음 | 6.5초 |
+| `readings (device)`에 있음 | 0.005초 |
+
+- **부모를 지울 때마다 자식이 있는지 찾는다**: 인덱스가 없으면 장치 하나를 지울 때마다 측정값 백만 행을 다 훑습니다
+- **외래 키를 적은 열에는 인덱스를 둔다**: SQLite가 스스로 만들어 주지 않습니다. `(device, ts)`처럼 그 열로 시작하는 인덱스가 이미 있으면 그것으로 됩니다([「인덱스」](#/read/sqlite/sc-index))
+- **넣을 때의 값은 작다**: 백만 행을 넣는 데 꺼 두면 0.26초, 켜면 0.33초였습니다. 행마다 부모의 기본 키를 한 번 찾아보는 값입니다
+
+<Note>
+출력과 시간은 우분투 24.04의 `sqlite3` 3.45.1에서 얻었습니다. 표가 나온 것은 `-column -header`로(마지막 것에는 `-nullvalue NULL`을 더했습니다), 수만 나온 것은 `-list`로 돌렸습니다. 시간은 클라우드 가상 머신에서 한 번씩 잰 것입니다. 트랜잭션 안의 `PRAGMA`가 무시되는 것, `foreign key mismatch`, 확장 코드 787은 따로 돌려 보았습니다.
+{/* 확인 필요: DEFERRABLE INITIALLY DEFERRED 는 돌려 보았으나(커밋할 때 검사) 쪽에는 넣지 않았다. 라즈베리파이에서 자식 인덱스 없는 삭제의 시간을 잴 것 */}
+</Note>
+
+## 정리
+
+- 외래 키는 적어 두기만 해서는 검사되지 않는다. 연결을 열 때마다 `PRAGMA foreign_keys = ON`을 돌린다
+- 켜기 전에 들어간 어긋난 행은 `PRAGMA foreign_key_check`로 찾는다
+- 외래 키를 적은 자식 열에 인덱스를 둔다. 없으면 부모를 지울 때마다 자식 표를 다 훑는다
+
+## 참고 문서
+
+- [SQLite: Foreign Key Support](https://www.sqlite.org/foreignkeys.html)
+- [SQLite: PRAGMA foreign_keys](https://www.sqlite.org/pragma.html)

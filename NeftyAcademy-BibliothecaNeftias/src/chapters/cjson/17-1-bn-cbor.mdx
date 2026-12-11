@@ -1,0 +1,280 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'CBOR: JSON과 같은 꼴의 값을 바이트로 적는 표준. 머리 바이트, cJSON 나무와 오가기, 잃는 것';
+export const terms = [];
+
+JSON은 값을 글자로 적습니다. 같은 값을 바이트로 적는 형식들이 있고, 그 가운데 CBOR은 JSON의 꼴을 그대로 따릅니다. 객체는 맵, 배열은 배열, 문자열과 수와 참·거짓과 `null`이 그대로 있습니다. 인터넷 표준(RFC 8949)입니다. 꼴이 같으니 cJSON 나무를 그대로 CBOR로 적고, 받은 CBOR를 나무로 되돌릴 수 있습니다. 라이브러리 없이 그 둘을 짜 보았습니다.
+
+```c nocheck pkg=libcjson
+// Turn a cJSON tree into CBOR and back.
+#include <cjson/cJSON.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint8_t data[128];
+    size_t used;
+    bool failed;
+} bytes;
+
+static void put(bytes *b, const void *src, size_t n)
+{
+    if (b->failed || n > sizeof b->data - b->used) {
+        b->failed = true;
+        return;
+    }
+    memcpy(b->data + b->used, src, n);
+    b->used += n;
+}
+
+// A head: 3 bits of major type, then a count in 5 bits or in 1, 2, 4, 8 more bytes.
+static void head(bytes *b, unsigned major, uint64_t n)
+{
+    static const unsigned code[9] = {[1] = 24, [2] = 25, [4] = 26, [8] = 27};
+    int more = n < 24 ? 0 : n <= 0xff ? 1 : n <= 0xffff ? 2 : 8;
+    if (more == 8 && n <= UINT32_MAX)
+        more = 4;
+    uint8_t h[9] = {(uint8_t)(major << 5 | (more == 0 ? (unsigned)n : code[more]))};
+    for (int i = 0; i < more; i++)
+        h[1 + i] = (uint8_t)(n >> (8 * (more - 1 - i)));
+    put(b, h, 1 + (size_t)more);
+}
+
+static void text(bytes *b, const char *s)
+{
+    head(b, 3, strlen(s));
+    put(b, s, strlen(s));
+}
+
+static void encode(bytes *b, const cJSON *item)
+{
+    if (cJSON_IsObject(item) || cJSON_IsArray(item)) {
+        head(b, cJSON_IsObject(item) ? 5 : 4, (uint64_t)cJSON_GetArraySize(item));
+        const cJSON *child;
+        cJSON_ArrayForEach(child, item) {
+            if (cJSON_IsObject(item))
+                text(b, child->string);
+            encode(b, child);
+        }
+    } else if (cJSON_IsString(item)) {
+        text(b, item->valuestring);
+    } else if (cJSON_IsNumber(item)) {
+        double d = item->valuedouble;
+        if (d == floor(d) && fabs(d) < 9007199254740992.0) { // whole and exact
+            if (d >= 0)
+                head(b, 0, (uint64_t)d);
+            else
+                head(b, 1, (uint64_t)(-1 - d));
+        } else {
+            uint64_t bits;
+            memcpy(&bits, &d, 8);
+            uint8_t f[9] = {0xfb};
+            for (int i = 0; i < 8; i++)
+                f[1 + i] = (uint8_t)(bits >> (56 - 8 * i));
+            put(b, f, 9);
+        }
+    } else if (cJSON_IsBool(item)) {
+        put(b, cJSON_IsTrue(item) ? "\xf5" : "\xf4", 1);
+    } else if (cJSON_IsNull(item)) {
+        put(b, "\xf6", 1);
+    } else {
+        b->failed = true;
+    }
+}
+
+typedef struct {
+    const uint8_t *at, *end;
+    int depth;
+} reader;
+
+static bool read_head(reader *r, unsigned *major, unsigned *info, uint64_t *n)
+{
+    if (r->at == r->end)
+        return false;
+    *major = *r->at >> 5;
+    *info = *r->at++ & 31;
+    *n = *info;
+    if (*info < 24)
+        return true;
+    size_t more = (size_t)1 << (*info - 24);
+    if (*info > 27 || (size_t)(r->end - r->at) < more)
+        return false; // 28 to 30 are not used; 31 means "no length given"
+    *n = 0;
+    while (more-- > 0)
+        *n = *n << 8 | *r->at++;
+    return true;
+}
+
+static cJSON *decode(reader *r);
+
+// A text string of n bytes as a new C string. NULL if n runs past the end.
+static char *read_text(reader *r, uint64_t n)
+{
+    if (n > (uint64_t)(r->end - r->at))
+        return NULL;
+    char *s = malloc((size_t)n + 1);
+    if (s != NULL) {
+        memcpy(s, r->at, (size_t)n);
+        s[n] = '\0';
+        r->at += n;
+    }
+    return s;
+}
+
+static cJSON *decode_box(reader *r, bool map, uint64_t count)
+{
+    cJSON *box = map ? cJSON_CreateObject() : cJSON_CreateArray();
+    for (uint64_t i = 0; box != NULL && i < count; i++) {
+        unsigned major = 3, info;
+        uint64_t n;
+        char *name = NULL;
+        if (map && (!read_head(r, &major, &info, &n) || major != 3 ||
+                    (name = read_text(r, n)) == NULL)) {
+            cJSON_Delete(box);
+            return NULL; // only text names
+        }
+        cJSON *child = decode(r);
+        bool ok = child != NULL &&
+                  (map ? cJSON_AddItemToObject(box, name, child)
+                       : cJSON_AddItemToArray(box, child));
+        free(name);
+        if (!ok) {
+            cJSON_Delete(child);
+            cJSON_Delete(box);
+            return NULL;
+        }
+    }
+    return box;
+}
+
+static cJSON *decode(reader *r)
+{
+    unsigned major, info;
+    uint64_t n;
+    if (r->depth >= 32 || !read_head(r, &major, &info, &n))
+        return NULL;
+    if (major == 0)
+        return cJSON_CreateNumber((double)n);
+    if (major == 1)
+        return cJSON_CreateNumber(-1.0 - (double)n);
+    if (major == 3) {
+        char *s = read_text(r, n);
+        cJSON *v = s != NULL ? cJSON_CreateString(s) : NULL;
+        free(s);
+        return v;
+    }
+    if (major == 4 || major == 5) {
+        r->depth++;
+        cJSON *box = decode_box(r, major == 5, n);
+        r->depth--;
+        return box;
+    }
+    if (major == 7 && (info == 20 || info == 21))
+        return cJSON_CreateBool(info == 21);
+    if (major == 7 && info == 22)
+        return cJSON_CreateNull();
+    if (major == 7 && info == 27) {
+        double d;
+        memcpy(&d, &n, 8);
+        return cJSON_CreateNumber(d);
+    }
+    if (major == 7 && info == 26) {
+        float f;
+        uint32_t bits = (uint32_t)n;
+        memcpy(&f, &bits, 4);
+        return cJSON_CreateNumber(f);
+    }
+    return NULL; // byte strings, tags, 16-bit floats: not in this reader
+}
+
+int main(void)
+{
+    const char *json = "{\"device\":\"node7\",\"temp\":21.5,\"seq\":12,"
+                       "\"tags\":[\"a\",-1000,true,null]}";
+    cJSON *tree = cJSON_Parse(json);
+    bytes b = {0};
+    encode(&b, tree);
+    printf("JSON %zu bytes, CBOR %zu bytes%s\n", strlen(json), b.used,
+           b.failed ? " (did not fit)" : "");
+    for (size_t i = 0; i < b.used; i++)
+        printf("%02x%s", b.data[i], i % 16 == 15 || i + 1 == b.used ? "\n" : " ");
+
+    reader r = {b.data, b.data + b.used, 0};
+    cJSON *back = decode(&r);
+    char *out = cJSON_PrintUnformatted(back);
+    printf("back: %s\n", out);
+    printf("same tree: %s, bytes left over: %td\n",
+           cJSON_Compare(tree, back, true) ? "yes" : "no", r.end - r.at);
+
+    reader cut = {b.data, b.data + b.used - 3, 0};
+    cJSON *broken = decode(&cut);
+    printf("3 bytes short: %s\n", broken == NULL ? "rejected" : "accepted");
+
+    cJSON_free(out);
+    cJSON_Delete(broken);
+    cJSON_Delete(back);
+    cJSON_Delete(tree);
+    return 0;
+}
+```
+
+```text
+JSON 68 bytes, CBOR 46 bytes
+a4 66 64 65 76 69 63 65 65 6e 6f 64 65 37 64 74
+65 6d 70 fb 40 35 80 00 00 00 00 00 63 73 65 71
+0c 64 74 61 67 73 84 61 61 39 03 e7 f5 f6
+back: {"device":"node7","temp":21.5,"seq":12,"tags":["a",-1000,true,null]}
+same tree: yes, bytes left over: 0
+3 bytes short: rejected
+```
+
+## 머리 바이트
+
+값마다 첫 바이트가 종류와 크기를 말합니다. 위 3비트가 종류, 아래 5비트가 수입니다.
+
+| 바이트 | 종류와 수 | 뜻 |
+|---|---|---|
+| `a4` | 5, 4 | 맵, 짝이 넷 |
+| `66` | 3, 6 | 글 6바이트: `device` |
+| `fb` | 7, 27 | 뒤의 8바이트가 `double`: 21.5 |
+| `0c` | 0, 12 | 정수 12 |
+| `84` | 4, 4 | 배열, 값이 넷 |
+| `39 03 e7` | 1, 25 | 음수, 뒤의 2바이트 999: -1 - 999 |
+| `f5`, `f6` | 7, 21과 22 | `true`, `null` |
+
+- **아래 5비트가 23까지면 그것이 곧 수다**: 길이든 값이든 한 바이트로 끝납니다. 24, 25, 26, 27이면 수가 뒤의 1, 2, 4, 8바이트에 있습니다
+- **이름도 값처럼 적힌다**: 이름을 줄여 주지는 않습니다. 68바이트가 46바이트가 됐을 뿐입니다
+- **구두점이 없다**: 따옴표, 쉼표, 괄호가 길이로 바뀌었습니다. 읽는 쪽은 끝을 찾아 훑지 않고 길이만큼 건너뜁니다
+
+## 나무와 오갈 때
+
+- **CBOR은 정수와 실수를 가른다**: cJSON 나무에는 `double`뿐이라, 보기는 소수점 아래가 없고 2의 53제곱보다 작은 수를 정수로 적습니다([「모두 double」](#/read/cjson/nm-double))
+- **돌아올 때 큰 정수가 상한다**: CBOR은 64비트 정수를 온전히 싣지만 나무에 넣는 순간 `double`이 됩니다([「큰 정수」](#/read/cjson/nm-int64))
+- **JSON에 없는 것이 있다**: 바이트열, 태그(시각 같은 뜻을 붙이는 표시), 글이 아닌 이름, 16비트 실수, 길이를 미리 적지 않는 꼴입니다. 보기의 읽는 쪽은 이것들을 거절합니다. 나무에 넣을 자리가 없어서입니다
+- **무한대와 NaN은 JSON으로 못 돌아간다**: 읽을 수는 있지만 cJSON이 `null`로 찍습니다
+
+## 받은 바이트를 믿지 않기
+
+- **길이를 남은 바이트와 견준다**: 머리가 "글 2기가바이트"라고 해도 그만큼 잡지 않습니다. `read_text`의 첫 줄입니다
+- **깊이를 센다**: 보기는 32단에서 멈춥니다([「깊이」](#/read/cjson/lm-depth))
+- **모자란 바이트는 거절한다**: 3바이트를 잘랐더니 거절했습니다. 값 뒤에 바이트가 남았는지도 봅니다
+- **실제로는 라이브러리를 쓴다**: 읽는 쪽은 틀리기 쉽습니다. C에는 QCBOR, TinyCBOR, libcbor가 있습니다. MQTT에 실어 보낼 때의 크기는 [「CBOR과 Protobuf」](#/read/mosquitto/pl-binary)에서 견줍니다
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, cJSON 1.7.17로 주소 검사기를 켜고 지어 돌렸습니다. 쓰는 쪽은 RFC 8949 부록 A의 보기 가운데 JSON으로 적을 수 있는 33개와 바이트가 같았고, 읽는 쪽은 그 33개를 같은 나무로 되돌렸습니다. 다른 구현이 읽어 주는지는 확인하지 못했습니다. RFC는 실수를 값이 변하지 않는 가장 짧은 폭(16비트까지)으로 적기를 권하는데, 보기는 8바이트로만 적습니다. QCBOR, TinyCBOR, libcbor는 돌려 보지 않았습니다.
+{/* 확인 필요: 다른 CBOR 구현(파이썬 cbor2, QCBOR)으로 이 바이트를 읽어 볼 것. 16비트 실수와 태그 1(시각)을 받게 넓힐지 정할 것 */}
+</Note>
+
+## 정리
+
+- CBOR은 JSON과 같은 꼴의 값을 바이트로 적는다. 값마다 머리 바이트가 종류와 크기를 말한다
+- cJSON 나무와 그대로 오갈 수 있지만 큰 정수와 JSON에 없는 타입은 나무에 담기지 않는다
+- 받은 바이트의 길이와 깊이를 믿지 않는다. 실제로는 검증된 라이브러리를 쓴다
+
+## 참고 문서
+
+- [RFC 8949: Concise Binary Object Representation (CBOR)](https://www.rfc-editor.org/rfc/rfc8949.html)
+- [cbor.io: 구현 목록](https://cbor.io/impls.html)

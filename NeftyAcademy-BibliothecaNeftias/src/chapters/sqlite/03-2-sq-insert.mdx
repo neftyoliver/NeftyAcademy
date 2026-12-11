@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'INSERT: 열을 밝혀 넣기, 여러 행 한 번에, 거절되는 경우, 있으면 고치기, 따옴표, 넣은 것 돌려받기';
+export const terms = [];
+
+표에 행을 넣는 문장이 `INSERT`입니다. 보드의 프로그램이 가장 자주 돌리는 문장입니다. 재는 족족 하나씩 넣기 때문입니다. [「표 만들기」](#/read/sqlite/sq-create)의 두 표가 비어 있는 데서 시작합니다.
+
+```sql
+INSERT INTO readings (ts, device, temp, rh)
+VALUES (1796860000, 'node7', 21.5, 40.2);
+INSERT INTO readings VALUES (1796860060, 'node7', 21.7, 40.0);
+INSERT INTO readings (device, ts, temp) VALUES ('node9', 1796860060, 18.1);
+SELECT * FROM readings;
+```
+
+```text
+ts          device  temp  rh
+----------  ------  ----  ----
+1796860000  node7   21.5  40.2
+1796860060  node7   21.7  40.0
+1796860060  node9   18.1
+```
+
+## 한 행
+
+- **표의 이름, 열의 목록, 값의 목록을 적는다**: 값은 열을 적은 차례대로 들어갑니다. 셋째 문장처럼 표의 차례와 달라도 됩니다
+- **열의 목록을 빼면 표를 만든 차례의 모든 열이다**: 둘째 문장이 그렇습니다. 손으로 칠 때에는 편하지만 프로그램에는 쓰지 않습니다. 나중에 표에 열을 붙이면 값의 수가 안 맞아 거절되기 때문입니다
+- **적지 않은 열은 기본값이나 `NULL`이 된다**: 셋째 행의 습도가 비어 있습니다
+- **글자는 작은따옴표로 싼다**: 수는 그대로 적습니다
+
+## 여러 행
+
+```sql
+INSERT INTO readings (ts, device, temp, rh) VALUES
+  (1796860120, 'node7', 21.6, 39.8),
+  (1796860000, 'node9', 18.2, 55.1);
+SELECT changes() AS added, count(*) AS rows_now FROM readings;
+```
+
+```text
+added  rows_now
+-----  --------
+2      5
+```
+
+- **`VALUES` 뒤에 행을 쉼표로 이어 적는다**: 문장 하나이므로 모두 들어가거나 하나도 안 들어갑니다. 셋 가운데 한 행이 `NOT NULL`에 걸리게 해 보았더니 하나도 들어가지 않았습니다
+- **`changes()`가 바로 앞 문장이 건드린 행의 수를 준다**: C에서는 `sqlite3_changes`입니다
+- **많이 넣을 때에는 트랜잭션으로 묶는다**: 문장마다 디스크에 다 쓰일 때까지 기다리므로 하나씩 넣으면 느립니다([「묶으면 빨라지는 이유」](#/read/sqlite/tx-speed))
+
+## 거절되는 것
+
+```sql
+INSERT INTO readings VALUES (1796860180, 'node7', 21.4);
+INSERT INTO readings (ts, temp) VALUES (1796860180, 21.4);
+INSERT INTO devices (id, place) VALUES ('node7', 'living room');
+INSERT INTO devices (id, place) VALUES ('node9', 'cellar');
+INSERT INTO devices (id, place) VALUES ('node7', 'attic');
+SELECT * FROM devices;
+```
+
+```text
+Parse error near line 1: table readings has 4 columns but 3 values were supplied
+Runtime error near line 2: NOT NULL constraint failed: readings.device (19)
+Runtime error near line 5: UNIQUE constraint failed: devices.id (19)
+id     place        active
+-----  -----------  ------
+node7  living room  1
+node9  cellar       1
+```
+
+- **값의 수가 안 맞으면 돌리기도 전에 거절된다**: `Parse error`는 문장을 읽다가 난 오류입니다
+- **`NOT NULL`과 기본 키는 돌리다가 거절된다**: `Runtime error`입니다. 거절된 행만 안 들어가고 앞뒤의 문장은 그대로 돌았습니다
+- **`UNIQUE constraint failed`는 같은 키가 이미 있다는 말이다**: `node7`은 거실에 그대로 있습니다
+
+## 있으면 고치기
+
+```sql
+INSERT INTO devices (id, place) VALUES ('node7', 'attic')
+  ON CONFLICT (id) DO UPDATE SET place = excluded.place;
+INSERT OR IGNORE INTO devices (id, place) VALUES ('node9', 'garage');
+SELECT * FROM devices;
+```
+
+```text
+id     place   active
+-----  ------  ------
+node7  attic   1
+node9  cellar  1
+```
+
+- **`ON CONFLICT ... DO UPDATE`는 없으면 넣고 있으면 고친다**: `excluded`는 넣으려던 행을 가리킵니다. 장치가 자기 상태를 알릴 때마다 돌리는 꼴입니다. 먼저 있는지 물어보고 갈라서 넣는 것보다 짧고, 그 사이에 다른 프로그램이 끼어들 틈이 없습니다
+- **`INSERT OR IGNORE`는 있으면 그냥 넘어간다**: `node9`는 지하실에 그대로입니다
+- **`INSERT OR REPLACE`는 있던 행을 지우고 새로 넣는다**: 고치는 것이 아닙니다. 적지 않은 열이 기본값으로 돌아갑니다. 있던 값을 지키려면 `DO UPDATE`를 씁니다
+
+## 따옴표
+
+```sql
+INSERT INTO devices (id, place) VALUES ('node11', 'Kim''s desk');
+INSERT INTO devices (id, place) VALUES ("node12", "porch");
+SELECT place FROM devices WHERE id = 'node11';
+SELECT count(*) FROM devices WHERE place = "porch";
+SELECT count(*) FROM devices WHERE id = "id";
+```
+
+```text
+Kim's desk
+1
+4
+```
+
+- **글자 안의 작은따옴표는 두 번 적는다**: `'Kim''s desk'`가 `Kim's desk`로 들어갑니다. C 프로그램에서는 이렇게 손으로 싸지 않고 값을 따로 넘깁니다([「bind」](#/read/sqlite/sm-bind))
+- **큰따옴표는 글자가 아니라 이름을 싸는 것이다**: `"place"`는 `place`라는 열입니다
+- **그런데 그런 이름이 없으면 글자로 받아 준다**: 둘째 문장이 오류 없이 들어갔고, `"porch"`로 찾아도 한 행이 나옵니다. 옛 프로그램을 위해 남겨 둔 것입니다
+- **그래서 틀려도 조용하다**: 마지막 질의는 이름이 `id`인 장치를 찾으려던 것인데 네 행이 모두 나왔습니다. `id`라는 열이 있어서 열을 제 자신과 견준 것입니다. 글자에는 늘 작은따옴표를 씁니다
+
+## 넣은 것 돌려받기
+
+```sql
+CREATE TABLE warm (ts INTEGER, device TEXT, temp REAL);
+INSERT INTO warm SELECT ts, device, temp FROM readings WHERE temp > 21;
+SELECT count(*) FROM warm;
+INSERT INTO readings (ts, device, temp) VALUES (1796860180, 'node7', 21.4)
+  RETURNING rowid, ts, rh;
+SELECT last_insert_rowid();
+```
+
+```text
+count(*)
+--------
+3
+rowid  ts          rh
+-----  ----------  --
+6      1796860180
+last_insert_rowid()
+-------------------
+6
+```
+
+- **`INSERT ... SELECT`는 질의의 결과를 넣는다**: 값이 프로그램을 거치지 않고 표에서 표로 갑니다. 오래된 행을 다른 표로 옮길 때 씁니다
+- **`RETURNING`은 방금 넣은 행을 돌려준다**: 기본값이나 자동으로 매겨진 번호를 다시 묻지 않아도 됩니다. 3.35부터 있습니다
+- **`rowid`는 행마다 붙는 번호다**: 따로 만들지 않아도 있습니다. `last_insert_rowid()`가 마지막으로 넣은 행의 것을 줍니다
+
+<Note>
+출력은 우분투 24.04의 `sqlite3` 3.45.1에서 얻었습니다. 표가 나온 것은 `-column -header`로, 수만 나온 것은 `-list`로 돌렸습니다. 큰따옴표 글자는 옵션 없이 소스로 지은 3.45.1도 받아 주었고, `-DSQLITE_DQS=0`으로 지은 것은 `no such column`으로 거절했습니다([「컴파일 옵션」](#/read/sqlite/st-options)). `INSERT OR REPLACE`는 `active`를 0으로 바꿔 둔 행에 돌려서 1로 돌아가는 것을 보았습니다.
+{/* 확인 필요: 라즈베리파이 OS 의 패키지가 큰따옴표 글자(DQS)를 받는지 볼 것 */}
+</Note>
+
+## 정리
+
+- `INSERT INTO 표 (열들) VALUES (값들)`로 넣는다. 프로그램에서는 열의 목록을 늘 적는다
+- 있으면 고치고 없으면 넣을 때에는 `ON CONFLICT ... DO UPDATE`를 쓴다
+- 글자는 작은따옴표로 싼다. 큰따옴표는 이름이고, 틀려도 오류가 나지 않을 수 있다
+
+## 참고 문서
+
+- [SQLite: INSERT](https://www.sqlite.org/lang_insert.html)
+- [SQLite: UPSERT](https://www.sqlite.org/lang_upsert.html)
+- [SQLite: RETURNING](https://www.sqlite.org/lang_returning.html)
+- [SQLite: Quirks, Caveats, and Gotchas](https://www.sqlite.org/quirks.html)

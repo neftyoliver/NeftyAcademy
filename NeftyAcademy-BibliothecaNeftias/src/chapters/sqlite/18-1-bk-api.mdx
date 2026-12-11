@@ -1,0 +1,147 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '백업 API: 쓰이고 있는 파일을 한 시점의 모습으로 복사하기, 조금씩 하면 끝나지 않는 까닭';
+export const terms = [];
+
+기록기는 멈추지 않는데 복사본은 필요합니다. 쓰이고 있는 데이터베이스 파일을 `cp`로 복사하면 안 됩니다. SQLite의 백업 API는 쓰이고 있는 데이터베이스를 어느 한 시점의 온전한 모습으로 다른 파일에 복사합니다.
+
+```c nocheck pkg=sqlite3
+// Copies a database that is in use, a few pages at a time.
+#include <sqlite3.h>
+#include <stdio.h>
+
+static void run(sqlite3 *db, const char *sql)
+{
+    char *message = NULL;
+    if (sqlite3_exec(db, sql, NULL, NULL, &message) != SQLITE_OK)
+        printf("%s: %s\n", sql, message);
+    sqlite3_free(message);
+}
+
+static void show(sqlite3 *db, const char *label, const char *sql)
+{
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW)
+        printf("%s: %s\n", label, (const char *)sqlite3_column_text(stmt, 0));
+    sqlite3_finalize(stmt);
+}
+
+int main(void)
+{
+    remove("live.db");
+    remove("copy.db");
+    sqlite3 *live, *writer, *copy;
+    if (sqlite3_open("live.db", &writer) != SQLITE_OK ||
+        sqlite3_open("live.db", &live) != SQLITE_OK ||
+        sqlite3_open("copy.db", &copy) != SQLITE_OK)
+        return 1;
+    run(writer, "PRAGMA journal_mode = WAL;"
+                "CREATE TABLE readings (ts INTEGER PRIMARY KEY, temp INTEGER);"
+                "WITH RECURSIVE n(i) AS"
+                " (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)"
+                "INSERT INTO readings"
+                " SELECT 1796860000 + i, 2000 + i % 900 FROM n");
+
+    // From "main" of live into "main" of copy. Errors are reported on copy.
+    sqlite3_backup *backup = sqlite3_backup_init(copy, "main", live, "main");
+    if (backup == NULL) {
+        printf("backup: %s\n", sqlite3_errmsg(copy));
+        return 1;
+    }
+    int rc, step = 0;
+    do {
+        rc = sqlite3_backup_step(backup, 20);   // 20 pages, then let others in
+        step += 1;
+        printf("step %d gives %d: %d of %d pages left\n", step, rc,
+               sqlite3_backup_remaining(backup), sqlite3_backup_pagecount(backup));
+        if (step == 2)   // another connection writes in the middle
+            run(writer, "INSERT INTO readings"
+                        " SELECT ts + 20000, temp FROM readings LIMIT 2000");
+        // A real program sleeps here: sqlite3_sleep(50);
+    } while (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED);
+    rc = sqlite3_backup_finish(backup);
+    printf("finish gives %d\n", rc);
+
+    show(live, "rows in live", "SELECT count(*) FROM readings");
+    show(copy, "rows in copy", "SELECT count(*) FROM readings");
+    show(copy, "check of copy", "PRAGMA integrity_check");
+    show(copy, "journal mode of copy", "PRAGMA journal_mode");
+    sqlite3_close(copy);
+    sqlite3_close(live);
+    sqlite3_close(writer);
+    remove("live.db");
+    remove("copy.db");
+    return 0;
+}
+```
+
+```text
+step 1 gives 0: 46 of 66 pages left
+step 2 gives 0: 26 of 66 pages left
+step 3 gives 0: 53 of 73 pages left
+step 4 gives 0: 33 of 73 pages left
+step 5 gives 0: 13 of 73 pages left
+step 6 gives 101: 0 of 73 pages left
+finish gives 0
+rows in live: 22000
+rows in copy: 22000
+check of copy: ok
+journal mode of copy: wal
+```
+
+## 돌아가는 방식
+
+- **`sqlite3_backup_init`에 받는 쪽과 주는 쪽 연결을 준다**: 받는 쪽이 먼저입니다. 실패하면 이유는 받는 쪽 연결의 `sqlite3_errmsg`에 있습니다
+- **`sqlite3_backup_step(backup, N)`이 N쪽을 복사한다**: 0은 더 남았다는 뜻이고 101(`SQLITE_DONE`)이 끝입니다. 5와 6은 잠깐 뒤에 다시 하라는 뜻입니다
+- **걸음 사이에는 잠금을 놓는다**: 그 사이에 다른 연결이 쓸 수 있습니다
+- **다른 연결이 쓰면 처음부터 다시 한다**: 둘째 걸음 뒤에 `writer`가 이천 행을 넣자, 26쪽 남았던 것이 셋째 걸음에서 53쪽으로 돌아갔습니다. 복사본이 한 시점의 모습이 되게 하려는 것입니다
+- **`sqlite3_backup_finish`를 꼭 부른다**: 그 값이 백업 전체의 결과입니다
+- **복사본은 온전하다**: 도중에 들어온 행까지 22,000행이 다 있고 검사도 `ok`입니다. WAL 모드라는 것도 파일의 머리에 적혀 함께 옵니다
+
+## 쓰는 프로그램이 있을 때
+
+19MB, 구십만 행인 WAL 모드 파일을, 다른 프로세스가 쉰 행씩 커밋하는 동안 백업했습니다. 쓰는 프로세스가 없을 때에는 63ms가 걸리는 일입니다.
+
+| 백업하는 방법 | 20ms마다 커밋 | 2ms마다 커밋 |
+|---|---|---|
+| 한 번에(`N`에 -1) | 86ms | 77ms |
+| 100쪽씩, 쉬지 않고 | 64ms | 20초 안에 못 끝냄 |
+| 100쪽씩, 10ms씩 쉬며 | 20초 안에 못 끝냄 | 20초 안에 못 끝냄 |
+
+- **조금씩 하면 끝나지 않을 수 있다**: 100쪽씩 10ms를 쉬면 0.5초쯤 걸리는 일인데, 그 사이에 기록기가 한 번이라도 쓰면 처음으로 돌아갑니다. 20ms마다 쓰는 기록기 앞에서 사백 번 넘게 다시 시작하다가 끝내지 못했습니다
+- **한 번에 하면 끝나고, WAL에서는 쓰는 쪽을 막지도 않는다**: 백업하는 동안 기록기의 커밋은 한 번도 거절되지 않았고 가장 느린 것이 14ms였습니다([「WAL」](#/read/sqlite/du-wal))
+- **롤백 저널에서는 그동안 쓰지 못한다**: 같은 시험에서 기록기의 커밋 844번 가운데 46번이 `SQLITE_BUSY`였습니다. 기록기에 기다리는 시간을 주어야 합니다([「SQLITE_BUSY」](#/read/sqlite/cc-busy))
+- **쓰는 연결로 백업하면 다시 시작하지 않는다**: 예제에서 주는 쪽을 `writer`로 바꾸자 셋째 걸음이 53쪽이 아니라 13쪽 남음이었습니다. 같은 연결로 쓴 것은 복사본에도 바로 고쳐 주기 때문입니다. 기록기가 제 연결로 스스로 백업하면 조금씩 할 수 있습니다
+
+## cp로는 안 되는 까닭
+
+- **WAL 모드에서 본 파일만 복사하면 옛 모습이 온다**: 삼천 행이 커밋된 파일을 `cp`했더니 복사본에는 천 행뿐이었습니다. 나머지는 아직 `-wal`에 있었습니다. 검사는 `ok`라서 모르고 지나갑니다
+- **`-wal`까지 복사해도 믿을 수 없다**: 그때는 삼천 행이 다 있었지만, 두 파일을 복사하는 사이에 아무도 쓰지 않았을 때에만 그렇습니다
+- **롤백 저널에서 쓰는 도중에 복사하면 깨진 파일이 온다**: 저널 없이 반만 고쳐진 파일입니다([「깨지는 경우들」](#/read/sqlite/du-corrupt))
+- **연결을 모두 닫은 뒤의 파일은 복사해도 된다**: 마지막 연결이 닫히면서 `-wal`이 본 파일에 합쳐집니다. 프로그램을 멈출 수 있으면 이것이 가장 단순합니다
+
+## 어디에 어떻게 두나
+
+- **다른 이름으로 쓰고, 끝나면 이름을 바꾼다**: 반쯤 된 백업이 지난번 백업을 덮어쓰지 않게 합니다
+- **같은 카드에 둔 백업은 카드와 함께 죽는다**: 실수로 지운 것을 되살리는 데에는 쓸모가 있지만, 카드가 죽는 것에 대비하려면 다른 저장 장치나 서버로 보냅니다([「복제 도구」](#/read/sqlite/sy-replicate))
+- **셸에서는 `.backup`이다**: `sqlite3 live.db ".backup backup.db"`가 같은 API를 씁니다
+- **되돌릴 때는 옛 `-wal`과 `-shm`도 치운다**: 프로그램을 멈추고, 옛 파일 셋을 치운 뒤에 백업을 제자리에 놓습니다. 옛 `-wal`이 새 파일 옆에 남으면 안 됩니다
+- **복사본은 검사하고 나서 믿는다**: 다다음 쪽에서 다룹니다([「무결성 검사」](#/read/sqlite/bk-integrity))
+
+<Note>
+예제는 우분투 24.04(패키지의 3.45.1, gcc-14와 clang-18)와 맥(소스로 지은 3.45.1)에서 같은 출력을 냈습니다. 표의 시간은 캣박스 맥 미니(Apple M6)에서 잰 것입니다. 우분투 가상 머신에서도 꼴이 같았습니다(한 번에 31ms와 41ms, 쉬며 하는 것은 못 끝냄. 2ms마다 쓸 때 쉬지 않고 100쪽씩은 14초 만에 끝남). 롤백 저널의 숫자는 기록기의 기다리는 시간을 0으로 두고 잰 것입니다. 되돌릴 때 옛 `-wal`이 남으면 어떻게 되는지는 문서에서 옮겼고 돌려 보지 않았습니다.
+{/* 확인 필요: SD 카드에서 19MB 를 백업하는 시간. 옛 -wal 이 새 파일 옆에 남았을 때의 결과 */}
+</Note>
+
+## 정리
+
+- 쓰이고 있는 파일은 백업 API로 복사한다. 한 시점의 온전한 모습이 온다
+- 다른 연결이 쓰면 백업은 처음부터 다시 한다. 기록기가 자주 쓰면 한 번에 하거나, 기록기가 제 연결로 백업한다
+- `cp`는 연결이 모두 닫힌 파일에만 쓴다. WAL 모드에서 본 파일만 복사하면 조용히 옛 모습이 온다
+
+## 참고 문서
+
+- [SQLite: Using the SQLite Online Backup API](https://www.sqlite.org/backup.html)
+- [SQLite: Online Backup API](https://www.sqlite.org/c3ref/backup_finish.html)
+- [SQLite: How To Corrupt An SQLite Database File](https://www.sqlite.org/howtocorrupt.html)

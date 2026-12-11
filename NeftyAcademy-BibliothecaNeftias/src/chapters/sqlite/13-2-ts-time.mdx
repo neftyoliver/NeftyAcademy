@@ -1,0 +1,118 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '시각 저장: 1970년부터의 초를 정수로 적기, 글자와 견준 크기, 시간대, 시간으로 묶기, 틀린 시계';
+export const terms = [];
+
+SQLite에는 날짜 타입이 없습니다. 시각을 정수로도, 글자로도, 실수로도 적을 수 있고 날짜 함수는 셋을 다 받습니다. 기록기에서는 1970년 1월 1일 0시(UTC)부터 센 초를 정수로 적습니다. 작고, 견주기가 빠르고, 시간대가 끼어들 틈이 없습니다.
+
+```sql
+SELECT datetime(1796860000, 'unixepoch') AS utc,
+       unixepoch('2026-12-09 23:46:40') AS seconds,
+       strftime('%Y-%m-%dT%H:%M:%SZ', 1796860000, 'unixepoch') AS iso;
+```
+
+```text
+utc                  seconds     iso
+-------------------  ----------  --------------------
+2026-12-09 23:46:40  1796860000  2026-12-09T23:46:40Z
+```
+
+- **`'unixepoch'`를 붙이면 수를 초로 읽는다**: 붙이지 않으면 율리우스 날짜로 읽으려다 `NULL`을 돌려줍니다
+- **`unixepoch()`는 거꾸로 글자를 초로 바꾼다**: 3.38부터 있습니다. `unixepoch('now')`가 지금입니다. 그 앞 판에서는 `strftime('%s', 'now')`인데 글자를 돌려주므로 `CAST`가 필요합니다
+- **C에서는 `time(NULL)`을 `sqlite3_bind_int64`로 넣는다**: `sqlite3_bind_int`는 32비트라서 2038년에 넘칩니다
+
+## 크기
+
+한 열짜리 표에 백만 행을 넣고 쟀습니다. 시각이 없는 행이 8.0바이트입니다.
+
+| 적는 꼴 | 보기 | 시각이 차지한 바이트 |
+|---|---|---|
+| 정수 초 | `1796860000` | 4 |
+| 정수 초, 2038년 뒤 | `2177452800` | 6 |
+| 정수 밀리초 | `1796860000000` | 6 |
+| 실수 | `1796860000.25` | 8 |
+| 글자 | `2026-12-09 23:46:40` | 19 |
+| 글자, ISO 8601 | `2026-12-09T23:46:40Z` | 20 |
+
+- **글자는 정수의 다섯 배다**: 앞 쪽의 표에서 측정 하나가 19바이트였습니다. 시각을 글자로 적으면 그것만으로 한 행이 두 배가 됩니다
+- **초보다 잘게 재야 하면 정수 밀리초로 적는다**: 읽을 때 `datetime(ts / 1000, 'unixepoch')`입니다. 실수 초는 여덟 바이트이고 견줄 때 반올림을 걱정해야 합니다
+- **글자는 꼴이 하나로 지켜질 때에만 차례가 맞는다**: 아래의 둘째와 셋째가 틀린 답입니다. 8시가 `T07`보다 앞이라고 하고, `8:00`이 `10:00`보다 뒤라고 합니다
+
+```sql
+SELECT '2026-12-10 08:00:00' < '2026-12-10 09:00:00' AS same_format,
+       '2026-12-10 08:00:00' < '2026-12-10T07:00:00' AS mixed_formats,
+       '2026-12-10 8:00:00' < '2026-12-10 10:00:00' AS no_leading_zero;
+```
+
+```text
+same_format  mixed_formats  no_leading_zero
+-----------  -------------  ---------------
+1            1              0
+```
+
+## 시간대와 묶기
+
+```sql
+SELECT datetime(1796860000, 'unixepoch', '+9 hours') AS seoul,
+       1796860000 - 1796860000 % 3600 AS hour_start,
+       datetime(1796860000 - 1796860000 % 3600, 'unixepoch') AS hour_utc,
+       (1796860000 + 9 * 3600) / 86400 AS seoul_day_number;
+```
+
+```text
+seoul                hour_start  hour_utc             seoul_day_number
+-------------------  ----------  -------------------  ----------------
+2026-12-10 08:46:40  1796857200  2026-12-09 23:00:00  20797
+```
+
+- **저장은 UTC로 하고 보여 줄 때 바꾼다**: 지역 시각으로 저장하면 서머타임이 있는 곳에서 같은 시각이 두 번 나오고, 보드의 시간대 설정을 바꾸는 날 기록이 어긋납니다
+- **`'localtime'`은 프로세스의 시간대를 쓴다**: `TZ=Asia/Seoul`로 돌리면 `datetime(1796860000, 'unixepoch', 'localtime')`이 `2026-12-10 08:46:40`이고, `TZ=UTC`로 돌리면 `2026-12-09 23:46:40`입니다. 서비스로 도는 프로그램의 시간대는 셸의 것과 다를 수 있습니다
+- **시간으로 묶을 때는 나머지를 뺀다**: `ts - ts % 3600`이 그 시간의 시작입니다. 백만 행을 시간별로 묶는 데 87ms였고, `strftime('%Y-%m-%d %H', ...)`로 묶으면 214ms, `'localtime'`까지 붙이면 296ms였습니다
+- **한국의 날짜로 묶을 때는 아홉 시간을 더하고 나눈다**: `(ts + 32400) / 86400`이 날의 번호입니다. 서머타임이 있는 시간대에서는 이 셈이 틀리므로 `date(ts, 'unixepoch', 'localtime')`을 씁니다. 222ms로 느립니다
+- **범위는 열을 그대로 두고 견준다**: `WHERE ts >= unixepoch('2026-12-10 00:00:00')`은 키로 바로 찾아 0.1ms도 걸리지 않았습니다. `WHERE datetime(ts, 'unixepoch') >= '2026-12-10 00:00:00'`은 같은 답을 내면서 백만 행을 모두 바꿔 보느라 62ms였습니다([「인덱스」](#/read/sqlite/sc-index))
+
+## 틀린 시계
+
+배터리 시계가 없는 보드는 켜질 때 시각을 모릅니다. 네트워크에서 시각을 받기 전에 잰 값은 1970년이나 마지막으로 꺼진 때의 시각을 달고 들어옵니다.
+
+```sql
+CREATE TABLE readings (
+    ts     INTEGER NOT NULL CHECK (ts > 1700000000),
+    device INTEGER NOT NULL,
+    temp   INTEGER
+);
+INSERT INTO readings VALUES (1796860000, 1, 2150);
+INSERT INTO readings VALUES (37, 1, 2150);
+INSERT INTO readings VALUES ('2026-12-10 08:26:40', 1, 2150);
+SELECT ts, typeof(ts) FROM readings;
+```
+
+```text
+Runtime error near line 7: CHECK constraint failed: ts > 1700000000 (19)
+ts                   typeof(ts)
+-------------------  ----------
+1796860000           integer
+2026-12-10 08:26:40  text
+```
+
+- **`CHECK`로 말이 안 되는 시각을 거절한다**: 37은 거절되었습니다. 프로그램은 이 오류를 받으면 시계가 맞을 때까지 값을 들고 있거나 버립니다
+- **글자는 이 `CHECK`를 지나간다**: 셋째 `INSERT`가 들어갔습니다. SQLite에서 글자는 어떤 수보다도 크기 때문입니다. `CHECK (typeof(ts) = 'integer' AND ts > 1700000000)`으로 적거나 `STRICT` 표로 합니다([「STRICT 표」](#/read/sqlite/sc-strict))
+- **시계가 뒤로 가면 키가 겹친다**: 시각을 받아 시계가 뒤로 고쳐지면 이미 넣은 `(ts, device)`가 다시 옵니다. 무엇을 남길지 정해 두고 `INSERT OR IGNORE`나 `ON CONFLICT`로 적습니다([「넣기」](#/read/sqlite/sq-insert))
+- **사이의 길이는 다른 시계로 잰다**: 두 측정 사이가 몇 초인지는 `CLOCK_MONOTONIC`으로 잽니다. 벽시계의 차이로 재면 시계가 고쳐진 만큼 틀립니다
+
+<Note>
+SQL 보기들은 우분투 24.04(패키지의 3.45.1)와 맥(소스로 지은 3.45.1) 두 곳에서 같은 출력을 냈습니다. 크기의 표도 두 곳에서 같았습니다. 묶는 시간은 캣박스 맥 미니(Apple M6)에서 `TZ=Asia/Seoul`로 잰 것이고 우분투 가상 머신에서는 185ms, 517ms, 714ms였습니다. 배터리 시계가 없는 보드가 켜질 때 실제로 어떤 시각을 다는지는 보드와 배포판에 달려 있고 여기서 보지 못했습니다. 32비트 라즈베리파이 OS에서 `time_t`가 몇 비트인지도 보지 못했습니다(이 두 기계에서는 64비트입니다).
+{/* 확인 필요: 라즈베리파이에서 켠 직후의 시각(fake-hwclock, systemd-timesyncd), 32비트 OS 의 time_t 크기 */}
+</Note>
+
+## 정리
+
+- 시각은 1970년부터의 초를 UTC로, 정수로 적는다. 네 바이트이고 글자로 적으면 열아홉 바이트다
+- 묶을 때는 `ts - ts % 3600`처럼 셈으로 하고, 범위를 줄 때는 열을 함수로 감싸지 않는다
+- 말이 안 되는 시각은 `CHECK`로 거절하되 타입도 함께 본다
+
+## 참고 문서
+
+- [SQLite: Date And Time Functions](https://www.sqlite.org/lang_datefunc.html)
+- [SQLite: Datatypes In SQLite](https://www.sqlite.org/datatype3.html)
+- [SQLite: CREATE TABLE](https://www.sqlite.org/lang_createtable.html)

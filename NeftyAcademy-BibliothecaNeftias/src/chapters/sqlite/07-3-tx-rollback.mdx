@@ -1,0 +1,139 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'ROLLBACK: 실패하면 묶음을 통째로 되돌리는 C의 꼴, 문장의 실패와 트랜잭션의 실패';
+export const terms = [];
+
+`ROLLBACK`은 `BEGIN` 뒤에 한 모든 변경을 없던 일로 합니다. C에서 트랜잭션을 쓰는 함수는 거의 같은 꼴입니다. 시작하고, 문장들을 돌리고, 모두 성공했으면 커밋하고, 하나라도 실패했으면 되돌립니다. 측정값 한 묶음을 모두 넣거나 하나도 넣지 않는 함수를 짭니다.
+
+```c nocheck pkg=sqlite3
+// Store a batch of readings so that either all of it is kept or none of it.
+#include <sqlite3.h>
+#include <stdio.h>
+
+struct reading {
+    int ts;
+    const char *device;
+    double temp;
+};
+
+static int store_batch(sqlite3 *db, const struct reading *batch, int count)
+{
+    sqlite3_stmt *insert = NULL;
+    int rc = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+    if (rc != SQLITE_OK)
+        return rc;   // nothing was started, so there is nothing to undo
+
+    rc = sqlite3_prepare_v2(db, "INSERT INTO readings VALUES (?, ?, ?)", -1,
+                            &insert, NULL);
+    for (int i = 0; rc == SQLITE_OK && i < count; i++) {
+        sqlite3_bind_int(insert, 1, batch[i].ts);
+        sqlite3_bind_text(insert, 2, batch[i].device, -1, SQLITE_STATIC);
+        sqlite3_bind_double(insert, 3, batch[i].temp);
+        sqlite3_step(insert);
+        rc = sqlite3_reset(insert);   // the result of the step, or OK
+    }
+    sqlite3_finalize(insert);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {
+        printf("  failed: %s\n", sqlite3_errmsg(db));
+        if (!sqlite3_get_autocommit(db))   // still inside the transaction?
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    }
+    return rc;
+}
+
+static int rows(sqlite3 *db)
+{
+    sqlite3_stmt *query;
+    int count = -1;
+    if (sqlite3_prepare_v2(db, "SELECT count(*) FROM readings", -1, &query,
+                           NULL) == SQLITE_OK &&
+        sqlite3_step(query) == SQLITE_ROW)
+        count = sqlite3_column_int(query, 0);
+    sqlite3_finalize(query);
+    return count;
+}
+
+int main(void)
+{
+    sqlite3 *db;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(db,
+                 "CREATE TABLE readings (ts INTEGER, device TEXT NOT NULL,"
+                 " temp REAL, UNIQUE (ts, device))",
+                 NULL, NULL, NULL);
+
+    const struct reading good[] = {
+        {1796860000, "node7", 21.5}, {1796860060, "node7", 21.7},
+        {1796860120, "node7", 21.6}};
+    const struct reading bad[] = {
+        {1796860180, "node7", 21.4}, {1796860240, "node7", 21.3},
+        {1796860060, "node7", 21.7}};   // the last one is already stored
+
+    int rc = store_batch(db, good, 3);
+    printf("good batch: result %d, %d rows stored\n", rc, rows(db));
+    rc = store_batch(db, bad, 3);
+    printf("bad batch:  result %d, %d rows stored\n", rc, rows(db));
+    printf("in a transaction afterwards: %s\n",
+           sqlite3_get_autocommit(db) ? "no" : "yes");
+    sqlite3_close(db);
+    return 0;
+}
+```
+
+```text
+good batch: result 0, 3 rows stored
+  failed: UNIQUE constraint failed: readings.ts, readings.device
+bad batch:  result 19, 3 rows stored
+in a transaction afterwards: no
+```
+
+## 함수의 꼴
+
+- **시작에 실패하면 그대로 돌아간다**: 시작하지 못했으니 되돌릴 것이 없습니다
+- **그 뒤로는 실패하면 더 하지 않고 끝으로 간다**: 고리의 조건에 `rc == SQLITE_OK`를 넣어, 한 번 실패하면 남은 행을 건너뜁니다
+- **끝에서 한 번 가른다**: 지금까지 모두 성공했으면 `COMMIT`, 아니면 `ROLLBACK`입니다. `COMMIT`이 실패한 경우도 같은 길로 갑니다
+- **돌아가는 길이 하나다**: 중간에서 `return`하지 않습니다. 트랜잭션을 연 채로 함수를 빠져나가면, 그 연결의 다음 `BEGIN`이 실패하고 그때까지의 변경은 아무도 모르게 열려 있습니다
+- **`sqlite3_step` 뒤에 `sqlite3_reset`의 결과를 본다**: 되감기는 방금 돌린 것이 성공했으면 0을, 실패했으면 그 오류 코드를 줍니다. 돌리고 되감는 두 줄로 결과까지 얻습니다
+
+## 무엇이 되돌려지나
+
+- **나쁜 묶음의 앞의 두 행도 사라졌다**: 셋째 행이 이미 있는 것이라 거절되었고, 먼저 들어간 둘까지 되돌려져 표는 세 행 그대로입니다
+- **표를 만들고 없앤 것도 되돌려진다**: 트랜잭션 안에서 `CREATE TABLE`을 하고 되돌리니 그 표가 없었습니다. 스키마를 바꾸는 여러 걸음을 한 트랜잭션에 넣으면, 중간에 실패해도 반만 바뀐 스키마가 남지 않습니다([「스키마 바꾸기」](#/read/sqlite/sc-migrate))
+- **되돌린 뒤에는 트랜잭션 밖이다**: `sqlite3_get_autocommit`이 1입니다
+
+## 문장의 실패와 트랜잭션의 실패
+
+- **실패한 문장은 그 문장이 한 일만 되돌린다**: 문장 하나가 백 행을 고치다 쉰째에서 걸리면 앞의 마흔아홉 행이 원래대로 돌아갑니다. 트랜잭션은 열린 채로 남고, 앞선 문장들이 한 일도 그대로입니다
+- **그래서 그냥 두면 반만 된 것이 커밋된다**: 실패한 문장을 건너뛰고 `COMMIT`하면 나머지가 남습니다. 돌려 보니 가운데 `INSERT`가 거절된 트랜잭션에서 앞뒤의 두 행이 커밋되었습니다. 이것을 바랄 때도 있습니다. 바라지 않으면 `ROLLBACK`을 돌려야 합니다. SQLite가 대신 해 주지 않습니다
+
+## 저절로 되돌려지는 경우
+
+- **몇몇 오류는 트랜잭션 전체를 스스로 되돌린다**: 디스크가 찼거나(`SQLITE_FULL`), 저장 장치가 실패했거나(`SQLITE_IOERR`), 메모리가 모자랄 때(`SQLITE_NOMEM`) 그럴 수 있습니다
+- **그 뒤에 `ROLLBACK`을 돌리면 오류다**: `cannot rollback - no transaction is active`가 옵니다. 그래서 예제는 `sqlite3_get_autocommit`으로 아직 안에 있는지를 보고 되돌립니다. 보지 않고 돌려서 그 오류를 무시해도 결과는 같습니다
+- **`INSERT OR ROLLBACK`은 걸리면 트랜잭션을 되돌린다**: 문장에 적어 두는 방법입니다. 돌려 보니 거절과 함께 트랜잭션이 끝나 있었습니다
+- **연결을 닫아도 되돌려진다**: 커밋하지 않은 채 닫거나 프로그램이 죽으면 없던 일이 됩니다([「닫기」](#/read/sqlite/cn-close))
+
+## 되돌리기는 싸지 않다
+
+- **되돌릴 때에는 바꾼 쪽을 모두 원래대로 다시 쓴다**: 커밋할 때만큼의 쓰기가 한 번 더 일어날 수 있습니다
+- **실패할 것을 미리 걸러서 되돌릴 일을 줄인다**: 값의 범위나 빠진 값처럼 프로그램이 볼 수 있는 것은 `BEGIN` 전에 봅니다. 데이터베이스만 알 수 있는 것(이미 있는 키)은 되돌리기에 맡깁니다
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. `CREATE TABLE`이 되돌려지는 것, 실패한 문장 뒤에 커밋하면 나머지가 남는 것, `INSERT OR ROLLBACK`, 트랜잭션 밖에서의 `ROLLBACK` 오류는 따로 돌려 보았습니다. `SQLITE_FULL`과 `SQLITE_IOERR`에서 저절로 되돌려지는 것은 문서에서 옮겼고 받아 보지 못했습니다. 되돌릴 때의 쓰기 양도 재지 않았습니다.
+{/* 확인 필요: 작은 tmpfs 를 채워 SQLITE_FULL 을 받고 sqlite3_get_autocommit 이 1 이 되는지 볼 것. 큰 트랜잭션을 되돌릴 때의 쓰기를 strace 로 셀 것 */}
+</Note>
+
+## 정리
+
+- 시작, 문장들, 그리고 끝에서 한 번 `COMMIT`과 `ROLLBACK`을 가른다. 트랜잭션을 연 채로 함수를 빠져나가지 않는다
+- 실패한 문장은 자기가 한 일만 되돌린다. 묶음을 통째로 버리려면 `ROLLBACK`을 돌려야 한다
+- 어떤 오류는 트랜잭션을 스스로 되돌린다. `sqlite3_get_autocommit`으로 아직 안에 있는지를 본다
+
+## 참고 문서
+
+- [SQLite: Transaction](https://www.sqlite.org/lang_transaction.html)
+- [SQLite: ON CONFLICT clause](https://www.sqlite.org/lang_conflict.html)
+- [SQLite: Test For Auto-Commit Mode](https://www.sqlite.org/c3ref/get_autocommit.html)

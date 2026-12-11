@@ -1,0 +1,210 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '보낼 것 표: 보낼 것을 같은 트랜잭션에 적고 따로 보내기, 답 받은 뒤에만 지우기, 측정값에는 표시';
+export const terms = [];
+
+보드는 네트워크가 끊겨도 계속 재야 하고, 이어지면 밀린 것을 보내야 합니다. 그래서 일이 생긴 자리에서 바로 보내지 않습니다. 보낼 것을 데이터베이스에 먼저 적어 두고, 따로 도는 보내는 쪽이 꺼내 보냅니다.
+
+```sql
+CREATE TABLE events (
+    id     INTEGER PRIMARY KEY,
+    ts     INTEGER NOT NULL,
+    device INTEGER NOT NULL,
+    kind   TEXT NOT NULL,
+    value  INTEGER
+);
+CREATE TABLE outbox (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload TEXT NOT NULL,
+    tries   INTEGER NOT NULL DEFAULT 0
+);
+
+BEGIN IMMEDIATE;
+INSERT INTO events (ts, device, kind, value)
+VALUES (1796860000, 7, 'door_open', NULL);
+INSERT INTO outbox (payload)
+SELECT json_object('id', id, 'ts', ts, 'device', device, 'kind', kind)
+FROM events WHERE id = last_insert_rowid();
+COMMIT;
+
+BEGIN IMMEDIATE;
+INSERT INTO events (ts, device, kind, value)
+VALUES (1796860042, 7, 'temp_high', 8420);
+INSERT INTO outbox (payload)
+SELECT json_object('id', id, 'ts', ts, 'device', device, 'kind', kind,
+                   'value', value)
+FROM events WHERE id = last_insert_rowid();
+COMMIT;
+
+SELECT seq, tries, payload FROM outbox;
+```
+
+```text
+seq  tries  payload
+---  -----  -------------------------------------------------------------------
+1    0      {"id":1,"ts":1796860000,"device":7,"kind":"door_open"}
+2    0      {"id":2,"ts":1796860042,"device":7,"kind":"temp_high","value":8420}
+```
+
+- **일을 적는 것과 보낼 것을 적는 것이 한 트랜잭션이다**: 둘 다 있거나 둘 다 없습니다. 적고 나서 보내려다 꺼져도, 보내고 나서 적으려다 꺼져도 어긋나지 않습니다([「BEGIN과 COMMIT」](#/read/sqlite/tx-begin))
+- **보낼 꼴 그대로 적어 둔다**: 보내는 쪽은 `events`의 짜임새를 몰라도 됩니다([「JSON 함수」](#/read/sqlite/json))
+
+## 보내는 쪽
+
+```sql
+-- The sender: take the oldest few ...
+SELECT count(*) AS messages, max(seq) AS upto,
+       substr(json_group_array(json(payload)), 1, 44) || ' ...' AS body
+FROM (SELECT seq, payload FROM outbox ORDER BY seq LIMIT 100);
+
+-- ... the send failed: remember that it was tried ...
+UPDATE outbox SET tries = tries + 1 WHERE seq <= 2;
+
+-- ... the next send was acknowledged: only now delete.
+DELETE FROM outbox WHERE seq <= 2;
+SELECT count(*) AS waiting FROM outbox;
+```
+
+```text
+messages  upto  body
+--------  ----  ------------------------------------------------
+2         2     [{"id":1,"ts":1796860000,"device":7,"kind":" ...
+waiting
+-------
+0
+```
+
+- **오래된 것부터 한 묶음을 꺼낸다**: `LIMIT`으로 한 번에 보낼 양을 정합니다. 오래 끊겼다 이어졌을 때 한꺼번에 몰리지 않습니다
+- **받았다는 답을 받은 뒤에만 지운다**: 보내고 바로 지우면, 가는 길에 사라진 것은 영영 없습니다
+- **못 보냈으면 `tries`를 올린다**: 이 수로 다음에 해 볼 때까지의 틈을 늘립니다. 끊긴 서버를 일 초마다 두드리지 않습니다
+- **그래서 같은 것이 두 번 갈 수 있다**: 서버는 받았는데 답이 오는 길에 끊기면 다시 보냅니다. 받는 쪽이 걸러야 합니다
+
+```sql
+-- What the server does with a batch: the same message twice is stored once.
+CREATE TABLE received (
+    device  INTEGER NOT NULL,
+    seq     INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (device, seq)
+) WITHOUT ROWID;
+INSERT INTO received VALUES (7, 1, '{"id":1}'), (7, 2, '{"id":2}')
+ON CONFLICT DO NOTHING;
+INSERT INTO received VALUES (7, 2, '{"id":2}'), (7, 3, '{"id":3}')
+ON CONFLICT DO NOTHING;
+SELECT count(*) AS stored FROM received;
+```
+
+```text
+stored
+------
+3
+```
+
+- **받는 쪽은 장치와 번호를 키로 삼아 두 번째를 버린다**: 2번이 두 번 왔지만 셋만 남았습니다([「넣기」](#/read/sqlite/sq-insert))
+
+## 번호가 되돌아가면 안 된다
+
+```sql
+INSERT INTO outbox (payload) VALUES ('{"n":3}');
+SELECT 'with AUTOINCREMENT' AS outbox, seq FROM outbox;
+
+CREATE TABLE plain (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+INSERT INTO plain (payload) VALUES ('{"n":1}'), ('{"n":2}');
+DELETE FROM plain;
+INSERT INTO plain (payload) VALUES ('{"n":3}');
+SELECT 'without' AS outbox, seq FROM plain;
+```
+
+```text
+outbox              seq
+------------------  ---
+with AUTOINCREMENT  3
+outbox   seq
+-------  ---
+without  1
+```
+
+- **그냥 `INTEGER PRIMARY KEY`는 표가 비면 1부터 다시 센다**: 보낼 것 표는 다 보내면 비는 표입니다. 그러면 새 일이 옛 번호를 달고 가고, 받는 쪽은 이미 받은 것이라며 버립니다
+- **`AUTOINCREMENT`는 쓴 번호를 다시 쓰지 않는다**: 가장 컸던 번호를 `sqlite_sequence`라는 표에 적어 둡니다([「기본 키와 rowid」](#/read/sqlite/sc-keys))
+
+## 측정값에는 표시 하나로
+
+측정값은 이미 표에 차례대로 쌓여 있습니다. 따로 적을 것 없이, 어디까지 보냈는지만 적어 둡니다.
+
+```sql
+CREATE TABLE sync_state (
+    name   TEXT PRIMARY KEY,
+    ts     INTEGER NOT NULL,
+    device INTEGER NOT NULL
+) WITHOUT ROWID;
+INSERT INTO sync_state VALUES ('server', 0, 0);
+
+-- The next rows after the mark, in key order.
+SELECT r.ts, r.device, r.temp
+FROM readings AS r, sync_state AS s
+WHERE s.name = 'server' AND (r.ts, r.device) > (s.ts, s.device)
+ORDER BY r.ts, r.device
+LIMIT 4;
+
+-- The server acknowledged them: move the mark to the last one sent.
+UPDATE sync_state SET ts = 1796860010, device = 2 WHERE name = 'server';
+
+SELECT r.ts, r.device, r.temp
+FROM readings AS r, sync_state AS s
+WHERE s.name = 'server' AND (r.ts, r.device) > (s.ts, s.device)
+ORDER BY r.ts, r.device
+LIMIT 4;
+```
+
+```text
+ts          device  temp
+----------  ------  ----
+1796860000  1       2150
+1796860000  2       1820
+1796860010  1       2152
+1796860010  2       1819
+ts          device  temp
+----------  ------  ----
+1796860020  1       2155
+1796860020  2       1821
+```
+
+- **`(r.ts, r.device) > (s.ts, s.device)`는 키의 차례로 견준다**: 계획은 `SEARCH r USING PRIMARY KEY (ts>?)`였습니다. 표시가 어디에 있든 처음부터 훑지 않습니다
+- **답을 받은 뒤에 표시를 옮긴다**: 이것도 두 번 갈 수 있으므로 받는 쪽이 `(ts, device)`로 거릅니다
+- **표시보다 앞선 키로 늦게 들어온 행은 가지 않는다**: 시계가 뒤로 고쳐진 뒤에 넣은 행이 그렇습니다. 그런 일이 있는 기계라면 시각이 아니라 넣은 차례의 번호로 표시를 삼습니다([「시각 저장」](#/read/sqlite/ts-time))
+
+## 값
+
+장치 쉰 개가 십 초마다 보낸 것을 일 분마다 커밋하고, 그때마다 보내는 쪽이 돌아 모두 보냈다고 치고 쟀습니다.
+
+| 방법 | 일 분에 쓴 쪽 |
+|---|---|
+| 보내지 않음 | 6.5 |
+| 표시 하나 | 7.5 |
+| 보낼 것 표, 일 분치를 한 행으로 | 14.5 |
+| 보낼 것 표, 측정마다 한 행 | 19.5 |
+
+- **보낼 것 표는 같은 것을 한 번 더 쓰고 한 번 지운다**: 쓰는 양이 두 배에서 세 배입니다. 표시는 한 쪽을 더 씁니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes))
+- **드물고 하나하나가 중요한 일은 보낼 것 표로, 많고 차례대로 쌓이는 측정값은 표시로 한다**: 문이 열렸다는 것과 십 초마다의 온도는 다르게 다룹니다
+
+## 밀릴 때
+
+- **오래 끊기면 보낼 것이 쌓인다**: 얼마까지 쌓아 둘지를 정합니다. 넘으면 가장 오래된 것을 버릴지, 줄여서 보낼지도 미리 정합니다([「줄여서 보관」](#/read/sqlite/ts-rollup))
+- **보내는 쪽은 다른 프로세스로 둔다**: 네트워크에서 멈춰 있어도 기록기는 계속 돕니다. 보내는 쪽은 읽다가 지울 때에만 잠깐 씁니다([「프로세스 여럿」](#/read/sqlite/cc-processes))
+
+<Note>
+SQL 보기들은 우분투 24.04(패키지의 3.45.1)와 맥(소스로 지은 3.45.1)에서 같은 출력을 냈습니다. 표는 캣박스 맥 미니에서 소스를 그대로 지은 SQLite로 잰 것입니다. 우분투의 패키지에서는 아래 두 줄이 16.5와 20.5였습니다. 지운 자리를 0으로 덮는 `secure_delete`가 켜져 있어서입니다. 실제로 네트워크로 보내는 것, 끊겼다 이어지는 것은 해 보지 않았습니다. 보낸 것으로 치고 쓰는 양만 쟀습니다.
+{/* 확인 필요: MQTT 나 HTTP 로 실제로 보내고 끊어 보는 시험. 받는 쪽을 PostgreSQL 로 했을 때의 걸러 내기 */}
+</Note>
+
+## 정리
+
+- 보낼 것은 일을 적는 트랜잭션 안에서 표에 적고, 받았다는 답 뒤에만 지운다. 두 번 갈 수 있으므로 받는 쪽이 번호로 거른다
+- 번호는 `AUTOINCREMENT`로 한다. 표가 비어도 되돌아가지 않아야 한다
+- 차례대로 쌓이는 측정값은 어디까지 보냈는지의 표시 하나면 되고, 쓰는 양이 거의 늘지 않는다
+
+## 참고 문서
+
+- [SQLite: SQLite Autoincrement](https://www.sqlite.org/autoinc.html)
+- [SQLite: Row Values](https://www.sqlite.org/rowvalue.html)
+- [SQLite: UPSERT](https://www.sqlite.org/lang_upsert.html)

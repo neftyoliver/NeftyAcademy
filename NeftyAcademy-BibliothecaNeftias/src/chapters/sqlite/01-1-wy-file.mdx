@@ -1,0 +1,114 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SQLite가 무엇인가: 서버 없이 프로그램 안에서 도는 데이터베이스, 파일 하나에 든 전부, 첫 프로그램';
+export const terms = [];
+
+보드가 재거나 겪은 것을 쌓아 두려면 어딘가에 적어야 합니다. 텍스트 파일에 한 줄씩 덧붙이는 것이 가장 쉽지만, 쌓인 것에서 골라 내고, 고치고, 꺼져도 깨지지 않게 하려면 곧 일이 커집니다. 그 일을 대신해 주는 것이 데이터베이스이고, 보드 안에 두기에 가장 맞는 것이 SQLite입니다. 이 책은 C에서 SQLite를 써서 보드 안에 데이터를 쌓고 꺼내는 법을 다룹니다.
+
+SQLite는 따로 띄우는 프로그램이 아닙니다. 내 프로그램에 이어 붙이는 라이브러리입니다. 함수를 부르면 그 자리에서 파일을 읽고 씁니다.
+
+```c nocheck pkg=sqlite3
+// The whole database is one file: make it, ask it a question, look at the file.
+#include <sqlite3.h>
+#include <stdio.h>
+
+int main(void)
+{
+    const char *path = "readings.db";
+    remove(path);
+
+    sqlite3 *db;
+    if (sqlite3_open(path, &db) != SQLITE_OK) {
+        printf("cannot open: %s\n", sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return 1;
+    }
+    printf("SQLite %s is part of this program\n", sqlite3_libversion());
+
+    const char *setup =
+        "CREATE TABLE readings (ts INTEGER, device TEXT, temp REAL);"
+        "INSERT INTO readings VALUES (1796860000, 'node7', 21.5);"
+        "INSERT INTO readings VALUES (1796860060, 'node7', 21.7);"
+        "INSERT INTO readings VALUES (1796860120, 'node7', 21.6);";
+    char *message = NULL;
+    if (sqlite3_exec(db, setup, NULL, NULL, &message) != SQLITE_OK) {
+        printf("setup failed: %s\n", message);
+        sqlite3_free(message);
+        sqlite3_close(db);
+        return 1;
+    }
+
+    sqlite3_stmt *query;
+    const char *sql = "SELECT count(*), avg(temp), max(temp) FROM readings";
+    if (sqlite3_prepare_v2(db, sql, -1, &query, NULL) == SQLITE_OK &&
+        sqlite3_step(query) == SQLITE_ROW)
+        printf("%d readings, average %.2f, highest %.1f\n",
+               sqlite3_column_int(query, 0), sqlite3_column_double(query, 1),
+               sqlite3_column_double(query, 2));
+    sqlite3_finalize(query);
+    sqlite3_close(db);
+
+    // What is left behind is one ordinary file.
+    FILE *file = fopen(path, "rb");
+    if (file == NULL)
+        return 1;
+    char head[16] = "";
+    size_t got = fread(head, 1, sizeof head, file);
+    fseek(file, 0, SEEK_END);
+    printf("%s: %ld bytes, begins with \"%.15s\"\n", path, ftell(file),
+           got == sizeof head ? head : "?");
+    fclose(file);
+    return 0;
+}
+```
+
+```text
+SQLite 3.45.1 is part of this program
+3 readings, average 21.60, highest 21.7
+readings.db: 8192 bytes, begins with "SQLite format 3"
+```
+
+## 서버가 없다
+
+- **띄울 것도, 접속할 것도 없다**: MySQL이나 PostgreSQL은 서버 프로그램이 따로 돌고, 내 프로그램은 소켓으로 말을 겁니다. SQLite에는 그런 프로그램이 없습니다. `sqlite3_open`이 파일을 열 뿐입니다
+- **설정이 없다**: 계정, 암호, 포트, 설정 파일이 없습니다. 파일을 읽고 쓸 권한이 곧 데이터베이스의 권한입니다
+- **질의가 함수 호출이다**: 네트워크를 건너지 않습니다. 작은 질의를 많이 던져도 됩니다
+- **보드가 켜질 때 챙길 것이 하나 줄어든다**: 데이터베이스 서버가 먼저 떴는지, 죽지 않았는지를 살필 일이 없습니다
+
+## 파일 하나
+
+- **표, 인덱스, 데이터가 모두 한 파일에 있다**: 보기의 `readings.db`입니다. 표 하나에 행 셋을 넣었더니 8192바이트입니다. 4096바이트짜리 쪽 둘입니다
+- **파일은 `SQLite format 3`이라는 글자로 시작한다**: 이것으로 SQLite 파일인지 알아봅니다
+- **복사하면 옮겨진다**: 보드에서 꺼내 PC에서 열 수 있습니다. 파일의 꼴은 32비트와 64비트, 바이트 순서가 다른 기계 사이에서도 같습니다
+- **쓰는 동안에는 옆에 파일이 하나 더 생긴다**: 이름 끝에 `-journal`이 붙은 것입니다. 쓰다가 꺼졌을 때 되돌리는 데 씁니다. 열려 있는 데이터베이스를 복사할 때에는 조심할 것이 있습니다([「롤백 저널」](#/read/sqlite/du-journal), [「백업 API」](#/read/sqlite/bk-api))
+
+## 라이브러리
+
+- **C로 적혀 있고 기대는 것이 없다**: 이 글을 쓴 곳의 공유 라이브러리는 1.4MB입니다. 소스 파일 하나로 내 프로그램에 함께 지을 수도 있습니다([「소스 한 파일」](#/read/sqlite/st-amalgamation))
+- **누구나 어디에나 쓸 수 있다**: 소스가 퍼블릭 도메인입니다. 사용권 글을 함께 둘 것도 없습니다
+- **오래 간다**: 만드는 쪽은 2050년까지 돌보겠다고 적고, 파일의 꼴과 함수를 바꾸지 않는 것을 목표로 둡니다. 보드에 심어 두고 몇 해 뒤에 열어도 읽힙니다
+- **이미 곳곳에 있다**: 전화기, 브라우저, 운영체제가 안에서 씁니다. 라즈베리파이 OS에도 패키지가 있습니다([「패키지」](#/read/sqlite/st-package))
+
+## 보기에서 한 일
+
+- **`sqlite3_open`으로 열었다**: 없는 파일이면 새로 만듭니다([「sqlite3_open_v2」](#/read/sqlite/cn-open))
+- **`sqlite3_exec`으로 SQL을 돌렸다**: 표를 만들고 행 셋을 넣었습니다([「sqlite3_exec」](#/read/sqlite/cn-exec))
+- **준비된 문장으로 물었다**: `prepare`, `step`, `column`, `finalize`의 네 걸음입니다. 값을 꺼내는 질의는 이렇게 합니다([「prepare」](#/read/sqlite/sm-prepare))
+- **`sqlite3_close`로 닫았다**
+
+<Note>
+보기는 우분투 24.04에서 GCC 14와 clang 18, 패키지의 SQLite 3.45.1로 주소 검사기를 켜고 지어 돌렸습니다. 파일의 크기와 첫 글자들은 그 출력입니다. 라즈베리파이에서 돌려 보지는 않았습니다. 퍼블릭 도메인이라는 것과 2050년이라는 해, 파일을 기계 사이에서 옮길 수 있다는 것은 SQLite의 소개 글에서 옮겼습니다.
+{/* 확인 필요: 라즈베리파이 OS(트릭시)의 libsqlite3-dev 판과 라이브러리 크기를 볼 것. 여기의 3.45.1 과 1.4MB 는 우분투 24.04 x86-64 의 값이다 */}
+</Note>
+
+## 정리
+
+- SQLite는 서버가 아니라 내 프로그램에 이어 붙이는 라이브러리다. 띄울 것도 설정할 것도 없다
+- 데이터베이스 전체가 파일 하나에 들어 있고, 그 파일은 다른 기계로 복사해 그대로 열 수 있다
+- 열고, SQL을 돌리고, 준비된 문장으로 값을 꺼내고, 닫는다
+
+## 참고 문서
+
+- [SQLite: About SQLite](https://www.sqlite.org/about.html)
+- [SQLite: SQLite Is Serverless](https://www.sqlite.org/serverless.html)
+- [SQLite: Single-file Cross-platform Database](https://www.sqlite.org/onefile.html)

@@ -1,0 +1,153 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'JSON 함수: JSON을 글자 그대로 넣고 SQL에서 속을 꺼내기, 배열을 행으로, 인덱스, 열과 견준 값';
+export const terms = [];
+
+장치가 보내는 메시지는 흔히 JSON이고, 장치마다 들어 있는 것이 조금씩 다릅니다. 열을 그때마다 늘리는 대신 받은 글자를 그대로 넣어 두고, 필요할 때 SQL에서 속을 꺼낼 수 있습니다. JSON 함수는 3.38부터 따로 켜지 않아도 들어 있습니다.
+
+```sql
+CREATE TABLE events (
+    id      INTEGER PRIMARY KEY,
+    ts      INTEGER NOT NULL,
+    payload TEXT NOT NULL CHECK (json_valid(payload))
+);
+INSERT INTO events (ts, payload) VALUES
+  (1796860000, '{"device":"node7","temp":21.5,"tags":["lab","north"]}'),
+  (1796860010, '{"device":"node9","temp":18.2,"battery":{"mv":3710,"low":false}}'),
+  (1796860020, '{"device":"node7","temp":21.7,"tags":[]}');
+INSERT INTO events (ts, payload) VALUES (1796860030, '{"device":"node7",');
+
+SELECT id,
+       payload ->> '$.device' AS device,
+       payload ->> '$.temp' AS temp,
+       typeof(payload ->> '$.temp') AS type,
+       payload ->> '$.battery.mv' AS mv,
+       payload -> '$.tags' AS tags
+FROM events;
+```
+
+```text
+Runtime error near line 10: CHECK constraint failed: json_valid(payload) (19)
+id  device  temp  type  mv    tags
+--  ------  ----  ----  ----  ---------------
+1   node7   21.5  real        ["lab","north"]
+2   node9   18.2  real  3710
+3   node7   21.7  real        []
+```
+
+- **`CHECK (json_valid(payload))`로 깨진 것을 거절한다**: 끝이 잘린 넷째가 들어가지 못했습니다. 이 제약이 없으면 들어가기는 하고, 나중에 읽는 질의가 `malformed JSON`으로 통째로 실패합니다
+- **`->>`는 SQL 값을 꺼낸다**: 21.5가 글자가 아니라 실수로 나왔습니다. 길은 `$`에서 시작해 `.이름`과 `[번호]`로 내려갑니다. 없는 길은 `NULL`입니다
+- **`->`는 JSON을 꺼낸다**: 배열이 글자 `["lab","north"]`로 나왔습니다. 다른 JSON 함수에 넘길 때 씁니다
+- **`json_extract(payload, '$.temp')`도 같은 일을 한다**: `->>`가 없던 3.38 앞에서는 이것을 썼습니다. 값 하나는 SQL 값으로, 배열과 객체는 JSON으로 돌려줍니다
+
+## 배열을 행으로, 행을 JSON으로
+
+```sql
+SELECT events.id, tag.key AS position, tag.value AS tag
+FROM events, json_each(events.payload, '$.tags') AS tag;
+```
+
+```text
+id  position  tag
+--  --------  -----
+1   0         lab
+1   1         north
+```
+
+- **`json_each`는 배열의 원소마다 한 행을 낸다**: 표처럼 `FROM`에 적습니다. 배열이 비었거나 그 길이 없는 행에서는 아무것도 나오지 않습니다
+
+```sql
+SELECT json_object('device', payload ->> '$.device',
+                   'count', count(*),
+                   'temps', json_group_array(payload ->> '$.temp')) AS summary
+FROM events
+GROUP BY payload ->> '$.device';
+```
+
+```text
+summary
+------------------------------------------------
+{"device":"node7","count":2,"temps":[21.5,21.7]}
+{"device":"node9","count":1,"temps":[18.2]}
+```
+
+- **`json_object`와 `json_group_array`로 결과를 JSON으로 만든다**: 서버에 보낼 묶음을 SQL 한 문장으로 만들 수 있습니다([「보낼 것 표」](#/read/sqlite/sy-outbox))
+
+## 고치기
+
+```sql
+UPDATE events
+SET payload = json_set(payload, '$.battery.low', json('true'), '$.seen', 1)
+WHERE id = 2;
+UPDATE events SET payload = json_remove(payload, '$.tags') WHERE id = 3;
+SELECT id, payload FROM events WHERE id >= 2;
+```
+
+```text
+id  payload
+--  ------------------------------------------------------------------------
+2   {"device":"node9","temp":18.2,"battery":{"mv":3710,"low":true},"seen":1}
+3   {"device":"node7","temp":21.7}
+```
+
+- **`json_set`은 있으면 고치고 없으면 더한다**: `json_insert`는 없을 때만, `json_replace`는 있을 때만 합니다. `json_remove`는 뺍니다
+- **JSON 값은 `json()`으로 감싸서 준다**: 감싸지 않은 `'true'`는 글자열 `"true"`가 되고 `'[1,2]'`는 글자열 `"[1,2]"`가 됩니다
+- **고치면 글자 전체를 새로 쓴다**: 값 하나를 자주 고치는 것이라면 그 값은 열이어야 합니다
+
+## 인덱스
+
+```sql
+CREATE INDEX events_device ON events (payload ->> '$.device');
+EXPLAIN QUERY PLAN
+SELECT count(*) FROM events WHERE payload ->> '$.device' = 'node7';
+EXPLAIN QUERY PLAN
+SELECT count(*) FROM events WHERE json_extract(payload, '$.device') = 'node7';
+```
+
+```text
+QUERY PLAN
+`--SEARCH events USING INDEX events_device (<expr>=?)
+QUERY PLAN
+`--SCAN events
+```
+
+- **꺼내는 식에 인덱스를 건다**: 그 식으로 찾는 질의가 `SCAN`에서 `SEARCH`가 됩니다([「인덱스」](#/read/sqlite/sc-index))
+- **질의의 식이 인덱스의 식과 글자까지 같아야 한다**: 같은 값을 꺼내는 `json_extract`로 적은 둘째 질의는 인덱스를 쓰지 못했습니다. 프로그램 안에서 한 가지로 정해 씁니다
+
+## 열과 견준 값
+
+같은 측정 이십만 개를 세 가지로 넣었습니다. JSON은 `{"device":"node07","temp":21.52,"hum":41.18}` 꼴입니다.
+
+| 넣는 꼴 | 한 행 | 온도의 평균 | 한 장치의 행 세기 |
+|---|---|---|---|
+| 열 넷 | 20바이트 | 3ms | 2ms |
+| JSON 글자 | 58바이트 | 27ms | 22ms |
+| JSONB | 50바이트 | 14ms | 8ms |
+
+- **늘 있는 값은 열로 둔다**: 이름이 행마다 되풀이되어 자리가 세 배이고, 읽을 때마다 글자를 풀어야 해서 아홉 배 느립니다([「표 설계」](#/read/sqlite/ts-schema))
+- **JSON에는 행마다 다른 것을 둔다**: 시각과 장치는 열로, 나머지는 `payload`로 두는 것이 보통입니다. 자주 찾게 된 값은 그때 열로 올립니다
+- **JSONB는 풀어 둔 꼴을 BLOB으로 넣는다**: 3.45부터 있습니다. `jsonb(글자)`로 바꿔 넣으면 같은 함수들이 그대로 받고, 두 배쯤 빠릅니다. 사람이 읽으려면 `json(payload)`로 되돌려야 하고, 그 앞 판의 SQLite는 읽지 못합니다
+- **인덱스가 있으면 차이가 없다**: 한 장치의 행을 세는 데 셋 모두 0.1ms 아래였습니다
+
+## 알아 둘 것
+
+- **큰 정수가 그대로다**: `9007199254740993`을 꺼내니 끝자리까지 같았습니다. 실수로 바뀌어 끝이 깎이는 일이 없습니다
+- **느슨한 JSON도 읽는다**: 3.42부터 `json('{a:1, b:[1,2,],}')`가 `{"a":1,"b":[1,2]}`를 돌려줍니다. `json_valid`는 이것을 0이라고 하므로 위의 `CHECK`가 있으면 들어오지 못합니다
+- **코드에서 빼려면 `SQLITE_OMIT_JSON`으로 짓는다**: 33KB가 줄었습니다([「컴파일 옵션」](#/read/sqlite/st-options))
+
+<Note>
+SQL 보기들은 우분투 24.04(패키지의 3.45.1)와 맥(소스로 지은 3.45.1)에서 같은 출력을 냈습니다. 표의 크기는 두 곳에서 같았고, 시간은 캣박스 맥 미니(Apple M6)에서 셸의 `.timer`로 세 번 재어 가장 짧은 것입니다. 우분투 가상 머신에서는 평균이 8ms, 66ms, 30ms였습니다. 3.38보다 앞선 SQLite에서 어떻게 되는지는 돌려 보지 않고 문서에서 옮겼습니다.
+{/* 확인 필요: 라즈베리파이 OS 의 SQLite 판(3.38 앞이면 ->> 가 없고, 3.45 앞이면 jsonb 가 없음) */}
+</Note>
+
+## 정리
+
+- JSON은 `TEXT` 열에 `CHECK (json_valid(...))`와 함께 넣고, `->>`로 값을 꺼낸다
+- 자주 찾는 값에는 꺼내는 식 그대로 인덱스를 건다. 질의의 식이 글자까지 같아야 쓰인다
+- 늘 있는 값은 열이 세 배 작고 아홉 배 빠르다. JSON에는 행마다 다른 것만 둔다
+
+## 참고 문서
+
+- [SQLite: JSON Functions And Operators](https://www.sqlite.org/json1.html)
+- [SQLite: The JSONB Format](https://www.sqlite.org/jsonb.html)
+- [SQLite: Indexes On Expressions](https://www.sqlite.org/expridx.html)

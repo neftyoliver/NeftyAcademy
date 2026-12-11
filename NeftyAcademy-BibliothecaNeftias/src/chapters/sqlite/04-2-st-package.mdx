@@ -1,0 +1,137 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '배포판의 SQLite 패키지로 짓기: 깔리는 파일, pkg-config, 판 확인, 정적으로 묶기, 패키지의 한계';
+export const terms = [];
+
+C 프로그램에 SQLite를 붙이는 길은 둘입니다. 배포판이 지어 둔 패키지를 쓰거나, 소스를 받아 내 프로그램과 함께 짓습니다. 패키지가 쉽고, 이 책의 예제는 모두 패키지로 돌아갑니다. 소스로 짓는 길은 [「소스 한 파일」](#/read/sqlite/st-amalgamation)에서 봅니다.
+
+```sh
+sudo apt install libsqlite3-dev
+```
+
+## 깔리는 것
+
+| 파일 | 하는 일 |
+|---|---|
+| `/usr/include/sqlite3.h` | 함수와 상수의 선언 |
+| `libsqlite3.so` | 돌 때 붙는 라이브러리로 가는 링크 |
+| `libsqlite3.a` | 실행 파일 안에 넣을 때 쓰는 라이브러리 |
+| `sqlite3.pc` | `pkg-config`가 읽는 설명 |
+
+- **`-dev` 패키지는 짓는 기계에만 있으면 된다**: 돌리는 데 필요한 것은 `libsqlite3-0` 패키지의 `libsqlite3.so.0`입니다
+- **`libsqlite3-0`은 대개 이미 깔려 있다**: 파이썬과 GnuPG가 씁니다
+- **셸은 또 다른 패키지다**: `sqlite3`입니다. 프로그램을 돌리는 데에는 필요 없지만, 보드에서 파일을 들여다보려면 깔아 둡니다
+
+## 짓기
+
+```sh
+gcc -std=c23 -Wall -Wextra version.c \
+    $(pkg-config --cflags --libs sqlite3) -o version
+```
+
+- **`pkg-config`가 컴파일러에 줄 옵션을 찾아 준다**: 여기서는 `-lsqlite3` 하나입니다. 헤더가 다른 곳에 깔린 시스템에서는 `-I`도 줍니다
+- **소스를 앞에, 라이브러리를 뒤에 적는다**: 차례를 바꾸면 우분투에서는 `undefined reference to sqlite3_libversion`으로 링크가 실패합니다. 링커가 앞에서 본 라이브러리를 "아직 아무도 안 쓴다"고 버리기 때문입니다
+
+Make와 CMake에서는 이렇게 적습니다.
+
+```make
+CFLAGS := -std=c23 -Wall -Wextra -O2 $(shell pkg-config --cflags sqlite3)
+LDLIBS := $(shell pkg-config --libs sqlite3)
+
+version: version.c
+```
+
+```cmake
+find_package(SQLite3 3.37 REQUIRED)
+add_executable(version version.c)
+target_link_libraries(version PRIVATE SQLite::SQLite3)
+```
+
+- **Make에는 `LDLIBS`에 넣는다**: Make가 스스로 소스 뒤에 붙여 줍니다. `LDFLAGS`에 넣으면 소스 앞에 붙어서 위의 오류가 납니다
+- **CMake에는 최소 판을 적을 수 있다**: 깔린 것이 그보다 낮으면 설정할 때 멈춥니다
+
+## 판 확인
+
+```c nocheck pkg=sqlite3
+// Check that the header we compiled against and the library we run with agree.
+#include <sqlite3.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void)
+{
+    printf("header:  %s\n", SQLITE_VERSION);
+    printf("library: %s\n", sqlite3_libversion());
+    if (strcmp(sqlite3_sourceid(), SQLITE_SOURCE_ID) != 0)
+        printf("warning: built with one SQLite, running with another\n");
+
+    // Features can be asked about before they are relied on.
+    printf("number:  %d\n", sqlite3_libversion_number());
+    printf("threads: %s\n", sqlite3_threadsafe() ? "safe" : "single only");
+    printf("FTS5:    %s\n",
+           sqlite3_compileoption_used("ENABLE_FTS5") ? "yes" : "no");
+    printf("STRICT:  %s\n",
+           sqlite3_libversion_number() >= 3037000 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+header:  3.45.1
+library: 3.45.1
+number:  3045001
+threads: safe
+FTS5:    yes
+STRICT:  yes
+```
+
+- **헤더의 판과 라이브러리의 판은 다를 수 있다**: `SQLITE_VERSION`은 지을 때 읽은 헤더의 것이고, `sqlite3_libversion`은 돌 때 붙은 라이브러리의 것입니다. 노트북에서 지어 보드로 옮기면 어긋날 수 있습니다
+- **라이브러리가 더 새것이면 괜찮다**: SQLite는 옛 함수를 없애지 않습니다. 더 옛것이면 헤더에 있던 함수가 없어서 프로그램이 뜨지 못합니다
+- **판은 수로도 받는다**: 3045001이 3.45.1입니다. 기능을 쓰기 전에 견주어 볼 수 있습니다
+- **어떻게 지어졌는지도 물을 수 있다**: 같은 판이라도 배포판마다 켠 기능이 다릅니다([「컴파일 옵션」](#/read/sqlite/st-options))
+
+배포판마다 판이 다릅니다.
+
+| 배포판 | SQLite |
+|---|---|
+| 데비안 12(bookworm) | 3.40.1 |
+| 우분투 24.04 | 3.45.1 |
+| 데비안 13(trixie) | 3.46.1 |
+
+- **라즈베리파이 OS는 데비안을 따른다**: 이 책에서 쓰는 `STRICT`(3.37)와 `RETURNING`(3.35)은 셋 모두에 있습니다
+- **패키지는 판을 올리지 않는다**: 배포판은 보안 고침만 넣습니다. 새 기능이 필요하면 소스로 짓습니다
+
+## 실행 파일 안에 넣기
+
+```sh
+gcc -std=c23 version.c -l:libsqlite3.a -lm -o version
+```
+
+- **`.a`를 붙이면 SQLite가 실행 파일 안에 들어간다**: 보드에 `libsqlite3-0`이 없어도 돕니다. 지을 때의 판이 그대로 따라갑니다
+- **실행 파일이 커진다**: 16,280바이트이던 것이 1,491,928바이트가 되었습니다
+- **`-lm`이 함께 필요하다**: SQLite의 수학 함수가 씁니다. 빼면 `undefined reference to sqrt`가 납니다
+- **보안 고침이 따라오지 않는다**: 배포판이 라이브러리를 고쳐도 내 실행 파일 안의 것은 그대로입니다. 다시 지어 내보내야 합니다
+
+## 패키지로 안 되는 것
+
+- **판을 고를 수 없다**: 보드마다 배포판이 다르면 SQLite도 다릅니다
+- **옵션을 고를 수 없다**: 안 쓰는 기능을 빼서 줄이거나, 큰따옴표 글자를 막거나, 기본값을 바꿀 수 없습니다
+- **이 둘이 필요하면 소스로 짓는다**: 모든 보드에서 같은 SQLite가 돌게 됩니다
+
+<Note>
+명령과 출력은 우분투 24.04(x86-64)의 `libsqlite3-dev` 3.45.1과 GCC 14에서 얻었습니다. Make와 CMake(3.28)의 조각도 돌려 보았습니다. 데비안의 판은 데비안 보안 추적기에서 2026년 12월에 본 것입니다. 라즈베리파이 OS에서 직접 깔아 보지는 않았습니다.
+{/* 확인 필요: 라즈베리파이 OS(arm64)에서 깔리는 판과 libsqlite3.a 를 넣은 실행 파일의 크기를 볼 것. 헤더보다 옛 라이브러리로 돌렸을 때의 오류는 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- `libsqlite3-dev`를 깔고 `pkg-config --cflags --libs sqlite3`가 주는 옵션으로 짓는다. 라이브러리는 소스 뒤에 적는다
+- 헤더의 판과 돌 때의 판이 다를 수 있다. `sqlite3_libversion`으로 본다
+- 패키지는 판과 옵션을 고를 수 없다. 그것이 필요하면 소스로 짓는다
+
+## 참고 문서
+
+- [SQLite: Run-Time Library Version Numbers](https://www.sqlite.org/c3ref/libversion.html)
+- [SQLite: Compile-Time Library Version Numbers](https://www.sqlite.org/c3ref/c_source_id.html)
+- [CMake: FindSQLite3](https://cmake.org/cmake/help/latest/module/FindSQLite3.html)
+- [Debian Security Tracker: sqlite3](https://security-tracker.debian.org/tracker/source-package/sqlite3)

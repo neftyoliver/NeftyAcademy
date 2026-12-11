@@ -1,0 +1,139 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'sqlite3_column: 0부터 세는 열 번호, 말없이 바뀌는 타입, NULL 가리기, 포인터의 수명';
+export const terms = [];
+
+`sqlite3_step`이 100을 돌려주면 행 하나가 준비된 것입니다. 그 행의 값을 꺼내는 것이 `sqlite3_column_*` 함수들입니다. 꺼내는 함수는 실패를 알리지 않습니다. 타입이 안 맞으면 말없이 바꿔서 줍니다. 그래서 무엇이 어떻게 바뀌는지를 알고 써야 합니다. 여러 타입이 든 행 하나를 모든 함수로 꺼내 봅니다.
+
+```c nocheck pkg=sqlite3
+// Read the values of a row, and see what each reader makes of each type.
+#include <inttypes.h>
+#include <sqlite3.h>
+#include <stdio.h>
+
+static const char *type_name(int type)
+{
+    switch (type) {
+    case SQLITE_INTEGER: return "integer";
+    case SQLITE_FLOAT:   return "real";
+    case SQLITE_TEXT:    return "text";
+    case SQLITE_BLOB:    return "blob";
+    default:             return "null";
+    }
+}
+
+int main(void)
+{
+    sqlite3 *db;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK)
+        return 1;
+
+    sqlite3_stmt *row;
+    const char *sql = "SELECT 1796860000123 AS ts, 'node7' AS device,"
+                      " 21.7 AS temp, NULL AS rh, x'cafe01' AS raw,"
+                      " '12 volts' AS note";
+    if (sqlite3_prepare_v2(db, sql, -1, &row, NULL) != SQLITE_OK ||
+        sqlite3_step(row) != SQLITE_ROW) {
+        printf("failed: %s\n", sqlite3_errmsg(db));
+        return 1;
+    }
+
+    // Columns are numbered from 0.
+    printf("%-7s %-8s %-14s %-11s %s\n", "column", "type", "as int64", "as int",
+           "as double");
+    for (int i = 0; i < sqlite3_column_count(row); i++)
+        printf("%-7s %-8s %-14" PRId64 " %-11d %.1f\n",
+               sqlite3_column_name(row, i),
+               type_name(sqlite3_column_type(row, i)),
+               (int64_t)sqlite3_column_int64(row, i), sqlite3_column_int(row, i),
+               sqlite3_column_double(row, i));
+
+    // Text and blobs come as a pointer and a length.
+    const unsigned char *device = sqlite3_column_text(row, 1);
+    int device_bytes = sqlite3_column_bytes(row, 1);
+    printf("device: \"%s\", %d bytes\n", device, device_bytes);
+    const unsigned char *raw = sqlite3_column_blob(row, 4);
+    int raw_bytes = sqlite3_column_bytes(row, 4);
+    printf("raw: %d bytes, the first is 0x%02x\n", raw_bytes, raw[0]);
+    printf("rh as text is %s\n",
+           sqlite3_column_text(row, 3) == NULL ? "a null pointer" : "a string");
+    sqlite3_finalize(row);
+    sqlite3_close(db);
+    return 0;
+}
+```
+
+```text
+column  type     as int64       as int      as double
+ts      integer  1796860000123  1563670395  1796860000123.0
+device  text     0              0           0.0
+temp    real     21             21          21.7
+rh      null     0              0           0.0
+raw     blob     0              0           0.0
+note    text     12             12          12.0
+device: "node7", 5 bytes
+raw: 3 bytes, the first is 0xca
+rh as text is a null pointer
+```
+
+## 꺼내는 함수
+
+| 함수 | 주는 것 |
+|---|---|
+| `sqlite3_column_int`, `sqlite3_column_int64` | 정수 |
+| `sqlite3_column_double` | 실수 |
+| `sqlite3_column_text` | 0으로 끝나는 글자의 포인터 |
+| `sqlite3_column_blob` | 바이트의 포인터 |
+| `sqlite3_column_bytes` | 글자나 BLOB의 바이트 수 |
+| `sqlite3_column_type` | 값의 타입 |
+
+- **열 번호는 0부터 센다**: 값을 넣는 쪽은 1부터였습니다. SQLite에서 가장 자주 틀리는 곳입니다
+- **번호는 `SELECT`에 적은 차례다**: `SELECT *`를 쓰면 표에 열이 붙을 때 번호가 달라질 수 있습니다. 열을 이름으로 적어 두면 번호가 바뀌지 않습니다
+- **`sqlite3_column_name`이 결과의 열 이름을 준다**: `AS`로 붙인 이름입니다
+
+## 말없이 바뀌는 것
+
+- **큰 정수를 `sqlite3_column_int`로 꺼내면 아래 32비트만 온다**: 밀리초 시각 1796860000123이 1563670395가 되었습니다. 오류도 경고도 없습니다. 시각, 행 번호, 누적 값은 `sqlite3_column_int64`로 꺼냅니다
+- **실수를 정수로 꺼내면 소수점 아래가 버려진다**: 21.7이 21입니다. 반올림이 아닙니다
+- **글자를 수로 꺼내면 앞에서부터 수로 읽히는 데까지다**: `'12 volts'`가 12, `'node7'`이 0입니다. 0이 "값이 0"인지 "수가 아님"인지 가릴 수 없습니다
+- **BLOB을 수로 꺼내면 0이다**
+- **타입이 섞일 수 있는 열은 먼저 `sqlite3_column_type`으로 본다**: SQLite의 열에는 어떤 타입이든 들어갈 수 있습니다([「타입 친화성」](#/read/sqlite/sq-types))
+
+## NULL
+
+- **`NULL`은 정수로 0, 실수로 0.0, 글자로 `NULL` 포인터다**: 습도가 없는 행이 "습도 0"으로 읽힙니다. 센서 값에서 0은 있을 수 있는 값이라 뒤에서 가려낼 수 없습니다
+- **`sqlite3_column_type`이 `SQLITE_NULL`인지를 먼저 본다**: `NULL`일 수 있는 열을 꺼낼 때마다 합니다
+- **모으는 함수의 결과도 `NULL`일 수 있다**: 행이 하나도 없을 때의 `avg`와 `max`가 그렇습니다([「모으기」](#/read/sqlite/sq-aggregate))
+- **글자를 꺼낼 때에는 포인터가 `NULL`인지 본다**: 그대로 `strlen`이나 `%s`에 넘기면 죽습니다
+
+## 포인터의 수명
+
+- **글자와 BLOB의 포인터는 SQLite의 것이다**: 놓아주면 안 됩니다
+- **다음 `sqlite3_step`, `sqlite3_reset`, `sqlite3_finalize`까지만 쓸 수 있다**: 행을 넘어서 쓸 글자는 내 버퍼로 복사합니다. 포인터만 구조체에 넣어 두면, 다음 행을 읽는 순간 앞의 것이 모두 같은 쓰레기를 가리킵니다
+- **포인터를 먼저 받고 길이를 그다음에 받는다**: `sqlite3_column_text`를 부른 뒤에 `sqlite3_column_bytes`를 부릅니다. 길이에는 끝의 0이 들어 있지 않습니다
+- **같은 열을 다른 타입으로 다시 꺼내면 앞서 받은 포인터가 못 쓰게 될 수 있다**: 글자로 꺼낸 열을 이어서 BLOB이나 수로 꺼내지 않습니다
+- **길이가 0인 BLOB은 `NULL` 포인터로 온다**: 포인터만으로 `NULL`과 가릴 수 없습니다. 타입으로 가립니다
+
+## 한 행만 꺼내기
+
+값 하나나 한 행을 얻으려는 질의가 많습니다. 꼴이 늘 같습니다.
+
+- **`sqlite3_step`이 100이면 꺼내고, 101이면 "없음"으로 다룬다**: 둘 다 아니면 실패입니다. 세 경우를 모두 가릅니다
+- **꺼낸 뒤에 바로 되감는다**: 한 행만 읽고 세워 둔 문장은 다른 연결의 쓰기를 막습니다([「step」](#/read/sqlite/sm-step))
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. 길이가 0인 BLOB이 `NULL` 포인터로 오는 것은 따로 돌려 보았습니다(타입은 BLOB, 길이는 0). 타입을 바꿔 꺼낼 때 포인터가 못 쓰게 되는 것은 문서에서 옮겼고 돌려 보지 않았습니다.
+{/* 확인 필요: 글자로 꺼낸 열을 이어서 수나 BLOB 으로 꺼냈을 때 앞의 포인터가 어떻게 되는지는 보지 않았다 */}
+</Note>
+
+## 정리
+
+- 열 번호는 0부터다. 꺼내는 함수는 타입이 안 맞아도 실패하지 않고 바꿔서 준다
+- 큰 정수는 `sqlite3_column_int64`로 꺼낸다. `NULL`일 수 있는 열은 `sqlite3_column_type`으로 먼저 본다
+- 글자와 BLOB의 포인터는 다음 `sqlite3_step`까지만 살아 있다. 더 쓸 것은 복사한다
+
+## 참고 문서
+
+- [SQLite: Result Values From A Query](https://www.sqlite.org/c3ref/column_blob.html)
+- [SQLite: Number Of Columns In A Result Set](https://www.sqlite.org/c3ref/column_count.html)
+- [SQLite: Column Names In A Result Set](https://www.sqlite.org/c3ref/column_name.html)

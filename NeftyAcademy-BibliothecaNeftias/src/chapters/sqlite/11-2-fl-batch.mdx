@@ -1,0 +1,157 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '모아서 쓰기: 측정값을 메모리에 모았다가 수나 시간이 차면 한 번에 넣기, 잃을 수 있는 양';
+export const terms = [];
+
+커밋 한 번이 쪽을 통째로 다시 쓰니, 덜 쓰려면 덜 커밋해야 합니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes)). 그렇다고 트랜잭션을 열어 둔 채로 다음 값을 기다릴 수는 없습니다. 그동안 다른 연결이 쓰지 못합니다. 값을 메모리에 모았다가, 넣을 때에만 트랜잭션을 열고 바로 닫습니다. 언제 넣을지는 두 가지로 정합니다. 정한 수만큼 모였거나, 가장 오래된 값이 정한 시간만큼 기다렸을 때입니다.
+
+```c nocheck pkg=sqlite3
+// Hold readings in memory and store them in batches: when 100 have gathered,
+// or when the oldest one has waited 60 seconds, whichever comes first.
+#include <sqlite3.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { batch_rows = 100, batch_seconds = 60 };
+
+struct reading {
+    int ts;
+    double temp;
+};
+
+struct batcher {
+    sqlite3 *db;
+    sqlite3_stmt *insert;
+    struct reading held[batch_rows];
+    int count;
+};
+
+static int flush(struct batcher *b, const char *why)
+{
+    if (b->count == 0)
+        return SQLITE_OK;
+    int rc = sqlite3_exec(b->db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+    for (int i = 0; rc == SQLITE_OK && i < b->count; i++) {
+        sqlite3_bind_int(b->insert, 1, b->held[i].ts);
+        sqlite3_bind_double(b->insert, 2, b->held[i].temp);
+        sqlite3_step(b->insert);
+        rc = sqlite3_reset(b->insert);
+    }
+    if (rc == SQLITE_OK)
+        rc = sqlite3_exec(b->db, "COMMIT", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {   // keep the readings; the next flush tries again
+        if (!sqlite3_get_autocommit(b->db))
+            sqlite3_exec(b->db, "ROLLBACK", NULL, NULL, NULL);
+        return rc;
+    }
+    int pages = 0, highest = 0;
+    sqlite3_db_status(b->db, SQLITE_DBSTATUS_CACHE_WRITE, &pages, &highest, 1);
+    printf("stored %3d rows in %d pages: %s\n", b->count, pages, why);
+    b->count = 0;
+    return SQLITE_OK;
+}
+
+static void add(struct batcher *b, int ts, double temp)
+{
+    if (b->count > 0 && ts - b->held[0].ts >= batch_seconds)
+        flush(b, "the oldest had waited 60 seconds");
+    if (b->count == batch_rows) {   // storing keeps failing and memory is full
+        memmove(b->held, b->held + 1, sizeof b->held[0] * (batch_rows - 1));
+        b->count -= 1;   // the oldest reading is given up
+    }
+    b->held[b->count++] = (struct reading){ts, temp};
+    if (b->count == batch_rows)
+        flush(b, "100 had gathered");
+}
+
+int main(void)
+{
+    remove("batch.db");
+    struct batcher b = {0};
+    if (sqlite3_open("batch.db", &b.db) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(b.db,
+                 "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
+                 "CREATE TABLE readings (ts INTEGER, temp REAL) STRICT",
+                 NULL, NULL, NULL);
+    sqlite3_prepare_v2(b.db, "INSERT INTO readings VALUES (?, ?)", -1, &b.insert,
+                       NULL);
+    int pages, highest;
+    sqlite3_db_status(b.db, SQLITE_DBSTATUS_CACHE_WRITE, &pages, &highest, 1);
+
+    int ts = 1796860000;
+    for (int i = 0; i < 250; i++)   // a busy stretch: five readings a second
+        add(&b, ts + i / 5, 21.5);
+    ts += 49;
+    for (int i = 0; i < 6; i++)     // a quiet stretch: one every 25 seconds
+        add(&b, ts += 25, 21.5);
+    flush(&b, "shutting down");
+
+    sqlite3_finalize(b.insert);
+    sqlite3_close(b.db);
+    remove("batch.db");
+    return 0;
+}
+```
+
+```text
+stored 100 rows in 1 pages: 100 had gathered
+stored 100 rows in 1 pages: 100 had gathered
+stored  52 rows in 4 pages: the oldest had waited 60 seconds
+stored   3 rows in 1 pages: the oldest had waited 60 seconds
+stored   1 rows in 1 pages: shutting down
+```
+
+## 두 가지 문턱
+
+- **몰릴 때에는 수가 먼저 찬다**: 일 초에 다섯 개씩 올 때에는 백 개가 이십 초 만에 모여 그때마다 넣었습니다
+- **뜸할 때에는 시간이 먼저 찬다**: 이십오 초에 하나씩 올 때에는 백 개가 모이려면 사십 분이 걸립니다. 그 전에 가장 오래된 값이 육십 초를 기다렸으므로 넣었습니다. 수만 보면 뜸할 때의 값이 메모리에 한없이 머뭅니다
+- **끝날 때 남은 것을 넣는다**: 마지막 줄입니다. 끄라는 신호를 받으면 모은 것을 넣고 닫은 뒤에 끝나게 짭니다
+- **예제는 새 값이 올 때에만 시간을 본다**: 값이 아예 안 오면 마지막 것들이 넣어지지 않습니다. 실제 프로그램은 주 고리가 일 초쯤마다 깨어나 가장 오래된 값의 나이를 봅니다
+- **256행을 넣는 데 8쪽을 썼다**: 행마다 커밋했으면 적어도 256쪽입니다
+
+## 잃을 수 있는 양
+
+- **전원이 나가면 메모리에 든 것이 사라진다**: 많아야 백 행, 길어야 육십 초 치입니다. 두 문턱이 곧 "얼마까지 잃어도 되는가"의 답입니다. 이 수를 먼저 정하고 코드에 적습니다
+- **커밋한 것도 조금 더 잃을 수 있다**: WAL에 `NORMAL`이면 마지막 몇 커밋이 정전에 없던 일이 될 수 있습니다. 묶음 하나가 백 행이니, 커밋 하나를 잃는 것이 백 행을 잃는 것입니다([「synchronous」](#/read/sqlite/du-sync))
+- **잃으면 안 되는 것은 모으지 않는다**: 문이 열렸다는 사건, 설정을 바꾼 기록은 오는 대로 바로 넣고 커밋합니다. 그런 것은 드물게 오므로 쓰는 양에 거의 보태지 않습니다. 모으는 길과 바로 넣는 길을 따로 둡니다
+- **읽는 쪽은 늦은 값을 본다**: 메모리에 든 값은 아직 데이터베이스에 없습니다. 같은 파일을 읽는 화면은 길게는 육십 초 전의 값을 가장 최근 값으로 압니다. 지금 값이 필요한 곳에는 데이터베이스를 거치지 않고 따로 건넵니다
+
+## 넣기에 실패했을 때
+
+- **모은 것을 버리지 않고 다음에 다시 넣는다**: 예제의 `flush`는 실패하면 되돌리고, 개수를 그대로 둔 채 돌아갑니다. 다음 문턱에서 같은 값들을 다시 넣습니다. 다른 연결이 쓰는 중이어서 실패한 것이면 다음에는 됩니다([「SQLITE_BUSY」](#/read/sqlite/cc-busy))
+- **메모리가 다 차면 무엇을 버릴지 정해 둔다**: 넣기가 계속 실패하면 모을 자리가 없어집니다. 예제는 가장 오래된 값을 버리고 새 값을 받습니다. 거꾸로 새 값을 버릴 수도 있습니다. 어느 쪽이든 정해서 적어 두고, 버린 수를 세어 로그에 남깁니다. 말없이 버리면 기록에 난 구멍의 까닭을 아무도 모릅니다
+- **메모리를 미리 정해 둔다**: 예제는 백 개짜리 배열입니다. 실패할 때마다 늘려 가는 버퍼는 디스크가 찬 날에 메모리까지 다 씁니다
+- **디스크가 차서 실패하면 다시 해도 안 된다**: 13(`SQLITE_FULL`)은 기다려서 풀리지 않습니다. 오래된 것을 지워 자리를 냅니다([「오래된 것 지우기」](#/read/sqlite/ts-retention))
+
+## 문턱을 얼마로 하나
+
+천 행을 넣을 때 SQLite가 쓴 쪽의 수입니다.
+
+| 한 번에 넣는 행 | 쓴 쪽 |
+|---|---|
+| 1 | 1,013 |
+| 10 | 117 |
+| 100 | 28 |
+| 1,000 | 9 |
+
+- **처음에 크게 줄고 뒤로 갈수록 덜 준다**: 하나에서 열로 가면 아홉 배, 열에서 백으로 가면 네 배, 백에서 천으로 가면 세 배입니다. 천 행은 어차피 쪽 아홉 개를 채우므로 그 아래로는 내려가지 않습니다
+- **한 쪽에 들어가는 행의 수 근처면 넉넉하다**: 그보다 작게 묶으면 같은 쪽을 여러 번 쓰고, 그보다 크게 묶으면 잃을 수 있는 양만 늘어납니다. 측정값은 한 쪽에 백에서 이백 행이 들어갑니다
+- **시간의 문턱은 잃어도 되는 시간으로 정한다**: 쓰는 양이 아니라 쓰임새가 정합니다
+
+<Note>
+캣박스 맥 미니(Apple M6, macOS 27.2)에서 소스로 지은 SQLite 3.45.1로 돌렸습니다. 시각은 진짜 시계가 아니라 프로그램이 만들어 넣은 수라서 출력이 돌릴 때마다 같습니다. 쪽의 수는 `sqlite3_db_status`가 센 것입니다. 끄라는 신호를 받아 넣고 끝나는 것과, 타이머로 나이를 보는 것은 이 예제에 없습니다. 넣기가 실패하는 길은 다른 연결이 쓰기 잠금을 잡은 동안 같은 함수들을 불러 따로 돌려 보았습니다. 백 개가 그대로 남았고, 하나를 더 받을 때 가장 오래된 것이 버려졌고, 잠금이 풀린 뒤에 백 개가 한 번에 들어갔습니다.
+{/* 확인 필요: 신호와 타이머를 넣은 꼴은 project 쪽에서 돌려 볼 것. SQLITE_FULL 로 실패하는 경우는 돌려 보지 않았다 */}
+</Note>
+
+## 정리
+
+- 값을 메모리에 모았다가 수나 시간의 문턱이 차면 한 트랜잭션으로 넣는다. 트랜잭션은 넣을 때에만 연다
+- 두 문턱이 정전에 잃을 수 있는 양이다. 잃으면 안 되는 것은 모으지 않고 바로 넣는다
+- 넣기에 실패하면 모은 것을 두었다가 다시 넣고, 메모리가 차면 정해 둔 대로 버리고 센다
+
+## 참고 문서
+
+- [SQLite: Database Connection Status](https://www.sqlite.org/c3ref/db_status.html)
+- [SQLite: Transaction](https://www.sqlite.org/lang_transaction.html)
+- [SQLite: Write-Ahead Logging](https://www.sqlite.org/wal.html)

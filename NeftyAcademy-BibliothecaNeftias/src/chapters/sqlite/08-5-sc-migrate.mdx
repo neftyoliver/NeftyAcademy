@@ -1,0 +1,151 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '스키마 바꾸기: 파일에 판 번호를 적고 걸음마다 올리기, ALTER TABLE의 한계, 새로 만들어 옮기기';
+export const terms = [];
+
+프로그램은 새 판이 나오지만, 보드에 있는 데이터베이스 파일은 옛 판이 만든 그대로입니다. 새 프로그램이 처음 뜰 때 파일을 자기가 아는 꼴로 바꿔야 합니다. 현장의 보드마다 어느 판에서 올라오는지가 다르고, 바꾸는 도중에 전원이 나갈 수도 있습니다. 걸음에 번호를 매기고, 파일이 어디까지 왔는지를 파일 안에 적어 두는 것으로 풉니다.
+
+```c nocheck pkg=sqlite3
+// Bring a database file up to the schema this program expects, one numbered
+// step at a time. The file itself remembers which step it has reached.
+#include <sqlite3.h>
+#include <stdio.h>
+
+static const char *const steps[] = {
+    // 1: the first release
+    "CREATE TABLE readings (ts INTEGER NOT NULL, device TEXT NOT NULL,"
+    " temp REAL);",
+    // 2: humidity was added to the sensor board
+    "ALTER TABLE readings ADD COLUMN rh REAL;",
+    // 3: duplicates must be refused, so the table is rebuilt with a key
+    "CREATE TABLE readings_new (ts INTEGER NOT NULL, device TEXT NOT NULL,"
+    " temp REAL, rh REAL, PRIMARY KEY (device, ts)) WITHOUT ROWID;"
+    "INSERT OR IGNORE INTO readings_new SELECT ts, device, temp, rh"
+    " FROM readings;"
+    "DROP TABLE readings;"
+    "ALTER TABLE readings_new RENAME TO readings;",
+};
+enum { newest = sizeof steps / sizeof steps[0] };
+
+static int user_version(sqlite3 *db)
+{
+    sqlite3_stmt *query;
+    int version = -1;
+    if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &query, NULL) ==
+            SQLITE_OK && sqlite3_step(query) == SQLITE_ROW)
+        version = sqlite3_column_int(query, 0);
+    sqlite3_finalize(query);
+    return version;
+}
+
+static int migrate(sqlite3 *db)
+{
+    int version = user_version(db);
+    if (version < 0 || version > newest) {
+        printf("  version %d: this file is newer than the program\n", version);
+        return SQLITE_ERROR;
+    }
+    for (int i = version; i < newest; i++) {
+        char bump[40];
+        snprintf(bump, sizeof bump, "PRAGMA user_version = %d", i + 1);
+        int rc = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+        if (rc == SQLITE_OK)
+            rc = sqlite3_exec(db, steps[i], NULL, NULL, NULL);
+        if (rc == SQLITE_OK)
+            rc = sqlite3_exec(db, bump, NULL, NULL, NULL);
+        if (rc == SQLITE_OK)
+            rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        if (rc != SQLITE_OK) {
+            printf("  step %d failed: %s\n", i + 1, sqlite3_errmsg(db));
+            if (!sqlite3_get_autocommit(db))
+                sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return rc;
+        }
+        printf("  step %d applied\n", i + 1);
+    }
+    return SQLITE_OK;
+}
+
+int main(void)
+{
+    remove("migrate.db");
+    for (int run = 1; run <= 2; run++) {
+        sqlite3 *db;
+        if (sqlite3_open("migrate.db", &db) != SQLITE_OK)
+            return 1;
+        printf("run %d: the file is at version %d\n", run, user_version(db));
+        if (migrate(db) == SQLITE_OK)
+            printf("  now at version %d\n", user_version(db));
+        sqlite3_close(db);
+    }
+    remove("migrate.db");
+    return 0;
+}
+```
+
+```text
+run 1: the file is at version 0
+  step 1 applied
+  step 2 applied
+  step 3 applied
+  now at version 3
+run 2: the file is at version 3
+  now at version 3
+```
+
+## 판 번호
+
+- **`PRAGMA user_version`은 파일에 든 정수 하나다**: SQLite는 이 수를 쓰지 않습니다. 프로그램이 마음대로 쓰라고 둔 자리입니다. 새 파일에서는 0입니다
+- **걸음의 번호를 여기에 적는다**: 0이면 아무 걸음도 안 한 빈 파일, 3이면 셋째 걸음까지 한 파일입니다. 프로그램은 뜰 때 이 수를 읽고 그다음 걸음부터 합니다
+- **빈 파일도 같은 길로 간다**: 처음 까는 보드는 0에서 시작해 모든 걸음을 밟습니다. "새로 만드는 코드"와 "올리는 코드"가 따로 있으면 둘이 어긋납니다
+- **두 번째 실행은 아무것도 하지 않는다**: 이미 3이라서입니다. 뜰 때마다 불러도 됩니다
+- **한 번 내보낸 걸음은 고치지 않는다**: 그 걸음을 이미 밟은 파일이 현장에 있습니다. 바꿀 것이 있으면 새 걸음을 뒤에 붙입니다
+- **파일의 수가 프로그램이 아는 것보다 크면 멈춘다**: 새 프로그램이 쓰던 파일을 옛 프로그램이 연 것입니다. 모르는 꼴의 표에 쓰면 안 됩니다
+
+## 걸음 하나가 트랜잭션 하나
+
+- **걸음의 SQL과 번호 올리기를 한 트랜잭션에 넣는다**: 표를 만들고 고치는 것도 트랜잭션 안에서 되돌려집니다. 번호도 그렇습니다. 그래서 걸음은 모두 되고 번호가 오르거나, 아무것도 안 되고 번호가 그대로입니다. 반만 바뀐 파일은 생기지 않습니다
+- **도중에 전원이 나가면 다음에 뜰 때 그 걸음부터 다시 한다**: 돌려 보니, 열을 붙이고 표를 만든 뒤에 실패하게 한 걸음은 번호가 그대로였고 붙였던 열도 없었습니다
+- **걸음이 실패하면 프로그램을 계속 돌리지 않는다**: 꼴이 안 맞는 표에 쓰게 됩니다. 로그를 남기고 끝냅니다
+
+## ALTER TABLE이 하는 것
+
+| 문장 | 되는 것 | 안 되는 것 |
+|---|---|---|
+| `ADD COLUMN` | 끝에 열 붙이기 | `UNIQUE`나 기본 키인 열, 기본값 없는 `NOT NULL` 열 |
+| `RENAME COLUMN` | 열 이름 바꾸기 | 없음 |
+| `DROP COLUMN` | 열 빼기 | 기본 키인 열, 인덱스나 제약이 쓰는 열 |
+| `RENAME TO` | 표 이름 바꾸기 | 없음 |
+
+- **`ADD COLUMN`은 있던 행을 건드리지 않는다**: 있던 행에서는 새 열이 기본값(없으면 `NULL`)으로 읽힙니다. 그래서 `NOT NULL`인 열을 붙이려면 기본값이 있어야 합니다. 없으면 `Cannot add a NOT NULL column with default value NULL`입니다
+- **`DROP COLUMN`은 표를 다시 쓴다**: 3.35부터 있습니다. 인덱스가 쓰는 열은 인덱스를 먼저 지워야 빠집니다
+- **그 밖의 것은 못 한다**: 열의 타입 바꾸기, 제약 붙이기와 떼기, 기본 키 바꾸기, 열의 차례 바꾸기가 그렇습니다
+
+## 새로 만들어 옮기기
+
+못 하는 것은 셋째 걸음처럼 합니다.
+
+- **새 꼴의 표를 다른 이름으로 만든다**
+- **옛 표의 행을 `INSERT ... SELECT`로 옮긴다**: 옮기면서 값을 바꾸거나 거를 수 있습니다. 예제는 겹치는 행을 `OR IGNORE`로 버렸습니다
+- **옛 표를 지우고 새 표의 이름을 바꾼다**
+- **인덱스는 다시 만든다**: 옛 표를 지울 때 그 표의 인덱스도 함께 사라집니다
+- **차례를 지킨다**: 옛 표의 이름을 먼저 바꾸고 새 표를 그 이름으로 만드는 차례는 쓰지 않습니다. 다른 표의 외래 키가 이름이 바뀐 옛 표를 따라가 버립니다
+- **외래 키를 켜 둔 연결에서는 걸음 앞에서 끈다**: 옛 표를 지울 때 그 표를 가리키던 자식이 걸립니다. 트랜잭션을 시작하기 전에 끄고, 옮긴 뒤에 `PRAGMA foreign_key_check`를 돌리고, 커밋한 뒤에 다시 켭니다([「외래 키」](#/read/sqlite/sc-foreign))
+- **행이 많으면 오래 걸리고 자리를 두 배 쓴다**: 옮기는 동안 옛 표와 새 표가 함께 있습니다. 디스크가 빠듯한 보드에서는 걸음 전에 빈 자리를 봅니다
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. `ALTER TABLE`의 표에 적은 안 되는 경우 넷과, 걸음 도중에 실패했을 때 번호와 열이 되돌려지는 것은 셸에서 따로 돌려 보았습니다. 외래 키가 있는 표를 새로 만들어 옮기는 차례는 SQLite 문서의 절차를 옮긴 것이고 돌려 보지 않았습니다. 실제로 전원을 끊어 본 것도 아닙니다.
+{/* 확인 필요: 외래 키로 가리켜지는 표를 새로 만들어 옮기는 걸음을 실제로 돌려 볼 것. 걸음 도중에 프로세스를 죽인 뒤 다시 띄워 볼 것 */}
+</Note>
+
+## 정리
+
+- 파일의 `PRAGMA user_version`에 걸음의 번호를 적고, 뜰 때마다 그다음 걸음부터 밟는다
+- 걸음의 SQL과 번호 올리기를 한 트랜잭션에 넣는다. 도중에 끊겨도 반만 바뀐 파일이 남지 않는다
+- `ALTER TABLE`로 안 되는 것은 새 표를 만들어 옮기고, 옛 표를 지우고, 이름을 바꾼다
+
+## 참고 문서
+
+- [SQLite: ALTER TABLE](https://www.sqlite.org/lang_altertable.html)
+- [SQLite: PRAGMA user_version](https://www.sqlite.org/pragma.html)
+- [SQLite: Transaction](https://www.sqlite.org/lang_transaction.html)

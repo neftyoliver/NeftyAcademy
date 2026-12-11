@@ -1,0 +1,104 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '오래된 것 지우기: 지워도 파일이 줄지 않는 까닭, 지우는 값, 파일을 줄이는 방법 셋';
+export const terms = [];
+
+저장할 자리는 정해져 있고 기록은 끝없이 옵니다. 그래서 보관할 기간을 정하고 그보다 오래된 행을 지웁니다. 알아 둘 것이 둘 있습니다. 지우는 것도 쓰는 일이고, 지워도 파일은 줄지 않습니다.
+
+아래 보기의 표에는 다섯 장치가 일 분마다 보낸 열흘치, 72,000행이 들어 있습니다. 이레치만 남깁니다.
+
+```sql
+SELECT count(*) AS n, (SELECT page_count FROM pragma_page_count) AS pages,
+       (SELECT freelist_count FROM pragma_freelist_count) AS free_pages
+FROM readings;
+
+DELETE FROM readings
+WHERE ts < (SELECT max(ts) FROM readings) - 7 * 86400;
+
+SELECT count(*) AS n, (SELECT page_count FROM pragma_page_count) AS pages,
+       (SELECT freelist_count FROM pragma_freelist_count) AS free_pages
+FROM readings;
+```
+
+```text
+n      pages  free_pages
+-----  -----  ----------
+72000  324    0
+n      pages  free_pages
+-----  -----  ----------
+50405  324    95
+```
+
+- **행은 줄었는데 쪽 수는 그대로다**: 324쪽 가운데 95쪽이 비었지만 파일 안에 남아 있습니다. SQLite는 빈 쪽을 목록에 달아 두고 운영체제에 돌려주지 않습니다
+- **실제 프로그램에서는 `unixepoch('now')`에서 뺀다**: 보기는 몇 번을 돌려도 같은 답이 나오도록 가장 늦은 시각에서 뺐습니다. 시계가 틀린 채로 이 문장이 돌면 멀쩡한 행이 지워집니다([「시각 저장」](#/read/sqlite/ts-time))
+
+사흘치를 새로 넣으면 빈 쪽이 다시 쓰입니다.
+
+```sql
+INSERT INTO readings
+SELECT ts + 3 * 86400, device, temp, hum FROM readings
+WHERE ts >= (SELECT max(ts) FROM readings) - 3 * 86400 + 60;
+
+SELECT count(*) AS n, (SELECT page_count FROM pragma_page_count) AS pages,
+       (SELECT freelist_count FROM pragma_freelist_count) AS free_pages
+FROM readings;
+```
+
+```text
+n      pages  free_pages
+-----  -----  ----------
+72005  330    0
+```
+
+- **파일은 가장 컸을 때의 크기에 머문다**: 빈 쪽 95개를 다 쓰고 여섯 쪽이 늘었습니다. 늘 같은 기간을 보관하는 기록기의 파일은 한 번 다 자란 뒤로 거의 그대로입니다
+- **그래서 줄이려고 애쓸 까닭이 없다**: 줄여 봐야 곧 다시 그만큼 자랍니다. 그 사이에 쓴 것은 플래시에 쓴 것으로 남습니다
+
+## 지우는 값
+
+장치 쉰 개의 백만 행에서 가장 오래된 십만 행, 472쪽어치를 지웠습니다.
+
+| 방법 | 걸린 시간 | WAL에 쓴 양 |
+|---|---|---|
+| `DELETE ... WHERE ts < ?` 한 번 | 6.5ms | 1.73MB |
+| 같은 것, `secure_delete` 켬 | 7.4ms | 1.97MB |
+| 열 번에 나눠, 그때마다 체크포인트 | 34.5ms | 1.95MB |
+| 그만한 표를 `DROP TABLE` | 0.4ms | 0.01MB |
+| `DROP TABLE`, `secure_delete` 켬 | 2.1ms | 1.96MB |
+
+- **지운 행이 있던 쪽만큼 쓴다**: 십만 행을 지우는 데 1.73MB를 썼습니다. 넣을 때 쓴 것과 비슷한 양을 지울 때 한 번 더 쓰는 셈입니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes))
+- **키가 `(ts, device)`이면 지울 행이 표의 앞머리에 모여 있다**: 계획이 `SEARCH readings USING PRIMARY KEY (ts<?)`입니다. `(device, ts)`나 키 없는 표에서는 `SCAN`으로 표 전체를 읽어 16ms였습니다([「표 설계」](#/read/sqlite/ts-schema))
+- **나눠서 지우면 WAL이 작게 머문다**: 한 번에 지우면 WAL이 1.73MB까지 자라고, 열 번에 나누면 가장 클 때 0.20MB였습니다. 그 트랜잭션 동안 다른 연결이 쓰지 못하는 시간도 짧아집니다. 한 시간마다 한 시간치를 지우면 저절로 그렇게 됩니다([「잠금」](#/read/sqlite/cc-locks))
+- **`secure_delete`는 지운 자리를 0으로 덮는다**: 꺼져 있으면 지운 값이 파일에 남아 있다가 그 쪽이 다시 쓰일 때 사라집니다. 소스를 그대로 지으면 꺼져 있고, 우분투의 패키지는 켜져 있습니다(`PRAGMA secure_delete`가 1). 켜면 14% 더 쓰고, `DROP TABLE`은 0.01MB이던 것이 1.96MB가 됩니다. `PRAGMA secure_delete = OFF`로 연결마다 끌 수 있습니다. 온도 기록이면 꺼도 되고, 남으면 안 되는 값이면 켜 둡니다
+- **기간마다 표를 따로 두면 지우는 값이 거의 없다**: 달마다 표를 만들고 오래된 표를 `DROP`합니다. 대신 질의가 여러 표에 걸치고 표 이름을 프로그램이 만들어야 합니다. 플래시 쓰기를 한 방울까지 아껴야 할 때에만 그렇게 합니다
+
+## 파일을 줄이는 방법
+
+보관 기간을 줄였거나 한때 크게 불어난 파일은 줄일 까닭이 있습니다. 같은 십만 행을 지운 파일로 쟀습니다.
+
+| 방법 | 걸린 시간 | WAL에 쓴 양 | 줄인 뒤의 쪽 수 |
+|---|---|---|---|
+| `VACUUM` | 53ms | 17.1MB | 4,160 |
+| `PRAGMA incremental_vacuum` | 2.4ms | 1.97MB | 4,270 |
+| `auto_vacuum = FULL` | 지울 때마다 | 지울 때 14% 더 | 4,270 |
+
+- **`VACUUM`은 파일 전체를 새로 쓴다**: 4,736쪽이던 파일이 4,160쪽이 되었습니다. 빈 쪽뿐 아니라 덜 찬 쪽까지 채워서입니다. 대신 파일만큼을 다시 쓰고, 도는 동안 그만큼의 빈 자리가 더 있어야 합니다([「임시 파일」](#/read/sqlite/fl-tmp))
+- **`incremental_vacuum`은 빈 쪽 수만큼만 쓴다**: 파일 끝에 있는 쪽을 빈 자리로 옮기고 끝을 잘라 냅니다. 오래된 행은 파일의 앞쪽에 있었으므로 빈 472쪽만큼을 옮겨 1.97MB를 썼습니다. `PRAGMA auto_vacuum = INCREMENTAL`로 만든 파일에서만 됩니다. 원할 때 부르고, `PRAGMA incremental_vacuum(100)`처럼 한 번에 잘라 낼 쪽 수를 줄 수 있습니다
+- **`auto_vacuum = FULL`은 커밋마다 줄인다**: 손댈 것이 없지만 지울 때마다 값을 치릅니다. 줄였다 늘렸다를 되풀이하는 기록기에는 맞지 않습니다
+- **`auto_vacuum`은 표를 만들기 전에 정한다**: 이미 표가 있는 파일에서는 `PRAGMA auto_vacuum = INCREMENTAL`을 주어도 0 그대로였고, 이어서 `VACUUM`을 한 번 돌린 뒤에야 2가 되었습니다
+
+<Note>
+SQL 보기는 우분투 24.04(패키지의 3.45.1)와 맥(소스로 지은 3.45.1)에서 같은 출력을 냈습니다. 표의 시간은 캣박스 맥 미니(Apple M6)에서 WAL 모드, `synchronous = NORMAL`로 잰 것이고, WAL에 쓴 양과 쪽 수는 우분투에서도 바이트까지 같았습니다. 우분투 가상 머신에서는 지우기 13ms, `VACUUM` 77ms였습니다. 달마다 파일을 따로 두고 `ATTACH`로 붙여 읽는 방법은 해 보지 않았습니다.
+{/* 확인 필요: SD 카드에서 한 시간치를 지우는 데 걸리는 시간. 달마다 파일을 나누고 ATTACH 로 읽는 구성 */}
+</Note>
+
+## 정리
+
+- 지워도 파일은 줄지 않고, 빈 쪽은 다음에 넣을 때 다시 쓰인다. 늘 같은 기간을 보관하면 줄일 까닭이 없다
+- 지우는 것은 넣는 것만큼 쓴다. 키가 `(ts, device)`이면 앞머리만 지우면 되고, 조금씩 자주 지운다
+- 줄여야 하면 `VACUUM`은 파일 전체를 다시 쓰고, `incremental_vacuum`은 빈 쪽 수만큼 쓴다. 뒤의 것은 표를 만들기 전에 정해야 한다
+
+## 참고 문서
+
+- [SQLite: DELETE](https://www.sqlite.org/lang_delete.html)
+- [SQLite: VACUUM](https://www.sqlite.org/lang_vacuum.html)
+- [SQLite: PRAGMA auto_vacuum, incremental_vacuum, secure_delete](https://www.sqlite.org/pragma.html)

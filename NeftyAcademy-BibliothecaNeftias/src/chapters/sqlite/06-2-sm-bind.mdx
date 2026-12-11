@@ -1,0 +1,132 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'sqlite3_bind: 값의 자리 적는 법, 1부터 세는 번호, 글자의 수명, 값만 넣을 수 있다는 것';
+export const terms = [];
+
+준비된 문장의 SQL에는 값 대신 자리만 적어 둡니다. 그 자리에 값을 넣는 것이 `sqlite3_bind_*` 함수들입니다. 값이 SQL 글자를 거치지 않고 따로 건너가므로, 값에 따옴표가 들어 있어도 문제가 없고 실수가 글자로 바뀌었다 돌아오느라 끝자리가 달라질 일도 없습니다.
+
+```c nocheck pkg=sqlite3
+// Hand values to a statement separately from its SQL.
+#include <sqlite3.h>
+#include <stdint.h>
+#include <stdio.h>
+
+int main(void)
+{
+    sqlite3 *db;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK)
+        return 1;
+    sqlite3_exec(db,
+                 "CREATE TABLE readings (ts INTEGER, device TEXT, temp REAL,"
+                 " note TEXT)",
+                 NULL, NULL, NULL);
+
+    sqlite3_stmt *insert;
+    const char *sql = "INSERT INTO readings VALUES (:ts, :device, :temp, :note)";
+    if (sqlite3_prepare_v2(db, sql, -1, &insert, NULL) != SQLITE_OK) {
+        printf("prepare: %s\n", sqlite3_errmsg(db));
+        return 1;
+    }
+
+    // Parameters are numbered from 1, in the order they first appear.
+    int64_t ts = 1796860000123;   // milliseconds do not fit in 32 bits
+    char device[] = "Kim's desk";
+    int temp_at = sqlite3_bind_parameter_index(insert, ":temp");
+    sqlite3_bind_int64(insert, 1, ts);
+    sqlite3_bind_text(insert, 2, device, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(insert, temp_at, 21.5);
+    // :note is left alone, so it is NULL.
+    printf(":temp is number %d, :nope is number %d\n", temp_at,
+           sqlite3_bind_parameter_index(insert, ":nope"));
+    printf("bind at 0: %d, bind at 5: %d\n", sqlite3_bind_int(insert, 0, 1),
+           sqlite3_bind_int(insert, 5, 1));
+
+    char *filled = sqlite3_expanded_sql(insert);
+    printf("%s\n", filled);
+    sqlite3_free(filled);
+    int rc = sqlite3_step(insert);
+    printf("step: %d, rows changed: %d\n", rc, sqlite3_changes(db));
+
+    // A statement that has run must be reset before it takes new values.
+    printf("bind before reset: %d\n", sqlite3_bind_int64(insert, 1, ts + 1000));
+    sqlite3_reset(insert);
+    printf("bind after reset: %d\n", sqlite3_bind_int64(insert, 1, ts + 1000));
+    sqlite3_finalize(insert);
+    sqlite3_close(db);
+    return 0;
+}
+```
+
+```text
+:temp is number 3, :nope is number 0
+bind at 0: 25, bind at 5: 25
+INSERT INTO readings VALUES (1796860000123, 'Kim''s desk', 21.5, NULL)
+step: 101, rows changed: 1
+bind before reset: 21
+bind after reset: 0
+```
+
+## 자리 적는 법
+
+| 꼴 | 뜻 |
+|---|---|
+| `?` | 이름 없는 자리. 나온 차례대로 번호가 붙음 |
+| `?3` | 셋째 자리 |
+| `:temp`, `@temp`, `$temp` | 이름 있는 자리 |
+
+- **이름을 붙여도 넣을 때에는 번호로 넣는다**: `sqlite3_bind_parameter_index`가 이름을 번호로 바꿔 줍니다. 없는 이름이면 0을 줍니다
+- **같은 이름을 두 번 적으면 한 자리다**: 값을 한 번만 넣으면 됩니다
+- **자리가 서넛을 넘으면 이름을 쓴다**: `?`만 늘어놓은 문장은 열 하나를 끼워 넣을 때 번호가 모두 밀립니다
+
+## 타입마다의 함수
+
+| 함수 | 넣는 것 |
+|---|---|
+| `sqlite3_bind_int`, `sqlite3_bind_int64` | 정수 |
+| `sqlite3_bind_double` | 실수 |
+| `sqlite3_bind_text` | 글자 |
+| `sqlite3_bind_blob` | 바이트 덩어리 |
+| `sqlite3_bind_null` | `NULL` |
+
+- **번호는 1부터 센다**: 0에 넣으려 하면 25(`SQLITE_RANGE`)가 옵니다. 값을 꺼내는 쪽은 0부터 세므로 헷갈리기 쉽습니다([「column」](#/read/sqlite/sm-column))
+- **넣지 않은 자리는 `NULL`이다**: 오류가 아닙니다. `:note`가 `NULL`로 들어갔습니다
+- **1970년부터 센 밀리초는 `int64`로 넣는다**: 32비트에 들어가지 않습니다
+- **넣는 함수도 결과를 돌려준다**: 자주 확인하지 않고 넘어가지만, 번호가 틀린 것은 여기서만 알 수 있습니다
+
+## 글자의 수명
+
+`sqlite3_bind_text`의 넷째 인자는 길이, 다섯째 인자는 SQLite가 그 글자를 어떻게 다룰지입니다.
+
+- **길이에 -1을 주면 끝의 0까지다**: 길이를 주면 그만큼만 넣습니다. 0으로 끝나지 않는 버퍼의 한 토막을 넣을 때 씁니다
+- **`SQLITE_TRANSIENT`는 "지금 복사해 가라"다**: 넣은 뒤에 버퍼를 바꾸거나 없애도 됩니다. 잘 모르겠으면 이것을 씁니다
+- **`SQLITE_STATIC`은 "문장을 돌릴 때까지 그대로 둘 테니 복사하지 마라"다**: 문자열 상수나, 돌리기가 끝날 때까지 살아 있는 버퍼에만 씁니다. 지역 버퍼를 이렇게 넣고 함수에서 돌아온 뒤에 돌리면, SQLite는 사라진 메모리를 읽습니다. 오류가 나지 않고 쓰레기가 저장됩니다
+- **BLOB도 같다**: `sqlite3_bind_blob`은 길이를 꼭 줍니다
+
+## 다시 넣기
+
+- **돌린 문장은 되감은 뒤에 넣는다**: 되감지 않고 넣으려 하면 21(`SQLITE_MISUSE`)이 옵니다. 값이 바뀌지 않은 채로 다음 돌리기가 됩니다([「reset과 finalize」](#/read/sqlite/sm-reset))
+- **`sqlite3_expanded_sql`이 값이 채워진 SQL을 준다**: 로그에 남길 때 씁니다. 따옴표가 두 번 적혀 나온 것처럼 SQL에 적는 꼴로 줍니다. 받은 것은 `sqlite3_free`로 놓아줍니다
+
+## 값만 넣을 수 있다
+
+- **표와 열의 이름은 자리로 적을 수 없다**: `SELECT a FROM ?`는 준비할 때 문법 오류입니다
+- **`ORDER BY ?`에 열 이름을 넣으면 정렬되지 않는다**: 열이 아니라 글자 하나로 정렬하는 셈이라, 오류 없이 아무 차례로 나옵니다
+- **`IN (?)`의 자리 하나는 값 하나다**: `'1,2'`를 넣으면 그 글자와 같은 것을 찾습니다. 값이 셋이면 `IN (?, ?, ?)`로 적습니다
+- **이름을 바꿔 끼워야 하면 정해 둔 것에서 고른다**: 밖에서 온 글자를 SQL에 그대로 끼우지 않고, 프로그램에 적어 둔 이름들 가운데 맞는 것을 찾아 그것을 씁니다([「SQL 주입」](#/read/sqlite/sm-injection))
+
+<Note>
+우분투 24.04(x86-64)의 SQLite 3.45.1에서 GCC 14와 Clang 18로 지어 돌린 출력입니다. "값만 넣을 수 있다"의 세 가지와 같은 이름을 두 번 적는 경우는 따로 돌려 보았습니다. `SQLITE_STATIC`으로 넣은 버퍼가 사라졌을 때의 일은 돌려 보지 않았습니다. 정해지지 않은 동작이라 돌릴 때마다 다를 수 있습니다.
+{/* 확인 필요: SQLITE_STATIC 으로 넣은 지역 버퍼가 사라진 뒤에 돌리면 무엇이 저장되는지는 보지 않았다. 문서의 설명만 옮겼다 */}
+</Note>
+
+## 정리
+
+- SQL에는 `?`나 `:이름`으로 자리만 적고, `sqlite3_bind_*`로 값을 넣는다. 번호는 1부터다
+- 글자를 넣을 때 잘 모르겠으면 `SQLITE_TRANSIENT`를 쓴다. `SQLITE_STATIC`은 돌릴 때까지 살아 있는 것에만 쓴다
+- 자리에는 값만 넣을 수 있다. 표와 열의 이름은 넣을 수 없다
+
+## 참고 문서
+
+- [SQLite: Binding Values To Prepared Statements](https://www.sqlite.org/c3ref/bind_blob.html)
+- [SQLite: Index Of A Parameter With A Given Name](https://www.sqlite.org/c3ref/bind_parameter_index.html)
+- [SQLite: Retrieving Statement SQL](https://www.sqlite.org/c3ref/expanded_sql.html)
