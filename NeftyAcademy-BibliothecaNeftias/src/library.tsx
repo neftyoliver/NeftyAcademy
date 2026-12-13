@@ -20,6 +20,7 @@ import Git from './chapters/basics/06-git.mdx';
 import Commands from './chapters/basics/07-commands.mdx';
 import CEcosystem from './chapters/basics/08-c-ecosystem.mdx';
 import { writtenIn } from './books/written';
+import { cli } from './books/cli';
 import { cpp } from './books/cpp';
 import { analogDigital, circuitSim, scope } from './books/ee';
 import { math } from './books/math';
@@ -165,6 +166,9 @@ export const library: Library = {
         written('code-runs', '우리 프로그램이 작동하는 방식', CodeRuns, '컴파일 네 단계와 프로그램 카운터'),
       ],
     },
+
+    // 명령줄: 명령을 이어 치고, 넘기고, 거르고, 스크립트로 굳히기. src/books/cli.ts
+    cli,
 
     // =====================================================================
     {

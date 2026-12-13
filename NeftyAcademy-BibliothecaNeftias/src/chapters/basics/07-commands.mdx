@@ -65,3 +65,12 @@ echo "hello"
 ```
 
 첫 줄 `#!`(셔뱅)은 "이 파일은 `/bin/sh`로 읽어라"는 뜻입니다. 실행 권한을 주고 `./run.sh`로 실행합니다. 앞에 `./`가 필요한 이유는, 셸은 명령을 **`PATH`에 적힌 폴더에서만** 찾고 지금 폴더는 보안상 거기 없기 때문입니다.
+
+## 더 나아가기
+
+명령을 엮어 쓰는 법은 「명령줄」 책에서 bash와 PowerShell을 나란히 놓고 다룹니다.
+
+- 이어 치기: [「;로 차례대로」](#/read/cli/ch-semicolon), [「&&와 ||」](#/read/cli/ch-and-or)
+- 넘기기: [「파이프 |」](#/read/cli/pp-pipe)
+- 거르기: [「grep」](#/read/cli/ft-grep), 정규식은 [「글자 그대로와 특수 문자」](#/read/cli/rx-literal)부터
+- 위의 `PATH` 이야기: [「PATH와 명령을 찾는 순서」](#/read/cli/sh-path)

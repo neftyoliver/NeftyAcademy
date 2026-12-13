@@ -1,6 +1,6 @@
 # NeftyAcademy-BibliothecaNeftias
 
-Nefty Academy의 책 묶음(컴퓨터 입문, C 초급·중급, 전자공학 입문, C++, 파이썬, 소형 기기, 네트워킹, OpenMP, MPI, 수학). 틀은 [ParagoniaHEX.js](../NeftyAcademy-ParagoniaHEX), 이 프로젝트는 **내용만** 가진다.
+Nefty Academy의 책 묶음(컴퓨터 입문, 명령줄, C 초급·중급, 전자공학 입문, C++, 파이썬, 소형 기기, 네트워킹, OpenMP, MPI, 수학). 틀은 [ParagoniaHEX.js](../NeftyAcademy-ParagoniaHEX), 이 프로젝트는 **내용만** 가진다.
 
 ## 준비
 
@@ -39,6 +39,7 @@ C++, 파이썬, 소형 기기는 책 안에 책이 들어 있는 **서가**다. 
 src/books/
 ├─ outline.ts        차례를 글로 적는 도구 (id 제목, 두 칸 들여 쓰면 하위 챕터)
 ├─ written.ts        writtenIn('폴더'): src/chapters/<폴더>/ 의 MDX를 챕터 id에 이어 준다
+├─ cli.ts            명령줄 (셸 → 이어 치기 → 파이프 → 정규식 → 스크립트, bash와 PowerShell을 나란히)
 ├─ cpp/core.ts       C++ 문법, STL, 고급
 ├─ cpp/master-a.ts   최고급: 게임 엔진, Qt, 산업용, DB 연동, 벌칸, 복잡한 소프트웨어, 게임 서버, 서비스 서버, 직접 구현해 보는 DBMS·컴파일러·레이 트레이서
 ├─ cpp/master-b.ts   최고급: OpenMP·MPI, 병렬 처리, 가상화, 컴파일러 방언, 임베디드, 리눅스, macOS, 비주얼 C++, 안드로이드, 임베디드 생태계
@@ -169,6 +170,7 @@ $$
 | 책 | 챕터 | 쓴 것 |
 | --- | --- | --- |
 | 컴퓨터의 입문 | 10 (하위 37) | 전부 (39쪽) |
+| 명령줄 | 11 (하위 52) | — (뼈대만, 2026-12-13에 더한 책) |
 | 컴퓨터 프로그래밍 초급 | 22 (하위 29) | 전부 (2026-11-13 초안. 맥·WinUI 예제는 실행해 보지 못함) |
 | 컴퓨터 프로그래밍 중급 | 19 (하위 35) | 전부 (43쪽) |
 | 전자공학 입문 | 7 (하위 13) | 전부 (18쪽) |
