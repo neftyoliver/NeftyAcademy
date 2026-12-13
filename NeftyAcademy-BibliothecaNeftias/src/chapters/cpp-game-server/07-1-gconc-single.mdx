@@ -1,0 +1,131 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '세계를 스레드 하나에 맡기기: 다른 스레드는 줄에 넣기만, 잠금 없는 게임 코드, 틱 안에서 기다리지 않기';
+export const terms = [];
+
+게임 서버의 세계는 서로 얽힌 상태의 덩어리입니다. 한 사람의 공격이 다른 사람의 체력과 바닥의 아이템과 점수판을 한꺼번에 바꿉니다. 이런 것을 여러 스레드가 함께 만지면 잠금이 코드 전체에 퍼집니다. 가장 단순하고 가장 널리 쓰이는 답은 세계를 스레드 하나만 만지게 하는 것입니다. 네트워크나 DB를 맡은 다른 스레드들은 세계에 손대지 않고, 할 일을 줄에 넣어 게임 스레드가 꺼내 가게 합니다.
+
+```cpp tsan
+// 세계는 스레드 하나만 만진다. 다른 스레드는 할 일을 줄에 넣기만 한다
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <print>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using Task = std::function<void()>;
+
+class Inbox {                                    // 여럿이 넣고 게임 스레드가 꺼낸다
+    std::mutex mutex_;
+    std::vector<Task> tasks_;
+public:
+    void post(Task t) {
+        std::lock_guard lock(mutex_);
+        tasks_.push_back(std::move(t));
+    }
+    std::vector<Task> take() {                   // 쌓인 것을 통째로 가져간다
+        std::lock_guard lock(mutex_);
+        return std::exchange(tasks_, {});
+    }
+};
+struct World {
+    std::thread::id owner = std::this_thread::get_id();
+    long gold = 0;
+    int trespass = 0;                            // 주인 아닌 스레드가 만진 횟수
+    void deposit(long n) {
+        if (std::this_thread::get_id() != owner) ++trespass;
+        gold += n;
+    }
+};
+
+// 틱 열 번. 넷째 틱에 50ms짜리 저장이 있다. 가장 길었던 틱을 돌려준다
+Clock::duration run_ticks(Inbox& inbox, World& world, bool offload) {
+    std::vector<std::jthread> workers;
+    Clock::duration longest{};
+    auto next = Clock::now();
+    for (int tick = 1; tick <= 10; ++tick) {
+        auto start = Clock::now();
+        for (Task& t : inbox.take()) t();        // 다른 스레드가 맡긴 일을 여기서
+        world.deposit(1);
+        auto save = [&inbox, &world] {
+            std::this_thread::sleep_for(50ms);   // 디스크나 DB를 기다리는 시간
+            inbox.post([&world] { world.deposit(100); });   // 결과는 줄로 돌려준다
+        };
+        if (tick == 4 && offload) workers.emplace_back(save);
+        if (tick == 4 && !offload) save();
+        longest = std::max(longest, Clock::now() - start);
+        std::this_thread::sleep_until(next += 20ms);
+    }
+    workers.clear();                             // 저장이 끝나기를 기다린다
+    for (Task& t : inbox.take()) t();
+    return longest;
+}
+
+int main() {
+    Inbox inbox;
+    World world;
+    {
+        std::vector<std::jthread> network;       // 네트워크 스레드 넷이 일을 맡긴다
+        for (int t = 0; t < 4; ++t)
+            network.emplace_back([&] {
+                for (int i = 0; i < 10'000; ++i)
+                    inbox.post([&world] { world.deposit(1); });
+            });
+    }
+    for (Task& t : inbox.take()) t();
+    std::println("네 스레드가 맡긴 4만 건: 금 {}, 주인 아닌 스레드가 만진 횟수 {}",
+                 world.gold, world.trespass);
+
+    for (bool offload : {false, true}) {
+        World w;
+        auto longest = run_ticks(inbox, w, offload);
+        std::println("저장을 {}: 가장 긴 틱이 20ms를 넘었나 {}, 금 {}",
+                     offload ? "다른 스레드에 맡김" : "틱 안에서 함",
+                     longest > 20ms ? "예" : "아니오", w.gold);
+    }
+}
+```
+
+```text
+네 스레드가 맡긴 4만 건: 금 40000, 주인 아닌 스레드가 만진 횟수 0
+저장을 틱 안에서 함: 가장 긴 틱이 20ms를 넘었나 예, 금 110
+저장을 다른 스레드에 맡김: 가장 긴 틱이 20ms를 넘었나 아니오, 금 110
+```
+
+- **잠그는 것은 줄 하나뿐이다**: 네 스레드가 4만 건을 맡겼고 금은 정확히 4만입니다. 잠금은 `Inbox` 안에만 있고 `World`에는 없습니다. 세계를 고치는 `deposit`은 모두 게임 스레드에서 불렸습니다. 주인 아닌 스레드가 만진 횟수가 0입니다
+- **쌓인 것을 통째로 가져간다**: `take`는 잠금을 쥐고 벡터를 바꿔치기만 합니다. 일을 실행하는 동안에는 잠금을 쥐고 있지 않으므로 넣는 쪽이 기다리지 않습니다
+- **틱 안에서 기다리면 모두가 기다린다**: 50ms짜리 저장을 틱 안에서 하자 그 틱이 20ms를 넘었습니다. 스레드가 하나이므로 그동안 세계 전체가 멈춥니다
+- **오래 걸리는 일은 내보내고 결과만 돌려받는다**: 저장을 다른 스레드에 맡기자 넘은 틱이 없습니다. 끝난 결과는 세계를 직접 고치지 않고 다시 줄로 들어와 게임 스레드에서 반영됩니다. 금은 두 경우 모두 110입니다
+
+## 문서가 말하는 것
+
+- **한 스레드에서 돌리면 겹치지 않는다**: Asio의 문서는 끝난 일의 처리기가 `io_context::run`을 부른 스레드에서만 불린다고 적습니다. 한 스레드에서만 `run`을 부르면 처리기들이 겹쳐 돌 일이 없습니다. 소켓의 루프와 게임의 틱을 한 스레드에 두는 구성이 여기에서 나옵니다([「Asio」](#/read/cpp-game-server/sock-asio))
+- **밀리면 시간을 늦춘 게임**: 이브 온라인의 글은 넘친 서버에서 일 하나가 다음 차례를 5초 넘게 기다렸다고 적습니다. 한 줄로 처리하는 구조에서 줄이 길어지면 모두가 함께 늦습니다. 그 게임은 줄을 나누지 않고 세계의 시계를 늦추는 쪽을 골랐습니다([「심리스 월드」](#/read/cpp-game-server/wld-seamless))
+
+## 정할 것
+
+- **코어 하나의 한도**: 이 구조에서 한 세계가 쓸 수 있는 CPU는 코어 하나입니다. 한 판에 수십 명인 게임은 넉넉하고, 코어가 남으면 프로세스를 여럿 띄워 판을 나눕니다([「오케스트레이션」](#/read/cpp-game-server/scl-orchestrate))
+- **무엇을 내보내나**: 세계를 읽거나 쓰지 않는 일을 내보냅니다. 꾸러미를 잠그고 푸는 일, 압축, DB에 묻는 일, 로그를 쓰는 일입니다. 세계를 읽어야 하는 일은 필요한 값을 복사해서 넘깁니다([「잡 시스템」](#/read/cpp-game-server/gconc-jobs))
+- **돌아왔을 때 세계가 달라져 있다**: 저장을 맡길 때 있던 플레이어가 결과가 올 때에는 나가고 없을 수 있습니다. 돌아온 일은 포인터를 잡고 있지 않고 번호로 다시 찾으며, 없으면 조용히 버립니다
+- **줄의 한도**: 넣는 쪽이 꺼내는 쪽보다 빠르면 줄이 끝없이 자랍니다. 줄의 길이를 재고, 한도를 넘으면 넣는 쪽을 늦추거나 연결을 끊습니다([「논블로킹 I/O」](#/read/cpp-game-server/sock-nonblocking))
+- **틱마다 꺼내는 양**: 쌓인 것을 한 틱에 다 처리하면 몰린 틱이 길어집니다. 한 틱에 쓸 시간을 정해 두고 남은 것은 다음 틱으로 넘깁니다([「틱 루프」](#/read/cpp-game-server/sim-tick))
+- **약속을 코드로 지킨다**: "세계는 게임 스레드만 만진다"는 주석으로는 지켜지지 않습니다. 이 예제의 `trespass`처럼 주인 스레드가 아니면 멈추는 검사를 개발 빌드에 넣습니다([「UI 스레드의 규칙」](#/read/cpp-complex-app/rsp-ui-thread))
+
+<Note>
+이 구조의 버그는 두 가지 모양입니다. 하나는 다른 스레드가 세계를 직접 만지는 것으로, 스레드 새니타이저와 주인 검사가 잡습니다. 다른 하나는 틱 안에서 누군가 기다리는 것으로, 틱마다 걸린 시간의 가장 긴 값에서 드러납니다. 느린 틱이 나오면 그 틱에 실행한 일의 이름과 시간을 적어 두게 해 둡니다. 범인은 대개 파일을 읽거나 이름을 주소로 바꾸는 것처럼 평소에는 빠른 호출입니다.
+</Note>
+
+## 정리
+
+- 세계는 스레드 하나만 만진다. 다른 스레드는 할 일을 줄에 넣고, 게임 스레드가 틱마다 꺼내 실행한다
+- 잠금은 그 줄에만 있고 게임 코드에는 없다. 그 대신 틱 안에서 기다리는 일이 하나라도 있으면 세계 전체가 멈춘다
+- 오래 걸리는 일은 다른 스레드에 맡기고 결과를 줄로 돌려받는다. 돌아왔을 때 세계가 달라져 있을 수 있다
+
+## 참고 문서
+
+- [Boost.Asio: Basic Boost.Asio Anatomy(처리기가 불리는 스레드)](https://www.boost.org/doc/libs/1_83_0/doc/html/boost_asio/overview/basics.html)
+- [EVE Online: Introducing Time Dilation(줄이 밀렸을 때 생기던 일)](https://www.eveonline.com/news/view/introducing-time-dilation-tidi)

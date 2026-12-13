@@ -1,0 +1,169 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '새 판을 안전하게 건네기: 판 번호의 차례, 받을 판 고르기, 조금씩 내보내기, 바꿔치기와 되돌리기';
+export const terms = ['phasedRolloutInterval', 'minimumAutoupdateVersion'];
+
+프로그램은 나간 뒤에도 고쳐집니다. 문서를 망치는 버그도 보안의 구멍도 고친 판이 사용자의 기계에 닿아야 고쳐진 것입니다. 자동 업데이트는 판의 목록인 피드를 읽고, 이 설치가 받을 판을 고르고, 내려받아 확인한 다음 바꿔 놓습니다. 그 가운데 고르는 일을 봅니다. 가장 높은 판을 주면 될 것 같지만, 설치마다 받을 수 있는 판이 다릅니다.
+
+```cpp
+// 업데이트 피드에서 이 설치가 받을 판 고르기
+#include <algorithm>
+#include <cctype>
+#include <format>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using Parts = std::vector<std::string>;
+Parts split(std::string_view text, char by) {
+    Parts out(1);
+    for (char c : text)
+        if (c == by) out.emplace_back();
+        else out.back() += c;
+    return out;
+}
+// 판 번호는 글자가 아니라 숫자 셋으로 견준다. "-" 뒤에 붙은 것은 시험판 표시
+struct Version {
+    int num[3] = {};
+    Parts pre;                                   // 비어 있으면 정식판
+};
+Version parse(std::string_view text) {
+    Version v;
+    auto dash = text.find('-');
+    Parts nums = split(text.substr(0, dash), '.');
+    for (int i = 0; i < 3; ++i) v.num[i] = std::stoi(nums[i]);
+    if (dash != text.npos) v.pre = split(text.substr(dash + 1), '.');
+    return v;
+}
+bool numeric(const std::string& s) {
+    return std::ranges::all_of(s, [](unsigned char c) { return std::isdigit(c); });
+}
+int compare(const Version& a, const Version& b) {
+    for (int i = 0; i < 3; ++i)
+        if (a.num[i] != b.num[i]) return a.num[i] < b.num[i] ? -1 : 1;
+    if (a.pre.empty() != b.pre.empty())          // 같은 숫자면 시험판이 먼저
+        return a.pre.empty() ? 1 : -1;
+    for (std::size_t i = 0; i < a.pre.size() && i < b.pre.size(); ++i) {
+        const std::string &x = a.pre[i], &y = b.pre[i];
+        if (x == y) continue;
+        if (numeric(x) && numeric(y)) return std::stoi(x) < std::stoi(y) ? -1 : 1;
+        if (numeric(x) != numeric(y)) return numeric(x) ? -1 : 1;
+        return x < y ? -1 : 1;
+    }
+    if (a.pre.size() == b.pre.size()) return 0;
+    return a.pre.size() < b.pre.size() ? -1 : 1;
+}
+bool older(const std::string& a, const std::string& b) {
+    return compare(parse(a), parse(b)) < 0;
+}
+
+struct Release {
+    std::string version;
+    bool beta;
+    unsigned rollout;                            // 백에 몇에게 내보내는 중인가
+    int min_os;
+    std::string from;                            // 이 판 이상에서만 바로 올 수 있다
+};
+struct Client { std::string name, version; bool beta; int os; unsigned id; };
+unsigned bucket(unsigned id) { return id * 2654435761u % 100; }  // 설치마다의 칸
+
+void pick(const std::vector<Release>& feed, const Client& c) {
+    std::string best;
+    Parts skipped;
+    for (const Release& r : feed) {
+        if (!older(c.version, r.version) || (r.beta && !c.beta)) continue;
+        std::string why;
+        if (c.os < r.min_os)
+            why = std::format("OS {}부터", r.min_os);
+        else if (older(c.version, r.from))
+            why = std::format("{}을 거쳐야 함", r.from);
+        else if (bucket(c.id) >= r.rollout)
+            why = std::format("{}%에게만 내보내는 중", r.rollout);
+        if (!why.empty()) skipped.push_back(r.version + ": " + why);
+        else if (best.empty() || older(best, r.version)) best = r.version;
+    }
+    std::println("{} {} -> {}", c.name, c.version,
+                 best.empty() ? "새 판 없음" : best);
+    for (const std::string& line : skipped) std::println("    {}", line);
+}
+
+int main() {
+    Parts names = {"3.10.0", "3.9.0", "3.2.0", "3.2.0-beta.10", "3.2.0-beta.2"};
+    auto show = [&](const char* how) {
+        std::print("{}:", how);
+        for (const std::string& n : names) std::print(" {}", n);
+        std::println("");
+    };
+    std::ranges::sort(names);
+    show("글자로 견주면");
+    std::ranges::sort(names, older);
+    show("판 번호로 견주면");
+
+    std::vector<Release> feed = {
+        {"2.9.3", false, 100, 12, "0.0.0"},
+        {"3.0.0", false, 100, 12, "2.9.0"},      // 문서 형식을 옮기는 판
+        {"3.1.0", false, 20, 13, "2.9.0"},       // 조금씩 내보내는 중
+        {"3.2.0-beta.2", true, 100, 13, "3.0.0"},
+        {"3.2.0-beta.10", true, 100, 13, "3.0.0"},
+    };
+    pick(feed, {"가람", "2.4.1", false, 14, 7});
+    pick(feed, {"나래", "2.9.3", false, 14, 16});
+    pick(feed, {"다온", "2.9.3", false, 14, 12});
+    pick(feed, {"라온", "3.0.0", false, 12, 11});
+    pick(feed, {"마루", "3.1.0", true, 14, 12});
+}
+```
+
+```text
+글자로 견주면: 3.10.0 3.2.0 3.2.0-beta.10 3.2.0-beta.2 3.9.0
+판 번호로 견주면: 3.2.0-beta.2 3.2.0-beta.10 3.2.0 3.9.0 3.10.0
+가람 2.4.1 -> 2.9.3
+    3.0.0: 2.9.0을 거쳐야 함
+    3.1.0: 2.9.0을 거쳐야 함
+나래 2.9.3 -> 3.1.0
+다온 2.9.3 -> 3.0.0
+    3.1.0: 20%에게만 내보내는 중
+라온 3.0.0 -> 새 판 없음
+    3.1.0: OS 13부터
+마루 3.1.0 -> 3.2.0-beta.10
+```
+
+- **판 번호는 글자가 아니다**: 글자로 견주면 `3.10.0`이 `3.2.0`보다 앞서고 `beta.10`이 `beta.2`보다 앞섭니다. 숫자 셋은 숫자로 견주고, 시험판 표시가 붙은 것은 같은 숫자의 정식판보다 앞에 둡니다. 이 비교가 틀린 업데이터는 새 판을 옛 판으로 알고 끝내 받지 않습니다
+- **거쳐 가야 하는 판**: 2.4.1을 쓰는 가람은 3.x로 바로 가지 못하고 2.9.3을 받습니다. 3.0.0이 문서 형식을 옮기는 판이고, 옮기는 코드가 2.9부터의 형식만 알기 때문입니다. 다음 확인 때 3.x를 받습니다([「버전과 호환」](#/read/cpp-complex-app/file-versions))
+- **조금씩 내보낸다**: 3.1.0은 백에 스물에게만 나가는 중입니다. 나래는 받았고 다온은 3.0.0을 받았습니다. 칸은 설치마다 정해져 있어 확인할 때마다 달라지지 않습니다. 먼저 받은 쪽의 충돌 보고가 늘면 여기서 멈춥니다([「충돌 보고」](#/read/cpp-complex-app/qa-crash), [「조금씩 내보내기」](#/read/sbc-security/upd-rollout))
+- **깔 수 없는 판은 내밀지 않는다**: 라온의 운영체제는 3.1.0이 요구하는 것보다 낮습니다. 내려받게 한 다음 설치에서 실패하게 하지 않고 처음부터 보여 주지 않습니다
+- **채널**: 시험판을 받겠다고 한 마루만 `3.2.0-beta.10`을 받습니다
+
+## 실제 프로그램들
+
+- **피드는 판의 목록이다**: macOS의 Sparkle은 피드를 RSS 형식의 XML로 두고 항목 하나에 판 하나를 적습니다. 견주는 데 쓰는 판 번호와 사용자에게 보여 주는 판 번호를 따로 적을 수 있습니다
+- **서명과 길이**: 같은 문서는 업데이트가 서명되어야 한다고 적고, 항목에 EdDSA 서명과 파일의 길이를 넣게 합니다([「코드 서명」](#/read/cpp-complex-app/shp-signing))
+- **무리를 나눠 내보낸다**: `sparkle:phasedRolloutInterval`에 초를 적으면 설치를 일곱 무리로 나눠 한 무리씩 그 간격만큼 늦게 내밉니다. 무리는 설치에 저장된 무작위 값으로 정해집니다. 급한 업데이트와 사용자가 직접 확인한 경우에는 적용되지 않습니다
+- **급한 것과 큰 것**: 급하다고 표시한 업데이트는 더 빨리 보이고 건너뛸 수 없습니다. `sparkle:minimumAutoupdateVersion`보다 낮은 설치는 그 판으로 저절로 올라가지 않고 물음을 받습니다
+- **판 번호의 약속**: semver 규격은 호환이 깨지면 첫째 숫자를, 기능을 더하면 둘째를, 버그만 고치면 셋째를 올리라고 합니다. 시험판 표시는 점으로 나눠 숫자는 숫자끼리 견주므로 `beta.2`가 `beta.11`보다 앞입니다
+
+## 정할 것
+
+- **받은 것을 확인한다**: 내려받은 꾸러미는 서명을 확인한 뒤에만 풉니다. 피드를 HTTPS로 받는 것과는 별개의 확인입니다([「업데이트에 서명하기」](#/read/sbc-security/upd-signing))
+- **내려가지 않는다**: 피드가 지금보다 낮은 판을 내밀면 받지 않습니다. 고쳐진 구멍이 있는 옛 판으로 되돌려 놓는 길을 막는 것입니다
+- **바꿔치기**: 새 판을 곁에 다 풀고 확인한 다음 한 번에 바꿉니다. 돌고 있는 프로그램은 끝날 때나 다음에 켤 때 바꿉니다([「설치 프로그램」](#/read/cpp-complex-app/shp-installer))
+- **되돌리기**: 새 판이 켜지지 않으면 옛 판으로 돌아가도록 한 벌을 남깁니다. 새 판이 문서나 설정의 형식을 이미 옮겼다면 옛 판이 읽지 못하므로, 옮기기 전의 사본도 남깁니다([「A/B 파티션과 되돌리기」](#/read/sbc-security/upd-ab))
+- **사용자의 일을 끊지 않는다**: 작업하는 중에 다시 켜자고 하지 않습니다. 다음에 켤 때 바꾸고, 열려 있던 문서와 창을 되살립니다([「작업 공간 저장」](#/read/cpp-complex-app/win-workspace))
+- **확인하는 때를 흩는다**: 모든 설치가 같은 시각에 피드를 받으면 서버가 견디지 못합니다. 실패한 확인은 조용히 다음으로 미룹니다
+- **업데이터는 가장 단순하게**: 다른 버그는 업데이트로 고치지만 업데이터의 버그는 고칠 길이 없습니다. 플러그인과 맞지 않게 되는 판은 올리기 전에 알립니다([「ABI가 안정된 인터페이스」](#/read/cpp-complex-app/plg-abi))
+
+<Note>
+업데이트의 시험은 새 판의 시험이 아니라 옛 판에서 새 판으로 가는 길의 시험입니다. 지원하는 옛 판마다 깔고, 시험용 피드를 가리키게 한 다음 끝까지 올려 봅니다. 고장도 일부러 냅니다. 서명이 틀린 꾸러미, 중간에 잘린 꾸러미, 가득 찬 디스크, 푸는 도중에 죽은 프로세스에서 옛 판이 멀쩡히 켜지는지를 봅니다.
+</Note>
+
+## 정리
+
+- 판 번호는 숫자로 견준다. 받을 판은 가장 높은 판이 아니라, 채널과 운영체제와 거쳐야 하는 판과 내보내는 비율을 지난 것 가운데 가장 높은 판이다
+- 새 판은 조금씩 내보내며 충돌 보고를 보고, 받은 꾸러미는 서명을 확인한 뒤에 바꿔 놓는다
+- 켜지지 않는 새 판에서 옛 판으로 돌아갈 길을 남긴다. 업데이터 자체는 가장 단순하게 만들고 가장 많이 시험한다
+
+## 참고 문서
+
+- [Sparkle: Publishing an update(피드의 모양, 서명, 무리로 나눠 내보내기, 급한 업데이트, 저절로 올리는 가장 낮은 판, 채널)](https://sparkle-project.org/documentation/publishing/)
+- [Semantic Versioning 2.0.0(세 숫자를 올리는 때, 판의 차례를 정하는 규칙, 시험판 표시의 비교)](https://semver.org/)

@@ -1,0 +1,148 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '논리 계획: 질의를 읽기, 거르기, 맞대기, 고르기의 나무로 옮기기, 문장의 차례와 실행의 차례';
+export const terms = [];
+
+이름을 묶은 나무는 아직 문장의 꼴을 하고 있습니다. SELECT 뒤에 무엇이 있고 WHERE 뒤에 무엇이 있는지를 적은 것입니다. 실행하려면 그것을 할 일의 나무로 바꿔야 합니다. 표를 읽는 일, 행을 거르는 일, 두 쪽을 맞대는 일, 열을 골라 내는 일이 노드가 되고, 아래 노드가 낸 행을 위 노드가 받습니다.
+
+```cpp
+// 논리 계획: 질의를 "할 일의 나무"로 옮긴다. 잎은 표를 읽고, 위의 노드는
+// 아래에서 올라온 행을 거르고, 맞대고, 골라 낸다.
+#include <functional>
+#include <memory>
+#include <print>
+#include <string>
+#include <vector>
+
+using Row = std::vector<int>;
+using Rows = std::vector<Row>;
+
+struct Plan {
+    enum Kind { scan, filter, project, join } kind;
+    std::string text;                            // 사람이 읽을 설명
+    std::vector<std::unique_ptr<Plan>> kids;
+    const Rows* table = nullptr;                 // scan
+    std::function<bool(const Row&)> keep;        // filter
+    std::vector<std::size_t> columns;            // project
+    mutable std::size_t produced = 0;            // 이 노드가 내놓은 행의 수
+
+    Rows run() const {
+        Rows out;
+        if (kind == scan) {
+            out = *table;
+        } else if (kind == filter) {
+            for (const Row& r : kids[0]->run())
+                if (keep(r)) out.push_back(r);
+        } else if (kind == project) {
+            for (const Row& r : kids[0]->run()) {
+                Row picked;
+                for (std::size_t c : columns) picked.push_back(r[c]);
+                out.push_back(picked);
+            }
+        } else {                                 // 조건 없는 맞대기: 모든 짝
+            Rows right = kids[1]->run();
+            for (const Row& l : kids[0]->run())
+                for (const Row& r : right) {
+                    Row both = l;
+                    both.insert(both.end(), r.begin(), r.end());
+                    out.push_back(both);
+                }
+        }
+        produced = out.size();
+        return out;
+    }
+    void print(int depth = 0) const {
+        std::string indent(std::size_t(depth) * 2, ' ');
+        std::println("{:<44} 행 {}", indent + text, produced);
+        for (const auto& kid : kids) kid->print(depth + 1);
+    }
+};
+using PlanPtr = std::unique_ptr<Plan>;
+
+PlanPtr node(Plan::Kind kind, std::string text, PlanPtr a = {}, PlanPtr b = {}) {
+    auto p = std::make_unique<Plan>(kind, std::move(text));
+    if (a) p->kids.push_back(std::move(a));
+    if (b) p->kids.push_back(std::move(b));
+    return p;
+}
+
+int main() {
+    // users(id, age), orders(id, user_id, total)
+    // 맞댄 행의 칸: 0 id, 1 age, 2 id, 3 user_id, 4 total
+    Rows users{{1, 30}, {2, 15}, {3, 42}};
+    Rows orders{{10, 1, 500}, {11, 1, 70}, {12, 2, 900}, {13, 3, 20}};
+
+    // SELECT users.id, total FROM users, orders
+    //   WHERE users.id = orders.user_id AND age >= 18 AND total > 50
+    // 문장이 적힌 차례 그대로: FROM을 맞대고, WHERE로 거르고, SELECT로 고른다
+    PlanPtr scan_users = node(Plan::scan, "Scan users");
+    scan_users->table = &users;
+    PlanPtr scan_orders = node(Plan::scan, "Scan orders");
+    scan_orders->table = &orders;
+    PlanPtr join =
+        node(Plan::join, "Join", std::move(scan_users), std::move(scan_orders));
+    PlanPtr filter =
+        node(Plan::filter, "Filter id = user_id AND age >= 18 AND total > 50",
+             std::move(join));
+    filter->keep = [](const Row& r) {
+        return r[0] == r[3] && r[1] >= 18 && r[4] > 50;
+    };
+    PlanPtr root =
+        node(Plan::project, "Project users.id, total", std::move(filter));
+    root->columns = {0, 4};
+
+    Rows result = root->run();
+    root->print();
+    std::print("결과:");
+    for (const Row& r : result) std::print(" ({}, {})", r[0], r[1]);
+    std::println("");
+}
+```
+
+```text
+Project users.id, total                      행 2
+  Filter id = user_id AND age >= 18 AND total > 50 행 2
+    Join                                     행 12
+      Scan users                             행 3
+      Scan orders                            행 4
+결과: (1, 500) (1, 70)
+```
+
+- **노드는 행을 받아 행을 낸다**: 잎은 표에서 행을 읽고, 나머지는 아래에서 올라온 행으로 일합니다. 받는 것과 내는 것이 같은 꼴이라 어떤 노드든 서로 끼워 맞출 수 있습니다
+- **문장의 차례와 실행의 차례는 반대다**: 글에서는 SELECT가 맨 앞이지만 나무에서는 맨 위, 곧 맨 마지막에 하는 일입니다. FROM의 표들이 가장 아래에서 먼저 읽힙니다
+- **이 나무는 맞지만 비싸다**: 두 표의 모든 짝 12개를 만든 뒤에 둘만 남겼습니다. 표가 만 행씩이면 1억 짝입니다. 문장을 적힌 그대로 옮기면 이렇게 됩니다
+- **무엇을 할지만 적혀 있다**: `Join`은 맞댄다고만 말합니다. 어떤 방법으로 맞댈지는 아직 정하지 않았습니다. 그래서 논리 계획이라고 부릅니다
+- **찍어 보면 실행 계획이다**: 들여쓰기로 찍은 이 꼴이 DBMS가 보여 주는 실행 계획의 꼴입니다. 노드마다 지나간 행의 수를 함께 찍으면 어디가 비싼지 보입니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 계획기가 하는 일**: 문서는 질의 나무 하나를 실행하는 길이 여럿이고, 그 가운데 가장 싼 것을 고르는 것이 계획기의 일이라고 적습니다
+- **계획 나무의 노드**: 표를 차례로 또는 인덱스로 읽는 노드, 세 가지 방법의 조인 노드, 그리고 정렬이나 모으는 함수의 계산 같은 보조 노드가 있습니다
+- **거르기와 고르기는 붙여 둔다**: PostgreSQL에서는 대부분의 노드가 조건으로 행을 거르는 일과 열을 셈해 내는 일을 함께 할 수 있습니다. 위 예제처럼 따로 된 노드를 두지 않고 알맞은 노드에 조건을 붙입니다
+- **고르는 동안은 줄인 꼴을 쓴다**: 계획기는 결정에 필요한 것만 담은 줄인 표현을 여럿 만들어 견주고, 가장 싼 것 하나만 완전한 계획 나무로 펼칩니다
+- **SQLite의 첫걸음**: 조인에 붙은 조건을 WHERE로 옮기고, WHERE를 AND로 이어진 조각들로 쪼개어 봅니다
+
+## 정할 것
+
+- **논리 노드와 물리 노드**: 맞댄다는 것과, 해시 표를 지어 맞댄다는 것은 층이 다릅니다. 종류를 나누어 두면 규칙은 논리 쪽만 보고, 실행기는 물리 쪽만 봅니다([「조인: 중첩 루프, 해시, 정렬 병합」](#/read/cpp-dbms/exec-join))
+- **조건을 무엇으로 들고 있나**: 예제는 조건을 함수로 들고 있어서 속을 볼 수 없습니다. 규칙이 조건을 쪼개고 옮기려면 묶인 식의 나무로 들고 있어야 합니다([「이름 묶기와 타입 검사」](#/read/cpp-dbms/sql-binder))
+- **노드가 내는 열의 목록**: 맞댄 뒤에는 몇째 칸이 어느 표의 어느 열인지가 바뀝니다. 노드마다 자기가 내는 열의 목록을 가집니다
+- **나머지 연산자**: 묶어서 세기, 정렬, 몇 개만 남기기가 더 있습니다([「집계와 정렬」](#/read/cpp-dbms/exec-aggregate))
+- **모양을 바꾼다**: 같은 결과를 내는 더 싼 나무로 고칩니다([「규칙 기반 최적화」](#/read/cpp-dbms/plan-rules))
+- **한 번에 다 만들지 않는다**: 예제의 `run`은 노드마다 결과를 통째로 만듭니다. 실제로는 한 행씩 당겨 갑니다([「볼케이노 모델」](#/read/cpp-dbms/exec-volcano))
+- **쓰는 쪽에서 읽는 법**: 이 나무를 읽어 느린 질의를 찾는 법은 쓰는 쪽의 책에 있습니다([「실행 계획 읽기」](#/read/cpp-database/dbperf-plan))
+
+<Note>
+계획의 시험은 찍은 글을 견주는 것으로 시작합니다. 질의마다 기대하는 나무를 글로 적어 둡니다. 다만 이 시험은 최적화 규칙을 고칠 때마다 깨지므로, 더 믿을 만한 시험을 함께 둡니다. 계획을 실제로 돌린 결과가, 같은 질의를 가장 미련한 방법으로 셈한 결과와 같은지입니다. 계획이 어떻게 바뀌든 결과는 같아야 합니다.
+</Note>
+
+## 정리
+
+- 논리 계획은 질의를 읽기, 거르기, 맞대기, 고르기의 나무로 옮긴 것이다. 아래가 낸 행을 위가 받는다
+- 문장을 적힌 그대로 옮긴 나무는 맞지만 비싸다. 같은 결과를 내는 나무가 여럿 있고 값이 크게 다르다
+- 논리 계획은 무엇을 할지만 말한다. 어떤 방법으로 할지는 그다음에 정한다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Planner/Optimizer(계획기의 일과 계획 나무의 노드)](https://www.postgresql.org/docs/current/planner-optimizer.html)
+- [SQLite: The SQLite Query Optimizer Overview(WHERE를 조각으로 보기)](https://www.sqlite.org/optoverview.html)

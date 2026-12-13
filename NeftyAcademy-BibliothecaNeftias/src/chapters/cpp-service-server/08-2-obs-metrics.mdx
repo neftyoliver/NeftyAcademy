@@ -1,0 +1,136 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '서버가 내놓는 숫자의 형식: 이름과 꼬리표, 쌓인 수로 적는 통, 꼬리표가 늘리는 시계열';
+export const terms = [];
+
+기록이 사건 하나하나를 적는 것이라면 지표는 그것을 세어 둔 숫자입니다. 요청이 몇 개 왔는지, 그 가운데 몇 개가 실패했는지, 얼마나 걸렸는지입니다. 숫자는 기록보다 훨씬 싸서 모든 요청을 빠짐없이 셀 수 있고, 그래프와 알림의 재료가 됩니다. 숫자를 내놓는 방식 가운데 널리 쓰이는 것은 서버가 주소 하나에 글로 적어 두고, 모으는 쪽이 정해진 간격으로 읽어 가는 것입니다. 그 글의 형식을 직접 만들어 봅니다.
+
+```cpp
+// 숫자를 내놓는 글 형식: 서버가 /metrics에 이 글을 내놓고, 모으는 쪽이 읽어 간다.
+#include <array>
+#include <map>
+#include <print>
+#include <string>
+
+struct Counter { long value = 0; };
+
+struct Histogram {                               // 경계는 밀리초, 찍을 때는 초로
+    static constexpr std::array<int, 3> kBoundsMs{10, 100, 1000};
+    std::array<long, 4> buckets{};               // 마지막은 그보다 큰 것
+    long sum_ms = 0, count = 0;
+    void observe(int ms) {
+        std::size_t i = 0;
+        while (i < kBoundsMs.size() && ms > kBoundsMs[i]) ++i;
+        ++buckets[i];
+        sum_ms += ms;
+        ++count;
+    }
+};
+
+std::string seconds(long ms) {                   // 1270 -> "1.27", 10 -> "0.01"
+    std::string s = std::format("{}.{:03}", ms / 1000, ms % 1000);
+    while (s.back() == '0') s.pop_back();
+    if (s.back() == '.') s.pop_back();
+    return s;
+}
+
+struct Registry {
+    std::map<std::string, Counter> requests;     // 꼬리표 묶음 -> 수
+    Histogram latency;
+
+    void record(const std::string& method, int status, int ms) {
+        std::string labels =
+            std::format(R"(method="{}",status="{}")", method, status);
+        ++requests[labels].value;
+        latency.observe(ms);
+    }
+    void render() const {
+        std::println("# TYPE http_requests_total counter");
+        for (const auto& [labels, c] : requests)
+            std::println("http_requests_total{{{}}} {}", labels, c.value);
+        const std::string name = "http_request_duration_seconds";
+        std::println("# TYPE {} histogram", name);
+        long running = 0;                        // 통은 쌓인 수로 적는다
+        for (std::size_t i = 0; i < Histogram::kBoundsMs.size(); ++i) {
+            running += latency.buckets[i];
+            std::string le = seconds(Histogram::kBoundsMs[i]);
+            std::println(R"({}_bucket{{le="{}"}} {})", name, le, running);
+        }
+        std::println(R"({}_bucket{{le="+Inf"}} {})", name, latency.count);
+        std::println("{}_sum {}", name, seconds(latency.sum_ms));
+        std::println("{}_count {}", name, latency.count);
+    }
+};
+
+int main() {
+    Registry reg;
+    reg.record("GET", 200, 4);
+    reg.record("GET", 200, 9);
+    reg.record("GET", 404, 2);
+    reg.record("POST", 201, 55);
+    reg.record("POST", 500, 1200);
+    reg.render();
+
+    // 꼬리표의 값이 늘어나는 만큼 시계열이 늘어난다
+    long by_route = 3 * 5 * 20, by_user = by_route * 100'000;
+    std::println("# 메서드 3 x 상태 5 x 경로 20 = 시계열 {}개", by_route);
+    std::println("# 여기에 사용자 십만 명을 꼬리표로 달면 {}개", by_user);
+}
+```
+
+```text
+# TYPE http_requests_total counter
+http_requests_total{method="GET",status="200"} 2
+http_requests_total{method="GET",status="404"} 1
+http_requests_total{method="POST",status="201"} 1
+http_requests_total{method="POST",status="500"} 1
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{le="0.01"} 3
+http_request_duration_seconds_bucket{le="0.1"} 4
+http_request_duration_seconds_bucket{le="1"} 4
+http_request_duration_seconds_bucket{le="+Inf"} 5
+http_request_duration_seconds_sum 1.27
+http_request_duration_seconds_count 5
+# 메서드 3 x 상태 5 x 경로 20 = 시계열 300개
+# 여기에 사용자 십만 명을 꼬리표로 달면 30000000개
+```
+
+- **한 줄이 숫자 하나다**: 이름, 중괄호 안의 꼬리표, 값의 차례입니다. 사람이 읽을 수 있고 프로그램이 쉽게 가릅니다
+- **꼬리표가 다르면 다른 숫자다**: 메서드와 상태의 짝마다 줄이 따로 있습니다. 모으는 쪽에서 상태가 5로 시작하는 것만 더하거나 메서드별로 가를 수 있습니다
+- **통은 쌓인 수로 적는다**: 0.01초 이하가 3개, 0.1초 이하가 4개입니다. 뒤의 4에는 앞의 3이 들어 있습니다. 마지막 통은 모든 것을 담으므로 개수와 같은 5입니다
+- **단위는 초다**: 안에서는 밀리초로 세었지만 내놓을 때는 초로 적고, 이름에도 초라고 적었습니다
+- **느린 하나가 보인다**: 1.2초가 걸린 요청은 1초 이하의 통에 들지 못했습니다. 합을 개수로 나눈 평균만 봤다면 다섯 요청이 모두 0.25초쯤 걸린 것처럼 보입니다
+- **꼬리표는 곱해진다**: 메서드 셋, 상태 다섯, 경로 스물이면 시계열이 300개입니다. 여기에 사용자를 꼬리표로 달면 3천만 개가 됩니다
+
+## 문서가 말하는 것
+
+- **글의 규칙**: Prometheus의 문서에서 이 형식은 줄 단위의 글입니다. 종류를 알리는 `# TYPE` 줄은 그 숫자의 첫 줄보다 앞에 와야 합니다. 꼬리표의 값에 든 역슬래시와 따옴표와 줄바꿈은 이스케이프합니다
+- **통의 규칙**: 히스토그램은 경계마다 한 줄과 합과 개수를 내놓습니다. 경계가 커지는 차례로 적고, 무한대의 통은 반드시 있어야 하며 그 값은 개수와 같아야 합니다
+- **이름의 규칙**: 이름 짓는 법을 다룬 문서는 초와 바이트 같은 기본 단위를 쓰고 그 단위를 이름 끝에 붙이라고 합니다. 늘기만 하는 수에는 `_total`을 붙입니다. 한 이름에 단위를 섞지 않습니다
+- **꼬리표의 값**: 같은 문서는 꼬리표의 값이 짝을 이룰 때마다 시계열이 하나씩 새로 생긴다고 적고, 사용자 번호나 메일 주소처럼 끝없이 늘어나는 값은 꼬리표로 쓰지 말라고 합니다
+
+## 정할 것
+
+- **요청에서 잴 세 가지**: 끝점마다 요청의 수, 실패한 수, 걸린 시간의 분포를 잽니다. 이 셋이 있으면 "지금 느린가, 누가 느린가"에 답합니다([「지연과 처리량」](#/read/cpp-service-server/ss-latency))
+- **경로는 틀로 적는다**: 꼬리표에 실제 주소를 넣으면 번호마다 시계열이 생깁니다. 라우터가 맞춘 틀인 `/users/{id}`를 넣습니다([「라우팅과 미들웨어」](#/read/cpp-service-server/http-routing))
+- **통의 경계**: 목표로 삼은 지연에 경계 하나를 둡니다. 그래야 목표를 지킨 비율을 정확히 냅니다([「모니터링」](#/read/cpp-game-server/gops-monitor))
+- **앞 장들이 내놓자고 한 것**: 풀에서 연결을 기다린 시간, 줄의 길이와 나이, 차단기의 상태, 캐시에서 찾은 비율, 스스로 맞춘 한도입니다([「연결 풀」](#/read/cpp-service-server/sdata-pool), [「과부하 제어」](#/read/cpp-service-server/srel-overload))
+- **호출의 결과를 따로**: gRPC는 HTTP 상태가 늘 200이므로 호출의 상태를 꼬리표로 달아야 실패가 보입니다([「gRPC와 Protobuf」](#/read/cpp-service-server/api-grpc))
+- **세는 값이 싸야 한다**: 요청마다 꼬리표로 글을 만들어 표에서 찾는 것은 이 예제에서나 하는 일입니다. 짝마다의 숫자를 미리 잡아 두고 요청에서는 더하기만 합니다([「std::atomic」](#/read/cpp-advanced/atm-atomic))
+- **내놓는 문**: 이 주소는 바깥에 열지 않습니다. 운영용 포트를 따로 두거나 안쪽 망에서만 받습니다
+- **무엇에 알림을 걸까**: 사람을 깨울 것과 화면에만 둘 것을 가릅니다([「모니터링」](#/read/cpp-game-server/gops-monitor))
+
+<Note>
+내놓는 글은 시험으로 고정합니다. 정해 둔 요청 몇 개를 기록하게 한 뒤 나온 글을 줄 단위로 견줍니다. 통이 쌓인 수인지, 마지막 통이 개수와 같은지, 단위가 초인지가 여기서 걸립니다. 새 꼬리표를 더할 때는 그것이 가질 수 있는 값의 수를 먼저 셉니다. 셀 수 없으면 꼬리표가 아니라 기록의 필드로 보냅니다([「구조화 로그」](#/read/cpp-service-server/obs-logs)).
+</Note>
+
+## 정리
+
+- 지표는 사건을 세어 둔 숫자다. 이름과 꼬리표와 값으로 한 줄씩 내놓고, 모으는 쪽이 읽어 간다
+- 걸린 시간은 통에 쌓인 수로 적는다. 평균이 가리는 느린 요청이 통에서 보인다
+- 꼬리표의 값은 곱해져 시계열이 된다. 끝없이 늘어나는 값은 꼬리표로 쓰지 않는다
+
+## 참고 문서
+
+- [Prometheus: Exposition formats(글의 규칙, 통의 규칙)](https://prometheus.io/docs/instrumenting/exposition_formats/)
+- [Prometheus: Metric and label naming(단위와 이름, 꼬리표의 값)](https://prometheus.io/docs/practices/naming/)

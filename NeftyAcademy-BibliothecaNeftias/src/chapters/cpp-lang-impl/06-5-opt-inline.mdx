@@ -1,0 +1,192 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '인라이닝: 부르는 자리에 몸통 베껴 넣기, 이름 바꾸기, 반환을 대입과 분기로, 넣을지 정하는 기준';
+export const terms = ['always_inline'];
+
+함수를 부르는 자리에 그 함수의 몸통을 베껴 넣습니다. 부르고 돌아오는 값이 사라지는 것은 작은 이득입니다. 큰 이득은 그 뒤에 옵니다. 넣은 몸통이 부른 쪽의 상수와 만나서 다른 패스들이 줄일 것이 생깁니다. 그래서 무엇을 넣을지가 최적화 전체에 영향을 줍니다.
+
+```cpp
+// 인라이닝: 부르는 자리에 불리는 함수의 몸통을 베껴 넣는다. 부르는 값은 사라지고,
+// 넣은 몸통은 부른 쪽의 상수와 만나 더 줄어들 수 있다. 무엇을 넣을지가 문제다.
+#include <cctype>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Instr { std::string op, dst; std::vector<std::string> args; };
+struct Block { std::string name; std::vector<Instr> code; };
+using Function = std::vector<Block>;
+
+bool number(const std::string& s) {
+    return std::isdigit(static_cast<unsigned char>(s[0])) || s[0] == '-';
+}
+void print(const Function& f) {
+    for (const Block& b : f) {
+        std::println("{}:", b.name);
+        for (const Instr& in : b.code) {
+            std::print("  {}{}", in.dst.empty() ? "" : in.dst + " = ", in.op);
+            for (std::size_t i = 0; i < in.args.size(); ++i)
+                std::print("{}{}", i ? ", " : " ", in.args[i]);
+            std::println("");
+        }
+    }
+}
+struct Func {
+    std::string name;
+    std::vector<std::string> params;
+    Function blocks;
+};
+
+std::size_t size_of(const Func& f) {
+    std::size_t n = 0;
+    for (const Block& b : f.blocks) n += b.code.size();
+    return n;
+}
+bool calls(const Func& f, const std::string& name) {
+    for (const Block& b : f.blocks)
+        for (const Instr& in : b.code)
+            if (in.op == "call" && in.args[0] == name) return true;
+    return false;
+}
+
+// caller의 블록 bi, 명령 ii에 있는 call 자리에 callee를 넣는다
+void inline_call(Func& caller, const Func& callee, std::size_t bi, std::size_t ii,
+                 int serial) {
+    std::string tag = "." + std::to_string(serial);
+    Instr call = caller.blocks[bi].code[ii];
+    std::map<std::string, std::string> rename;   // 불리는 쪽 이름 -> 넣은 뒤의 이름
+    for (std::size_t i = 0; i < callee.params.size(); ++i)
+        rename[callee.params[i]] = call.args[i + 1];         // 인자는 넘긴 값으로
+    for (const Block& b : callee.blocks) rename[b.name] = b.name + tag;
+    auto renamed = [&](const std::string& s) {
+        if (number(s)) return s;
+        auto it = rename.find(s);
+        return it != rename.end() ? it->second : s + tag;    // 나머지는 새 이름
+    };
+
+    Block rest{"after" + tag, {}};               // 부른 뒤의 명령은 새 블록으로
+    std::vector<Instr>& code = caller.blocks[bi].code;
+    rest.code.assign(code.begin() + long(ii) + 1, code.end());
+    code.erase(code.begin() + long(ii), code.end());
+    code.push_back({"jmp", "", {rename[callee.blocks[0].name]}});
+
+    std::vector<Block> body;
+    for (const Block& b : callee.blocks) {
+        Block copy{rename[b.name], {}};
+        for (const Instr& in : b.code) {
+            if (in.op == "ret") {                // 반환은 값을 넘기고 뒤로 간다
+                copy.code.push_back({"copy", call.dst, {renamed(in.args[0])}});
+                copy.code.push_back({"jmp", "", {rest.name}});
+                continue;
+            }
+            Instr out{in.op, in.dst.empty() ? "" : renamed(in.dst), {}};
+            for (const std::string& a : in.args) out.args.push_back(renamed(a));
+            copy.code.push_back(out);
+        }
+        body.push_back(copy);
+    }
+    body.push_back(rest);
+    caller.blocks.insert(caller.blocks.begin() + long(bi) + 1, body.begin(),
+                         body.end());
+}
+
+int main() {
+    Func clamp{"clamp", {"v", "hi"}, {
+        {"entry", {{"lt", "t", {"v", "hi"}}, {"br", "", {"t", "keep", "cut"}}}},
+        {"keep", {{"ret", "", {"v"}}}},
+        {"cut", {{"ret", "", {"hi"}}}},
+    }};
+    Func fib{"fib", {"n"}, {
+        {"entry", {{"lt", "t", {"n", "2"}}, {"br", "", {"t", "base", "more"}}}},
+        {"base", {{"ret", "", {"n"}}}},
+        {"more", {{"sub", "a", {"n", "1"}}, {"call", "x", {"fib", "a"}},
+                  {"sub", "b", {"n", "2"}}, {"call", "y", {"fib", "b"}},
+                  {"add", "r", {"x", "y"}}, {"ret", "", {"r"}}}},
+    }};
+    Func top{"top", {"x"}, {
+        {"entry", {{"call", "a", {"clamp", "x", "100"}},
+                   {"call", "b", {"fib", "a"}},
+                   {"ret", "", {"b"}}}},
+    }};
+    const std::size_t limit = 5;                 // 이보다 큰 함수는 넣지 않는다
+    std::vector<const Func*> all{&clamp, &fib};
+    int serial = 0;
+    for (std::size_t bi = 0; bi < top.blocks.size(); ++bi)
+        for (std::size_t ii = 0; ii < top.blocks[bi].code.size(); ++ii) {
+            const Instr& in = top.blocks[bi].code[ii];
+            if (in.op != "call") continue;
+            for (const Func* f : all) {
+                if (f->name != in.args[0]) continue;
+                bool recursive = calls(*f, f->name);
+                bool ok = !recursive && size_of(*f) <= limit;
+                std::println("{}: 명령 {}개{} -> {}", f->name, size_of(*f),
+                             recursive ? ", 자신을 부름" : "",
+                             ok ? "넣음" : "넣지 않음");
+                if (ok) inline_call(top, *f, bi, ii, ++serial);
+                break;
+            }
+        }
+    std::println("-- 넣은 뒤의 top");
+    print(top.blocks);
+}
+```
+
+```text
+clamp: 명령 4개 -> 넣음
+fib: 명령 9개, 자신을 부름 -> 넣지 않음
+-- 넣은 뒤의 top
+entry:
+  jmp entry.1
+entry.1:
+  t.1 = lt x, 100
+  br t.1, keep.1, cut.1
+keep.1:
+  a = copy x
+  jmp after.1
+cut.1:
+  a = copy 100
+  jmp after.1
+after.1:
+  b = call fib, a
+  ret b
+```
+
+- **몸통을 베끼며 이름을 바꾼다**: 불리는 함수의 블록과 값에 꼬리표를 붙입니다. 같은 함수를 두 번 넣어도, 부른 쪽에 같은 이름이 있어도 겹치지 않습니다
+- **인자는 넘긴 값으로 바꿔 쓴다**: `hi` 자리에 100이 들어가 `lt x, 100`이 됩니다. 부른 쪽의 상수가 몸통 안으로 들어온 것입니다
+- **부른 블록을 둘로 쪼갠다**: 부르기 앞의 명령은 원래 블록에 남고, 뒤의 명령은 새 블록 `after.1`로 갑니다. 그 사이에 몸통이 놓입니다
+- **반환은 대입과 분기가 된다**: 돌려주는 값을 부르기의 결과 이름에 넣고 뒤 블록으로 갑니다. 반환이 둘이어서 `a`에 대입이 두 번 생겼습니다. SSA 꼴이라면 뒤 블록에 phi를 둡니다([「SSA 만들기」](#/read/cpp-lang-impl/ir-ssa))
+- **크기로 고른다**: 예제의 기준은 명령 다섯 개입니다. `clamp`는 넷이어서 넣습니다
+- **자신을 부르는 함수는 넣지 않는다**: `fib`를 넣으면 넣은 몸통 안에 또 `fib`를 부르는 자리가 생깁니다. 끝이 없습니다
+
+## 실제 컴파일러에서는
+
+- **아래에서 위로**: LLVM의 인라이닝 패스는 부르는 관계의 아래쪽 함수부터 다룹니다. 패스 관리자에는 이를 위해 함수보다 큰 단위의 층이 따로 있습니다
+- **작은 함수**: GCC의 한 옵션은 몸통이 부르는 데 드는 코드보다 작은 함수를 넣습니다. 다른 옵션은 넣으라고 적지 않은 함수도 넣을 후보로 삼습니다. 둘 다 `-O2`부터 켜집니다
+- **크기를 재는 단위**: GCC에서 넣을 수 있는 함수의 크기 한도는 어셈블리 명령이 아닌 추상적인 명령의 수로 잽니다. 이 단위는 판마다 바뀔 수 있다고 문서는 적습니다
+- **끄기와 꼭 넣기**: 최적화하지 않을 때에는 넣지 않는 것이 기본입니다. 꼭 넣으라고 표시한 함수는 넣기를 꺼도 넣습니다
+- **자신을 부르는 꼴 가운데 하나**: 자신을 부르고 곧바로 돌려주는 꼴은 함수의 처음으로 돌아가는 루프로 바꾸는 패스가 LLVM에 있습니다
+
+## 정할 것
+
+- **한도의 값**: 넣을수록 부르는 값은 줄고 코드는 커집니다. 재어 보고 정합니다([「인라이닝, LTO, PGO」](#/read/cpp-advanced/perf-inline))
+- **자리마다 따로 볼지**: 상수를 넘기는 자리는 넣은 뒤에 많이 줄어듭니다. 함수의 크기만이 아닌 부르는 자리의 사정을 함께 봅니다
+- **넣는 차례**: 아래쪽 함수부터 넣고 줄인 다음 그 결과를 위쪽에 넣으면, 줄어든 크기로 판단할 수 있습니다
+- **다른 파일의 함수**: 몸통이 보여야 넣을 수 있습니다. 따로 컴파일하는 파일 사이에서는 몸통을 어떻게 건넬지 정해야 합니다([「모듈과 분리 컴파일」](#/read/cpp-lang-impl/feat-module))
+- **디버거에서 보이는 것**: 넣은 함수는 스택에 따로 나타나지 않습니다. 어느 줄이 어느 함수에서 왔는지를 적어 두어야 합니다([「디버그 정보」](#/read/cpp-lang-impl/tool-debuginfo))
+
+<Note>
+넣기 전과 뒤를 돌려 답을 견줍니다. 같은 함수를 한 블록에서 두 번 부르는 프로그램을 넣어 꼬리표가 겹치지 않는지를 봅니다. 반환이 여럿인 함수, 인자를 안에서 고치는 함수, 자신을 부르는 함수, 서로를 부르는 두 함수도 넣습니다. 넣은 뒤에는 검증기를 돌립니다([「찍어 보기와 검증기」](#/read/cpp-lang-impl/ir-verify)).
+</Note>
+
+## 정리
+
+- 인라이닝은 부르는 자리에 몸통을 베껴 넣는다. 이름을 바꾸고, 인자를 넘긴 값으로 바꿔 쓰고, 반환을 대입과 분기로 바꾼다
+- 이득의 대부분은 넣은 뒤에 다른 패스가 줄이는 데에서 나온다
+- 넣을지는 크기와 부르는 자리의 사정으로 정한다. 자신을 부르는 함수는 넣지 않는다
+
+## 참고 문서
+
+- [GCC 문서: Optimize Options(작은 함수 넣기, 크기의 단위, 끄기와 꼭 넣기)](https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html)
+- [LLVM's Analysis and Transform Passes(인라이닝 패스, 자신을 부르는 꼴을 루프로)](https://llvm.org/docs/Passes.html)
+- [LLVM 문서: Using the New Pass Manager(함수보다 큰 단위의 층)](https://llvm.org/docs/NewPassManager.html)

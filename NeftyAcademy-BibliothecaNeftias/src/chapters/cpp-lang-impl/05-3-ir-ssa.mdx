@@ -1,0 +1,188 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SSA 만들기: 이름마다 대입 한 번, 길이 만나는 곳의 phi, 거슬러 올라가며 읽기, 쓸모없는 phi 지우기';
+export const terms = ['mem2reg'];
+
+변수에 여러 번 대입할 수 있으면, 어느 곳에서 읽은 값이 어느 대입의 것인지를 따로 따져야 합니다. 대입할 때마다 새 이름을 주면 그 물음이 사라집니다. 이름 하나에 값 하나입니다. 이 꼴을 SSA라고 합니다. 예제는 앞 쪽의 함수를 이 꼴로 고쳐 씁니다.
+
+```cpp
+// SSA 만들기: 이름마다 대입을 한 번만 하게 고쳐 쓴다. 블록이 만나는 곳에서
+// "어느 길로 왔느냐에 따라 고르는" phi를 두고, 쓸모없는 phi는 지운다.
+#include <cctype>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Instr { std::string op, dst; std::vector<std::string> args; };
+struct Block {
+    std::string name;
+    std::vector<Instr> code;
+    std::vector<int> preds;
+};
+struct Phi { int block; std::string var, name; std::vector<std::string> args; };
+
+struct Ssa {
+    std::vector<Block> blocks;
+    std::vector<std::map<std::string, std::string>> current;     // 블록, 변수 -> 값
+    std::vector<Phi> phis;
+    std::map<std::string, std::string> replaced;  // 지운 phi -> 대신 쓸 값
+    std::map<std::string, int> versions;
+    std::vector<bool> filled;
+
+    std::string fresh(const std::string& var) {
+        return var + std::to_string(++versions[var]);
+    }
+    std::string canon(std::string v) const {     // 지워진 phi를 따라간다
+        while (replaced.contains(v)) v = replaced.at(v);
+        return v;
+    }
+    std::string read(const std::string& var, int b) {
+        if (std::isdigit(static_cast<unsigned char>(var[0]))) return var;
+        if (current[b].contains(var)) return current[b][var];
+        const std::vector<int>& preds = blocks[b].preds;
+        if (preds.empty()) return current[b][var] = var + "0";   // 함수의 인자
+        if (preds.size() == 1 && filled[preds[0]])   // 길이 하나면 거슬러 올라간다
+            return current[b][var] = read(var, preds[0]);
+        std::string name = fresh(var);           // 길이 여럿이면 phi를 둔다
+        std::size_t index = phis.size();
+        phis.push_back({b, var, name, {}});
+        current[b][var] = name;                  // 먼저 적어야 루프에서 안 돈다
+        for (int p : preds) {
+            if (!filled[p]) continue;            // 아직 안 본 블록은 뒤에 채운다
+            std::string value = read(var, p);    // read가 phis를 늘릴 수 있다
+            phis[index].args.push_back(value);
+        }
+        return name;
+    }
+    void build() {
+        current.resize(blocks.size());
+        filled.assign(blocks.size(), false);
+        for (std::size_t b = 0; b < blocks.size(); ++b) {
+            for (Instr& in : blocks[b].code) {
+                for (std::string& a : in.args)
+                    if (in.op != "jmp" && (in.op != "br" || &a == &in.args[0]))
+                        a = read(a, int(b));
+                if (!in.dst.empty()) in.dst = current[b][in.dst] = fresh(in.dst);
+            }
+            filled[b] = true;
+        }
+        for (std::size_t i = 0; i < phis.size(); ++i) {      // 비운 인자 채우기
+            std::vector<std::string> args;
+            Phi p = phis[i];                     // 복사: read가 phis를 늘릴 수 있다
+            for (int pred : blocks[p.block].preds)
+                args.push_back(read(p.var, pred));
+            phis[i].args = args;
+        }
+        for (bool changed = true; changed;) {    // 쓸모없는 phi를 지운다
+            changed = false;
+            for (Phi& p : phis) {
+                if (replaced.contains(p.name)) continue;
+                std::string same;
+                bool trivial = true;
+                for (const std::string& raw : p.args) {
+                    std::string a = canon(raw);
+                    if (a == p.name || a == same) continue;
+                    if (!same.empty()) trivial = false;
+                    same = a;
+                }
+                if (!trivial) continue;          // 자신 말고 값이 하나뿐인 phi
+                replaced[p.name] = same;
+                changed = true;
+            }
+        }
+    }
+    void print() const {
+        for (std::size_t b = 0; b < blocks.size(); ++b) {
+            std::println("{}:", blocks[b].name);
+            for (const Phi& p : phis) {
+                if (p.block != int(b) || replaced.contains(p.name)) continue;
+                std::print("  {} = phi", p.name);
+                for (std::size_t i = 0; i < p.args.size(); ++i)
+                    std::print("{} [{}: {}]", i ? "," : "",
+                               blocks[blocks[b].preds[i]].name, canon(p.args[i]));
+                std::println("");
+            }
+            for (const Instr& in : blocks[b].code) {
+                std::print("  {}{}", in.dst.empty() ? "" : in.dst + " = ", in.op);
+                for (std::size_t i = 0; i < in.args.size(); ++i)
+                    std::print("{}{}", i ? ", " : " ", canon(in.args[i]));
+                std::println("");
+            }
+        }
+    }
+};
+
+int main() {
+    Ssa f;                                       // 앞 쪽의 sum, 임시 변수는 줄였다
+    Instr jump{"jmp", "", {"head"}};
+    f.blocks = {
+        {"entry", {{"copy", "s", {"0"}}, {"copy", "i", {"0"}}, jump}, {}},
+        {"head",
+         {{"lt", "t", {"i", "n"}}, {"br", "", {"t", "body", "done"}}},
+         {0, 2}},
+        {"body", {{"add", "s", {"s", "i"}}, {"add", "i", {"i", "1"}}, jump}, {1}},
+        {"done", {{"ret", "", {"s"}}}, {1}},
+    };
+    f.build();
+    f.print();
+    std::println("만든 phi {}개, 지운 phi {}개", f.phis.size(), f.replaced.size());
+}
+```
+
+```text
+entry:
+  s1 = copy 0
+  i1 = copy 0
+  jmp head
+head:
+  i2 = phi [entry: i1], [body: i3]
+  s2 = phi [entry: s1], [body: s3]
+  t1 = lt i2, n0
+  br t1, body, done
+body:
+  s3 = add s2, i2
+  i3 = add i2, 1
+  jmp head
+done:
+  ret s2
+만든 phi 3개, 지운 phi 1개
+```
+
+- **대입마다 새 이름**: `s`는 `s1`, `s2`, `s3`이 됩니다. `s3 = add s2, i2`를 보면 어느 값을 더하는지가 이름에 있습니다
+- **길이 만나는 곳에 phi**: `head`에는 `entry`에서도 오고 `body`에서도 옵니다. `i2`는 처음 올 때에는 `i1`, 돌아올 때에는 `i3`입니다. 어느 길로 왔는지에 따라 고르는 것이 phi입니다
+- **읽을 때 거슬러 올라간다**: 블록 안에 대입이 있으면 그 이름을 씁니다. 없고 들어오는 길이 하나이면 그 블록에서 찾습니다. 그래서 `done`은 `s2`를 그대로 씁니다. 길이 여럿이면 phi를 둡니다
+- **phi의 이름을 먼저 적는다**: `head`의 `i`를 알려면 `body`의 `i`가 필요하고, `body`의 `i`는 `head`의 `i`에서 나옵니다. phi의 이름부터 표에 적어 두어야 이 고리에서 끝없이 돌지 않습니다
+- **아직 안 본 블록의 칸은 비워 둔다**: `head`를 볼 때 `body`는 아직 보지 않았습니다. 그 칸은 모든 블록을 본 뒤에 채웁니다
+- **쓸모없는 phi를 지운다**: `n`은 루프에서 바뀌지 않는데도 `head`에 phi가 생깁니다. 그 인자는 `n0`과 자기 자신뿐입니다. 그런 phi는 그 한 값으로 바꿔 씁니다. 셋을 만들어 하나를 지웠습니다
+
+## 실제 컴파일러에서는
+
+- **앞단이 직접 만들지 않아도 된다**: LLVM의 입문 글은 다른 길을 권합니다. 변수마다 함수의 첫 블록에서 스택의 칸을 잡고, 읽기는 그 칸에서 불러오기, 쓰기는 그 칸에 넣기로 냅니다. 메모리는 SSA 꼴이 아니어도 되기 때문입니다
+- **칸을 값으로 올리는 패스**: 그렇게 낸 칸을 SSA의 값으로 올리고 필요한 phi를 넣는 패스가 LLVM에 있습니다. 지배 경계를 되풀이해 구하는 알고리즘을 씁니다
+- **올릴 수 있는 칸**: 그 패스는 첫 블록에서 잡은 칸이고, 불러오기와 넣기에만 쓰이고, 주소가 다른 데로 새지 않는 것만 올립니다
+- **그 길을 권하는 까닭**: 같은 글은 셋을 듭니다. 검증된 방법이고, 빠르고, 변수의 주소가 필요한 디버그 정보와 잘 맞는다는 것입니다. Clang도 지역 변수를 이렇게 다룹니다
+- **첫 블록에는 phi가 없다**: LLVM에서 함수의 첫 블록은 들어오는 블록이 없으므로 phi를 둘 수 없습니다
+
+## 정할 것
+
+- **phi를 둘 자리를 구하는 법**: 예제는 읽으면서 필요한 곳에 둡니다. 대입이 있는 블록들의 지배 경계에 미리 두는 방법도 있습니다([「제어 흐름 그래프와 지배 관계」](#/read/cpp-lang-impl/ir-cfg))
+- **주소를 넘겨준 변수**: 다른 곳에서 고칠 수 있는 변수는 이름 하나에 값 하나가 될 수 없습니다. 메모리에 둡니다
+- **SSA에서 나오기**: 기계에는 phi가 없습니다. 들어오는 블록의 끝에 복사를 두는 것으로 바꿉니다([「레지스터 할당」](#/read/cpp-lang-impl/cg-regalloc))
+- **phi의 인자와 길을 잇는 법**: 예제는 들어오는 블록의 차례에 맞춰 늘어놓고, 찍을 때 블록의 이름을 붙입니다. 블록을 지우거나 더하는 패스가 이 짝을 깨뜨리기 쉽습니다([「찍어 보기와 검증기」](#/read/cpp-lang-impl/ir-verify))
+
+<Note>
+고치기 전과 뒤를 같은 입력으로 돌려 답을 견줍니다. phi를 돌리려면 인터프리터가 바로 앞에 있던 블록을 기억해야 합니다. `if` 안의 대입, 겹친 루프, 루프에서 바뀌지 않는 변수, 한쪽 갈래에서만 바뀌는 변수를 넣습니다. 마지막 둘은 쓸모없는 phi가 남지 않는지를 봅니다.
+</Note>
+
+## 정리
+
+- SSA에서는 이름마다 대입이 한 번이다. 읽는 곳의 이름이 어느 값인지를 말해 준다
+- 길이 만나는 곳에는 온 길에 따라 값을 고르는 phi를 둔다
+- 인자가 자신과 한 값뿐인 phi는 그 값으로 바꾸고 지운다
+
+## 참고 문서
+
+- [LLVM Tutorial: Kaleidoscope, Mutable Variables(스택의 칸으로 내고 패스로 올리기)](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl07.html)
+- [LLVM Language Reference Manual(첫 블록과 phi)](https://llvm.org/docs/LangRef.html)
+- [LLVM's Analysis and Transform Passes(칸을 값으로 올리는 패스)](https://llvm.org/docs/Passes.html)

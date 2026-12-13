@@ -1,0 +1,149 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '/proc에서 프로세스와 시스템의 상태를 읽는 법, /proc/sys와 sysctl로 커널 값을 바꾸는 법.';
+export const terms = ['procfs', 'sysctl', 'hidepid', 'swappiness'];
+
+`/proc`는 `/sys`보다 오래된 창입니다. 이름대로 프로세스를 들여다보려고 만든 곳인데, 세월이 가며 메모리, 인터럽트, 마운트 같은 시스템 전체의 정보도 여기 쌓였습니다. `top`, `free`, `ps`, `uptime`이 보여 주는 것은 모두 이곳의 글 파일을 읽어 다듬은 것입니다.
+
+## 프로세스마다 디렉터리 하나
+
+- **`/proc/숫자`**: 살아 있는 프로세스마다 PID를 이름으로 한 디렉터리가 있습니다. `ls /proc`에 보이는 숫자들이 지금 도는 프로세스의 전부입니다
+- **`/proc/self`**: 읽는 프로세스 자신의 디렉터리를 가리키는 링크입니다. 자기 PID를 몰라도 자기 정보를 읽을 수 있습니다
+- **안에 든 것**: `cmdline`은 실행할 때의 인자, `status`는 사람이 읽기 좋게 적은 상태, `stat`은 같은 것을 한 줄로 적은 것, `fd`는 열어 둔 파일들, `environ`은 환경 변수입니다
+- **다른 사람의 프로세스**: `/proc`를 `hidepid=2`로 붙이면 다른 사용자의 프로세스 디렉터리가 아예 보이지 않습니다. 여러 사람이 드나드는 장치에서 쓰는 옵션입니다
+
+[「전원에서 로그인까지의 사슬」](#/read/sbc-linux/boot-chain)의 예제가 `stat`에서 부모의 PID를 읽어 PID 1까지 올라갔습니다.
+
+## 시스템 전체의 파일들
+
+아래 예제는 파일 다섯에서 숫자 몇 개를 꺼냅니다.
+
+```c nocheck
+// What top, free and uptime show comes from text files under /proc.
+#define _DEFAULT_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <string.h>
+
+// Returns the number after "key:" in a "key:   value kB" file, or -1.
+static long field(const char *path, const char *key)
+{
+    char line[256];
+    long value = -1;
+    FILE *file = fopen(path, "r");
+    if (file == NULL)
+        return -1;
+    size_t length = strlen(key);
+    while (fgets(line, sizeof line, file) != NULL)
+        if (strncmp(line, key, length) == 0 && line[length] == ':') {
+            sscanf(line + length + 1, "%ld", &value);
+            break;
+        }
+    fclose(file);
+    return value;
+}
+
+int main(void)
+{
+    double up = 0, load1 = 0;
+    FILE *file = fopen("/proc/uptime", "r");
+    if (file == NULL || fscanf(file, "%lf", &up) != 1)
+        return 1;
+    fclose(file);
+    file = fopen("/proc/loadavg", "r");
+    if (file == NULL || fscanf(file, "%lf", &load1) != 1)
+        return 1;
+    fclose(file);
+
+    int processes = 0;
+    DIR *dir = opendir("/proc");
+    for (struct dirent *entry; (entry = readdir(dir)) != NULL;)
+        if (isdigit((unsigned char)entry->d_name[0]))
+            processes += 1;
+    closedir(dir);
+
+    printf("up          %.0f s\n", up);
+    printf("load (1min) %.2f\n", load1);
+    printf("processes   %d\n", processes);
+    printf("memory      %ld MB total, %ld MB available\n",
+           field("/proc/meminfo", "MemTotal") / 1024,
+           field("/proc/meminfo", "MemAvailable") / 1024);
+    printf("this one    %ld kB resident\n",
+           field("/proc/self/status", "VmRSS"));
+    return 0;
+}
+```
+
+```text
+up          1422 s
+load (1min) 0.02
+processes   71
+memory      8023 MB total, 7650 MB available
+this one    1856 kB resident
+```
+
+| 파일 | 담긴 것 |
+| --- | --- |
+| `/proc/uptime` | 켜진 뒤 흐른 초 |
+| `/proc/loadavg` | 1분, 5분, 15분 동안의 평균 부하 |
+| `/proc/meminfo` | 메모리의 쓰임새([「메모리: 얼마나 쓰고 있나」](#/read/sbc-linux/res-memory)) |
+| `/proc/cpuinfo` | 코어마다의 CPU 정보 |
+| `/proc/interrupts` | 인터럽트마다 코어별로 불린 횟수 |
+| `/proc/mounts` | 붙어 있는 파일 시스템 |
+| `/proc/cmdline` | 커널이 받은 명령줄 |
+
+- **크기가 0으로 보인다**: `ls -l /proc/meminfo`는 크기를 0으로 적습니다. 내용은 디스크에 있는 것이 아니라 읽는 순간 커널이 지어 냅니다
+- **한 번에 읽는다**: 여러 번에 나눠 읽으면 그 사이에 값이 바뀌어 앞뒤가 맞지 않을 수 있습니다. 넉넉한 버퍼로 한 번에 읽습니다
+- **줄을 찾아 읽는다**: 사람이 읽기 좋게 만든 파일이라 줄의 차례나 빈칸의 수를 믿을 수 없습니다. 예제의 `field`처럼 이름으로 줄을 찾습니다
+- **`kB`는 1024바이트다**: `meminfo`의 숫자에 붙은 단위입니다
+- **`/proc/interrupts`**: 핀이나 버스의 인터럽트가 실제로 들어오는지 볼 때 씁니다. 신호를 넣어도 숫자가 오르지 않으면 드라이버까지 닿지 않은 것입니다
+
+## /proc/sys와 sysctl
+
+`/proc/sys` 아래의 파일은 커널의 설정값입니다. 읽으면 지금 값이 나오고, 쓸 수 있는 파일에 쓰면 값이 바뀝니다. `sysctl`은 같은 파일을 점으로 이어 부르는 명령입니다.
+
+```sh
+#!/bin/bash
+# sysctl is another spelling of the files under /proc/sys.
+cat /proc/sys/kernel/ostype
+sysctl kernel.ostype
+cat /proc/sys/vm/swappiness
+sysctl -n vm.swappiness
+```
+
+```text
+Linux
+kernel.ostype = Linux
+60
+60
+```
+
+- **점과 빗금**: `kernel.ostype`은 `/proc/sys/kernel/ostype`입니다. 점을 빗금으로 바꾸면 파일 이름이 됩니다
+- **바꾸기**: `sudo sysctl -w vm.swappiness=10`이나 `echo 10 | sudo tee /proc/sys/vm/swappiness`입니다. 둘은 같은 일입니다
+- **다시 켜면 돌아간다**: 켤 때마다 넣으려면 `/etc/sysctl.d/`에 `.conf`로 끝나는 파일을 두고 `이름 = 값`을 한 줄에 하나씩 적습니다. 켜지는 초반에 `systemd-sysctl.service`가 읽어 넣습니다
+- **파일의 차례**: 여러 디렉터리의 파일이 이름 차례로 읽히고, 같은 값이 두 번 나오면 이름이 뒤인 파일이 이깁니다. 문서는 `/etc`의 파일 이름을 `60-`에서 `90-` 사이의 숫자로 시작하라고 권합니다
+- **아직 없는 값**: 어떤 값은 모듈이 실린 뒤에야 생깁니다. 켜지는 초반에는 그 파일이 없어 넣지 못하고 지나갑니다. 문서는 그 모듈이 실릴 때 값을 넣는 udev 규칙을 쓰라고 권합니다([「udev 규칙」](#/read/sbc-linux/dev-udev))
+
+## 보드에서 볼 만한 것
+
+- **`/proc/cpuinfo`의 끝**: 라즈베리파이에서는 끝에 보드의 판 번호와 일련번호, 모델 이름이 붙습니다
+- **`/proc/device-tree`**: 부트로더가 커널에 넘긴 디바이스 트리가 디렉터리로 펼쳐져 있습니다([「/proc/device-tree로 확인하기」](#/read/sbc-linux/dt-debug))
+- **`/proc/sys/kernel/panic`**: 커널이 멈춘 뒤 다시 켜기까지의 초입니다. 명령줄의 `panic=`과 같은 값입니다([「커널과 initramfs」](#/read/sbc-linux/boot-kernel))
+
+<Note>
+예제와 스크립트는 x86-64 리눅스 가상 머신(커널 6.18)에서 돌렸습니다. 출력의 숫자는 그 기계의 것이고 돌릴 때마다 달라집니다. 값을 바꾸는 명령은 돌리지 않았습니다. 라즈베리파이의 `/proc/cpuinfo`는 보지 못했습니다. 파일과 옵션의 뜻은 proc(5)와 sysctl.d(5)에서 옮겼습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이의 /proc/cpuinfo 끝의 줄 이름(Revision, Serial, Model), /proc/interrupts 에서 GPIO·I2C 줄이 보이는 모습 */}
+
+## 정리
+
+- `/proc`에는 프로세스마다 디렉터리가 하나씩 있고, 시스템 전체의 상태를 적은 글 파일들이 함께 있습니다
+- 파일은 읽는 순간 만들어집니다. 한 번에 읽고, 필요한 줄을 이름으로 찾습니다
+- `/proc/sys`는 커널의 설정값이고 `sysctl`이 같은 것을 다룹니다. 켤 때마다 넣을 값은 `/etc/sysctl.d/`에 적습니다
+
+## 참고 문서
+
+- [proc(5)](https://man7.org/linux/man-pages/man5/proc.5.html): 개요, hidepid, 파일마다의 매뉴얼 쪽 이름
+- [sysctl.d(5)](https://www.man7.org/linux/man-pages/man5/sysctl.d.5.html): 파일의 자리와 형식, 뒤늦게 생기는 값

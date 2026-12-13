@@ -1,0 +1,137 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '암호를 넘기지 않고 맡기기: 인가 코드의 길, 가로챈 코드를 막는 PKCE, 한 번만 쓰는 코드';
+export const terms = ['code_verifier', 'code_challenge'];
+
+사진 앱이 사용자의 클라우드 저장소에서 사진을 읽으려 합니다. 가장 쉬운 길은 사용자에게 저장소의 암호를 묻는 것이고, 가장 나쁜 길입니다. 앱이 암호를 알게 되고, 그 암호로 무엇이든 할 수 있으며, 거둬들일 방법이 암호를 바꾸는 것뿐입니다. OAuth 2는 이것을 피합니다. 사용자는 저장소 쪽의 화면에서 로그인하고 허락하며, 앱은 암호 대신 쓸 수 있는 일과 기한이 정해진 표를 받습니다. 그 표를 받는 길 가운데 지금 권하는 것이 인가 코드와 PKCE입니다.
+
+```cpp pkg=openssl
+// OAuth 2의 인가 코드 흐름과 PKCE: 코드를 가로챈 사람은 표로 바꾸지 못한다.
+#include <openssl/evp.h>
+#include <algorithm>
+#include <map>
+#include <print>
+#include <string>
+#include <string_view>
+
+using uchar = unsigned char;
+const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                         "0123456789-_";
+
+std::string b64url(std::string_view in) {
+    std::string out;
+    for (std::size_t i = 0; i < in.size(); i += 3) {
+        unsigned v = 0;
+        std::size_t n = std::min<std::size_t>(3, in.size() - i);
+        for (std::size_t k = 0; k < 3; ++k)
+            v = v << 8 | (k < n ? uchar(in[i + k]) : 0);
+        for (std::size_t k = 0; k <= n; ++k)
+            out += kAlphabet[v >> (18 - 6 * k) & 63];
+    }
+    return out;
+}
+
+std::string challenge_of(std::string_view verifier) {    // SHA-256을 base64url로
+    uchar digest[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    EVP_Digest(verifier.data(), verifier.size(), digest, &n, EVP_sha256(), nullptr);
+    return b64url({reinterpret_cast<char*>(digest), n});
+}
+
+class AuthServer {
+    struct Grant { std::string client, redirect, challenge; };
+    std::map<std::string, Grant> codes_;         // 한 번 쓰면 지우는 인가 코드
+
+public:
+    // 사용자가 로그인하고 허락하면, 코드를 만들어 돌려보낼 주소에 붙여 준다
+    std::string authorize(const std::string& client, const std::string& redirect,
+                          const std::string& challenge) {
+        std::string code = "code-" + std::to_string(codes_.size() + 1);
+        codes_[code] = {client, redirect, challenge};
+        return code;
+    }
+    // 코드를 표로 바꾼다. 코드를 요청한 바로 그 앱인지를 verifier로 확인한다
+    std::string token(const std::string& code, const std::string& client,
+                      const std::string& redirect, const std::string& verifier) {
+        auto it = codes_.find(code);
+        if (it == codes_.end()) return "거절: 없는 코드이거나 이미 쓴 코드";
+        Grant g = it->second;
+        codes_.erase(it);                        // 맞든 틀리든 한 번만 쓸 수 있다
+        if (g.client != client || g.redirect != redirect)
+            return "거절: 다른 클라이언트";
+        if (challenge_of(verifier) != g.challenge) return "거절: verifier가 다름";
+        return "접근 표를 내줌";
+    }
+};
+
+int main() {
+    const std::string verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const std::string challenge = challenge_of(verifier);
+    std::println("verifier:  {}", verifier);
+    std::println("challenge: {}", challenge);
+
+    AuthServer server;
+    const std::string app = "photo-app", back = "com.example.photo:/callback";
+    const std::string state = "x7Qp";            // 요청마다 새로 만들어 기억해 둔다
+
+    std::string code = server.authorize(app, back, challenge);
+    std::println("돌아온 주소: {}?code={}&state={}", back, code, state);
+    std::string stolen = server.token(code, app, back, "guess");
+    std::println("가로챈 쪽이 코드만 들고: {}", stolen);
+    std::println("진짜 앱이 그 뒤에: {}", server.token(code, app, back, verifier));
+
+    code = server.authorize(app, back, challenge);
+    std::println("진짜 앱이 먼저: {}", server.token(code, app, back, verifier));
+    std::string again = server.token(code, app, back, verifier);
+    std::println("같은 코드를 한 번 더: {}", again);
+}
+```
+
+```text
+verifier:  dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+challenge: E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+돌아온 주소: com.example.photo:/callback?code=code-1&state=x7Qp
+가로챈 쪽이 코드만 들고: 거절: verifier가 다름
+진짜 앱이 그 뒤에: 거절: 없는 코드이거나 이미 쓴 코드
+진짜 앱이 먼저: 접근 표를 내줌
+같은 코드를 한 번 더: 거절: 없는 코드이거나 이미 쓴 코드
+```
+
+- **앱은 먼저 해시만 보낸다**: 앱이 무작위 글 `code_verifier`를 만들고, 그것의 SHA-256인 `code_challenge`만 인가 요청에 싣습니다. 인가 서버는 코드를 내주며 그 값을 함께 적어 둡니다
+- **코드는 주소에 실려 돌아온다**: 사용자가 허락하면 브라우저가 앱이 등록해 둔 주소를 엽니다. 코드는 그 주소의 뒤에 붙어 있습니다. 예제의 주소는 전화기의 앱이 쓰는 꼴이고, 같은 꼴을 등록한 다른 앱이 그것을 받을 수 있습니다
+- **`state`로 내 요청의 답인지 본다**: 앱은 요청마다 새 값을 만들어 보내고, 돌아온 값이 그것과 같은지 확인합니다. 다르면 남이 시작한 흐름이므로 버립니다
+- **코드만으로는 표를 못 받는다**: 코드를 가로챈 쪽은 `code_verifier`를 모릅니다. 아무 값이나 넣자 거절됐습니다
+- **코드는 한 번만 쓴다**: 틀린 시도에도 코드는 지워집니다. 뒤에 온 진짜 앱도 거절됐고, 그것으로 누가 끼어들었다는 것을 압니다. 제대로 표를 받은 뒤 같은 코드를 다시 내도 거절됩니다
+
+## 문서가 말하는 것
+
+- **막으려는 공격**: PKCE를 정한 RFC 7636은 같은 기기에 깔린 나쁜 앱이 진짜 앱과 같은 주소 방식을 등록해 두고, 돌아오는 코드를 가로채 표로 바꾸는 경우를 듭니다
+- **값의 규칙**: 같은 문서에서 `code_verifier`는 43자에서 128자의 무작위 글이고, `code_challenge`는 그것의 SHA-256을 base64url로 적은 것입니다. 위 예제의 두 값은 그 문서의 부록에 실린 예와 같습니다. 서버는 표를 내주기 전에 받은 값을 같은 방법으로 바꿔 적어 둔 것과 견줍니다
+- **지금의 권고**: OAuth 2의 보안 권고를 모은 RFC 9700은 앱 안에 비밀을 둘 수 없는 클라이언트에게 PKCE를 반드시 쓰게 하고, 비밀을 가진 클라이언트에게도 권합니다
+- **돌려보낼 주소**: 같은 문서에서 인가 서버는 돌려보낼 주소를 미리 등록된 것과 글자 그대로 견줘야 합니다
+- **쓰지 말라는 길**: 표를 주소에 바로 실어 돌려주는 흐름은 쓰지 않는 쪽으로 권하고, 앱이 사용자의 암호를 직접 받아 넘기는 흐름은 쓰면 안 된다고 적습니다
+- **표를 좁게**: 접근 표는 쓸 수 있는 서버와 할 수 있는 일을 필요한 만큼으로 좁히라고 합니다
+
+## 정할 것
+
+- **우리 서버의 자리**: 남의 인가 서버에 로그인을 맡기는 클라이언트일 수도, 표를 받아 확인하는 자원 서버일 수도 있습니다. 인가 서버 자체는 직접 만들지 않고 이미 있는 것을 씁니다
+- **받은 표의 확인**: 서명과 기한만이 아니라, 이 표가 우리 서버에 쓰라고 내준 것인지와 지금 하려는 일이 그 범위 안인지를 봅니다([「세션과 JWT」](#/read/cpp-service-server/auth-session))
+- **비밀을 둘 수 있는 곳**: 전화기의 앱과 브라우저의 스크립트에는 비밀을 숨길 수 없습니다. 클라이언트의 비밀은 서버에만 둡니다([「비밀 관리」](#/read/cpp-service-server/auth-secrets))
+- **오래 가는 표**: 새 접근 표를 받는 데 쓰는 표는 훔쳤을 때의 값이 큽니다. 쓸 때마다 새것으로 바꿔 주고, 옛것이 다시 오면 훔친 것으로 봅니다
+- **누구인지는 다른 물음**: OAuth 2가 주는 것은 이 앱이 이 일을 해도 된다는 허락입니다. 그 사람이 누구인지를 알려 주는 일은 그 위에 얹은 규격이 맡습니다
+- **기록에 남기지 않는다**: 코드와 표가 실린 주소나 헤더를 그대로 기록하지 않습니다([「구조화 로그」](#/read/cpp-service-server/obs-logs))
+
+<Note>
+이 흐름의 시험은 차례를 어기는 쪽으로 합니다. `state`가 다른 답, 다른 `code_verifier`, 이미 쓴 코드, 등록하지 않은 돌려보낼 주소, 기한이 지난 코드를 넣어 모두 거절되는지 봅니다. 클라이언트 쪽은 인가 서버가 느리거나 오류를 낼 때를 시험합니다. 로그인이 남의 서비스에 기대면 그 서비스의 장애가 우리의 로그인 장애가 됩니다([「타임아웃, 재시도, 서킷 브레이커」](#/read/cpp-service-server/srel-timeouts)).
+</Note>
+
+## 정리
+
+- OAuth 2에서 앱은 사용자의 암호를 받지 않는다. 사용자가 인가 서버에서 허락하면 앱은 코드를 받고, 그것을 표로 바꾼다
+- PKCE는 코드를 요청한 앱만이 그것을 표로 바꿀 수 있게 한다. 코드는 한 번만 쓸 수 있다
+- 받은 표는 누구에게 쓰라고 내준 것인지와 범위까지 확인한다. 인가 서버는 직접 만들지 않는다
+
+## 참고 문서
+
+- [RFC 7636: Proof Key for Code Exchange(막으려는 공격, 값의 규칙, 부록의 예)](https://www.rfc-editor.org/rfc/rfc7636)
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security(지금의 권고와 쓰지 말라는 흐름)](https://www.rfc-editor.org/rfc/rfc9700)

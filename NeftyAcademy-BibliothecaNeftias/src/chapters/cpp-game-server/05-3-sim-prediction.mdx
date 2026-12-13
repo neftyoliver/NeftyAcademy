@@ -1,0 +1,115 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '내 캐릭터를 기다리지 않고 움직이기: 예측, 서버의 답이 왔을 때 뒤로 튀는 문제, 번호로 맞춰 다시 얹기';
+export const terms = [];
+
+서버가 판정한다면 내 입력의 결과는 서버를 다녀와야 알 수 있습니다. 왕복에 200ms가 걸리면 키를 누르고 200ms 뒤에 캐릭터가 움직입니다. 그 느낌으로는 액션 게임을 할 수 없습니다. 그래서 클라이언트는 서버의 답을 기다리지 않고 자기 캐릭터를 먼저 움직입니다. 서버가 같은 규칙으로 계산하니 대개 같은 답이 올 것이기 때문입니다. 어려운 것은 그 답이 왔을 때입니다. 답은 늘 과거의 것입니다.
+
+```cpp
+// 내 캐릭터를 언제 움직일까: 서버를 기다리기, 먼저 움직이기, 움직이고 맞춰 보기
+#include <deque>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+constexpr int kDelay = 2;                        // 한쪽으로 가는 데 2틱
+struct Input { int seq, dx; };
+struct Update { int x, last_seq; };              // 위치와, 처리한 마지막 입력
+
+enum class Mode { wait, predict, reconcile };
+struct Trace { std::vector<int> shown; int jumps_back = 0; };
+
+Trace play(Mode mode, int wall) {
+    std::map<int, Input> to_server;              // 닿을 틱 -> 입력
+    std::map<int, Update> to_client;
+    std::deque<Input> pending;                   // 서버의 답을 아직 못 받은 입력
+    int server_x = 0, client_x = 0;
+    Trace trace;
+    for (int tick = 0; tick < 16; ++tick) {
+        if (auto it = to_server.find(tick); it != to_server.end()) {
+            int next = server_x + it->second.dx;
+            if (next <= wall) server_x = next;   // 벽은 서버만 안다
+            to_client[tick + kDelay] = {server_x, it->second.seq};
+        }
+        int before = client_x;
+        if (auto it = to_client.find(tick); it != to_client.end()) {
+            client_x = it->second.x;             // 서버가 말한 위치가 기준이다
+            while (!pending.empty() && pending.front().seq <= it->second.last_seq)
+                pending.pop_front();
+            if (mode == Mode::reconcile)         // 답이 없는 입력을 다시 얹는다
+                for (const Input& in : pending) client_x += in.dx;
+        }
+        if (tick < 10) {                         // 10틱 동안 오른쪽을 누른다
+            Input in{tick, 1};
+            to_server[tick + kDelay] = in;
+            pending.push_back(in);
+            if (mode != Mode::wait) client_x += in.dx;   // 기다리지 않는다
+        }
+        if (client_x < before) ++trace.jumps_back;
+        trace.shown.push_back(client_x);
+    }
+    return trace;
+}
+
+void show(const char* what, const Trace& t) {
+    std::string line;
+    for (int x : t.shown) line += std::format("{:>3}", x);
+    std::println("{}{}  뒤로 {}번", what, line, t.jumps_back);
+}
+
+int main() {
+    std::println("화면의 x, 틱 0부터 15까지");
+    show("서버를 기다림:  ", play(Mode::wait, 99));
+    show("먼저 움직임:    ", play(Mode::predict, 99));
+    show("움직이고 맞춤:  ", play(Mode::reconcile, 99));
+    std::println("x=6에 클라이언트가 모르는 벽이 있을 때");
+    show("움직이고 맞춤:  ", play(Mode::reconcile, 6));
+}
+```
+
+```text
+화면의 x, 틱 0부터 15까지
+서버를 기다림:    0  0  0  0  1  2  3  4  5  6  7  8  9 10 10 10  뒤로 0번
+먼저 움직임:      1  2  3  4  2  3  4  5  6  7  7  8  9 10 10 10  뒤로 1번
+움직이고 맞춤:    1  2  3  4  5  6  7  8  9 10 10 10 10 10 10 10  뒤로 0번
+x=6에 클라이언트가 모르는 벽이 있을 때
+움직이고 맞춤:    1  2  3  4  5  6  7  8  9 10  9  8  7  6  6  6  뒤로 4번
+```
+
+- **서버를 기다리면 늦다**: 틱 0에 누른 키가 틱 4에야 화면에 나옵니다. 가는 데 2틱, 오는 데 2틱입니다
+- **먼저 움직이기만 하면 뒤로 튄다**: 틱 3까지는 4에 가 있습니다. 틱 4에 서버의 첫 답이 왔는데, 그것은 입력 하나만 처리한 x=1입니다. 그대로 받아들이면 캐릭터가 뒤로 끌려갑니다. 그 뒤로도 화면은 서버의 답에 방금 누른 것 하나만 얹은 값이라, 기다릴 때와 거의 같은 만큼 늦습니다
+- **답 위에 남은 입력을 다시 얹는다**: 입력마다 번호를 붙여 보내고, 서버는 답에 "몇 번까지 처리했다"를 적습니다. 클라이언트는 답의 위치를 받아들이고, 아직 답이 없는 입력들을 그 위에 다시 실행합니다. 서버가 1번까지 처리한 x=1을 말하면 2, 3, 4번을 다시 얹어 4가 됩니다. 뒤로 튄 횟수가 0입니다
+- **예측이 틀리면 고쳐진다**: 서버만 아는 벽이 x=6에 있습니다. 클라이언트는 10까지 가 버렸다가 서버의 답이 올 때마다 한 칸씩 끌려와 6에 섭니다. 이긴 것은 서버의 답입니다. 예측은 화면을 위한 것이고 판정이 아닙니다
+
+## 문서가 말하는 것
+
+- **기다리는 구조의 문제**: Gabriel Gambetta의 글은 입력이 서버에 갔다가 돌아와야 화면이 바뀌는 구조에서는 회선이 멀수록 게임이 둔하게 느껴진다고 적습니다
+- **예측해도 권위는 서버에**: 같은 글은 클라이언트가 입력을 보내면서 곧바로 자기 쪽에 적용한다고 설명합니다. 클라이언트를 고쳐도 바뀌는 것은 그 사람의 화면뿐이고 함께 보는 상태는 바뀌지 않습니다
+- **글의 예**: 지연이 250ms일 때 오른쪽을 두 번 누르면 클라이언트는 12에 가 있는데 서버의 답은 11입니다. 받아들이면 뒤로 갔다가, 다음 답에서 다시 앞으로 갑니다
+- **맞추는 차례**: 답이 오면 위치를 서버가 말한 값으로 놓고, 서버가 이미 처리한 입력을 버리고, 남은 입력을 그 위에 다시 적용합니다. 예제의 `reconcile`이 이 세 줄입니다
+- **지난 상태와 입력을 지니고 있기**: Glenn Fiedler의 글은 클라이언트가 최근의 상태와 입력을 고리 모양 버퍼에 지니고 있다가, 답이 오면 그 자리부터 지금까지를 다시 돌린다고 적습니다. 두 쪽의 계산이 같으면 고칠 일은 드물고, 남에게 맞는 것처럼 밖에서 온 일이 있을 때에 생깁니다
+
+## 정할 것
+
+- **같은 코드로 계산한다**: 예측이 맞으려면 클라이언트와 서버가 이동을 같은 규칙, 같은 걸음으로 계산해야 합니다. 이동 코드를 양쪽이 함께 쓰는 한 벌로 둡니다([「틱 루프」](#/read/cpp-game-server/sim-tick))
+- **무엇을 예측하나**: 자기 이동은 예측합니다. 남의 이동은 예측하지 않고 받은 것을 늦게 이어 그립니다. 문을 여는 것, 총을 쏘는 것처럼 결과가 남에게 달린 일은 효과만 먼저 보여 주고 결과는 기다립니다([「스냅샷과 델타」](#/read/cpp-game-server/sim-snapshot))
+- **틀렸을 때 어떻게 보여 주나**: 한 번에 옮기면 순간 이동으로 보입니다. 작은 차이는 몇 프레임에 걸쳐 따라가게 하고 큰 차이는 바로 옮깁니다
+- **쌓이는 입력의 한도**: 답이 오래 없으면 다시 얹을 입력이 쌓입니다. 한도를 넘으면 예측을 멈추고 서버를 기다립니다
+- **서버는 입력을 몇 번 믿나**: 클라이언트가 입력을 1초에 60개라고 해 놓고 100개를 보내면 그만큼 빨리 움직입니다. 서버는 틱마다 받아 주는 입력의 수를 셉니다([「패킷 검증」](#/read/cpp-game-server/gsec-validate))
+- **입력을 잃었을 때**: 입력은 꾸러미 하나에 최근 몇 개를 겹쳐 실어 하나를 잃어도 다음 꾸러미로 닿게 합니다([「믿을 수 있는 UDP」](#/read/cpp-game-server/proto-reliable))
+
+<Note>
+예측은 지연이 없는 개발 환경에서는 켜든 끄든 똑같이 보입니다. 이 예제처럼 지연을 넣고 화면의 위치를 틱마다 적어 보면, 뒤로 가는 칸이 있는지를 눈이 아니라 숫자로 볼 수 있습니다. 디버깅용으로는 서버가 말한 위치와 예측한 위치의 차이를 화면에 그려 둡니다. 가만히 걷는데 차이가 자주 생기면 양쪽의 이동 계산이 어딘가 다른 것입니다.
+</Note>
+
+## 정리
+
+- 클라이언트는 자기 캐릭터를 서버의 답을 기다리지 않고 움직인다. 판정은 여전히 서버가 한다
+- 서버의 답은 과거의 것이다. 입력에 번호를 붙이고, 답의 위치 위에 아직 처리되지 않은 입력을 다시 얹어야 뒤로 튀지 않는다
+- 예측과 서버의 답이 다르면 서버의 답이 이긴다. 그 차이를 줄이려면 양쪽이 같은 코드로 계산한다
+
+## 참고 문서
+
+- [Gabriel Gambetta: Client-Side Prediction and Server Reconciliation(기다리는 구조의 문제, 예측, 뒤로 튀는 예, 맞추는 차례)](https://www.gabrielgambetta.com/client-side-prediction-server-reconciliation.html)
+- [Gaffer On Games: What Every Programmer Needs To Know About Game Networking(지난 상태와 입력을 지니고 다시 돌리기)](https://gafferongames.com/post/what_every_programmer_needs_to_know_about_game_networking/)

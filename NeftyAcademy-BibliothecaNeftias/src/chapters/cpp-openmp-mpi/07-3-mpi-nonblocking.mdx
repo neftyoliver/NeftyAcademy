@@ -1,0 +1,111 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '논블로킹 통신: Isend와 Irecv, 요청과 Waitall, 기다리는 동안 계산하기, 끝나기 전의 버퍼';
+export const terms = [];
+
+`MPI_Send`와 `MPI_Recv`는 끝날 때까지 돌아오지 않습니다. 논블로킹 판인 `MPI_Isend`와 `MPI_Irecv`는 통신을 시작만 하고 바로 돌아오며, 요청 하나를 돌려줍니다. 그 사이에 다른 일을 하다가 결과가 필요한 곳에서 요청이 끝나기를 기다립니다. 보내고 받는 차례를 따질 필요가 없어지고, 통신하는 동안 계산할 수 있습니다.
+
+```cpp mpi=4
+// 논블로킹 통신: 보내기와 받기를 시작만 해 두고 다른 일을 한 뒤 끝나기를 기다린다.
+// 끝나기 전에는 보낼 버퍼를 고치거나 받을 버퍼를 읽으면 안 된다.
+// 실행: mpirun -n 4 ./a.out
+#include <mpi.h>
+#include <numeric>
+#include <print>
+#include <vector>
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // 프로세스마다 칸 8개. 양 끝의 칸을 이웃에게 보내고 이웃의 끝 칸을 받는다
+    const int n = 8;
+    std::vector<double> cells(n);
+    for (int i = 0; i < n; ++i) cells[i] = rank * n + i;
+    int left = (rank + size - 1) % size, right = (rank + 1) % size;
+    double from_left = -1, from_right = -1;
+    MPI_Request requests[4];
+    MPI_Irecv(&from_left, 1, MPI_DOUBLE, left, 0, MPI_COMM_WORLD, &requests[0]);
+    MPI_Irecv(&from_right, 1, MPI_DOUBLE, right, 1, MPI_COMM_WORLD,
+              &requests[1]);
+    MPI_Isend(&cells[n - 1], 1, MPI_DOUBLE, right, 0, MPI_COMM_WORLD,
+              &requests[2]);
+    MPI_Isend(&cells[0], 1, MPI_DOUBLE, left, 1, MPI_COMM_WORLD, &requests[3]);
+
+    // 기다리는 동안 이웃이 필요 없는 안쪽 칸을 계산한다
+    std::vector<double> smooth(n);
+    for (int i = 1; i < n - 1; ++i)
+        smooth[i] = (cells[i - 1] + cells[i] + cells[i + 1]) / 3;
+
+    MPI_Waitall(4, requests, MPI_STATUSES_IGNORE);
+    bool cleared = requests[0] == MPI_REQUEST_NULL;   // 끝난 요청은 비워진다
+    // 이제 받은 값을 읽어 양 끝 칸을 계산한다
+    smooth[0] = (from_left + cells[0] + cells[1]) / 3;
+    smooth[n - 1] = (cells[n - 2] + cells[n - 1] + from_right) / 3;
+
+    double local = std::accumulate(smooth.begin(), smooth.end(), 0.0);
+    double total = 0;
+    MPI_Reduce(&local, &total, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double ends[2] = {smooth[0], smooth[n - 1]};
+    std::vector<double> all(2 * size);
+    MPI_Gather(ends, 2, MPI_DOUBLE, all.data(), 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    if (rank == 0) {
+        std::println("끝난 요청이 비워졌나: {}", cleared ? "예" : "아니오");
+        for (int r = 0; r < size; ++r)
+            std::println("  랭크 {}의 양 끝: {:.3f} {:.3f}", r, all[2 * r],
+                         all[2 * r + 1]);
+        std::println("모든 칸의 합: {:.3f}, 처음 칸들의 합: {}", total,
+                     size * n * (size * n - 1) / 2);
+    }
+    MPI_Finalize();
+}
+```
+
+```text
+끝난 요청이 비워졌나: 예
+  랭크 0의 양 끝: 10.667 7.000
+  랭크 1의 양 끝: 8.000 15.000
+  랭크 2의 양 끝: 16.000 23.000
+  랭크 3의 양 끝: 24.000 20.333
+모든 칸의 합: 496.000, 처음 칸들의 합: 496
+```
+
+- **양쪽 이웃과 맞바꾸기**: 프로세스마다 칸 여덟이 있고, 양 끝 칸을 이웃에게 보내고 이웃의 끝 칸을 받습니다. 받기 둘과 보내기 둘을 모두 먼저 시작해 두었으므로 차례 때문에 멈출 일이 없습니다
+- **꼬리표로 방향 나누기**: 오른쪽으로 가는 값은 꼬리표 0, 왼쪽으로 가는 값은 1입니다. 프로세스가 둘뿐이면 왼쪽 이웃과 오른쪽 이웃이 같아서, 꼬리표가 없으면 두 값을 가려낼 수 없습니다
+- **기다리는 동안**: 이웃의 값이 필요 없는 안쪽 칸 여섯을 먼저 계산합니다. 통신이 계산과 겹칠 수 있는 자리입니다
+- **Waitall**: 요청 넷이 모두 끝날 때까지 기다립니다. 끝난 요청은 `MPI_REQUEST_NULL`로 비워집니다
+- **그 뒤에 읽기**: `from_left`와 `from_right`는 기다린 뒤에야 읽습니다. 보낸 칸도 기다리기 전에는 고치지 않습니다
+- **확인**: 고리 모양이라 세 칸의 평균을 모두 더해도 처음 합과 같습니다. 496으로 같습니다
+
+## 문서가 말하는 것
+
+- **왜 쓰나**: MPI 명세는 논블로킹 통신이 보내기와 받기의 짝을 일일이 맞춰 차례를 정하지 않아도 멈추지 않게 해 주고, 통신을 다른 통신이나 계산과 겹칠 수 있게 해 준다고 적습니다. 다만 구현이 실제로 겹쳐 주는지는 보장하지 않습니다
+- **시작과 끝**: 보내기를 시작하는 호출은 데이터가 버퍼를 떠나기 전에 돌아올 수 있고, 끝났는지는 따로 확인합니다. 받기도 같습니다
+- **Wait와 Test**: `MPI_Wait`는 끝날 때까지 기다리고, `MPI_Test`는 기다리지 않고 끝났는지만 알려 줍니다. 끝난 요청은 비워집니다
+- **보내기가 끝났다는 뜻**: 보낼 버퍼를 다시 써도 된다는 뜻일 뿐, 상대가 받았다는 뜻은 아닙니다. 통신 계층이 버퍼에 담아 두었을 수 있습니다
+- **받기가 끝났다는 뜻**: 받을 버퍼에 메시지가 들어와 읽어도 된다는 뜻입니다
+- **섞어 쓰기**: 논블로킹으로 보낸 메시지를 블로킹으로 받을 수 있고, 그 반대도 됩니다
+
+## 정할 것
+
+- **요청을 잃지 않기**: 시작한 통신은 모두 기다리거나 시험해 끝내야 합니다. 요청을 배열에 모아 한 번에 기다립니다
+- **겹치기를 바랄 때**: 구현에 따라 기다리는 호출 안에서만 통신이 나아가기도 합니다. 계산 중간에 `MPI_Test`를 불러 주면 나아갑니다. 실제로 겹쳤는지는 재어 봐야 압니다([「프로파일러」](#/read/cpp-openmp-mpi/hperf-profilers))
+- **버퍼의 수명**: 지역 변수를 보내고 함수에서 빠져나가면 안 됩니다. 기다릴 때까지 살아 있어야 합니다
+- **경계 칸에 쓰기**: 이 꼴은 영역을 나눈 계산에서 경계를 주고받는 일 그대로입니다([「고스트 셀 교환」](#/read/cpp-openmp-mpi/mpi-ghost))
+
+<Note>
+`MPI_Waitall` 앞에서 `from_left`를 읽게 바꿔 봅니다. -1이 나오기도 하고 이웃의 값이 나오기도 합니다. 맞는 값이 나올 때가 있어서 이런 잘못은 잘 드러나지 않습니다. 프로세스를 2개와 3개로 바꿔 돌려 합이 처음 합과 같은지 봅니다. 2개일 때 꼬리표를 둘 다 0으로 바꾸면 양 끝 값이 뒤바뀔 수 있습니다.
+</Note>
+
+## 정리
+
+- 논블로킹 호출은 통신을 시작만 하고 요청을 돌려준다
+- 요청이 끝나기 전에는 보낼 버퍼를 고치거나 받을 버퍼를 읽지 않는다
+- 이웃이 필요 없는 계산을 기다리는 동안 하면 통신과 계산이 겹칠 수 있다
+
+## 참고 문서
+
+- [MPI 5.0 명세: Nonblocking Communication(왜 쓰나, 시작과 끝)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node73.htm)
+- [MPI 5.0 명세: Communication Completion(Wait와 Test, 끝났다는 뜻)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node76.htm)

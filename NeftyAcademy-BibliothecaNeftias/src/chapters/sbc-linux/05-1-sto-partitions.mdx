@@ -1,0 +1,173 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SD카드 한 장이 파티션과 파일 시스템으로 나뉘는 방식, 파티션 늘리기, 켤 때 붙이는 fstab.';
+export const terms = ['PARTUUID', 'losetup', 'resize2fs', 'fstab'];
+
+SD카드도 NVMe도 커널에는 번호가 붙은 512바이트 칸들이 죽 늘어선 블록 장치 하나입니다. 그 위에 파티션 표가 구역을 나누고, 구역마다 파일 시스템이 파일과 디렉터리를 만들어 냅니다. 카드 이미지를 굽고 나면 잊고 지내는 층이지만, 저장 공간을 늘리거나 장치를 읽기 전용으로 만들려면 여기를 알아야 합니다.
+
+## 파티션 표 읽기
+
+표는 장치의 맨 첫 칸에 있습니다. 아래 예제는 그 512바이트를 읽어 풀어 적습니다.
+
+```c nocheck
+// Prints the partition table in the first sector of a disk or disk image.
+// The MBR keeps four 16-byte entries at byte 446 and ends in 0x55 0xaa.
+//   ./readmbr card.img        sudo ./readmbr /dev/mmcblk0
+#include <stdint.h>
+#include <stdio.h>
+
+static uint32_t le32(const unsigned char *p)   // stored least significant first
+{
+    return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static const char *type_name(unsigned type)
+{
+    switch (type) {
+    case 0x0c: return "FAT32";
+    case 0x83: return "Linux";
+    case 0x82: return "Linux swap";
+    case 0xee: return "GPT protective";
+    default:   return "other";
+    }
+}
+
+int main(int argc, char **argv)
+{
+    unsigned char sector[512];
+    FILE *file = argc == 2 ? fopen(argv[1], "rb") : NULL;
+    if (file == NULL || fread(sector, 1, sizeof sector, file) != sizeof sector) {
+        fprintf(stderr, "usage: %s <disk or image>\n", argv[0]);
+        return 2;
+    }
+    fclose(file);
+    if (sector[510] != 0x55 || sector[511] != 0xaa) {
+        printf("no MBR signature\n");
+        return 1;
+    }
+    printf("disk id %08x\n", le32(sector + 440));
+    for (int i = 0; i < 4; ++i) {
+        const unsigned char *entry = sector + 446 + 16 * i;
+        uint32_t start = le32(entry + 8), count = le32(entry + 12);
+        if (count == 0)
+            continue;
+        printf("%d  type %02x %-10s start %8u  sectors %8u  %6.1f MiB\n",
+               i + 1, entry[4], type_name(entry[4]), start, count,
+               count / 2048.0);
+    }
+    return 0;
+}
+```
+
+16MiB와 47MiB 두 구역으로 나눈 64MiB짜리 이미지에 돌린 출력과, 같은 이미지를 `partx --show`로 본 것입니다.
+
+```text
+disk id 5a17c0de
+1  type 0c FAT32      start     2048  sectors    32768    16.0 MiB
+2  type 83 Linux      start    34816  sectors    96256    47.0 MiB
+```
+
+```text
+NR START    END SECTORS SIZE NAME UUID
+ 1  2048  34815   32768  16M      5a17c0de-01
+ 2 34816 131071   96256  47M      5a17c0de-02
+```
+
+- **항목 하나는 시작과 길이다**: 몇 번째 칸에서 시작해 몇 칸인지가 전부입니다. 종류 번호는 무엇이 들어 있을지 알리는 표시일 뿐이고, 실제로 무엇이 들었는지는 그 구역의 앞머리가 말합니다
+- **라즈베리파이 OS의 카드**: 이 이미지와 같은 꼴입니다. 첫 구역이 펌웨어가 읽는 FAT32이고(`/boot/firmware`), 둘째가 ext4인 루트입니다
+- **`PARTUUID`**: 표에 적힌 디스크 번호에 구역 번호를 붙인 것입니다. `cmdline.txt`의 `root=PARTUUID=…-02`가 이것입니다. 카드가 `mmcblk0`이 되든 USB 리더에 꽂혀 `sda`가 되든 같은 값이라, 장치 이름 대신 이것으로 루트를 가리킵니다
+- **첫 구역 앞의 빈 칸**: 2,048칸(1MiB)을 비워 두고 시작합니다. U-Boot를 쓰는 보드는 이 빈 자리에 부트로더를 둡니다([「U-Boot를 쓰는 보드들」](#/read/sbc-linux/boot-uboot))
+- **이 표는 2TiB까지다**: 주소가 32비트이기 때문입니다. 더 큰 디스크는 GPT라는 다른 표를 씁니다. 종류 `ee` 하나만 보이면 GPT 디스크이고, `lsblk`나 `partx`로 봅니다
+
+## 구역을 장치로 쓰기
+
+커널은 장치가 나타나면 표를 읽어 구역마다 `mmcblk0p1`, `mmcblk0p2` 같은 블록 장치를 만들어 줍니다. 구역이 시작과 길이일 뿐이라는 것은 손으로 해 보면 분명합니다. 아래 스크립트는 이미지의 둘째 구역을 시작 칸과 길이만으로 장치에 물려 쓰고, 이어서 구역을 늘립니다.
+
+```sh
+#!/bin/bash
+# Uses the second partition of a card image as a block device, then grows it.
+IMG=card2.img START=34816                # start sector, from the table above
+attach() { losetup --find --show --offset $((START * 512)) \
+               --sizelimit $(($1 * 512)) $IMG; }
+
+DEV=$(attach 96256)                      # 96256 sectors: the partition as made
+mkfs.ext4 -q -L rootfs $DEV
+mount $DEV /mnt/card
+echo "hello" > /mnt/card/hello.txt
+df -h --output=size,avail /mnt/card | tail -n 1
+umount /mnt/card; losetup -d $DEV
+
+truncate -s 96M $IMG                     # a bigger card
+python3 mkmbr.py $IMG 5a17c0de 0c:2048:32768 83:$START:161792   # bigger entry
+DEV=$(attach 161792)
+e2fsck -fy $DEV > /dev/null
+resize2fs $DEV 2>&1 | tail -n 2 | head -n 1
+mount $DEV /mnt/card
+df -h --output=size,avail /mnt/card | tail -n 1
+cat /mnt/card/hello.txt
+umount /mnt/card; losetup -d $DEV
+```
+
+```text
+  41M   37M
+e2fsck 1.47.0 (5-Feb-2023)
+The filesystem on /dev/loop0 is now 20224 (4k) blocks long.
+  73M   67M
+hello
+```
+
+- **늘리는 차례**: 표의 항목을 먼저 늘리고 그다음 파일 시스템을 늘립니다. 줄일 때는 거꾸로입니다. 둘의 크기가 어긋난 채로 쓰면 파일 시스템이 구역 밖을 건드리게 됩니다
+- **`resize2fs`**: 인자 없이 부르면 장치의 크기에 맞춰 ext4를 늘립니다. 든 파일은 그대로입니다. 붙어 있는 채로도 늘릴 수 있어서 루트 파일 시스템에도 씁니다
+- **라즈베리파이는 알아서 한다**: 첫 부팅 때 루트 구역을 카드 끝까지 늘립니다. 더 큰 카드로 이미지를 옮긴 뒤에는 `raspi-config`의 Advanced Options에 있는 Expand Filesystem이 같은 일을 합니다([「첫 부팅과 갱신」](#/read/sbc-start/os-first-boot))
+- **이미지 파일에도**: `sudo losetup -fP 이미지`는 이미지 속의 구역마다 `loop0p1` 같은 장치를 만들어 줍니다. 보드 없이 카드 이미지 안을 들여다보거나 고칠 때 씁니다([「이미지 통째로 백업하기」](#/read/sbc-start/care-backup))
+
+## 켤 때 붙이기
+
+어느 구역을 어디에 붙일지는 `/etc/fstab`에 한 줄씩 적습니다.
+
+```text
+PARTUUID=5a17c0de-01  /boot/firmware  vfat  defaults          0  2
+PARTUUID=5a17c0de-02  /               ext4  defaults,noatime  0  1
+/dev/sda1             /mnt/data       ext4  defaults,nofail   0  2
+```
+
+| 칸 | 뜻 |
+| --- | --- |
+| 첫째 | 붙일 장치. 이름, `PARTUUID=`, `UUID=`, `LABEL=` 가운데 하나 |
+| 둘째 | 붙일 자리 |
+| 셋째 | 파일 시스템의 종류 |
+| 넷째 | 붙이는 옵션 |
+| 다섯째 | 쓰지 않는다. 0 |
+| 여섯째 | 켤 때 검사하는 차례. 루트가 1, 나머지 2, 0은 검사하지 않음 |
+
+- **`nofail`**: 그 장치가 없어도 부팅을 계속합니다. 이것이 없는 줄의 장치가 빠져 있으면 systemd는 한참 기다리다 비상 셸로 떨어집니다. 뽑힐 수 있는 저장 장치의 줄에는 꼭 적습니다
+- **systemd가 읽는다**: 이 파일의 줄 하나하나가 켜질 때 `.mount` 유닛이 됩니다([「유닛과 의존 관계」](#/read/sbc-linux/sd-units)). 고친 뒤에는 `sudo systemctl daemon-reload`를 하고 `sudo mount -a`로 틀린 줄이 없는지 봅니다
+- **값 찾기**: `sudo blkid`가 구역마다의 `UUID`, `PARTUUID`, `LABEL`을 보여 줍니다
+
+## 어떤 파일 시스템인가
+
+| 종류 | 성격 | 쓰는 곳 |
+| --- | --- | --- |
+| ext4 | 저널이 있어 갑자기 꺼져도 스스로 맞춘다 | 루트 |
+| vfat | 펌웨어가 읽을 수 있다. 권한도 저널도 없다 | 부트 구역 |
+| squashfs | 압축된 읽기 전용 | 고칠 일 없는 시스템 이미지 |
+| tmpfs | 램 위에 있다 | `/run`, `/tmp` |
+
+- **부트 구역이 약한 고리다**: FAT에는 저널이 없어서 쓰는 도중에 꺼지면 깨질 수 있습니다. 평소에는 쓸 일이 없는 구역이므로, 읽기 전용으로 붙여 두는 것이 안전합니다([「읽기 전용 루트와 overlayfs」](#/read/sbc-linux/sto-readonly))
+
+<Note>
+예제와 스크립트는 x86-64 리눅스 가상 머신(커널 6.18, 루트)에서 이미지 파일로 돌렸고, 예제는 맥에서도 같은 출력을 냈습니다. 그 기계에는 `fdisk`가 없어 파티션 표는 작은 파이썬 도구(`mkmbr.py`)로 써 넣었고, 같은 표를 `partx`가 읽는 것으로 맞춰 보았습니다. 그 기계의 커널은 파티션 표를 읽지 않아 `losetup -P`가 구역 장치를 만들지 못했고, 그래서 시작 칸과 길이를 직접 주었습니다. `fstab`의 세 줄은 보기로 지은 것이며, 보드의 카드와 `raspi-config`는 확인하지 못했습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이 OS 의 실제 fstab 과 lsblk 출력, 붙어 있는 루트에 resize2fs 를 돌리는 것, nofail 없는 줄의 장치가 없을 때 기다리는 시간 */}
+
+## 정리
+
+- 파티션은 표에 적힌 시작 칸과 길이입니다. 커널이 표를 읽어 구역마다 블록 장치를 만들어 줍니다
+- 저장 공간은 표의 항목을 먼저, 파일 시스템을 그다음에 늘립니다. `resize2fs`는 든 것을 그대로 둔 채 ext4를 늘립니다
+- `fstab`에는 `PARTUUID=`로 구역을 가리키고, 없을 수도 있는 장치에는 `nofail`을 적습니다
+
+## 참고 문서
+
+- [ext4(5)](https://man7.org/linux/man-pages/man5/ext4.5.html): ext4의 성격과 붙이는 옵션
+- [Raspberry Pi configuration](https://www.raspberrypi.com/documentation/computers/configuration.html): raspi-config의 Expand Filesystem

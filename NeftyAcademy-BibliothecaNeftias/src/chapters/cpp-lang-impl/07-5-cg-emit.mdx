@@ -1,0 +1,208 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '어셈블리 내보내기와 링크: 구역, 밖에 보이는 이름, 문자열 상수, 운영체제마다 다른 꼴';
+export const terms = ['MCStreamer'];
+
+명령만 늘어놓아서는 어셈블러가 받는 파일이 되지 않습니다. 코드와 자료를 어느 구역에 둘지, 어느 이름을 다른 파일에서 볼 수 있게 할지, 문자열 상수를 어디에 두고 어떻게 가리킬지를 함께 적어야 합니다. 이 부분은 같은 CPU라도 운영체제마다 다릅니다. 예제는 같은 프로그램을 리눅스의 꼴과 맥의 꼴로 냅니다.
+
+```cpp
+// 어셈블리 내보내기와 링크: 명령만으로는 파일이 되지 않는다. 구역, 밖에 보일
+// 이름, 문자열 상수, 다른 라이브러리의 함수를 부르는 꼴을 운영체제에 맞춰 적는다.
+#include <print>
+#include <string>
+#include <vector>
+
+struct Target {
+    const char* name;
+    std::string prefix;                          // 밖에 보이는 이름 앞에 붙는 것
+    std::string local;                           // 파일 안에서만 쓰는 이름표의 머리
+    std::string strings;                         // 문자열 상수를 둘 구역
+    std::string external;                        // 남의 함수를 부를 때 붙는 것
+    bool elf;
+};
+const Target kLinux{"리눅스", "", ".L", ".section .rodata", "@PLT", true};
+const Target kMac{"맥", "_", "L", ".section __TEXT,__cstring", "", false};
+
+class Assembly {
+    const Target& t_;
+    std::vector<std::string> text_, strings_;
+    int count_ = 0;
+
+public:
+    explicit Assembly(const Target& t) : t_(t) {}
+    std::string local(const std::string& name) const { return t_.local + name; }
+    void op(const std::string& s) { text_.push_back("    " + s); }
+    void label(const std::string& name) { text_.push_back(local(name) + ":"); }
+
+    void begin(const std::string& name, bool visible) {
+        std::string symbol = t_.prefix + name;
+        if (visible) op(".globl " + symbol);     // 링커가 볼 수 있게 한다
+        if (t_.elf) op(".type " + symbol + ", @function");
+        text_.push_back(symbol + ":");
+    }
+    void end(const std::string& name) {          // 디버거와 도구가 크기를 안다
+        if (t_.elf) op(".size " + name + ", .-" + name);
+    }
+    void call(const std::string& name, bool ours) {
+        op("call " + t_.prefix + name + (ours ? "" : t_.external));
+    }
+    std::string string(const std::string& value) {       // 이름표를 돌려준다
+        std::string name = local("str" + std::to_string(count_++)), escaped;
+        for (char c : value)
+            escaped += c == '\n' ? "\\n" : c == '"' ? "\\\"" : std::string(1, c);
+        strings_.push_back(name + ":");
+        strings_.push_back("    .asciz \"" + escaped + "\"");
+        return name;
+    }
+    void print() const {
+        std::println("# ---- {} ----\n    .text", t_.name);
+        for (const std::string& line : text_) std::println("{}", line);
+        std::println("    {}", t_.strings);
+        for (const std::string& line : strings_) std::println("{}", line);
+        if (t_.elf) std::println("    .section .note.GNU-stack,\"\",@progbits");
+    }
+};
+
+void program(const Target& target) {
+    Assembly a(target);
+    a.begin("sum", false);                       // fn sum(n): 0부터 n-1까지의 합
+    a.op("movq $0, %rax");
+    a.op("movq $0, %rcx");
+    a.label("head");
+    a.op("cmpq %rdi, %rcx");
+    a.op("jge " + a.local("done"));
+    a.op("addq %rcx, %rax");
+    a.op("addq $1, %rcx");
+    a.op("jmp " + a.local("head"));
+    a.label("done");
+    a.op("ret");
+    a.end("sum");
+
+    a.begin("main", true);                       // print("sum = ", sum(100))
+    a.op("pushq %rbp");
+    a.op("movq %rsp, %rbp");
+    a.op("movq $100, %rdi");
+    a.call("sum", true);
+    a.op("movq %rax, %rsi");
+    std::string text = a.string("sum = %ld\n");
+    a.op("leaq " + text + "(%rip), %rdi");       // 주소는 rip에서 잰 거리로 적는다
+    a.op("movl $0, %eax");                       // 인자 수가 열린 함수와의 약속
+    a.call("printf", false);
+    a.op("movl $0, %eax");
+    a.op("popq %rbp");
+    a.op("ret");
+    a.end("main");
+    a.print();
+}
+
+int main() {
+    program(kLinux);
+    program(kMac);
+}
+```
+
+```text
+# ---- 리눅스 ----
+    .text
+    .type sum, @function
+sum:
+    movq $0, %rax
+    movq $0, %rcx
+.Lhead:
+    cmpq %rdi, %rcx
+    jge .Ldone
+    addq %rcx, %rax
+    addq $1, %rcx
+    jmp .Lhead
+.Ldone:
+    ret
+    .size sum, .-sum
+    .globl main
+    .type main, @function
+main:
+    pushq %rbp
+    movq %rsp, %rbp
+    movq $100, %rdi
+    call sum
+    movq %rax, %rsi
+    leaq .Lstr0(%rip), %rdi
+    movl $0, %eax
+    call printf@PLT
+    movl $0, %eax
+    popq %rbp
+    ret
+    .size main, .-main
+    .section .rodata
+.Lstr0:
+    .asciz "sum = %ld\n"
+    .section .note.GNU-stack,"",@progbits
+# ---- 맥 ----
+    .text
+_sum:
+    movq $0, %rax
+    movq $0, %rcx
+Lhead:
+    cmpq %rdi, %rcx
+    jge Ldone
+    addq %rcx, %rax
+    addq $1, %rcx
+    jmp Lhead
+Ldone:
+    ret
+    .globl _main
+_main:
+    pushq %rbp
+    movq %rsp, %rbp
+    movq $100, %rdi
+    call _sum
+    movq %rax, %rsi
+    leaq Lstr0(%rip), %rdi
+    movl $0, %eax
+    call _printf
+    movl $0, %eax
+    popq %rbp
+    ret
+    .section __TEXT,__cstring
+Lstr0:
+    .asciz "sum = %ld\n"
+```
+
+- **구역**: 명령은 `.text`에 둡니다. 문자열 상수는 읽기만 하는 구역에 둡니다. 그 구역의 이름이 리눅스와 맥에서 다릅니다
+- **밖에 보이는 이름**: `.globl`을 붙인 이름만 링커가 다른 파일에서 찾을 수 있습니다. `main`에는 붙이고 `sum`에는 붙이지 않았습니다
+- **이름의 꼴**: 맥에서는 밖에 보이는 이름 앞에 밑줄이 붙습니다. `main`이 `_main`이 되고, 남의 함수 `printf`도 `_printf`로 부릅니다
+- **파일 안의 이름표**: 리눅스에서는 `.L`, 맥에서는 `L`로 시작하는 이름표가 목적 파일의 심벌 표에 남지 않습니다
+- **남의 함수 부르기**: 리눅스에서는 공유 라이브러리의 함수를 `printf@PLT`로 부릅니다
+- **주소는 rip에서 잰 거리로**: 문자열의 주소를 `leaq .Lstr0(%rip)`로 구합니다. 실행 파일이 메모리의 어디에 올라가든 같은 코드가 돕니다
+- **ELF에만 적는 것**: 이름이 함수라는 것과 그 크기, 그리고 스택을 실행할 수 있게 둘 필요가 없다는 표시입니다. 마지막 것이 없으면 링커가 경고를 냅니다
+- **확인**: 리눅스의 꼴은 어셈블하고 링크해 돌리면 `sum = 4950`을 찍습니다. 맥의 꼴은 x86-64 맥을 대상으로 어셈블되는 것까지만 확인했습니다
+
+## 실제 컴파일러에서는
+
+- **두 가지 문법**: GNU 어셈블러의 문서는 예제가 쓰는 문법과 인텔 문법의 차이를 적어 둡니다. 예제의 문법은 상수 앞에 `$`, 레지스터 앞에 `%`를 붙이고, 원본을 먼저 목적지를 나중에 씁니다. 다루는 크기는 명령 끝의 `b`, `w`, `l`, `q`로 나타냅니다. 인텔 문법은 차례가 반대이고 앞에 붙이는 글자가 없습니다. 파일 안에서 문법을 바꾸는 지시어도 있습니다
+- **이름의 종류를 적는 지시어**: 같은 문서에 따르면 `.type`은 ELF에서 이름이 함수인지 자료인지를 표시합니다
+- **글과 목적 파일을 같은 길로**: LLVM의 뒷단은 어셈블러의 지시어마다 함수가 하나씩 있는 층으로 코드를 내려보냅니다. 그 층의 구현이 둘이어서, 같은 코드가 글로 된 어셈블리도 내고 목적 파일도 냅니다. ELF, COFF, Mach-O를 다룹니다
+- **인자의 수가 열린 함수와의 약속**: `printf`를 부르기 전의 `movl $0, %eax`는 System V ABI가 정한 것입니다. 벡터 레지스터로 넘긴 인자가 없다는 뜻입니다
+
+## 정할 것
+
+- **글로 낼지 바이트로 낼지**: 글로 내면 눈으로 읽을 수 있고 바이트로 바꾸는 일을 어셈블러에 맡깁니다. 목적 파일을 직접 쓰면 다른 도구 없이 빨리 끝나지만 파일의 형식을 다 알아야 합니다([「ELF」](#/read/c-mid/exe-elf), [「Mach-O」](#/read/c-mid/exe-macho))
+- **누구에게 링크를 시킬지**: 시스템의 C 컴파일러를 불러 어셈블과 링크를 시키면 C 라이브러리와 시작 코드를 알아서 붙여 줍니다([「시작 코드와 C 라이브러리 붙이기」](#/read/cpp-lang-impl/rt-startup))
+- **같은 문자열**: 같은 문자열 상수가 여러 번 나오면 하나만 내고 함께 가리킵니다
+- **대상을 자료로**: 예제처럼 운영체제마다 다른 것을 구조체 하나에 모으면, 내보내는 코드에는 `if`가 몇 곳만 남습니다
+
+<Note>
+처음부터 끝까지 가는 시험을 둡니다. 컴파일하고, 어셈블하고, 링크하고, 돌려서 찍힌 글과 종료 코드를 견줍니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden)). 어셈블러와 링커의 경고도 실패로 칩니다. 목적 파일의 심벌 표를 도구로 찍어서, 밖에 보여야 할 이름만 보이는지를 확인합니다.
+</Note>
+
+## 정리
+
+- 어셈블리 파일에는 명령 말고도 구역, 밖에 보이는 이름, 상수의 자리가 적힌다
+- 이름 앞의 밑줄, 구역의 이름, 남의 함수를 부르는 꼴은 운영체제마다 다르다. 그것을 한곳에 모아 둔다
+- 문자열 같은 자료의 주소는 rip에서 잰 거리로 구한다
+
+## 참고 문서
+
+- [GNU as 문서: AT&T Syntax versus Intel Syntax(두 문법의 차이)](https://sourceware.org/binutils/docs/as/i386_002dVariations.html)
+- [GNU as 문서: .type(이름의 종류)](https://sourceware.org/binutils/docs/as/Type.html)
+- [LLVM 문서: The LLVM Target-Independent Code Generator(글과 목적 파일을 내는 층)](https://llvm.org/docs/CodeGenerator.html)
+- [System V ABI: AMD64 Architecture Processor Supplement(인자의 수가 열린 함수)](https://gitlab.com/x86-psABIs/x86-64-ABI)

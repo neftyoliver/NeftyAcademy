@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '전지 없는 보드의 시계가 켜질 때마다 틀리는 까닭과, 네트워크와 RTC로 맞추고 기다리는 법.';
+export const terms = ['timedatectl', 'timesyncd', 'wakealarm', 'hwclock'];
+
+PC의 시계는 꺼져 있는 동안에도 메인보드의 전지로 갑니다. 라즈베리파이 4까지의 보드에는 그런 시계가 없습니다. 꺼지면 시각을 잊고, 켜질 때마다 네트워크에서 다시 받아 와야 합니다. 그 사이의 몇 초에서 몇 분 동안, 그리고 네트워크가 없으면 언제까지나, 시계는 틀려 있습니다.
+
+## 시계가 틀리면
+
+- **암호화된 연결이 안 된다**: HTTPS나 MQTT의 TLS는 서버의 인증서가 지금 유효한 기간 안에 있는지 봅니다. 시계가 몇 해 전에 멈춰 있으면 모든 인증서가 "아직 유효하지 않다"로 거절됩니다. 켜진 직후에만 서버에 붙지 못하는 장치는 대개 이것입니다
+- **로그의 시각**: 시계가 맞춰지기 전에 남긴 줄에는 틀린 시각이 찍힙니다
+- **달력 타이머**: 벽시계로 정한 때에 도는 일이 엉뚱한 때에 돕니다([「타이머」](#/read/sbc-linux/sd-timers))
+- **기록한 자료**: 센서 값에 붙인 시각이 틀리면 자료 자체를 못 쓰게 됩니다
+
+## 켜질 때의 시계
+
+- **5에는 시계가 있다**: 라즈베리파이 5는 RTC를 달고 있습니다. 전원 단자 옆의 J5(BAT) 단자에 전지를 달면 꺼져 있는 동안에도 갑니다. 전지가 없어도 시계 자체는 동작하지만, 전원이 끊기면 잊습니다
+- **4까지는 없다**: 켜지면 시계는 아주 옛날에서 시작합니다
+- **마지막으로 알던 때에서 시작하게**: `systemd-timesyncd`는 시각을 맞출 때마다, 그리고 주기적으로 파일 하나의 시각을 고쳐 둡니다. 다음에 켜질 때 시계가 그 파일보다 옛날이면 그 파일의 시각까지 당겨 놓습니다. 맞는 시각은 아니지만 적어도 지난번보다 뒤로 가지는 않습니다
+
+## 네트워크로 맞추기
+
+```sh
+timedatectl                    # 지금의 시각, 시간대, 맞춰졌는지
+timedatectl timesync-status    # 어느 서버에서 얼마나 차이 나게 받았는지
+sudo timedatectl set-ntp true
+sudo timedatectl set-timezone Asia/Seoul
+```
+
+- **`System clock synchronized`**: `timedatectl`의 이 줄이 `yes`여야 맞춰진 것입니다. `NTP service`가 `active`인데 이 줄이 `no`면 서비스는 도는데 서버에 닿지 못한 것입니다
+- **`systemd-timesyncd`**: 시각을 받아 오기만 하는 작은 서비스입니다. 서버는 설정 파일의 것과 DHCP로 받은 것을 씁니다
+- **시간대는 보여 주는 방식일 뿐이다**: 시스템의 시계는 UTC로 가고, 시간대는 사람에게 보여 줄 때만 씁니다. 자료에 시각을 적을 때는 UTC로 적어야 시간대를 바꿔도 뒤섞이지 않습니다
+- **NTP가 막힌 망**: 회사나 학교의 망은 바깥의 시각 서버를 막아 두기도 합니다. 그 망의 시각 서버를 알아내 설정에 적습니다
+
+## 맞춰질 때까지 기다리기
+
+내 서비스가 맞는 시각이 있어야만 하는 일이라면 기다리게 합니다.
+
+```ini
+[Unit]
+After=time-sync.target
+Wants=time-sync.target
+```
+
+- **두 타깃**: `time-set.target`은 시계가 저장해 둔 파일의 시각 이상으로 당겨졌다는 뜻이고, `time-sync.target`은 정확한 곳에서 받아 맞췄다는 뜻입니다
+- **기다려 주는 서비스가 따로 있다**: `systemd-timesyncd` 자신은 맞추는 동안 다른 유닛을 붙잡지 않습니다. `sudo systemctl enable systemd-time-wait-sync.service`를 해 두어야 `time-sync.target`이 정말로 맞춰진 뒤에 옵니다
+- **네트워크가 끝내 없으면**: 이 서비스는 끝없이 기다립니다. 그래도 켜져야 하는 장치라면 기다리게 하지 말고, 프로그램 안에서 시계를 의심합니다
+
+아래 예제는 시계가 믿을 만한지 프로그램이 스스로 가리는 간단한 방법입니다.
+
+```c
+// A board without a battery-backed clock wakes up with a wrong date. A
+// program can tell: no real moment is earlier than the day it was built.
+#include <stdio.h>
+#include <time.h>
+
+static const time_t built = 1767225600;   // 2026-01-01 00:00:00 UTC
+
+static void judge(time_t now)
+{
+    char text[32];
+    struct tm parts;
+    gmtime_r(&now, &parts);
+    strftime(text, sizeof text, "%Y-%m-%d %H:%M:%S", &parts);
+    printf("%s  %s\n", text,
+           now < built ? "not set yet: do not trust it" : "plausible");
+}
+
+int main(void)
+{
+    judge(0);            // what an empty clock starts from
+    judge(1700000000);   // a stale value saved long ago
+    judge(1796860000);   // after a time sync
+    return 0;
+}
+```
+
+```text
+1970-01-01 00:00:00  not set yet: do not trust it
+2023-11-14 22:13:20  not set yet: do not trust it
+2026-12-09 23:46:40  plausible
+```
+
+- **지은 날보다 앞일 수는 없다**: 프로그램을 지은 날을 넣어 두고, 시계가 그보다 옛날이면 아직 안 맞춰진 것으로 칩니다. 둘째 줄처럼 저장해 둔 옛 시각에서 시작한 경우도 걸러 냅니다
+- **안 맞춰졌을 때 할 일**: 자료에 "시각 모름" 표시를 붙여 두고 켜진 뒤 흐른 시간을 함께 적어 두면, 나중에 시계가 맞춰졌을 때 거꾸로 셈해 채울 수 있습니다
+
+## 네트워크 없이 맞추기
+
+- **RTC 모듈**: I2C로 다는 작은 시계 칩과 전지입니다. 오버레이 한 줄로 커널의 시계 장치가 되고([「오버레이」](#/read/sbc-linux/dt-overlay)), `sudo hwclock -r`로 읽습니다
+- **5의 전지**: 문서는 충전되는 리튬망간 전지를 쓰라고 적습니다. 충전은 기본으로 꺼져 있고 `config.txt`의 `dtparam=rtc_bbat_vchg=3000000`으로 켭니다
+- **정해진 때에 깨어나기**: 5의 RTC는 알람으로 보드를 깨울 수 있습니다. `echo +600 | sudo tee /sys/class/rtc/rtc0/wakealarm`을 하고 `sudo halt` 하면 10분 뒤에 다시 켜집니다. 부트로더 설정에 `POWER_OFF_ON_HALT=1`과 `WAKE_ON_GPIO=0`이 있어야 하고, 문서는 그 사이 3mA쯤을 쓴다고 적습니다. 전지로 돌며 가끔 깨어나 재는 장치에 씁니다([「전력 재기와 줄이기」](#/read/sbc-linux/res-power))
+
+## 간격은 다른 시계로 잰다
+
+시각을 받아 맞추는 순간 벽시계는 앞으로든 뒤로든 뜁니다. "5초 기다린다"나 "지난번에서 얼마나 지났나"를 벽시계로 재면 그 순간에 틀어집니다. 간격은 켜진 뒤로 흐르기만 하는 시계인 `CLOCK_MONOTONIC`으로 잽니다. 벽시계는 사람에게 보여 주거나 자료에 적을 때만 씁니다.
+
+<Note>
+예제는 리눅스와 맥에서 같은 출력을 냈습니다. `timedatectl`과 타깃, RTC는 돌려 보지 못했습니다. 쓴 가상 머신에서는 systemd가 PID 1이 아니고 RTC도 없습니다. 명령과 타깃의 뜻은 timedatectl(1)과 systemd-timesyncd.service(8)에서, 5의 RTC와 전지, 알람은 라즈베리파이 공식 문서에서 옮겼습니다. 4까지의 보드에 RTC가 없다는 것과 RTC 모듈 이야기는 보드에서 확인한 것이 아닙니다.
+</Note>
+
+{/* 확인 필요: RTC 없는 보드를 네트워크 없이 켰을 때 timedatectl 의 출력, systemd-time-wait-sync 를 켰을 때 네트워크가 없으면 정말 끝없이 기다리는지, 5의 wakealarm 으로 깨어나는 것 */}
+
+## 정리
+
+- 전지 달린 시계가 없는 보드는 켜질 때마다 시각이 틀립니다. 그동안 TLS 연결과 달력 타이머, 자료의 시각이 어긋납니다
+- `systemd-timesyncd`가 네트워크에서 시각을 받아 옵니다. 맞춰진 뒤에 떠야 하는 서비스는 `time-sync.target`과 `systemd-time-wait-sync.service`로 기다리게 합니다
+- 네트워크가 없는 장치는 RTC를 답니다. 간격을 잴 때는 벽시계가 아니라 `CLOCK_MONOTONIC`을 씁니다
+
+## 참고 문서
+
+- [timedatectl(1)](https://www.man7.org/linux/man-pages/man1/timedatectl.1.html): status, set-ntp, set-timezone, timesync-status
+- [systemd-timesyncd.service(8)](https://www.man7.org/linux/man-pages/man8/systemd-timesyncd.service.8.html): 저장해 두는 시각, time-set.target과 time-sync.target
+- [Raspberry Pi hardware](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html): Real Time Clock (RTC)

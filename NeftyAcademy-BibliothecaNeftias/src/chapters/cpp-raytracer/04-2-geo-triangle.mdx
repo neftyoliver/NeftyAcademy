@@ -1,0 +1,143 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '삼각형: 거리와 두 무게를 한꺼번에 푸는 교차, 뒷면, 꼭짓점 값 섞기, 맞닿은 변의 틈';
+export const terms = [];
+
+장면의 거의 모든 것은 삼각형으로 되어 있습니다. 광선과 삼각형의 교차는 "평면의 어디에서 만나는가"와 "그 점이 삼각형 안인가"를 한꺼번에 풉니다. 답으로 거리 하나와 무게 둘이 나오고, 그 무게로 꼭짓점마다 둔 값을 섞습니다.
+
+```cpp
+// 삼각형: 광선과 삼각형의 교차는 "평면의 어디에서 만나는가"와 "그 점이 삼각형
+// 안인가"를 한꺼번에 푼다. 답으로 나오는 두 수가 꼭짓점의 값을 섞는 무게다.
+#include <cmath>
+#include <optional>
+#include <print>
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+struct Ray { Vec3 origin, direction; };
+
+struct Triangle { Vec3 a, b, c; };
+struct TriHit { double t, u, v; };               // u는 b의 무게, v는 c의 무게
+
+std::optional<TriHit> intersect(const Triangle& tri, Ray r, bool cull = false) {
+    Vec3 e1 = tri.b - tri.a, e2 = tri.c - tri.a;
+    Vec3 p = cross(r.direction, e2);
+    double det = dot(e1, p);                     // 0이면 광선이 면과 나란하다
+    if (cull ? det < 1e-12 : std::abs(det) < 1e-12) return std::nullopt;
+    Vec3 s = r.origin - tri.a;
+    double u = dot(s, p) / det;
+    if (u < 0 || u > 1) return std::nullopt;
+    Vec3 q = cross(s, e1);
+    double v = dot(r.direction, q) / det;
+    if (v < 0 || u + v > 1) return std::nullopt;
+    double t = dot(e2, q) / det;
+    if (t <= 0) return std::nullopt;             // 광선의 뒤쪽
+    return TriHit{t, u, v};
+}
+
+void show(const char* what, std::optional<TriHit> h) {
+    if (!h) return std::println("{}: 만나지 않음", what);
+    std::println("{}: t {:.3f}, 무게 a {:.3f} b {:.3f} c {:.3f}", what, h->t,
+                 1 - h->u - h->v, h->u, h->v);
+}
+
+int main() {
+    Triangle tri{{0, 0, -4}, {4, 0, -4}, {0, 4, -4}};    // 앞에서 보면 반시계
+    Vec3 in{0, 0, -1};
+    show("안쪽으로", intersect(tri, {{1, 1, 0}, in}));
+    show("바깥으로", intersect(tri, {{3, 3, 0}, in}));
+    show("면과 나란히", intersect(tri, {{1, 1, 0}, {1, 0, 0}}));
+    show("뒤에서", intersect(tri, {{1, 1, -8}, {0, 0, 1}}));
+    show("뒤에서, 뒷면을 버리면", intersect(tri, {{1, 1, -8}, {0, 0, 1}}, true));
+
+    // 꼭짓점마다 다른 법선을 무게로 섞으면 평평한 면이 굽은 면처럼 보인다
+    Vec3 na{0, 0, 1}, nb = normalize({1, 0, 1}), nc = normalize({0, 1, 1});
+    Vec3 flat = normalize(cross(tri.b - tri.a, tri.c - tri.a));
+    std::println("면의 법선 ({:.3f}, {:.3f}, {:.3f})", flat.x, flat.y, flat.z);
+    for (Vec3 from : {Vec3{0.5, 0.5, 0}, Vec3{3, 0.5, 0}, Vec3{0.5, 3, 0}}) {
+        TriHit h = *intersect(tri, {from, in});
+        Vec3 n = normalize(na * (1 - h.u - h.v) + nb * h.u + nc * h.v);
+        std::println("  ({}, {})에서 섞은 법선 ({:.3f}, {:.3f}, {:.3f})", from.x,
+                     from.y, n.x, n.y, n.z);
+    }
+
+    // 삼각형 둘이 맞닿은 변 위로 쏜 광선: 틈으로 빠지면 안 된다
+    Triangle other{{4, 0, -4}, {4, 4, -4}, {0, 4, -4}};
+    int either = 0, both = 0, open_either = 0;
+    auto inside = [](std::optional<TriHit> h) {  // 변 위의 점은 치지 않는 시험
+        return h && h->u > 0 && h->v > 0 && h->u + h->v < 1;
+    };
+    for (int k = 0; k <= 8; ++k) {
+        Ray r{{k / 2.0, 4 - k / 2.0, 0}, in};
+        auto h1 = intersect(tri, r), h2 = intersect(other, r);
+        either += h1 || h2;
+        both += h1 && h2;
+        open_either += inside(h1) || inside(h2);
+    }
+    std::println("맞닿은 변 위의 광선 9개: 만남 {}, 둘 다와 만남 {}", either, both);
+    std::println("변 위의 점을 치지 않으면: 만남 {}", open_either);
+}
+```
+
+```text
+안쪽으로: t 4.000, 무게 a 0.500 b 0.250 c 0.250
+바깥으로: 만나지 않음
+면과 나란히: 만나지 않음
+뒤에서: t 4.000, 무게 a 0.500 b 0.250 c 0.250
+뒤에서, 뒷면을 버리면: 만나지 않음
+면의 법선 (0.000, 0.000, 1.000)
+  (0.5, 0.5)에서 섞은 법선 (0.095, 0.095, 0.991)
+  (3, 0.5)에서 섞은 법선 (0.578, 0.096, 0.810)
+  (0.5, 3)에서 섞은 법선 (0.096, 0.578, 0.810)
+맞닿은 변 위의 광선 9개: 만남 9, 둘 다와 만남 9
+변 위의 점을 치지 않으면: 만남 0
+```
+
+- **한꺼번에 푸는 식**: 광선 위의 점과 삼각형 안의 점이 같다는 식을 풀면 거리 `t`와 두 무게 `u`, `v`가 나옵니다. 평면의 식을 미리 구해 둘 필요가 없습니다
+- **무게**: `u`는 꼭짓점 b의, `v`는 c의, `1 - u - v`는 a의 무게입니다. 셋이 모두 0과 1 사이이면 점이 삼각형 안입니다. (1, 1)로 쏜 광선의 무게는 0.5, 0.25, 0.25입니다
+- **나란한 광선**: `det`가 0에 가까우면 광선이 면과 나란합니다. 나누기 전에 거릅니다
+- **뒷면**: `det`의 부호가 어느 면으로 들어오는지를 알려 줍니다. 뒷면을 버리게 하면 뒤에서 쏜 광선은 만나지 않습니다
+- **무게로 섞기**: 꼭짓점마다 둔 법선을 무게로 섞으면 평평한 삼각형이 굽은 면처럼 빛을 받습니다. 면의 법선은 어디서나 (0, 0, 1)인데, 섞은 법선은 가까운 꼭짓점의 법선 쪽으로 기웁니다. 텍스처 좌표도 같은 무게로 섞습니다
+- **맞닿은 변**: 삼각형 둘이 나눠 가진 변 위로 쏜 광선 아홉은 모두 만났고, 둘 다와 만났습니다. 변 위의 점을 치지 않으면 아홉이 모두 틈으로 빠집니다. 두 번 만난 것은 하나를 고르면 되지만 빠진 광선은 그림의 구멍이 됩니다
+
+## 실제 렌더러에서는
+
+- **알고리즘의 출처**: 예제의 방법은 1997년에 묄레르와 트럼보어가 발표한 것입니다. 위키백과는 삼각형이 놓인 평면의 식을 미리 구해 두지 않아도 되는 점을 특징으로 듭니다
+- **나란함과 뒷면**: 같은 글의 설명도 행렬식의 크기가 작은 값보다 작으면 나란하다고 보고 만나지 않는 것으로 칩니다. 실린 구현 가운데 C++ 판은 뒷면을 버리고 다른 언어의 판은 버리지 않습니다
+- **다른 방법**: 물리 기반 렌더링 책은 다른 방법을 씁니다. 정점을 옮기고 축을 바꾸고 기울여서 광선이 +z를 향하게 한 뒤, 원점이 삼각형의 xy 투영 안에 있는지를 변 함수 셋의 부호로 봅니다
+- **물샐틈없게**: 그 책은 변 함수 가운데 하나가 단정밀도에서 정확히 0이면 배정밀도로 다시 셈합니다. 8800만 번의 시험에서 그래야 했던 비율이 0.0000023%에 못 미쳤다고 적습니다
+- **넓이 없는 삼각형**: 그 책의 교차 함수는 두 변의 외적이 0인 삼각형을 만나지 않는 것으로 칩니다
+- **법선의 쪽**: 꼭짓점 법선이 있으면 면의 법선을 섞은 법선과 같은 쪽으로 뒤집습니다
+
+## 정할 것
+
+- **뒷면**: 버리면 닫힌 물체에서 시험이 절반쯤 줄지만, 유리의 안쪽 면과 한 겹짜리 면이 사라집니다. 이 책은 버리지 않습니다
+- **변 위의 점**: 예제처럼 변을 넣어 두고 가까운 쪽을 고를지, 틈이 없다고 보장되는 방법으로 바꿀지 정합니다([「부동소수 오차와 자기 교차」](#/read/cpp-raytracer/geo-precision))
+- **미리 셈해 둘 것**: 두 변 벡터를 삼각형마다 저장해 두면 빨라지고 메모리가 늡니다([「순회와 메모리 배치」](#/read/cpp-raytracer/acc-traverse))
+- **두 법선의 쓰임**: 빛의 셈에는 섞은 법선을, 다음 광선의 시작점을 띄우는 데는 면의 법선을 씁니다([「텍스처와 법선 맵」](#/read/cpp-raytracer/mat-texture))
+- **여러 삼각형을 한 번에**: 같은 식을 삼각형 넷이나 여덟에 한꺼번에 돌릴 수 있습니다([「광선 묶음과 SIMD」](#/read/cpp-raytracer/perf-simd))
+
+<Note>
+꼭짓점을 지나는 광선은 그 꼭짓점의 무게가 1이어야 합니다. 좌표를 2의 거듭제곱으로 나눈 수로만 잡으면 셈이 정확해서 변 위의 광선을 믿고 시험할 수 있습니다. 예제의 아홉 광선이 그렇습니다. 평면과의 교차를 먼저 구하고 안인지를 따로 보는 느린 방법을 하나 더 적어, 아무 광선이나 많이 쏘아 두 방법의 답을 견줍니다([「차등 시험과 퍼징」](#/read/cpp-lang-impl/cct-fuzz)).
+</Note>
+
+## 정리
+
+- 광선과 삼각형의 교차는 거리 하나와 무게 둘을 한꺼번에 준다. 무게가 모두 0과 1 사이이면 만난 것이다
+- 무게로 꼭짓점의 법선과 텍스처 좌표를 섞는다. 평평한 삼각형이 굽은 면처럼 보인다
+- 맞닿은 변 위의 광선이 틈으로 빠지지 않게 한다. 두 번 만나는 쪽이 놓치는 쪽보다 낫다
+
+## 참고 문서
+
+- [위키백과(영어): Möller–Trumbore intersection algorithm(출처, 셈의 차례, 나란함과 뒷면)](https://en.wikipedia.org/wiki/M%C3%B6ller%E2%80%93Trumbore_intersection_algorithm)
+- [Physically Based Rendering 4판: Triangle Meshes(변 함수로 푸는 교차, 섞기)](https://pbr-book.org/4ed/Shapes/Triangle_Meshes.html)
+- [Physically Based Rendering 4판: Managing Rounding Error(물샐틈없는 교차의 비율)](https://pbr-book.org/4ed/Shapes/Managing_Rounding_Error.html)

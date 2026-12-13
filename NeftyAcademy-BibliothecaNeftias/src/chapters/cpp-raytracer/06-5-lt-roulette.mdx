@@ -1,0 +1,175 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '러시안 룰렛: 정한 횟수에서 끊을 때의 치우침, 확률로 끊고 살아남은 쪽에 더 곱하기, 잘못 고른 확률';
+export const terms = [];
+
+빛은 끝없이 되튀는데 광선은 어디선가 끊어야 합니다. 정한 횟수에서 끊으면 그 뒤의 빛을 잃어 그림이 어두워지고, 표본을 아무리 늘려도 고쳐지지 않습니다. 러시안 룰렛은 주사위를 던져 끊습니다. 끊긴 쪽이 잃은 것을 살아남은 쪽에 더 곱해 메우면 평균이 그대로입니다.
+
+```cpp
+// 러시안 룰렛: 빛은 끝없이 되튀는데 광선은 어디선가 끊어야 한다. 정한 횟수에서
+// 끊으면 그 뒤의 빛을 잃는다. 주사위를 던져 끊고, 살아남은 쪽에 그만큼 더 곱한다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+
+// 모든 벽이 빛을 emit만큼 내고 albedo만큼 되돌리는 방. 어느 쪽을 봐도 같아서
+// 방향을 뽑을 필요가 없고, 답은 emit / (1 - albedo)다
+struct Room { double emit, albedo; };
+struct Walk { double value; int rays; };         // 어림 하나와, 거기에 쓴 광선 수
+
+// 정한 횟수에서 끊는다
+Walk fixed_depth(Room room, int max_rays, Rng&) {
+    double total = 0, weight = 1;
+    for (int i = 0; i < max_rays; ++i) {
+        total += weight * room.emit;
+        weight *= room.albedo;
+    }
+    return {total, max_rays};
+}
+// 되튈 때마다 확률 survive로 살린다. 살아남으면 그 확률로 나눈다
+Walk fixed_chance(Room room, double survive, Rng& rng) {
+    double total = 0, weight = 1;
+    int rays = 0;
+    for (;;) {
+        ++rays;
+        total += weight * room.emit;
+        weight *= room.albedo;
+        if (rng.uniform() >= survive) break;
+        weight /= survive;
+    }
+    return {total, rays};
+}
+// 지금까지 곱해진 몫이 작을수록 잘 끊는다. 처음 몇 번은 끊지 않는다
+Walk by_weight(Room room, int always, Rng& rng) {
+    double total = 0, weight = 1;
+    int rays = 0;
+    for (;;) {
+        ++rays;
+        total += weight * room.emit;
+        weight *= room.albedo;
+        if (rays < always) continue;
+        double survive = std::min(weight, 0.95);
+        if (rng.uniform() >= survive) break;
+        weight /= survive;
+    }
+    return {total, rays};
+}
+
+template <typename F>
+void report(const char* name, Room room, F walk) {
+    const int n = 200000;
+    Rng rng(8);
+    double sum = 0, squares = 0, rays = 0, largest = 0;
+    for (int i = 0; i < n; ++i) {
+        Walk w = walk(room, rng);
+        sum += w.value, squares += w.value * w.value, rays += w.rays;
+        largest = std::max(largest, w.value);
+    }
+    double mean = sum / n, exact = room.emit / (1 - room.albedo);
+    double spread = std::sqrt(std::max(0.0, squares / n - mean * mean));
+    std::println("  {}", name);
+    std::println("    평균 {:.3f} (답 {:.3f}), 퍼짐 {:.2f}, 가장 큰 값 {:.1f}, "
+                 "광선 {:.2f}개", mean, exact, spread, largest, rays / n);
+}
+
+int main() {
+    for (Room room : {Room{1, 0.5}, Room{1, 0.9}}) {
+        std::println("되돌리는 몫 {}", room.albedo);
+        report("5번에서 끊기", room,
+               [](Room r, Rng& g) { return fixed_depth(r, 5, g); });
+        report("50번에서 끊기", room,
+               [](Room r, Rng& g) { return fixed_depth(r, 50, g); });
+        report("절반의 확률로 살리기", room,
+               [](Room r, Rng& g) { return fixed_chance(r, 0.5, g); });
+        report("되돌리는 몫만큼의 확률로 살리기", room,
+               [](Room r, Rng& g) { return fixed_chance(r, r.albedo, g); });
+        report("3번까지는 잇고, 그 뒤는 곱해진 몫으로", room,
+               [](Room r, Rng& g) { return by_weight(r, 3, g); });
+    }
+}
+```
+
+```text
+되돌리는 몫 0.5
+  5번에서 끊기
+    평균 1.938 (답 2.000), 퍼짐 0.00, 가장 큰 값 1.9, 광선 5.00개
+  50번에서 끊기
+    평균 2.000 (답 2.000), 퍼짐 0.00, 가장 큰 값 2.0, 광선 50.00개
+  절반의 확률로 살리기
+    평균 1.996 (답 2.000), 퍼짐 1.41, 가장 큰 값 18.0, 광선 2.00개
+  되돌리는 몫만큼의 확률로 살리기
+    평균 1.996 (답 2.000), 퍼짐 1.41, 가장 큰 값 18.0, 광선 2.00개
+  3번까지는 잇고, 그 뒤는 곱해진 몫으로
+    평균 1.999 (답 2.000), 퍼짐 0.83, 가장 큰 값 17.8, 광선 3.25개
+되돌리는 몫 0.9
+  5번에서 끊기
+    평균 4.095 (답 10.000), 퍼짐 0.00, 가장 큰 값 4.1, 광선 5.00개
+  50번에서 끊기
+    평균 9.948 (답 10.000), 퍼짐 0.00, 가장 큰 값 9.9, 광선 50.00개
+  절반의 확률로 살리기
+    평균 8.171 (답 10.000), 퍼짐 159.20, 가장 큰 값 49181.8, 광선 2.00개
+  되돌리는 몫만큼의 확률로 살리기
+    평균 9.984 (답 10.000), 퍼짐 9.47, 가장 큰 값 138.0, 광선 9.98개
+  3번까지는 잇고, 그 뒤는 곱해진 몫으로
+    평균 9.995 (답 10.000), 퍼짐 9.23, 가장 큰 값 139.7, 광선 10.29개
+```
+
+- **방**: 모든 벽이 같은 빛을 내고 같은 몫을 되돌리는 방입니다. 어느 쪽을 봐도 같아서 방향을 뽑을 것도 없고, 답은 내는 빛을 1에서 되돌리는 몫을 뺀 값으로 나눈 것입니다
+- **정한 횟수에서 끊기**: 5번에서 끊으면 되돌리는 몫이 0.5인 방에서 1.938로 조금 모자라고, 0.9인 방에서는 4.095로 답의 절반도 안 됩니다. 50번까지 가면 9.948이지만 광선을 50개 씁니다. 값이 퍼지지 않는데도 평균이 틀리므로 표본을 늘려도 소용이 없습니다
+- **확률로 끊기**: `fixed_chance`는 되튈 때마다 정한 확률로만 잇고, 이으면 곱해 온 몫을 그 확률로 나눕니다. 되돌리는 몫과 같은 확률로 살리면 평균이 1.996과 9.984로 답과 맞습니다. 광선은 평균 2개와 10개입니다
+- **잡음은 준 것이 아니다**: 정한 횟수의 퍼짐은 0인데 룰렛의 퍼짐은 1.41과 9.47입니다. 룰렛은 잡음을 줄이는 기법이 아닙니다. 평균을 지키면서 일을 줄이는 기법입니다
+- **잘못 고른 확률**: 되돌리는 몫이 0.9인 방에서 절반의 확률로 살리면, 살 때마다 몫이 1.8배로 붑니다. 드물게 엄청난 값이 나옵니다. 가장 큰 값이 49181.8이고, 20만 번을 평균해도 8.171로 답에 못 미칩니다. 그림에서는 흩어진 흰 점이 됩니다
+- **곱해진 몫으로 정하기**: `by_weight`는 살릴 확률을 지금까지 곱해진 몫으로 둡니다. 살아남은 뒤의 몫이 1을 넘지 않고, 어두워진 경로일수록 일찍 끊깁니다. 처음 세 번은 끊지 않아서 되돌리는 몫 0.5인 방에서 퍼짐이 1.41에서 0.83으로 줍니다
+
+## 실제 렌더러에서는
+
+- **하는 일**: 물리 기반 렌더링 책은 러시안 룰렛을 보탬이 적을 것 같은 표본에서 광선 쏘기 같은 비싼 셈을 건너뛰는 방법으로 소개합니다. 어떤 확률로 값을 상수로 바꾸고, 아니면 셈한 값에 무게를 더 줍니다. 기댓값이 바뀌지 않습니다
+- **분산**: 그 책도 이 방법이 분산을 줄이는 일은 없고 효율을 높일 뿐이라고 적습니다
+- **확률 고르기**: 끊을 확률은 값이 작을수록 크게 잡을 수 있다고 적습니다
+- **그 책의 경로 추적기**: 깊이가 1을 넘고 곱해 온 몫의 가장 큰 성분이 1보다 작을 때만 룰렛을 돌립니다. 끊을 확률은 1에서 그 성분을 뺀 값이고, 살아남으면 몫을 살 확률로 나눕니다. 예제의 `by_weight`와 같은 생각입니다
+- **유리를 지날 때**: 유리로 꺾여 들어간 경로는 몫이 0.44배쯤으로 줄었다가 나올 때 되돌아옵니다. 그 책은 이 줄어듦을 룰렛의 확률에서 빼서, 유리 속의 경로가 괜히 끊기지 않게 합니다
+- **효과**: 그 책의 표에서 룰렛이 올린 효율은 장면에 따라 1.25배에서 4.51배입니다
+- **처음 몇 항**: 그 책은 경로의 처음 몇 항은 늘 셈하고 그 뒤부터 룰렛을 쓴다고 설명합니다
+
+## 정할 것
+
+- **언제부터**: 처음 몇 번의 되튐은 그림에 크게 보태므로 끊지 않습니다. 몇 번째부터 돌릴지 정합니다
+- **확률의 근거**: 곱해 온 몫의 어느 성분을 볼지, 위 끝을 얼마로 둘지 정합니다. 예제는 0.95입니다
+- **깊이의 한도를 함께 둘지**: 룰렛만으로는 경로의 길이에 위 끝이 없습니다. 아주 큰 한도를 안전장치로 둘 수 있지만, 닿으면 그만큼 치우칩니다
+- **흰 점**: 몫이 1을 넘게 불어나는 경로가 생기지 않는지 봅니다. 값이 지나치게 큰 표본을 자르면 흰 점은 사라지지만 그림이 어두워지는 쪽으로 치우칩니다([「분산과 수렴」](#/read/cpp-raytracer/dn-variance))
+- **난수의 차례**: 룰렛에 쓰는 난수를 방향을 뽑는 난수와 같은 줄기에서 차례를 지켜 뽑습니다([「난수와 저불일치 수열」](#/read/cpp-raytracer/smp-sequence))
+
+<Note>
+답을 아는 방에서 평균이 답과 맞는지 봅니다. 되돌리는 몫이 큰 방을 꼭 넣습니다. 정한 횟수에서 끊는 판은 거기서 크게 틀리고, 룰렛은 맞아야 합니다. 평균과 함께 가장 큰 값을 찍어 둡니다. 가장 큰 값이 평균의 수천 배이면 확률을 잘못 고른 것입니다. 경로 하나에 쓴 광선의 평균 개수도 찍어서, 고칠 때마다 일이 얼마나 줄었는지 봅니다.
+</Note>
+
+## 정리
+
+- 정한 횟수에서 끊으면 그 뒤의 빛을 잃는다. 표본을 늘려도 고쳐지지 않는 치우침이다
+- 확률로 끊고 살아남은 쪽을 그 확률로 나누면 평균이 그대로다. 잡음은 줄지 않고 일이 준다
+- 살릴 확률은 곱해 온 몫에 맞춘다. 몫이 1을 넘게 부는 확률을 고르면 흰 점이 생긴다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Improving Efficiency(러시안 룰렛의 식과 성질)](https://pbr-book.org/4ed/Monte_Carlo_Integration/Improving_Efficiency.html)
+- [Physically Based Rendering 4판: A Better Path Tracer(경로 추적기의 룰렛, 유리, 효율의 표)](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/A_Better_Path_Tracer.html)
+- [Physically Based Rendering 4판: Path Tracing(처음 몇 항과 룰렛)](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/Path_Tracing.html)

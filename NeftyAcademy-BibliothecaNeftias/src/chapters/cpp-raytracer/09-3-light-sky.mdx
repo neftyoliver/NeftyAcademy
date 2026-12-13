@@ -1,0 +1,168 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '하늘과 해: 해가 차지하는 작은 각과 큰 밝기, 겨눠야만 맞는 전등, 그림자의 흐린 띠, 해의 높이';
+export const terms = [];
+
+바깥 장면의 빛은 둘로 되어 있습니다. 온 하늘에서 오는 흐린 빛과, 해에서 오는 센 빛입니다. 해는 하늘의 아주 작은 조각인데 빛의 대부분을 냅니다. 아무 방향이나 뽑아서는 맞힐 수가 없습니다. 해가 차지하는 작은 원뿔을 직접 겨눠야 합니다.
+
+```cpp
+// 하늘과 해: 해는 하늘의 아주 작은 조각인데 빛의 대부분을 낸다. 아무 방향이나
+// 뽑아서는 맞힐 수 없다. 해가 차지하는 작은 원뿔을 직접 겨눠야 한다.
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+double radians(double degrees) { return degrees * kPi / 180; }
+
+const double kSunDiameter = 0.53;                // 해의 겉보기 지름(도)
+const double kSunCos = std::cos(radians(kSunDiameter / 2));
+const double kSunAngle = 2 * kPi * (1 - kSunCos);        // 해가 차지하는 각(sr)
+
+struct Sky {
+    double sun_height;                           // 해의 높이(도)
+    double sun_light;                            // 해를 마주 본 면이 받는 빛
+    double sky_light;                            // 하늘의 밝기. 어디나 같다고 둔다
+    double sun_radiance() const { return sun_light / kSunAngle; }
+};
+
+// 위를 보는 바닥이 받는 빛. 답
+double exact(Sky s) {
+    return s.sun_light * std::sin(radians(s.sun_height)) + kPi * s.sky_light;
+}
+// 코사인에 비례하게 뽑은 방향이 해의 원반 안이면 해의 밝기를, 아니면 하늘을 읽는다
+double by_cosine(Sky s, int n, Rng& rng, long& sun_hits) {
+    double h = radians(s.sun_height), sum = 0;
+    double sx = std::cos(h), sy = std::sin(h);   // 해의 방향 (sx, sy, 0)
+    for (int i = 0; i < n; ++i) {
+        double u = rng.uniform();
+        double phi = 2 * kPi * rng.uniform(), r = std::sqrt(u);
+        double dx = r * std::cos(phi), dy = std::sqrt(1 - u);
+        bool sun = dx * sx + dy * sy > kSunCos;
+        sun_hits += sun;
+        sum += kPi * (sun ? s.sun_radiance() : s.sky_light);
+    }
+    return sum / n;
+}
+// 해는 원뿔을 직접 겨누고, 하늘만 코사인으로 뽑는다
+double by_aiming(Sky s, int n, Rng& rng) {
+    double h = radians(s.sun_height), sum = 0;
+    for (int i = 0; i < n; ++i) {
+        double cos_t = 1 - rng.uniform() * (1 - kSunCos);    // 원뿔 안의 방향
+        double sin_t = std::sqrt(1 - cos_t * cos_t);
+        double phi = 2 * kPi * rng.uniform();
+        // 해의 방향을 축으로 한 방향의 높이 성분만 있으면 된다
+        double dy = std::sin(h) * cos_t + std::cos(h) * sin_t * std::cos(phi);
+        sum += s.sun_radiance() * dy * kSunAngle + kPi * s.sky_light;
+    }
+    return sum / n;
+}
+
+int main() {
+    std::println("해의 지름 {}도, 차지하는 각 {:.2e} sr, 하늘 반구의 {:.5f}%",
+                 kSunDiameter, kSunAngle, 100 * kSunAngle / (2 * kPi));
+    Sky noon{60, 10, 1};
+    std::println("해의 밝기는 하늘의 {:.0f}배",
+                 noon.sun_radiance() / noon.sky_light);
+
+    Rng rng(23);
+    std::println("바닥이 받는 빛 (답 {:.3f})", exact(noon));
+    for (int n : {1000, 100000, 1000000}) {
+        long hits = 0;
+        double value = by_cosine(noon, n, rng, hits);
+        std::println("  아무 방향 {:>7}개: {:.3f} (해를 맞힌 것 {}개)", n, value,
+                     hits);
+    }
+    std::println("  해를 겨눠 16개: {:.3f}", by_aiming(noon, 16, rng));
+
+    std::println("그림자의 흐린 띠의 너비 (물체의 높이 x 해의 지름)");
+    for (double height : {0.01, 1.0, 10.0})
+        std::println("  높이 {:>5} m: {:.1f} mm", height,
+                     1000 * height * radians(kSunDiameter));
+
+    std::println("해의 높이와 바닥이 받는 햇빛, 햇빛이 지나는 공기의 두께");
+    for (double height : {90.0, 60.0, 30.0, 10.0})
+        std::println("  {:>2}도: {:.2f}, {:.2f}배", height,
+                     10 * std::sin(radians(height)),
+                     1 / std::sin(radians(height)));
+}
+```
+
+```text
+해의 지름 0.53도, 차지하는 각 6.72e-05 sr, 하늘 반구의 0.00107%
+해의 밝기는 하늘의 148801배
+바닥이 받는 빛 (답 11.802)
+  아무 방향    1000개: 3.142 (해를 맞힌 것 0개)
+  아무 방향  100000개: 3.142 (해를 맞힌 것 0개)
+  아무 방향 1000000개: 11.089 (해를 맞힌 것 17개)
+  해를 겨눠 16개: 11.801
+그림자의 흐린 띠의 너비 (물체의 높이 x 해의 지름)
+  높이  0.01 m: 0.1 mm
+  높이     1 m: 9.3 mm
+  높이    10 m: 92.5 mm
+해의 높이와 바닥이 받는 햇빛, 햇빛이 지나는 공기의 두께
+  90도: 10.00, 1.00배
+  60도: 8.66, 1.15배
+  30도: 5.00, 2.00배
+  10도: 1.74, 5.76배
+```
+
+- **해의 크기**: 해의 겉보기 지름을 0.53도로 두면 차지하는 각이 0.0000672 sr입니다. 하늘 반구의 10만분의 1쯤입니다
+- **해의 밝기**: 예제는 해를 마주 본 면이 받는 햇빛을 10으로, 하늘의 밝기를 1로 두었습니다. 받는 빛을 그 작은 각으로 나누면 해의 밝기는 하늘의 14만 배가 넘습니다
+- **아무 방향으로는**: 코사인에 비례하게 뽑은 방향 10만 개가 해를 한 번도 맞히지 못했습니다. 그 동안의 어림은 하늘만 센 3.142입니다. 100만 개를 뽑아 17개가 맞고서야 11.089가 됩니다
+- **겨누면**: `by_aiming`은 해의 원뿔 안에서 방향을 뽑습니다. 16개로 답 11.802에 가까운 11.801이 나옵니다
+- **그림자의 흐린 띠**: 띠의 너비는 그림자를 드리운 것의 높이에 해의 지름을 라디안으로 곱한 값입니다. 1m 높이의 것은 9mm쯤이고 10m 높이의 것은 9cm쯤입니다. 발밑의 그림자는 또렷하고 높은 나뭇가지의 그림자는 흐린 까닭입니다
+- **해의 높이**: 바닥이 받는 햇빛은 해의 높이의 sin에 비례합니다. 해가 낮을수록 햇빛이 지나는 공기도 두꺼워집니다. 10도에서는 머리 위에 있을 때의 5.76배입니다
+- **장난감 하늘**: 예제의 하늘은 어느 쪽이나 같은 밝기입니다. 실제 하늘은 해의 둘레와 지평선 쪽이 더 밝고 색도 다릅니다
+
+## 실제 렌더러에서는
+
+- **해의 겉보기 지름**: 위키백과의 표에서 지구에서 본 해의 지름은 31.5분에서 32.5분 사이, 곧 0.52도에서 0.54도입니다. 미츠바의 해와 하늘 전등은 해의 크기를 정하는 값의 기본을 0.5338도로 둡니다
+- **방향 하나로 줄인 해**: 물리 기반 렌더링 책에는 해를 무한히 먼 점 전등으로 다루는 전등이 있습니다. 해는 본래 넓이가 있는 전등이지만 빛이 거의 나란히 온다고 보고, 빛이 오는 방향을 하나로 둡니다. 그림자가 어디서나 또렷해집니다
+- **그림자 광선의 끝**: 그 전등의 그림자 광선은 장면을 감싸는 공의 반지름의 두 배만큼 떨어진 점까지 쏩니다. 그 점은 장면의 밖이므로, 거기까지 막히지 않으면 햇빛을 받는 것입니다
+- **하늘의 모델**: 미츠바의 전등은 호섹과 윌키의 하늘 모델을 씁니다. 날짜와 시각과 위치를 주거나 해의 방향을 직접 줍니다. 대기의 흐린 정도를 1에서 10 사이의 수로 받고, 낮으면 맑고 푸른 하늘이, 높으면 뿌옇고 따뜻한 빛이 된다고 적습니다
+- **잡음에 대한 경고**: 같은 문서는 해의 밝기가 워낙 세서 경로 추적의 잡음이 커질 수 있다고 적습니다
+- **하늘이 푸른 까닭**: 공기 분자는 파장이 짧은 빛을 훨씬 많이 흩습니다. 흩는 세기가 파장의 네제곱에 반비례합니다. 해가 낮으면 햇빛이 두꺼운 공기를 지나며 푸른빛을 잃어 붉어집니다
+- **공기의 두께**: 위키백과에 따르면 햇빛이 지나는 공기의 두께를 머리 위일 때에 견준 값은 꼭대기에서 잰 각의 cos의 역수로 어림합니다. 이 식은 75도쯤까지 쓸 만하고, 지평선에서는 무한대가 아니라 38쯤입니다
+
+## 정할 것
+
+- **해를 무엇으로 둘지**: 방향 하나로 두면 쉽고 그림자가 늘 또렷합니다. 작은 원반으로 두면 그림자의 띠가 맞게 나옵니다
+- **하늘을 무엇으로 둘지**: 같은 밝기, 식으로 된 모델, 찍은 사진 가운데 고릅니다([「환경 맵」](#/read/cpp-raytracer/light-env))
+- **두 번 세지 않기**: 해를 따로 겨눈다면 하늘의 사진이나 모델에서 해를 빼 둡니다([「광원을 직접 겨누기」](#/read/cpp-raytracer/smp-light))
+- **노출**: 햇빛 아래와 그늘의 밝기가 수십 배 다릅니다. 어디에 맞춰 그림의 밝기를 잡을지 정합니다([「선형 색, 감마, 톤 매핑」](#/read/cpp-raytracer/img-color))
+
+<Note>
+해만 켜면 바닥이 받는 빛은 햇빛에 해의 높이의 sin을 곱한 값이어야 합니다. 하늘만 켜면 π에 하늘의 밝기를 곱한 값입니다. 해를 겨눈 판과 아무 방향으로 뽑은 판은 표본을 아주 많이 썼을 때 같은 값에 다가가야 합니다. 예제의 100만 개짜리 값이 답에 못 미치는 것은 틀려서가 아니라 아직 덜 모여서입니다. 막대를 세워 그림자의 띠를 재 보면 해의 크기를 제대로 넣었는지 알 수 있습니다.
+</Note>
+
+## 정리
+
+- 해는 하늘 반구의 10만분의 1쯤을 차지하면서 빛의 대부분을 낸다
+- 아무 방향이나 뽑아서는 해를 맞힐 수 없다. 해의 원뿔을 직접 겨눈다
+- 해에 크기가 있어서 그림자의 가장자리가 흐리다. 띠의 너비는 그림자를 드리운 것의 높이에 비례한다
+
+## 참고 문서
+
+- [위키백과(영어): Angular diameter(해의 겉보기 지름)](https://en.wikipedia.org/wiki/Angular_diameter)
+- [Physically Based Rendering 4판: Distant Lights(방향 하나로 줄인 해, 그림자 광선의 끝)](https://pbr-book.org/4ed/Light_Sources/Distant_Lights.html)
+- [Mitsuba 3: Emitters(해와 하늘 전등의 모델과 설정)](https://mitsuba.readthedocs.io/en/stable/src/generated/plugins_emitters.html)
+- [위키백과(영어): Rayleigh scattering(하늘이 푸른 까닭)](https://en.wikipedia.org/wiki/Rayleigh_scattering)
+- [위키백과(영어): Air mass (solar energy)(공기의 두께)](https://en.wikipedia.org/wiki/Air_mass_%28solar_energy%29)

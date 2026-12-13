@@ -1,0 +1,147 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '렌더링 방정식: 내는 빛과 되돌리는 빛, 식의 양쪽에 있는 답, 되풀이해 넣기와 되튐의 횟수, 간접광';
+export const terms = [];
+
+면의 밝기는 스스로 내는 빛에, 사방에서 받아 되돌리는 빛을 더한 것입니다. 그런데 사방에서 오는 빛은 다른 면의 밝기이고, 그것도 같은 식으로 정해집니다. 답이 식의 양쪽에 있습니다. 답을 손으로 구할 수 있는 방을 하나 만들어, 이 식을 푼다는 것이 무엇인지 봅니다.
+
+```cpp
+// 렌더링 방정식: 면의 밝기는 스스로 내는 빛에, 다른 면에서 받아 되돌리는 빛을
+// 더한 것이다. 그 "다른 면의 밝기"가 다시 같은 식이어서, 식의 양쪽에 답이 있다.
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+struct Vec3 { double x = 0, y = 0, z = 0; };
+
+// 속이 빈 공의 안쪽 면. 위쪽 뚜껑(z > 0.6)은 전등이고 나머지는 벽이다
+const double kLampEdge = 0.6, kLampLight = 5, kWallAlbedo = 0.8;
+bool is_lamp(Vec3 p) { return p.z > kLampEdge; }
+
+// 공의 안쪽 면 위의 점 p에서, 코사인에 비례하게 뽑은 방향으로 가서 닿는 점
+Vec3 next_point(Vec3 p, Rng& rng) {
+    Vec3 n{-p.x, -p.y, -p.z};                    // 안쪽을 향한 법선
+    Vec3 a = std::abs(n.x) < 0.6 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    Vec3 t{a.y * n.z - a.z * n.y, a.z * n.x - a.x * n.z, a.x * n.y - a.y * n.x};
+    double len = std::sqrt(t.x * t.x + t.y * t.y + t.z * t.z);
+    t = {t.x / len, t.y / len, t.z / len};
+    Vec3 s{n.y * t.z - n.z * t.y, n.z * t.x - n.x * t.z, n.x * t.y - n.y * t.x};
+    double u = rng.uniform();
+    double phi = 2 * kPi * rng.uniform();
+    double r = std::sqrt(u), c = std::sqrt(1 - u);       // c: 법선과의 cos
+    double lx = r * std::cos(phi), ly = r * std::sin(phi);
+    Vec3 d{t.x * lx + s.x * ly + n.x * c, t.y * lx + s.y * ly + n.y * c,
+           t.z * lx + s.z * ly + n.z * c};
+    return {p.x + d.x * 2 * c, p.y + d.y * 2 * c, p.z + d.z * 2 * c};
+}
+
+// 벽의 한 점의 밝기를 되튐을 max_bounces번까지 따라가서 어림한다
+double wall_radiance(Vec3 p, int max_bounces, Rng& rng) {
+    double weight = 1;                           // 지금까지 곱해진 되돌리는 몫
+    for (int bounce = 0; bounce < max_bounces; ++bounce) {
+        weight *= kWallAlbedo;
+        p = next_point(p, rng);
+        if (is_lamp(p)) return weight * kLampLight;      // 전등은 되튀기지 않는다
+    }
+    return 0;
+}
+
+int main() {
+    double lamp_share = (1 - kLampEdge) / 2;     // 전등이 차지하는 넓이의 몫
+    // 벽의 밝기 W = albedo * (전등 몫 * 전등 밝기 + 벽 몫 * W) 를 W에 대해 푼다
+    double exact = kWallAlbedo * lamp_share * kLampLight /
+                   (1 - kWallAlbedo * (1 - lamp_share));
+    std::println("전등의 몫 {:.1f}, 식을 풀어 얻은 벽의 밝기 {:.4f}", lamp_share,
+                 exact);
+
+    std::println("식을 되풀이해 넣으면");
+    double wall = 0;                             // 처음에는 벽이 어둡다고 둔다
+    for (int k = 1; k <= 32; ++k) {
+        wall = kWallAlbedo * (lamp_share * kLampLight + (1 - lamp_share) * wall);
+        if ((k & (k - 1)) == 0) std::println("  {:>2}번: {:.4f}", k, wall);
+    }
+
+    std::println("광선으로 따라가면 (벽의 한 점에서 20만 번)");
+    Rng rng(21);
+    Vec3 start{0.6, 0, -0.8};
+    for (int bounces : {1, 2, 4, 8, 32}) {
+        double sum = 0;
+        for (int i = 0; i < 200000; ++i) sum += wall_radiance(start, bounces, rng);
+        std::println("  되튐 {:>2}번까지: {:.3f}", bounces, sum / 200000);
+    }
+}
+```
+
+```text
+전등의 몫 0.2, 식을 풀어 얻은 벽의 밝기 2.2222
+식을 되풀이해 넣으면
+   1번: 0.8000
+   2번: 1.3120
+   4번: 1.8494
+   8번: 2.1597
+  16번: 2.2205
+  32번: 2.2222
+광선으로 따라가면 (벽의 한 점에서 20만 번)
+  되튐  1번까지: 0.798
+  되튐  2번까지: 1.316
+  되튐  4번까지: 1.851
+  되튐  8번까지: 2.160
+  되튐 32번까지: 2.223
+```
+
+- **식**: 한 점에서 한 방향으로 나가는 밝기는 그 점이 내는 빛에, 반구의 모든 쪽에서 들어오는 밝기에 반사의 세기와 cos을 곱해 더한 것을 보탠 값입니다
+- **방**: 속이 빈 공의 안쪽입니다. 위쪽 뚜껑은 전등이고 넓이의 0.2를 차지합니다. 나머지는 받은 빛의 0.8을 고르게 되돌리는 벽입니다. 공의 안쪽에서는 어느 점에서 보아도 다른 면들이 넓이의 몫만큼 빛을 보태서, 벽의 밝기가 어디서나 같습니다
+- **식을 풀면**: 벽의 밝기 W는 0.8에 (0.2 × 5 + 0.8 × W)를 곱한 값입니다. W에 대해 풀면 2.2222입니다
+- **되풀이해 넣기**: 벽이 어둡다고 두고 식의 오른쪽에 넣기를 되풀이합니다. 한 번 넣으면 전등에서 바로 온 빛만 센 0.8이고, 넣을 때마다 되튐이 한 번씩 더 들어가 32번째에 2.2222가 됩니다
+- **간접광**: 전등에서 바로 온 빛이 0.8인데 벽에서 되튀어 온 빛이 1.42입니다. 간접광이 더 큽니다. 밝은 벽으로 둘러싸인 방에서는 간접광을 빼면 그림이 훨씬 어둡습니다
+- **광선으로 따라가기**: `wall_radiance`는 방향을 뽑아 닿은 곳이 전등이면 지금까지 곱해진 몫을 전등의 밝기에 곱해 돌려주고, 벽이면 다시 뽑습니다. 되튐의 한도를 늘리면 되풀이해 넣은 것과 같은 수들이 나옵니다
+- **끊으면 어둡다**: 되튐을 4번에서 끊으면 1.851로 답보다 17% 어둡습니다. 되돌리는 몫이 클수록 더 오래 따라가야 합니다
+
+## 실제 렌더러에서는
+
+- **식의 뿌리**: 물리 기반 렌더링 책은 이 식을 에너지의 균형에서 끌어냅니다. 면을 떠나는 밝기는 내는 밝기에, 들어온 밝기가 반사 분포로 흩어진 것을 cos과 함께 적분해 더한 것입니다
+- **양쪽에 같은 것**: 빈 공간에서는 밝기가 광선을 따라 변하지 않으므로, 들어오는 밝기를 그 방향의 광선이 처음 닿는 면에서 나가는 밝기로 바꿔 쓸 수 있습니다. 그러면 식에는 나가는 밝기만 남고, 그것이 양쪽에 있게 됩니다
+- **손으로 풀리는 경우**: 그 책은 식이 손으로 풀리는 것은 단순한 경우뿐이라고 적고, 고르게 빛을 내는 난반사 공의 안쪽을 예로 듭니다. 답은 내는 빛을 1에서 되돌리는 몫을 뺀 값으로 나눈 것이고, 되돌리는 몫의 거듭제곱을 끝없이 더한 꼴과 같습니다. 렌더러가 맞는지 확인하는 데 쓸모가 있다고 적습니다
+- **직접광만**: 그 책의 설명으로, 전등에서 바로 온 빛만 세는 것은 식을 한 번만 넣은 것에 해당합니다
+- **경로의 합**: 넣기를 되풀이하면 밝기가 경로의 길이마다 하나씩인 적분의 합으로 펼쳐집니다. 경로를 따라 반사 분포와 기하 항을 곱한 것을 경로가 통과시키는 몫으로 봅니다
+- **뽑을 수 없는 것**: 점 전등과 거울처럼 한 점이나 한 방향에만 값이 있는 것은 아무렇게나 뽑아서는 맞힐 수 없어서, 그 방향을 직접 골라 넣습니다
+- **나눠 풀기**: 식을 직접광과 간접광으로, 작은 전등과 큰 전등으로 나눠 서로 다른 방법으로 풀 수 있습니다. 그 책은 빠뜨리는 것도 두 번 세는 것도 없게 해야 한다고 적습니다
+
+## 정할 것
+
+- **어디서 끊을지**: 정한 횟수에서 끊으면 어두워집니다. 평균을 지키면서 끊는 방법이 있습니다([「러시안 룰렛」](#/read/cpp-raytracer/lt-roulette))
+- **직접광을 따로 셀지**: 전등에서 바로 온 빛은 전등 쪽으로 직접 쏘아 세고, 나머지만 되튐으로 셀 수 있습니다([「광원을 직접 겨누기」](#/read/cpp-raytracer/smp-light))
+- **빈 공간이 아닐 때**: 안개나 연기가 있으면 광선을 따라 밝기가 변합니다([「안개와 산란」](#/read/cpp-raytracer/fx-volume))
+- **시험으로 남기기**: 이 방은 답을 알기 때문에 렌더러를 고칠 때마다 돌려 볼 수 있습니다([「에너지 보존 확인」](#/read/cpp-raytracer/ptt-furnace))
+
+<Note>
+되튐을 한 번만 허락한 값은 벽의 몫, 전등이 차지하는 몫, 전등의 밝기를 곱한 0.8이어야 합니다. 벽의 다른 점에서 시작해도 같은 답이 나와야 합니다. 전등의 크기와 벽의 되돌리는 몫을 바꿔 가며 식으로 푼 값과 견줍니다. 되튐의 한도를 늘릴 때 값이 줄어드는 일이 있으면 몫을 잘못 곱한 것입니다.
+</Note>
+
+## 정리
+
+- 면의 밝기는 내는 빛에, 사방에서 들어온 밝기를 되돌린 것을 더한 값이다. 들어오는 밝기가 다시 같은 식이다
+- 식을 되풀이해 넣는 것이 되튐을 한 번씩 더 따라가는 것이다. 광선으로 따라가도 같은 값이 나온다
+- 되튐을 일찍 끊으면 그림이 어두워진다. 밝은 방일수록 간접광의 몫이 크다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: The Light Transport Equation(식의 뿌리, 손으로 풀리는 경우, 경로의 합, 나눠 풀기)](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/The_Light_Transport_Equation.html)

@@ -1,0 +1,163 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '조인의 세 방법: 모든 짝을 견주는 중첩 루프, 해시 표를 짓는 해시 조인, 정렬해 나란히 훑는 정렬 병합';
+export const terms = ['hash_mem_multiplier'];
+
+두 표를 맞대는 방법은 셋이 널리 쓰입니다. 모든 짝을 견주는 것, 한쪽으로 해시 표를 지어 다른 쪽이 찾는 것, 둘 다 정렬해 나란히 훑는 것입니다. 결과는 같습니다. 하는 일의 양이 다르고, 저마다 쓸 수 있는 조건과 필요한 메모리가 다릅니다. 같은 데이터에 셋을 돌려 일의 양을 셉니다.
+
+```cpp
+// 두 표를 맞대는 세 가지 방법. 결과는 같고, 하는 일의 양이 다르다.
+#include <algorithm>
+#include <print>
+#include <random>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+struct User { int id; };
+struct Order { int id, user_id; };
+using Users = std::vector<User>;
+using Orders = std::vector<Order>;
+using Pairs = std::vector<std::pair<int, int>>;  // (user id, order id)
+
+long g_work = 0;                                 // 견주기와 해시 연산의 수
+
+// 1) 중첩 루프: 모든 짝을 견준다
+Pairs nested_loop(const Users& users, const Orders& orders) {
+    Pairs out;
+    for (const User& u : users)
+        for (const Order& o : orders) {
+            ++g_work;
+            if (u.id == o.user_id) out.emplace_back(u.id, o.id);
+        }
+    return out;
+}
+
+// 2) 해시 조인: 작은 쪽으로 해시 표를 짓고, 큰 쪽의 행마다 한 번씩 찾는다
+Pairs hash_join(const Users& users, const Orders& orders) {
+    std::unordered_map<int, const User*> table;
+    for (const User& u : users) {
+        ++g_work;
+        table.emplace(u.id, &u);
+    }
+    Pairs out;
+    for (const Order& o : orders) {
+        ++g_work;
+        if (auto it = table.find(o.user_id); it != table.end())
+            out.emplace_back(it->second->id, o.id);
+    }
+    return out;
+}
+
+// 견주는 횟수를 세는 합병 정렬
+template <class T, class Key>
+void merge_sort(std::vector<T>& v, Key key) {
+    if (v.size() < 2) return;
+    std::vector<T> left(v.begin(), v.begin() + long(v.size() / 2));
+    std::vector<T> right(v.begin() + long(v.size() / 2), v.end());
+    merge_sort(left, key);
+    merge_sort(right, key);
+    std::size_t i = 0, j = 0, k = 0;
+    while (i < left.size() && j < right.size()) {
+        ++g_work;
+        v[k++] = key(right[j]) < key(left[i]) ? right[j++] : left[i++];
+    }
+    while (i < left.size()) v[k++] = left[i++];
+    while (j < right.size()) v[k++] = right[j++];
+}
+
+// 3) 정렬 병합: 둘 다 키로 정렬한 뒤 나란히 훑는다 (users.id는 겹치지 않는다)
+Pairs sort_merge(Users users, Orders orders, bool sorted) {
+    if (!sorted) {
+        merge_sort(users, [](const User& u) { return u.id; });
+        merge_sort(orders, [](const Order& o) { return o.user_id; });
+    }
+    Pairs out;
+    std::size_t u = 0, o = 0;
+    while (u < users.size() && o < orders.size()) {
+        ++g_work;
+        if (users[u].id < orders[o].user_id) ++u;
+        else if (users[u].id > orders[o].user_id) ++o;
+        else out.emplace_back(users[u].id, orders[o++].id);
+    }
+    return out;
+}
+
+int main() {
+    std::mt19937 rng(7);
+    Users users;
+    Orders orders;
+    for (int i = 0; i < 2'000; ++i) users.push_back({i * 3});    // 0, 3, 6, ...
+    for (std::size_t i = users.size() - 1; i > 0; --i)
+        std::swap(users[i], users[rng() % (i + 1)]);
+    for (int i = 0; i < 20'000; ++i) orders.push_back({i, int(rng() % 6'000)});
+
+    auto report = [&](const char* name, Pairs result) {
+        std::ranges::sort(result);               // 나오는 차례는 방법마다 다르다
+        long sum = 0;
+        for (auto [u, o] : result) sum += u + o;
+        std::println("  {:<26} 일 {:>9}, 결과 {}행 (검산 {})", name, g_work,
+                     result.size(), sum);
+        g_work = 0;
+    };
+    std::println("users {}행, orders {}행", users.size(), orders.size());
+    report("중첩 루프", nested_loop(users, orders));
+    report("해시 조인", hash_join(users, orders));
+    report("정렬 병합", sort_merge(users, orders, false));
+
+    Users su = users;
+    Orders so = orders;
+    std::ranges::sort(su, {}, &User::id);
+    std::ranges::sort(so, {}, &Order::user_id);
+    report("정렬 병합(이미 정렬됨)", sort_merge(su, so, true));
+}
+```
+
+```text
+users 2000행, orders 20000행
+  중첩 루프                  일  40000000, 결과 6572행 (검산 85965422)
+  해시 조인                  일     22000, 결과 6572행 (검산 85965422)
+  정렬 병합                  일    302302, 결과 6572행 (검산 85965422)
+  정렬 병합(이미 정렬됨)     일     21996, 결과 6572행 (검산 85965422)
+```
+
+- **중첩 루프는 모든 짝을 본다**: 2000행과 20000행이면 4천만 번 견줍니다. 대신 어떤 조건이든 받습니다. 같다는 조건이 아니어도 됩니다
+- **해시 조인은 한 번씩만 본다**: 작은 쪽 2000행으로 해시 표를 짓고, 큰 쪽 20000행이 한 번씩 찾아 22000번입니다. 같다는 조건에만 쓸 수 있고, 해시 표가 메모리에 들어가야 합니다
+- **정렬 병합은 정렬이 값의 대부분이다**: 둘을 정렬하고 나란히 훑는 데 302302번입니다. 이미 정렬되어 들어오면 훑는 일만 남아 21996번입니다. 인덱스에서 차례대로 나오는 입력이 그런 경우입니다
+- **나오는 차례가 다르다**: 정렬 병합의 결과는 키의 차례로 나옵니다. 위에서 그 키로 정렬해야 하면 한 번을 아낍니다. 해시 조인의 결과에는 정해진 차례가 없습니다
+- **셋의 결과는 같다**: 행의 수와 검산이 모두 같습니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 세 조인**: 문서는 중첩 루프를 왼쪽의 행마다 오른쪽을 한 번 훑는 것이라고 적고, 오른쪽을 인덱스로 훑을 수 있으면 좋은 방법이라고 덧붙입니다. 병합 조인은 두 쪽을 정렬한 뒤 나란히 훑고, 해시 조인은 오른쪽을 해시 표에 올린 뒤 왼쪽의 행마다 찾습니다
+- **메모리의 한도**: 정렬이나 해시 표 하나가 임시 파일로 넘어가기 전에 쓸 수 있는 메모리가 정해져 있고 기본값은 4MB입니다. 해시를 쓰는 연산은 거기에 `hash_mem_multiplier`를 곱한 만큼을 받으며 기본값은 2.0입니다
+- **한도가 여러 번 적용된다**: 문서는 질의 하나가 정렬과 해시를 여럿 돌릴 수 있고 세션도 여럿이므로, 전체 메모리는 그 한도의 여러 배가 될 수 있다고 적습니다
+- **넘쳤는지 보는 법**: 실행 계획의 해시 노드는 나눈 조각의 수를 보여 줍니다. 그 수가 1보다 크면 디스크를 쓴 것입니다
+- **SQLite**: 조인을 중첩 루프로 구현합니다. 그래서 안쪽 루프가 쓸 인덱스가 있는지가 성능을 가릅니다
+
+## 정할 것
+
+- **안쪽에 인덱스가 있는 중첩 루프**: 바깥의 행마다 안쪽 표를 인덱스로 찾으면 모든 짝을 보지 않습니다. 바깥이 작을 때는 이것이 가장 쌉니다([「스캔, 필터, 프로젝션」](#/read/cpp-dbms/exec-scan))
+- **어느 쪽으로 해시 표를 짓나**: 작은 쪽입니다. 어느 쪽이 작은지는 어림이라서, 틀리면 큰 쪽으로 짓게 됩니다([「비용과 통계」](#/read/cpp-dbms/plan-cost))
+- **해시 표가 메모리를 넘으면**: 두 쪽을 해시 값으로 여러 조각에 나눠 디스크에 적고, 같은 번호의 조각끼리 맞댑니다
+- **양쪽에 같은 키가 여럿이면**: 위 예제의 정렬 병합은 한쪽의 키가 겹치지 않는다고 봅니다. 양쪽 다 겹치면 한쪽을 같은 키의 처음으로 되돌려 다시 훑어야 합니다
+- **없는 값은 맞지 않는다**: 키가 NULL인 행은 어느 것과도 같지 않습니다. 해시 표에 넣지 않고 건너뜁니다
+- **짝이 없는 행도 내는 조인**: 한쪽의 행을 짝이 없어도 내보내려면, 짝을 만났는지를 행마다 표시해 둡니다
+- **응용이 손으로 하는 중첩 루프**: 행마다 질의를 한 번씩 더 보내는 것은 네트워크 너머로 중첩 루프를 도는 것입니다([「N+1 문제」](#/read/cpp-database/dbperf-nplus1))
+
+<Note>
+조인의 시험은 가장 미련한 방법이 기준입니다. 중첩 루프의 결과를 정답으로 두고, 나머지 방법의 결과를 정렬해 견줍니다. 한쪽이 빈 표일 때, 맞는 짝이 하나도 없을 때, 모든 행의 키가 같을 때, 키에 없는 값이 섞여 있을 때를 넣습니다. 메모리의 한도를 아주 작게 잡아, 디스크로 넘어가는 길도 같은 결과를 내는지 봅니다.
+</Note>
+
+## 정리
+
+- 중첩 루프는 모든 짝을 견주고 어떤 조건이든 받는다. 안쪽에 인덱스가 있으면 값이 크게 준다
+- 해시 조인은 작은 쪽으로 표를 짓고 큰 쪽이 한 번씩 찾는다. 같다는 조건과 메모리가 필요하다
+- 정렬 병합은 정렬이 값의 대부분이다. 이미 정렬된 입력에서는 가장 싸고, 결과도 차례대로 나온다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Planner/Optimizer(세 가지 조인)](https://www.postgresql.org/docs/current/planner-optimizer.html)
+- [PostgreSQL 문서: Resource Consumption(정렬과 해시의 메모리 한도)](https://www.postgresql.org/docs/current/runtime-config-resource.html)
+- [PostgreSQL 문서: Using EXPLAIN(해시 노드가 보여 주는 것)](https://www.postgresql.org/docs/current/using-explain.html)
+- [SQLite: The SQLite Query Optimizer Overview(중첩 루프 조인)](https://www.sqlite.org/optoverview.html)

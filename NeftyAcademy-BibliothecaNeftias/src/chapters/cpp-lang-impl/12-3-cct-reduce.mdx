@@ -1,0 +1,136 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '실패한 입력 줄이기: 같은 식으로 실패하는지 묻는 함수, 덩어리 빼 보기, 못 빼면 더 잘게 나누기';
+export const terms = [];
+
+퍼저가 찾은 프로그램이나 사용자가 보낸 프로그램은 깁니다. 수백 줄 가운데 버그에 닿는 것은 몇 줄입니다. 그 몇 줄만 남기면 버그의 절반은 푼 것입니다. 사람이 손으로 지워 볼 수도 있지만, 지우고 다시 돌려 보는 일은 기계가 잘합니다. 필요한 것은 하나입니다. 줄인 프로그램이 아직 같은 식으로 실패하는지를 답하는 함수입니다.
+
+```cpp
+// 실패한 입력 줄이기: 퍼저가 찾은 프로그램은 길다. 버그를 고치려면 그 버그를
+// 여전히 일으키는 가장 짧은 프로그램이 필요하다. 덩어리를 빼 보고, 그래도
+// 같은 식으로 실패하면 뺀 채로 간다.
+#include <algorithm>
+#include <print>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using Program = std::vector<std::string>;
+
+// "아직도 그 버그인가"를 답하는 함수. 여기서는 컴파일러를 돌리는 대신 흉내 낸다:
+// 프로그램이 맞는 글이고, a - (b - c) 꼴의 값을 찍으면 그 버그가 난다
+int g_tests = 0;
+bool still_fails(const Program& program) {
+    ++g_tests;
+    std::set<std::string> defined;
+    std::string buggy;
+    bool printed = false;
+    for (const std::string& line : program) {
+        std::istringstream in(line);
+        std::string word, name;
+        in >> word >> name;
+        if (word == "print") {
+            if (!defined.contains(name)) return false;   // 다른 오류는 세지 않는다
+            printed |= name == buggy;
+            continue;
+        }
+        for (std::string token; in >> token;)    // let name = 식: 쓰는 이름을 본다
+            if (std::isalpha(static_cast<unsigned char>(token[0])) &&
+                !defined.contains(token))
+                return false;
+        if (line.find("- (") != line.npos) buggy = name;
+        defined.insert(name);
+    }
+    return printed;
+}
+
+// 덩어리 n개로 나눠 하나씩 빼 본다. 못 빼면 덩어리를 더 잘게 나눈다
+Program reduce(Program program) {
+    std::size_t n = 2;
+    while (program.size() >= 2) {
+        std::size_t chunk = (program.size() + n - 1) / n;
+        bool removed = false;
+        for (std::size_t start = 0; start < program.size(); start += chunk) {
+            Program candidate(program.begin(), program.begin() + long(start));
+            std::size_t end = std::min(start + chunk, program.size());
+            candidate.insert(candidate.end(), program.begin() + long(end),
+                             program.end());
+            if (!still_fails(candidate)) continue;
+            std::println("  {:>2}줄 -> {:>2}줄 ({}번째 줄부터 {}줄을 뺌)",
+                         program.size(), candidate.size(), start + 1, end - start);
+            program = candidate;
+            n = std::max<std::size_t>(n - 1, 2);
+            removed = true;
+            break;
+        }
+        if (removed) continue;
+        if (chunk == 1) break;                   // 한 줄씩 빼도 안 된다: 끝
+        n = std::min(n * 2, program.size());
+    }
+    return program;
+}
+
+int main() {
+    Program program{
+        "let a = 20",    "let b = 7",     "let e = a - ( b - 1 )",
+        "print e",       "let c = a + b", "print c",
+        "let d = b * b", "let f = d + c", "print f",
+        "let g = e * 2", "print g",       "let unused = a * 3",
+    };
+    std::println("처음: {}줄, 실패하는가 {}", program.size(), still_fails(program));
+    Program small = reduce(program);
+    std::println("끝: {}줄, 시험 {}번", small.size(), g_tests);
+    for (const std::string& line : small) std::println("    {}", line);
+}
+```
+
+```text
+처음: 12줄, 실패하는가 true
+  12줄 ->  6줄 (7번째 줄부터 6줄을 뺌)
+   6줄 ->  4줄 (5번째 줄부터 2줄을 뺌)
+끝: 4줄, 시험 14번
+    let a = 20
+    let b = 7
+    let e = a - ( b - 1 )
+    print e
+```
+
+- **같은 식으로 실패하는가**: `still_fails`는 프로그램이 맞는 글이면서 그 버그가 나는지를 답합니다. 실제로는 컴파일러를 돌려 본 결과로 답합니다
+- **다른 오류는 세지 않는다**: `let a`를 빼면 프로그램은 여전히 실패하지만 없는 이름을 썼다는 다른 오류입니다. 이것을 받아들이면 줄이다가 엉뚱한 버그를 쫓게 됩니다
+- **큰 덩어리부터 빼 본다**: 절반으로 나눠 뒤쪽 여섯 줄을 뺐더니 여전히 실패합니다. 한 번에 여섯 줄이 사라졌습니다
+- **못 빼면 더 잘게 나눈다**: 남은 여섯 줄은 절반씩으로는 뺄 수 없습니다. 두 줄씩으로 나누자 다섯째와 여섯째 줄이 빠집니다
+- **한 줄씩도 못 빼면 끝이다**: 남은 넉 줄은 하나라도 빼면 그 버그가 나지 않습니다
+- **시험한 횟수가 값이다**: 열네 번 돌렸습니다. 한 줄씩 빼 보기만 했다면 더 많이 돌렸을 것입니다. 실제로는 한 번이 컴파일러를 한 번 돌리는 값입니다
+
+## 실제 컴파일러에서는
+
+- **줄이는 도구와 판정 스크립트**: LLVM에는 중간 표현으로 된 시험 사례를 줄이는 도구가 있습니다. 아직 그 문제를 보이는지를 정하는 스크립트를 함께 줍니다. 문서의 예에서 스크립트는 최적화기를 돌리고 그 단언 메시지가 나오는지를 찾습니다. 다른 도구의 문제에도 같은 방법을 쓸 수 있다고 적습니다
+- **여러 가지 줄이기**: 그 도구는 줄이는 패스 여럿을 차례로 돌립니다. 덩어리들을 여러 스레드로 함께 시험할 수 있습니다
+- **원래의 오류를 지킨다**: rustc의 지침은 줄일 때 처음의 오류를 그대로 지키고, 문법이나 타입의 오류를 새로 들이지 말라고 적습니다. 문법을 아는 도구들을 권합니다
+- **회귀 시험의 크기**: LLVM의 문서는 버그의 회귀 시험이 흔히 그것을 다시 일으키는 데 꼭 필요한 만큼의 중간 표현이라고 적습니다
+- **컴파일러 쪽을 줄이기**: rustc의 지침은 알린 뒤에 더 할 일로, 어느 변경에서 문제가 시작됐는지를 이분해 찾는 것을 듭니다
+
+## 정할 것
+
+- **줄이는 단위**: 줄로 나누면 구현이 쉽고 어느 언어에나 씁니다. 나무의 노드로 나누면 틀린 글을 덜 만들어서 시험하는 횟수가 줍니다
+- **판정을 얼마나 좁게 할지**: 종료 코드만 보면 다른 버그로 옮겨 가기 쉽습니다. 오류 메시지의 글까지 같아야 한다고 하면 좁지만 안전합니다
+- **끝나지 않는 프로그램**: 줄이다 보면 조건을 바꾸는 줄이 빠져 끝나지 않는 루프가 됩니다. 판정 함수에 시간의 한도를 겁니다
+- **값도 줄인다**: 줄을 다 줄인 뒤에는 큰 수를 작은 수로, 긴 식을 그 일부로 바꿔 봅니다
+- **패스 쪽을 줄인다**: 프로그램이 아닌 컴파일러 쪽을 줄일 수도 있습니다. 최적화 패스를 몇 번째까지만 돌릴지를 이분합니다([「패스와 패스 관리자」](#/read/cpp-lang-impl/opt-passes))
+
+<Note>
+줄이는 도구는 답을 아는 입력으로 시험합니다. 예제처럼 꼭 필요한 줄이 무엇인지 아는 프로그램을 넣고 그 줄들만 남는지를 봅니다. 처음 입력이 판정 함수를 통과하지 못하면 줄이기를 시작하지 말고 그렇다고 알려야 합니다. 판정 스크립트를 잘못 쓴 채 한참 돌리는 일이 흔합니다. 줄인 결과는 회귀 시험으로 넣습니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden)).
+</Note>
+
+## 정리
+
+- 줄이기의 바탕은 "아직 같은 식으로 실패하는가"를 답하는 함수다. 다른 오류로 바뀐 것은 받아들이지 않는다
+- 큰 덩어리부터 빼 보고, 뺄 수 없으면 덩어리를 더 잘게 나눈다
+- 줄인 프로그램은 버그의 설명이 되고, 그대로 회귀 시험이 된다
+
+## 참고 문서
+
+- [LLVM 문서: llvm-reduce(줄이는 도구와 판정 스크립트)](https://llvm.org/docs/CommandGuide/llvm-reduce.html)
+- [Rust Compiler Development Guide: Fuzzing(줄일 때 지킬 것, 이분해 찾기)](https://rustc-dev-guide.rust-lang.org/fuzzing.html)
+- [LLVM Testing Infrastructure Guide(회귀 시험의 크기)](https://llvm.org/docs/TestingGuide.html)

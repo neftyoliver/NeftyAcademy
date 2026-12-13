@@ -1,0 +1,154 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '토큰과 원문 위치: 종류, 시작 자리, 길이만 든 토큰, 줄과 칸을 뒤늦게 셈하기, 범위에 밑줄 긋기';
+export const terms = ['SourceLocation', 'CharSourceRange'];
+
+토큰은 원문의 한 조각에 종류를 붙인 것입니다. 컴파일러의 모든 오류 메시지는 결국 토큰이 든 자리에서 나오므로, 토큰이 자리를 어떻게 드는지가 먼저 정할 일입니다. 예제의 토큰은 글자열을 들지 않습니다. 종류, 시작 자리, 길이만 듭니다.
+
+```cpp
+// 토큰과 원문 위치: 토큰은 "원문의 어디서 어디까지가 무슨 종류인가"만 든다.
+// 줄과 칸은 오류를 알릴 때에만, 줄의 시작 자리들을 적어 둔 표로 셈한다.
+#include <algorithm>
+#include <cstdint>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+enum class Kind : std::uint8_t { word, number, symbol, end };
+struct Token {                                   // 12바이트. 글자열을 들지 않는다
+    Kind kind;
+    std::uint32_t offset, length;                // 원문에서의 자리(바이트)
+};
+
+struct Source {
+    std::string text;
+    std::vector<std::uint32_t> line_starts{0};   // 줄마다 첫 글자의 자리
+
+    explicit Source(std::string t) : text(std::move(t)) {
+        for (std::uint32_t i = 0; i < text.size(); ++i)
+            if (text[i] == '\n') line_starts.push_back(i + 1);
+    }
+    std::string_view view(Token t) const {
+        return std::string_view(text).substr(t.offset, t.length);
+    }
+    struct Position { std::uint32_t line, byte_column, char_column; };
+    Position position(std::uint32_t offset) const {      // 줄은 이분 탐색으로
+        auto it = std::ranges::upper_bound(line_starts, offset);
+        std::uint32_t line = std::uint32_t(it - line_starts.begin());
+        std::uint32_t start = line_starts[line - 1], chars = 0;
+        for (std::uint32_t i = start; i < offset; ++i)   // UTF-8의 첫 바이트만 센다
+            chars += (static_cast<unsigned char>(text[i]) & 0xC0) != 0x80;
+        return {line, offset - start + 1, chars + 1};
+    }
+    void report(Token at, std::string_view message) const {
+        Position p = position(at.offset);
+        std::uint32_t start = line_starts[p.line - 1];
+        std::string_view line = std::string_view(text).substr(start);
+        line = line.substr(0, line.find('\n'));
+        std::println("{}:{}: 오류: {}", p.line, p.char_column, message);
+        std::println("    {}", line);
+        // 밑줄을 맞추려면 화면에서의 폭이 필요하다: 한글은 두 칸으로 친다
+        auto cells = [&](std::uint32_t from, std::uint32_t to) {
+            std::uint32_t n = 0;
+            for (std::uint32_t i = from; i < to; ++i) {
+                unsigned char c = static_cast<unsigned char>(text[i]);
+                if ((c & 0xC0) != 0x80) n += c < 0x80 ? 1 : 2;
+            }
+            return n;
+        };
+        std::uint32_t width = cells(at.offset, at.offset + at.length);
+        std::println("    {}{}", std::string(cells(start, at.offset), ' '),
+                     std::string(std::max(1u, width), '^'));
+    }
+};
+
+std::vector<Token> lex(const Source& src) {
+    std::vector<Token> out;
+    const std::string& s = src.text;
+    auto is_word = [&](std::size_t i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        return std::isalnum(c) || c == '_' || c >= 0x80;     // 한글 이름도 받는다
+    };
+    for (std::uint32_t i = 0; i < s.size();) {
+        if (s[i] == ' ' || s[i] == '\n') { ++i; continue; }
+        std::uint32_t start = i;
+        if (is_word(i)) {
+            bool digits = std::isdigit(static_cast<unsigned char>(s[i]));
+            while (i < s.size() && is_word(i)) ++i;
+            out.push_back({digits ? Kind::number : Kind::word, start, i - start});
+        } else {
+            out.push_back({Kind::symbol, start, 1});
+            ++i;
+        }
+    }
+    out.push_back({Kind::end, std::uint32_t(s.size()), 0});
+    return out;
+}
+
+int main() {
+    Source src("let x = 10;\nlet 넓이 = x * (3 + ;\nlet y = 넓이 + 1;\n");
+    std::vector<Token> tokens = lex(src);
+    std::println("토큰 {}개, 토큰 하나 {}바이트, 원문 {}바이트", tokens.size(),
+                 sizeof(Token), src.text.size());
+    for (std::size_t i : {1uz, 6uz, 12uz}) {
+        Source::Position p = src.position(tokens[i].offset);
+        std::println("  {}번 토큰 [{}]: {}번째 줄, {}번째 바이트, {}번째 글자", i,
+                     src.view(tokens[i]), p.line, p.byte_column, p.char_column);
+    }
+    src.report(tokens[13], "식이 와야 하는데 ; 가 옴");
+    src.report(tokens[6], "여기서 만든 변수");
+}
+```
+
+```text
+토큰 22개, 토큰 하나 12바이트, 원문 56바이트
+  1번 토큰 [x]: 1번째 줄, 5번째 바이트, 5번째 글자
+  6번 토큰 [넓이]: 2번째 줄, 5번째 바이트, 5번째 글자
+  12번 토큰 [+]: 2번째 줄, 21번째 바이트, 17번째 글자
+2:19: 오류: 식이 와야 하는데 ; 가 옴
+    let 넓이 = x * (3 + ;
+                        ^
+2:5: 오류: 여기서 만든 변수
+    let 넓이 = x * (3 + ;
+        ^^^^
+```
+
+- **토큰은 글을 들지 않는다**: 12바이트에 종류, 시작 자리, 길이가 들어갑니다. 글이 필요하면 원문에서 그 범위를 잘라 봅니다. 복사도 할당도 없습니다
+- **줄과 칸은 적어 두지 않는다**: 대부분의 토큰은 오류와 상관이 없습니다. 줄마다 첫 글자의 자리를 표에 적어 두고, 알릴 일이 생겼을 때 이분 탐색으로 줄을 찾습니다
+- **바이트와 글자는 다르다**: 12번 토큰은 줄에서 21번째 바이트이지만 17번째 글자입니다. 앞에 세 바이트짜리 한글이 둘 있어서입니다
+- **밑줄은 화면의 폭으로 맞춘다**: 글자 수로 빈칸을 넣으면 한글 뒤에서 밀립니다. 예제는 한글을 두 칸으로 쳐서 맞춥니다
+- **길이가 있어서 범위를 가리킨다**: 둘째 메시지는 이름 전체에 밑줄을 긋습니다. 시작 자리만 들었다면 한 칸만 가리킬 수 있습니다
+- **끝 토큰에도 자리가 있다**: 길이 0으로 원문의 끝을 가리킵니다. 파일이 일찍 끝났다는 오류가 가리킬 곳입니다
+
+## 실제 컴파일러에서는
+
+- **자리는 작은 값 하나다**: Clang에서 원문의 자리를 나타내는 값은 지금 32비트입니다. 구문 트리의 여러 노드에 넣고 싸게 복사하기 위해서라고 문서는 적습니다. 그 값 하나로 어느 파일의 어느 바이트든 가리킬 수 있어야 하고, 어떤 include를 거쳐 왔는지도 풀어낼 수 있어야 합니다
+- **토큰에 든 것**: Clang의 보통 토큰에는 시작 자리, 길이, 종류가 들고 식별자라면 식별자 정보가 붙습니다. 줄의 처음인지, 앞에 빈칸이 있었는지 같은 표시 넷도 함께 갑니다. 32비트 시스템에서 토큰 하나가 16바이트입니다
+- **범위는 토큰으로 적는다**: Clang의 범위는 대개 첫 토큰과 끝 토큰의 시작 자리 둘입니다. 글자 단위의 끝이 필요하면 끝 토큰의 길이를 재어 구합니다
+- **두 층의 렉서**: rustc는 글을 조각으로 자르기만 하는 낮은 층과, 그 조각에 범위를 붙이고 식별자를 한곳에 모으는 위층을 나눕니다. 구문 트리의 노드도 범위로 원문에 이어집니다
+- **줄만 드는 구현**: 언어 구현을 다룬 책의 토큰은 종류, 원문 조각, 값, 줄 번호를 듭니다. 더 갖춘 구현은 칸과 길이도 적는다고 덧붙입니다
+
+## 정할 것
+
+- **자리의 단위**: 바이트로 적으면 셈이 쉽고 원문을 자르기 좋습니다. 사람에게는 글자로, 편집기에는 편집기가 약속한 단위로 바꿔 줍니다([「편집기 지원」](#/read/cpp-lang-impl/tool-editor))
+- **여러 파일**: 파일마다 자리의 구간을 나눠 주면 값 하나로 파일까지 가립니다([「모듈과 분리 컴파일」](#/read/cpp-lang-impl/feat-module))
+- **탭과 넓은 글자**: 탭의 폭은 알 수 없고, 두 칸이 아닌 글자도 있습니다. 어디까지 맞출지 정합니다([「읽기 좋은 진단 메시지」](#/read/cpp-lang-impl/tool-diagnostics))
+- **줄바꿈의 꼴**: `\r\n`으로 끝나는 줄에서 `\r`을 줄의 글에 넣을지 정합니다
+- **이름을 번호로**: 같은 이름을 견줄 일이 많으면 이름마다 번호를 주고 번호를 견줍니다([「이름과 스코프」](#/read/cpp-lang-impl/sem-scope))
+
+<Note>
+자리 셈은 경계에서 틀립니다. 파일의 첫 글자, 줄의 첫 글자, 줄바꿈 글자 자신, 줄바꿈 없이 끝나는 마지막 줄, 끝 토큰, 빈 파일을 표로 만들어 줄과 칸을 견줍니다. 한글이 든 줄에서는 바이트 칸과 글자 칸을 따로 확인합니다. 밑줄이 맞는지는 메시지 전체를 기대한 글과 견주어 봅니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden)).
+</Note>
+
+## 정리
+
+- 토큰은 종류, 시작 자리, 길이만 든다. 글은 원문에서 잘라 보고, 줄과 칸은 알릴 때에만 셈한다
+- 바이트 자리, 글자 자리, 화면의 칸은 서로 다르다. 한글이 든 줄에서 드러난다
+- 길이를 들고 있어야 오류가 한 점이 아니라 범위를 가리킬 수 있다
+
+## 참고 문서
+
+- [Clang 문서: Internals Manual(원문의 자리, 범위, 토큰)](https://clang.llvm.org/docs/InternalsManual.html)
+- [Rust Compiler Development Guide: Lexing and parsing(두 층의 렉서, 범위)](https://rustc-dev-guide.rust-lang.org/the-parser.html)
+- [Crafting Interpreters: Scanning(토큰에 드는 것)](https://craftinginterpreters.com/scanning.html)

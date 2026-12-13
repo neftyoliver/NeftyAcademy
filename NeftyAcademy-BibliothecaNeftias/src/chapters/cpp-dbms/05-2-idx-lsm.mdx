@@ -1,0 +1,155 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'LSM 트리: 쓰기를 메모리에 모아 정렬된 파일로 내리기, 고치지 않는 파일과 지움 표시, 합치기의 값';
+export const terms = [];
+
+B+트리에 넣는다는 것은 그 키가 속한 페이지를 찾아 제자리에서 고치는 것입니다. 키가 흩어져 있으면 디스크의 여기저기에 씁니다. LSM 트리는 반대로 합니다. 쓰기를 메모리에 모았다가 정렬된 파일 하나로 한 번에 내리고, 내린 파일은 다시 고치지 않습니다. 쓰기는 아주 싸지고, 그 값을 읽기와 뒷정리가 치릅니다.
+
+```cpp
+// LSM 트리: 쓰기는 메모리의 정렬된 표에 모으고, 차면 통째로 파일에 내린다.
+// 파일은 고치지 않는다. 읽기는 새것부터 차례로 뒤지고, 가끔 파일들을 합친다.
+#include <algorithm>
+#include <map>
+#include <optional>
+#include <print>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+using Value = std::optional<std::string>;        // 비어 있으면 "지웠음" 표시
+using Run = std::vector<std::pair<int, Value>>;  // 키로 정렬된, 고치지 않는 파일
+
+class Lsm {
+    std::map<int, Value> memtable_;
+    std::vector<Run> runs_;                      // 뒤에 있을수록 새것
+    std::size_t limit_;
+
+public:
+    long written = 0;                            // 파일에 쓴 항목의 수
+    mutable long probes = 0;                     // 읽을 때 뒤진 파일의 수
+
+    explicit Lsm(std::size_t limit) : limit_(limit) {}
+
+    void put(int key, Value value) {
+        memtable_[key] = std::move(value);
+        if (memtable_.size() >= limit_) flush();
+    }
+    void erase(int key) { put(key, std::nullopt); }  // 지우기도 쓰기다
+
+    void flush() {                               // 정렬된 채로 한 번에 내린다
+        if (memtable_.empty()) return;
+        runs_.emplace_back(memtable_.begin(), memtable_.end());
+        written += long(memtable_.size());
+        memtable_.clear();
+    }
+    Value get(int key) const {
+        if (auto it = memtable_.find(key); it != memtable_.end()) return it->second;
+        for (auto run = runs_.rbegin(); run != runs_.rend(); ++run) {
+            ++probes;
+            auto it = std::ranges::lower_bound(*run, key, {},
+                                               &std::pair<int, Value>::first);
+            if (it != run->end() && it->first == key) return it->second;
+        }
+        return {};
+    }
+    void compact() {                             // 모두 합쳐 하나로
+        std::map<int, Value> merged;
+        for (const Run& run : runs_)             // 옛것부터: 새것이 덮어쓴다
+            for (const auto& [key, value] : run) merged[key] = value;
+        Run out;
+        for (auto& [key, value] : merged)
+            if (value) out.emplace_back(key, std::move(value));  // 표시는 버린다
+        written += long(out.size());
+        runs_.assign(1, std::move(out));
+    }
+    std::size_t run_count() const { return runs_.size(); }
+    std::size_t entries() const {
+        std::size_t n = 0;
+        for (const Run& run : runs_) n += run.size();
+        return n;
+    }
+};
+
+int main() {
+    Lsm db(1000);
+    std::mt19937 rng(7);
+    for (int i = 0; i < 20'000; ++i)
+        db.put(int(rng() % 5000), "v" + std::to_string(i));
+    db.erase(42);
+    db.flush();
+    std::println("쓰기 20001번(키는 5000가지) 뒤: 파일 {}개, 항목 {}개",
+                 db.run_count(), db.entries());
+
+    auto show = [&](int key) {
+        db.probes = 0;
+        Value v = db.get(key);
+        std::println("  키 {:>4}: {:<8} 뒤진 파일 {}개", key, v ? *v : "없음",
+                     db.probes);
+    };
+    show(42);
+    show(4999);
+    show(9999);
+
+    long before = db.written;
+    db.compact();
+    std::println("합친 뒤: 파일 {}개, 항목 {}개", db.run_count(), db.entries());
+    show(42);
+    show(4999);
+    show(9999);
+    std::println("파일에 쓴 항목: 내릴 때 {}, 합칠 때 {} -> 넣은 것의 {:.2f}배",
+                 before, db.written - before, double(db.written) / 20'001);
+}
+```
+
+```text
+쓰기 20001번(키는 5000가지) 뒤: 파일 18개, 항목 17935개
+  키   42: 없음     뒤진 파일 1개
+  키 4999: v18241   뒤진 파일 2개
+  키 9999: 없음     뒤진 파일 18개
+합친 뒤: 파일 1개, 항목 4886개
+  키   42: 없음     뒤진 파일 1개
+  키 4999: v18241   뒤진 파일 1개
+  키 9999: 없음     뒤진 파일 1개
+파일에 쓴 항목: 내릴 때 17935, 합칠 때 4886 -> 넣은 것의 1.14배
+```
+
+- **쓰기는 메모리의 정렬된 표로 간다**: 천 개가 차면 정렬된 채로 파일 하나가 됩니다. 디스크에는 차례로 쓰는 일만 있습니다
+- **파일은 고치지 않는다**: 같은 키를 다시 쓰면 새 파일에 새 값이 들어가고, 옛 값은 옛 파일에 그대로 남습니다. 살아 있는 키는 5000개가 안 되는데 파일 18개에 항목이 17935개입니다
+- **지우기도 쓰기다**: 지웠다는 표시를 씁니다. 42번 키는 옛 파일에 값이 남아 있지만, 가장 새 파일의 표시를 먼저 만나므로 없다고 답합니다
+- **읽기는 새것부터 뒤진다**: 4999번 키는 파일 둘을 뒤져 찾았습니다. 아예 없는 9999번 키는 18개를 다 뒤진 뒤에야 없다는 것을 압니다. 없는 키가 가장 비쌉니다
+- **합치면 읽기가 싸진다**: 파일을 모두 합쳐 하나로 만들자 항목이 4886개가 되고, 어떤 키든 파일 하나만 봅니다. 덮어쓰인 값과 지움 표시가 이때 사라집니다
+- **합치기는 다시 쓰기다**: 넣은 것의 1.14배를 파일에 썼습니다. 자주 합칠수록 읽기는 싸지고 쓰는 양은 늡니다
+
+## 실제 DBMS에서는
+
+- **LevelDB의 쓰기**: 구현을 적은 문서에 따르면 갱신은 먼저 로그 파일에 덧붙습니다. 로그가 정해진 크기에 이르면 정렬된 표로 바뀌고 새 로그가 시작됩니다. 그 크기는 기본으로 4MB쯤입니다. 지금 로그의 내용을 메모리에 둔 것을 읽을 때마다 함께 봅니다
+- **정렬된 표**: 키로 정렬된 항목이 들어 있고, 항목은 값이거나 지움 표시입니다. 표시는 옛 표에 남은 낡은 값을 가리려고 남겨 둡니다
+- **층**: 로그에서 막 나온 표는 0층에 갑니다. 0층의 파일들은 키가 서로 겹칠 수 있고, 1층부터는 겹치지 않습니다. 층의 크기 한도는 층마다 열 배씩 커집니다
+- **합치기가 시작되는 때**: 0층의 파일이 넷을 넘거나, 어느 층의 크기가 한도를 넘을 때입니다. 한 층의 파일 하나와 다음 층에서 그것과 겹치는 파일들을 합쳐 다음 층의 새 파일을 만듭니다
+- **표시를 버리는 때**: 덮어쓰인 값은 합칠 때 버립니다. 지움 표시는 더 높은 번호의 층에 그 키와 겹치는 파일이 없을 때에만 버립니다. 그 전에 버리면 아래에 남은 옛 값이 되살아납니다
+- **0층이 쌓이면**: 문서는 쓰기가 합치기보다 빠르면 0층의 파일이 쌓이고 읽기가 비싸진다고 적습니다
+
+## 정할 것
+
+- **메모리의 표는 로그가 지킨다**: 위 예제는 죽으면 아직 내리지 않은 쓰기를 잃습니다. 메모리에 넣기 전에 로그에 먼저 적습니다([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal))
+- **없는 키를 빨리 답한다**: 파일마다 "이 키는 여기 없다"를 싸게 답하는 작은 요약을 두면 뒤질 파일이 줍니다
+- **합치는 방식**: 층을 나누어 조금씩 합치는 길과, 크기가 비슷한 파일끼리 합치는 길이 있습니다. 읽는 값, 쓰는 양, 차지하는 공간 셋을 맞바꿉니다
+- **합치는 동안의 읽기**: 파일을 고치지 않으므로, 읽는 쪽은 옛 파일들을 그대로 봅니다. 합치기가 끝나면 파일의 목록을 한 번에 바꿉니다
+- **범위를 읽을 때**: 모든 파일과 메모리의 표를 함께 차례로 읽으며, 같은 키는 가장 새것만 내줍니다
+- **B+트리와 고르기**: 쓰기가 몰아치는 일에는 LSM이, 읽기와 범위 질의가 많은 일에는 B+트리가 맞습니다([「삽입과 분할」](#/read/cpp-dbms/bt-insert))
+- **이미 만들어진 것**: 이런 저장소를 라이브러리로 쓰는 이야기는 쓰는 쪽의 책에 있습니다([「내장 키-값 저장소」](#/read/cpp-database/nosql-embedded))
+
+<Note>
+LSM의 시험은 옆에 `std::map`을 두고 합니다. 넣기와 지우기를 무작위로 하면서, 내리기와 합치기를 아무 때나 끼워 넣습니다. 언제 끼워 넣든 모든 키의 읽기 결과가 `std::map`과 같아야 합니다. 지운 키를 여러 번 합친 뒤에도 되살아나지 않는지를 따로 봅니다. 지움 표시를 너무 일찍 버리는 버그가 여기서 잡힙니다.
+</Note>
+
+## 정리
+
+- LSM 트리는 쓰기를 메모리에 모아 정렬된 파일로 내리고, 내린 파일은 고치지 않는다. 디스크에는 차례로 쓰는 일만 남는다
+- 읽기는 새 파일부터 뒤지므로 파일이 많을수록, 그리고 없는 키일수록 비싸다
+- 합치기가 덮어쓰인 값과 지움 표시를 치운다. 합치는 만큼 다시 쓰는 것이 이 설계의 값이다
+
+## 참고 문서
+
+- [LevelDB: Implementation notes(로그와 메모리의 표, 정렬된 표, 층, 합치기)](https://github.com/google/leveldb/blob/main/doc/impl.md)

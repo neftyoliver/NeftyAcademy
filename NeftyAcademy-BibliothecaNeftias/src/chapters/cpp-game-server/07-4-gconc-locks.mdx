@@ -1,0 +1,115 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '잠금을 써야 할 때: 둘을 함께 쥐는 차례, 엇갈린 차례를 미리 찾는 검사, 쥐고 하면 안 되는 일';
+export const terms = [];
+
+스레드 하나로도, 액터로도, 단계로도 풀리지 않는 곳에는 잠금이 남습니다. 여러 판이 함께 보는 길드 목록, 접속한 사람의 표, 랭킹 같은 것입니다. 잠금 하나를 쥐었다 놓는 것은 어렵지 않습니다. 사고는 둘을 함께 쥘 때 납니다. 가람이 나래에게 주는 거래와 나래가 가람에게 주는 거래가 동시에 일어나면, 한쪽은 가람을 쥐고 나래를 기다리고 다른 쪽은 나래를 쥐고 가람을 기다립니다. 둘 다 영영 멈춥니다.
+
+```cpp tsan
+// 잠금 둘을 함께 쥐어야 할 때: 차례가 엇갈리면 서로를 기다리며 멈춘다
+#include <algorithm>
+#include <format>
+#include <mutex>
+#include <print>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+// 잠금의 차례를 적어 두는 검사기: 멈추지 않았어도 멈출 수 있는 차례를 찾는다
+struct OrderChecker {
+    std::set<std::pair<int, int>> seen;          // (먼저 쥔 것, 나중에 잡은 것)
+    std::vector<int> held;
+    std::vector<std::string> warnings;
+    void lock(int id) {
+        for (int h : held) {
+            if (seen.contains({id, h}))
+                warnings.push_back(std::format(
+                    "{}번을 쥔 채 {}번을 잡음. 앞에서는 반대였다", h, id));
+            seen.insert({h, id});
+        }
+        held.push_back(id);
+    }
+    void unlock(int id) { std::erase(held, id); }
+};
+void trade_as_given(OrderChecker& c, int from, int to) {   // 주는 쪽부터 잠근다
+    c.lock(from), c.lock(to);
+    c.unlock(to), c.unlock(from);
+}
+void trade_by_id(OrderChecker& c, int from, int to) {      // 번호가 작은 쪽부터
+    auto [first, second] = std::minmax(from, to);
+    c.lock(first), c.lock(second);
+    c.unlock(second), c.unlock(first);
+}
+
+struct Player {
+    std::mutex mutex;
+    long gold = 1000;
+};
+void trade(Player& from, Player& to, long amount) {
+    std::scoped_lock lock(from.mutex, to.mutex); // 둘을 한꺼번에 잡는다
+    from.gold -= amount, to.gold += amount;
+}
+
+int main() {
+    OrderChecker naive, ordered;
+    trade_as_given(naive, 1, 2), trade_as_given(naive, 2, 1);
+    trade_by_id(ordered, 1, 2), trade_by_id(ordered, 2, 1);
+    std::println("주는 쪽부터 잠금: 경고 {}건", naive.warnings.size());
+    for (const std::string& w : naive.warnings) std::println("  {}", w);
+    std::println("번호 차례로 잠금: 경고 {}건", ordered.warnings.size());
+
+    Player garam, narae;
+    {
+        auto many = [](Player& from, Player& to) {
+            for (int i = 0; i < 20'000; ++i) trade(from, to, 1);
+        };
+        std::jthread a(many, std::ref(garam), std::ref(narae));
+        std::jthread b(many, std::ref(narae), std::ref(garam));
+    }
+    std::println("두 스레드가 엇갈려 4만 번 거래: 가람 {}, 나래 {}, 합 {}",
+                 garam.gold, narae.gold, garam.gold + narae.gold);
+}
+```
+
+```text
+주는 쪽부터 잠금: 경고 1건
+  2번을 쥔 채 1번을 잡음. 앞에서는 반대였다
+번호 차례로 잠금: 경고 0건
+두 스레드가 엇갈려 4만 번 거래: 가람 1000, 나래 1000, 합 2000
+```
+
+- **멈추지 않았어도 차례는 틀렸다**: 주는 쪽부터 잠그는 거래를 한 스레드에서 두 번 돌렸습니다. 멈추지는 않았지만 검사기가 경고를 냈습니다. 한 번은 1번을 쥐고 2번을 잡았고 한 번은 2번을 쥐고 1번을 잡았습니다. 두 스레드가 이 둘을 동시에 하면 멈춥니다. 그 순간이 시험에서 나올지는 운입니다
+- **차례를 하나로 정하면 경고가 없다**: 번호가 작은 쪽부터 잠그면 어떤 거래든 같은 차례입니다. 누가 누구에게 주든 1번 다음에 2번입니다
+- **표준의 도구**: `std::scoped_lock`에 잠금 둘을 주면 서로를 기다리며 멈추지 않는 방법으로 둘을 잡습니다. 두 스레드가 엇갈린 방향으로 2만 번씩 거래했고 끝까지 돌았습니다. 합은 2000 그대로입니다
+- **검사는 운에 기대지 않는다**: 검사기는 실제로 멈췄는지가 아니라 잠근 차례의 기록을 봅니다. 두 거래가 한 번씩만 돌아도 찾습니다. 멈춘 뒤에 찾는 것보다 차례가 처음 엇갈린 날에 찾는 쪽이 쌉니다
+
+## 문서가 말하는 것
+
+- **여럿을 한꺼번에 잡기**: cppreference는 `std::scoped_lock`이 잠금 여럿을 받으면 `std::lock`과 같은 방법으로 교착을 피해 잡는다고 적습니다. C++17부터 있습니다
+- **이름을 빠뜨리는 실수**: 같은 문서는 `std::scoped_lock{mtx};`처럼 변수 이름 없이 쓰면 임시 객체가 바로 사라져 아무것도 잠그지 않는다고 경고합니다
+- **기초는 다른 책에**: 잠금의 종류와 교착의 조건은 [「교착 상태와 잠금 순서」](#/read/cpp-advanced/sync-deadlock)와 [「lock_guard, unique_lock, scoped_lock」](#/read/cpp-advanced/sync-locks)에 있습니다
+
+## 정할 것
+
+- **잠금의 크기**: 서버 전체에 잠금 하나를 두면 틀릴 일이 없고 코어를 하나만 씁니다. 플레이어마다 두면 잘 나뉘고 둘을 함께 쥘 일이 생깁니다. 방마다 하나가 흔한 중간입니다. 한 방 안의 일은 잠금 하나로 끝나고 방 둘에 걸친 일만 조심하면 됩니다
+- **쥐고 하면 안 되는 일**: 잠금을 쥔 채 디스크나 네트워크를 기다리지 않습니다. 쥔 채 남의 콜백을 부르지도 않습니다. 그 콜백이 무슨 잠금을 잡을지 모릅니다. 필요한 값을 복사하고 놓은 다음에 합니다
+- **읽기가 대부분인 것**: 아이템 표나 설정처럼 거의 읽기만 하는 것은 여럿이 함께 읽는 잠금을 쓰거나, 새 판을 통째로 만들어 포인터 하나를 바꿉니다([「shared_mutex」](#/read/cpp-advanced/sync-shared), [「불변 모델과 변경 추적」](#/read/cpp-complex-app/doc-immutable))
+- **차례를 어디에 적나**: 잠금마다 층을 정합니다. 세션 표, 방, 플레이어의 차례처럼 위에서 아래로만 잡는다고 정하고 코드에 그 번호를 넣습니다. 개발 빌드에서는 이 예제의 검사기처럼 차례를 어기면 바로 멈춥니다
+- **세는 것은 잠금 없이**: 접속자 수나 처리한 꾸러미 수 같은 것은 원자적 변수로 충분합니다([「std::atomic」](#/read/cpp-advanced/atm-atomic))
+- **잠금이 없는 구조로 돌아갈 수 있는가**: 잠금이 늘어나는 곳은 대개 한 스레드나 한 액터가 맡아야 할 것을 여럿이 만지는 곳입니다. 잠금을 더하기 전에 주인을 하나로 정할 수 있는지를 봅니다([「단일 스레드 루프」](#/read/cpp-game-server/gconc-single), [「액터」](#/read/cpp-game-server/gconc-actor))
+
+<Note>
+교착은 운영 중인 서버가 아무 로그도 남기지 않고 조용해지는 것으로 나타납니다. 그때 볼 것은 스레드마다의 호출 스택입니다. 디버거를 붙여 모든 스레드의 스택을 뜨면 서로를 기다리는 둘이 보입니다. 이 일을 명령 하나로 할 수 있게 미리 마련해 둡니다. 틱이 일정 시간 넘게 끝나지 않으면 스스로 스택을 적고 죽는 감시 스레드를 두는 것도 방법입니다([「장애 대응」](#/read/cpp-game-server/gops-incident)).
+</Note>
+
+## 정리
+
+- 잠금 둘을 함께 쥘 때에는 차례가 어디서나 같아야 한다. 번호 차례로 잡거나 `std::scoped_lock`에 함께 준다
+- 차례가 엇갈린 코드는 멈추지 않은 채로 오래 숨는다. 잠근 차례를 적어 두는 검사로 미리 찾는다
+- 잠금을 쥔 채 기다리거나 남의 코드를 부르지 않는다. 잠금이 늘어나는 곳은 주인을 하나로 정할 수 있는지부터 본다
+
+## 참고 문서
+
+- [cppreference: std::scoped_lock(여럿을 교착 없이 잡기, 이름을 빠뜨리는 실수)](https://en.cppreference.com/w/cpp/thread/scoped_lock)

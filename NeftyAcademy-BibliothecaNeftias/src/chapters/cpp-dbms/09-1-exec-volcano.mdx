@@ -1,0 +1,153 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '볼케이노 모델: 연산자마다 다음 행을 내주는 함수 하나, 위가 아래를 당기는 실행, 필요한 만큼만 읽기';
+export const terms = [];
+
+계획의 나무를 어떻게 돌릴까요. 노드마다 결과를 통째로 만들어 위로 넘기면, 가운데 결과가 메모리를 다 차지하고 쓰지도 않을 행까지 만듭니다. 볼케이노 모델은 반대로 합니다. 모든 연산자가 "다음 행 하나를 달라"는 같은 함수를 가지고, 맨 위에서 그것을 부르면 그 부름이 아래로 내려가 행 하나가 올라옵니다.
+
+```cpp
+// 볼케이노 모델: 연산자마다 "다음 행을 달라"는 함수가 하나씩 있다.
+// 맨 위가 아래를 부르고, 그 아래가 또 아래를 부른다. 행은 하나씩 위로 올라온다.
+#include <functional>
+#include <memory>
+#include <optional>
+#include <print>
+#include <vector>
+
+using Row = std::vector<int>;
+long g_calls = 0;                                // next를 부른 횟수
+
+struct Operator {
+    virtual ~Operator() = default;
+    virtual void open() = 0;                     // 처음으로 되감는다
+    virtual std::optional<Row> next() = 0;       // 더 없으면 빈 값
+};
+using Op = std::unique_ptr<Operator>;
+
+struct Scan : Operator {
+    const std::vector<Row>& table;
+    std::size_t at = 0;
+    long rows_read = 0;
+    explicit Scan(const std::vector<Row>& t) : table(t) {}
+    void open() override { at = 0; }
+    std::optional<Row> next() override {
+        ++g_calls;
+        if (at == table.size()) return {};
+        ++rows_read;
+        return table[at++];
+    }
+};
+
+struct Filter : Operator {
+    Op child;
+    std::function<bool(const Row&)> keep;
+    Filter(Op c, std::function<bool(const Row&)> k)
+        : child(std::move(c)), keep(std::move(k)) {}
+    void open() override { child->open(); }
+    std::optional<Row> next() override {
+        ++g_calls;
+        while (auto row = child->next())         // 맞는 것이 나올 때까지 당긴다
+            if (keep(*row)) return row;
+        return {};
+    }
+};
+
+struct Project : Operator {
+    Op child;
+    std::vector<std::size_t> columns;
+    Project(Op c, std::vector<std::size_t> cols)
+        : child(std::move(c)), columns(std::move(cols)) {}
+    void open() override { child->open(); }
+    std::optional<Row> next() override {
+        ++g_calls;
+        auto row = child->next();
+        if (!row) return {};
+        Row out;
+        for (std::size_t c : columns) out.push_back((*row)[c]);
+        return out;
+    }
+};
+
+struct Limit : Operator {
+    Op child;
+    std::size_t limit, given = 0;
+    Limit(Op c, std::size_t n) : child(std::move(c)), limit(n) {}
+    void open() override { child->open(); given = 0; }
+    std::optional<Row> next() override {
+        ++g_calls;
+        if (given == limit) return {};           // 다 줬으면 아래를 부르지 않는다
+        ++given;
+        return child->next();
+    }
+};
+
+int main() {
+    std::vector<Row> table;                      // (id, value)
+    for (int id = 0; id < 100'000; ++id) table.push_back({id, id * 7 % 1000});
+
+    // SELECT id FROM t WHERE value < 10 [LIMIT 3]
+    for (std::size_t limit : {3uz, 1'000'000uz}) {
+        auto scan = std::make_unique<Scan>(table);
+        Scan* source = scan.get();
+        Op plan = std::make_unique<Filter>(
+            std::move(scan), [](const Row& r) { return r[1] < 10; });
+        plan = std::make_unique<Project>(std::move(plan), std::vector{0uz});
+        plan = std::make_unique<Limit>(std::move(plan), limit);
+
+        g_calls = 0;
+        plan->open();
+        std::size_t rows = 0;
+        std::print("{}:", limit == 3 ? "LIMIT 3" : "LIMIT 없이");
+        while (auto row = plan->next())
+            if (++rows <= 3) std::print(" {}", (*row)[0]);
+        std::println("{} -> 결과 {}행", rows > 3 ? " ..." : "", rows);
+        std::println("  표에서 읽은 행 {}, next를 부른 횟수 {}", source->rows_read,
+                     g_calls);
+    }
+}
+```
+
+```text
+LIMIT 3: 0 1 143 -> 결과 3행
+  표에서 읽은 행 144, next를 부른 횟수 154
+LIMIT 없이: 0 1 143 ... -> 결과 1000행
+  표에서 읽은 행 100000, next를 부른 횟수 103004
+```
+
+- **연산자는 모두 같은 얼굴이다**: 되감는 `open`과 행 하나를 내주는 `next`뿐입니다. 그래서 어떤 연산자든 어떤 연산자 위에나 올릴 수 있고, 계획의 나무를 그대로 객체의 나무로 옮기면 됩니다
+- **위가 아래를 당긴다**: `Limit`의 `next`가 `Project`의 것을, 그것이 `Filter`의 것을, 그것이 `Scan`의 것을 부릅니다. 행은 부른 길을 되짚어 올라옵니다
+- **필요한 만큼만 읽는다**: 셋만 달라고 하자 표에서 144행만 읽고 끝났습니다. 아무도 더 달라고 하지 않으므로 `Scan`은 나머지 99856행을 읽지 않습니다
+- **가운데 결과를 쌓지 않는다**: 한 번에 한 행만 연산자들 사이를 지납니다. 표가 아무리 커도 이 질의가 쓰는 메모리는 행 하나입니다
+- **Filter는 안에서 고리를 돈다**: 맞는 행이 나올 때까지 아래를 거듭 부릅니다. 위에서 한 번 부른 것이 아래로는 여러 번이 됩니다
+- **값은 함수 호출이다**: 천 행을 얻는 데 `next`를 103004번 불렀습니다. 행 하나가 연산자 하나를 지날 때마다 가상 함수를 한 번 부릅니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 실행기**: 문서는 계획 나무를 요구에 따라 당기는 파이프라인으로 돌린다고 적습니다. 계획 노드는 불릴 때마다 행을 하나 더 내거나, 더 없다고 알려야 합니다
+- **다 받아야 내는 노드**: 문서가 드는 예에서 정렬 노드는 자식을 거듭 불러 모든 행을 모으고, 자식이 끝났다고 하면 그때 정렬해 첫 행을 돌려줍니다. 나머지는 쥐고 있다가 다음 부름에 내줍니다
+- **고치는 문장도 같은 틀이다**: UPDATE와 DELETE는 맨 위에 고치는 노드를 하나 둔 SELECT처럼 돕니다. 아래의 계획이 고칠 행의 자리와 새 값을 올려 보내면, 맨 위의 노드가 실제로 고칩니다
+- **일찍 멈추는 것을 계획기도 안다**: 실행 계획에서 몇 개만 남기는 노드의 비용은 자식의 비용 가운데 필요한 몫만큼만 잡힙니다. 자식이 끝까지 돌지 않기 때문입니다
+
+## 정할 것
+
+- **행을 복사할 것인가**: 예제는 연산자를 지날 때마다 행을 복사합니다. 버퍼 풀의 페이지 안을 가리키는 것으로 넘기면 복사가 없지만, 그동안 페이지를 붙잡고 있어야 합니다([「핀과 래치」](#/read/cpp-dbms/bp-pin))
+- **다 받아야 내는 연산자의 메모리**: 정렬과 해시 표 짓기는 입력을 모두 읽어야 첫 행을 냅니다. 메모리의 한도와 넘칠 때의 길이 필요합니다([「집계와 정렬」](#/read/cpp-dbms/exec-aggregate))
+- **되감기**: 중첩 루프의 안쪽은 바깥의 행마다 처음부터 다시 돕니다. `open`을 다시 불렀을 때 처음으로 돌아가야 합니다
+- **중간에 멈춰도 치워진다**: 위에서 그만 부르면 아래는 끝까지 가지 못합니다. 붙잡은 페이지와 임시 파일은 연산자의 소멸자가 풉니다
+- **멈추라는 신호**: 오래 도는 질의를 끊으려면, `next` 사이사이에 취소 깃발을 봅니다
+- **부르는 값을 줄인다**: 한 번 부를 때 행 하나가 아니라 묶음을 넘기는 길이 있습니다([「벡터화 실행」](#/read/cpp-dbms/exec-vectorized))
+
+<Note>
+연산자는 하나씩 떼어 시험합니다. 정해 둔 행들을 내주는 가짜 연산자를 아래에 끼우고, 위에서 `next`를 끝까지 불러 나온 행을 견줍니다. 빈 입력, 행 하나, 끝난 뒤에 한 번 더 부르기가 경계입니다. 끝났다고 한 연산자는 다시 불러도 끝났다고 해야 합니다. 그리고 `open`을 두 번 불러 같은 행들이 처음부터 다시 나오는지 봅니다.
+</Note>
+
+## 정리
+
+- 볼케이노 모델에서 모든 연산자는 다음 행 하나를 내주는 같은 함수를 가진다. 위가 부르면 아래가 행을 올린다
+- 당기는 만큼만 일하므로, 몇 개만 필요하면 표를 다 읽지 않는다. 가운데 결과도 쌓이지 않는다
+- 행마다 연산자마다 함수를 부르는 것이 이 모델의 값이다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Executor(당기는 파이프라인, 정렬 노드, 고치는 문장)](https://www.postgresql.org/docs/current/executor.html)
+- [PostgreSQL 문서: Using EXPLAIN(일찍 멈추는 계획의 비용)](https://www.postgresql.org/docs/current/using-explain.html)

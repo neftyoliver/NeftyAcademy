@@ -1,0 +1,192 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '죽은 서비스를 다시 띄우는 Restart=, 되풀이를 끊는 한도, 멈춰 버린 프로그램을 잡는 워치독.';
+export const terms = ['Restart', 'RestartSec', 'StartLimitBurst', 'WatchdogSec', 'NOTIFY_SOCKET'];
+
+프로그램은 죽습니다. 센서가 엉뚱한 값을 내서, 메모리가 모자라서, 한 달에 한 번 나오는 버그 때문에 죽습니다. 책상 위에서는 다시 띄우면 되지만 천장에 달아 둔 장치에서는 그럴 사람이 없습니다. 죽은 것을 다시 띄우고, 죽지는 않았지만 멈춰 버린 것까지 잡아내는 일을 systemd에 맡깁니다.
+
+## 죽으면 다시 띄우기
+
+아래 유닛의 프로그램은 1초 일하고 실패로 끝납니다.
+
+```ini
+[Unit]
+Description=Crasher
+StartLimitIntervalSec=30
+StartLimitBurst=3
+
+[Service]
+ExecStart=/bin/sh -c 'echo "working"; sleep 1; echo "giving up"; exit 1'
+Restart=on-failure
+RestartSec=1
+```
+
+띄운 뒤의 로그와, 8초 뒤의 상태입니다.
+
+```text
+Started crasher.service - Crasher.
+working
+giving up
+crasher.service: Main process exited, code=exited, status=1/FAILURE
+crasher.service: Failed with result 'exit-code'.
+crasher.service: Scheduled restart job, restart counter is at 1.
+Started crasher.service - Crasher.
+working
+giving up
+crasher.service: Main process exited, code=exited, status=1/FAILURE
+crasher.service: Failed with result 'exit-code'.
+crasher.service: Scheduled restart job, restart counter is at 2.
+Started crasher.service - Crasher.
+working
+giving up
+crasher.service: Main process exited, code=exited, status=1/FAILURE
+crasher.service: Failed with result 'exit-code'.
+crasher.service: Scheduled restart job, restart counter is at 3.
+crasher.service: Start request repeated too quickly.
+crasher.service: Failed with result 'exit-code'.
+Failed to start crasher.service - Crasher.
+```
+
+```text
+Result=exit-code
+NRestarts=3
+ActiveState=failed
+```
+
+| `Restart=` | 다시 띄우는 때 |
+| --- | --- |
+| `no` | 띄우지 않는다. 안 적으면 이것이다 |
+| `on-failure` | 0이 아닌 코드로 끝남, 신호에 죽음, 시간 초과, 워치독 |
+| `on-abnormal` | 신호에 죽음, 시간 초과, 워치독 |
+| `always` | 깨끗이 끝났을 때까지 포함해 언제나 |
+
+- **`systemctl stop`은 예외다**: 사람이 멈춘 서비스는 어느 값이어도 다시 띄우지 않습니다
+- **`RestartSec=`**: 다시 띄우기 전에 쉬는 시간입니다. 안 적으면 0.1초여서, 뜨자마자 죽는 프로그램은 CPU를 다 쓰며 되풀이합니다. 몇 초는 줍니다
+- **깨끗한 끝**: 종료 코드 0과, `SIGTERM` 같은 몇 가지 신호로 끝난 것은 실패로 치지 않습니다
+- **다시 띄워도 소용없는 끝**: 설정 파일이 틀려서 끝난 프로그램은 몇 번을 띄워도 같습니다. 프로그램이 그런 때 쓰는 종료 코드를 정해 두고 `RestartPreventExitStatus=`에 적으면 그 코드로 끝났을 때는 다시 띄우지 않습니다
+
+## 되풀이를 끊는 한도
+
+위의 로그에서 네 번째 시도는 없었습니다. `[Unit]`의 두 줄이 30초 안에 세 번까지만 띄우게 했기 때문입니다. 한도에 닿으면 유닛은 `failed`가 되고 더는 뜨지 않습니다.
+
+- **기본값**: 안 적으면 10초 안에 다섯 번입니다. 이 값은 `systemctl show 이름 -p StartLimitBurst -p StartLimitIntervalUSec`로 봅니다
+- **한도에 닿지 않는 설정**: `RestartSec=5`로 두면 10초 안에 다섯 번을 채울 수 없어 끝없이 되풀이합니다. 그것이 바라는 바일 때도 있습니다
+- **끝없이 되풀이하게 하려면**: `StartLimitIntervalSec=0`이 한도를 끕니다. 사람이 없는 곳의 장치는 멈춰 서 있는 것보다 계속 다시 해 보는 편이 대개 낫습니다. 이때는 `RestartSec=`을 넉넉히 줍니다
+- **점점 길게 쉬기**: `RestartSteps=`와 `RestartMaxDelaySec=`을 함께 주면 다시 띄울 때마다 쉬는 시간이 늘어납니다
+- **한도에 걸린 유닛을 다시 띄우기**: `systemctl reset-failed 이름`이 센 횟수를 지웁니다
+- **실패했을 때 다른 유닛 켜기**: `OnFailure=다른유닛`은 이 유닛이 `failed`가 될 때 그 유닛을 켭니다. 알림을 보내는 서비스를 여기에 겁니다
+
+## 멈춘 프로그램 잡아내기
+
+죽은 프로그램은 다시 띄우면 되지만, 끝나지 않은 채 아무 일도 하지 않는 프로그램은 systemd가 보기에 멀쩡합니다. 워치독은 프로그램이 정해진 시간 안에 살아 있다고 알리지 않으면 죽은 것으로 치는 장치입니다. 아래 예제는 3초 동안 보고하다가 멈춥니다.
+
+```c nocheck
+// Tells systemd "ready" and then "still alive" through the socket named in
+// NOTIFY_SOCKET. After three seconds it stops reporting, the way a hung
+// program would, and waits to be killed.
+#define _DEFAULT_SOURCE
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static void notify(const char *state)
+{
+    const char *path = getenv("NOTIFY_SOCKET");
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    if (path == NULL || strlen(path) >= sizeof address.sun_path)
+        return;                           // not started by systemd
+    size_t length = strlen(path);
+    memcpy(address.sun_path, path, length);
+    if (address.sun_path[0] == '@')
+        address.sun_path[0] = '\0';       // abstract socket name
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    sendto(fd, state, strlen(state), 0, (struct sockaddr *)&address,
+           (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length));
+    close(fd);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    notify("READY=1");
+    printf("ready\n");
+    for (int count = 1; count <= 6; ++count) {
+        notify("WATCHDOG=1");
+        printf("alive %d\n", count);
+        usleep(500000);
+    }
+    printf("stuck now, no more reports\n");
+    for (;;)
+        pause();
+}
+```
+
+```ini
+[Unit]
+Description=Guarded
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/notifier
+WatchdogSec=2
+Restart=on-failure
+RestartSec=1
+```
+
+```text
+Starting guarded.service - Guarded...
+ready
+alive 1
+Started guarded.service - Guarded.
+alive 2
+alive 3
+alive 4
+alive 5
+alive 6
+stuck now, no more reports
+guarded.service: Watchdog timeout (limit 2s)!
+guarded.service: Killing process N (notifier) with signal SIGABRT.
+guarded.service: Main process exited, code=killed, status=6/ABRT
+guarded.service: Failed with result 'watchdog'.
+guarded.service: Scheduled restart job, restart counter is at 1.
+Starting guarded.service - Guarded...
+ready
+alive 1
+Started guarded.service - Guarded.
+alive 2
+alive 3
+alive 4
+Stopping guarded.service - Guarded...
+Stopped guarded.service - Guarded.
+```
+
+- **잰 시각**: 마지막 보고는 46.875초, 워치독이 죽인 것은 48.886초, 다시 띄운 것은 50.136초였습니다. 마지막 보고에서 2.0초 뒤에 죽였고 `RestartSec=`의 1초 남짓 뒤에 다시 띄웠습니다
+- **죽이는 신호**: `SIGABRT`입니다. 코어 덤프를 남길 수 있어 어디서 멈췄는지 뒤에 볼 수 있습니다
+- **`Type=notify`**: 프로그램이 `READY=1`을 보내야 켜진 것으로 칩니다. 로그에서 `Started`가 `ready` 뒤에 나온 까닭입니다
+- **보고는 소켓에 쓰는 글 한 줄이다**: systemd가 환경 변수 `NOTIFY_SOCKET`에 소켓의 이름을 넣어 줍니다. 예제는 라이브러리 없이 거기에 직접 씁니다. libsystemd의 `sd_notify`가 같은 일을 합니다
+- **얼마나 자주**: 시간의 절반마다 보고하는 것이 보통입니다. 정해진 시간은 환경 변수 `WATCHDOG_USEC`로도 넘어오므로 유닛 파일과 프로그램에 같은 숫자를 두 번 적지 않아도 됩니다
+- **어디서 보고할 것인가**: 일하는 루프 안에서 한 바퀴 돌 때마다 보냅니다. 보고만 하는 스레드를 따로 두면, 정작 일하는 쪽이 멈춰도 보고는 계속 나갑니다
+- **systemd 자신이 멈추면**: 그것은 하드웨어 워치독의 몫입니다([「하드웨어 워치독」](#/read/sbc-linux/rel-watchdog))
+
+<Note>
+유닛과 예제는 x86-64 리눅스 가상 머신에서 systemd 255의 사용자 관리자로 돌렸습니다([「유닛과 의존 관계」](#/read/sbc-linux/sd-units)의 알림 참고). 로그는 `journalctl -o cat`으로 뽑았고, 워치독 로그의 프로세스 번호는 `N`으로 바꿔 적었습니다. 잰 시각은 같은 로그를 시각과 함께 뽑은 것에서 읽었습니다. 기본값 10초·다섯 번과 0.1초는 그 관리자에서 `systemctl show`로 본 값입니다. `RestartPreventExitStatus=`, `RestartSteps=`, `OnFailure=`는 돌려 보지 않았고 문서에서 옮겼습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이의 시스템 관리자에서 기본 한도 값, SIGABRT 로 죽었을 때 코어 덤프가 남는지, WATCHDOG_USEC 값을 읽어 쓰는 예 */}
+
+## 정리
+
+- `Restart=on-failure`와 넉넉한 `RestartSec=`이 죽은 서비스를 다시 띄웁니다. 사람이 멈춘 것은 다시 띄우지 않습니다
+- 정해진 시간 안에 너무 자주 죽으면 한도에 걸려 `failed`로 멈춥니다. 한도는 고치거나 끌 수 있습니다
+- `WatchdogSec=`은 살아 있다는 보고가 끊긴 프로그램을 `SIGABRT`로 죽여, 멈춘 것도 죽은 것처럼 다시 띄우게 합니다
+
+## 참고 문서
+
+- [systemd.service(5)](https://www.man7.org/linux/man-pages/man5/systemd.service.5.html): Restart=, RestartSec=, WatchdogSec=, Type=notify
+- [systemd.unit(5)](https://www.man7.org/linux/man-pages/man5/systemd.unit.5.html): StartLimitIntervalSec=, StartLimitBurst=, OnFailure=

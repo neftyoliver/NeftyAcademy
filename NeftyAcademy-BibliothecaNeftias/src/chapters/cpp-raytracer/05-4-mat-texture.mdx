@@ -1,0 +1,160 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '텍스처와 법선 맵: 칸과 자리, 가까운 칸과 네 칸 섞기, 삼각형 위의 자리, 색으로 적은 법선';
+export const terms = [];
+
+면 전체가 한 색인 물건은 드뭅니다. 나뭇결이나 글자는 그림에서 읽어 옵니다. 삼각형 안의 무게로 그림 위의 자리를 구하고, 그 자리의 값을 이웃한 칸에서 섞어 읽습니다. 같은 방법으로 색 대신 법선을 그림에 적어 두면, 삼각형을 늘리지 않고도 표면의 잔 굴곡을 흉내 낼 수 있습니다.
+
+```cpp
+// 텍스처와 법선 맵: 표면의 색을 그림에서 읽어 온다. 삼각형 안의 무게로 그림
+// 위의 자리를 구하고, 그 자리의 값을 이웃한 네 칸에서 섞어 읽는다.
+#include <cmath>
+#include <print>
+#include <vector>
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+
+struct Texture {
+    int width, height;
+    std::vector<double> texels;                  // 첫 줄이 맨 위
+
+    double texel(int x, int y) const {           // 밖으로 나가면 되풀이한다
+        x = ((x % width) + width) % width;
+        y = ((y % height) + height) % height;
+        return texels[std::size_t(y * width + x)];
+    }
+    double nearest(double u, double v) const {
+        return texel(int(std::floor(u * width)), int(std::floor(v * height)));
+    }
+    double bilinear(double u, double v) const {
+        double x = u * width - 0.5, y = v * height - 0.5;    // 칸의 가운데가 기준
+        int x0 = int(std::floor(x)), y0 = int(std::floor(y));
+        double fx = x - x0, fy = y - y0;
+        double top = texel(x0, y0) * (1 - fx) + texel(x0 + 1, y0) * fx;
+        double bottom = texel(x0, y0 + 1) * (1 - fx) + texel(x0 + 1, y0 + 1) * fx;
+        return top * (1 - fy) + bottom * fy;
+    }
+};
+
+struct Uv { double u, v; };
+// 삼각형의 변과 텍스처 좌표의 차에서 "u가 커지는 쪽"과 "v가 커지는 쪽"을 구한다
+void tangents(Vec3 e1, Vec3 e2, Uv d1, Uv d2, Vec3& along_u, Vec3& along_v) {
+    double inv = 1 / (d1.u * d2.v - d2.u * d1.v);
+    along_u = (e1 * d2.v - e2 * d1.v) * inv;
+    along_v = (e2 * d1.u - e1 * d2.u) * inv;
+}
+
+int main() {
+    Texture tex{4, 2, {0.0, 0.2, 0.4, 0.6,       // 윗줄
+                       1.0, 0.8, 0.6, 0.4}};     // 아랫줄
+    std::println("자리             가까운 칸   네 칸 섞기");
+    for (Uv p : {Uv{0.125, 0.25}, Uv{0.25, 0.25}, Uv{0.3, 0.25}, Uv{0.125, 0.5},
+                 Uv{0.0, 0.25}, Uv{1.125, 0.25}})
+        std::println("  ({:5.3f}, {:4.2f})    {:.3f}       {:.3f}", p.u, p.v,
+                     tex.nearest(p.u, p.v), tex.bilinear(p.u, p.v));
+
+    // 바닥에 누운 삼각형. 꼭짓점마다 텍스처 좌표가 있다
+    Vec3 a{0, 0, 0}, b{2, 0, 0}, c{0, 0, -2};
+    Uv ta{0, 1}, tb{1, 1}, tc{0, 0};
+    double wb = 0.25, wc = 0.5, wa = 1 - wb - wc;        // 교차가 준 무게
+    Uv at{ta.u * wa + tb.u * wb + tc.u * wc, ta.v * wa + tb.v * wb + tc.v * wc};
+    std::println("무게 ({}, {}, {})인 점의 자리 ({}, {}), 값 {:.3f}", wa, wb, wc,
+                 at.u, at.v, tex.bilinear(at.u, at.v));
+
+    Vec3 along_u, along_v, n = normalize(cross(b - a, c - a));
+    tangents(b - a, c - a, {tb.u - ta.u, tb.v - ta.v}, {tc.u - ta.u, tc.v - ta.v},
+             along_u, along_v);
+    Vec3 t = normalize(along_u), s = cross(n, t);        // 서로 수직인 세 축
+    auto show = [](const char* name, Vec3 v) {
+        v = v + Vec3{};                          // -0을 0으로
+        std::println("  {} ({}, {}, {})", name, v.x, v.y, v.z);
+    };
+    show("u가 커지는 쪽", along_u);
+    show("v가 커지는 쪽", along_v);
+    show("세 축: 접선", t);
+    show("세 축: 종접선", s);
+    show("세 축: 법선", n);
+
+    // 법선 맵의 색 하나: 0..1을 -1..1로 풀면 세 축에서의 방향이다
+    for (Vec3 color : {Vec3{0.5, 0.5, 1.0}, Vec3{0.8, 0.5, 0.9}}) {
+        Vec3 local = normalize(color * 2 - Vec3{1, 1, 1});
+        Vec3 bent = t * local.x + s * local.y + n * local.z;
+        std::println("색 ({}, {}, {}) -> 법선 ({:.3f}, {:.3f}, {:.3f})", color.x,
+                     color.y, color.z, bent.x + 0.0, bent.y + 0.0, bent.z + 0.0);
+    }
+}
+```
+
+```text
+자리             가까운 칸   네 칸 섞기
+  (0.125, 0.25)    0.000       0.000
+  (0.250, 0.25)    0.200       0.100
+  (0.300, 0.25)    0.200       0.140
+  (0.125, 0.50)    1.000       0.500
+  (0.000, 0.25)    0.000       0.300
+  (1.125, 0.25)    0.000       0.000
+무게 (0.25, 0.25, 0.5)인 점의 자리 (0.25, 0.5), 값 0.500
+  u가 커지는 쪽 (2, 0, 0)
+  v가 커지는 쪽 (0, 0, 2)
+  세 축: 접선 (1, 0, 0)
+  세 축: 종접선 (0, 0, -1)
+  세 축: 법선 (0, 1, 0)
+색 (0.5, 0.5, 1) -> 법선 (0.000, 1.000, 0.000)
+색 (0.8, 0.5, 0.9) -> 법선 (0.600, 0.800, 0.000)
+```
+
+- **칸과 자리**: 텍스처는 값의 격자입니다. 자리는 가로와 세로 모두 0에서 1입니다. 칸의 값은 그 칸의 가운데에 놓인 것으로 봅니다. 가로 4칸이면 첫 칸의 가운데가 0.125입니다
+- **가까운 칸**: `nearest`는 자리가 속한 칸 하나를 읽습니다. 칸의 경계에서 값이 뚝 바뀝니다
+- **네 칸 섞기**: `bilinear`는 이웃한 네 칸을 거리에 따라 섞습니다. 칸의 가운데인 0.125에서는 그 칸의 값 0 그대로이고, 두 칸의 사이인 0.25에서는 0과 0.2의 가운데인 0.1입니다
+- **되풀이**: 자리 0은 마지막 칸과 첫 칸의 경계여서 0.6과 0의 가운데인 0.3이 나옵니다. 1.125는 0.125와 같은 자리입니다
+- **삼각형 위의 자리**: 꼭짓점마다 둔 텍스처 좌표를 교차가 준 무게로 섞습니다([「삼각형」](#/read/cpp-raytracer/geo-triangle))
+- **u와 v가 커지는 쪽**: 삼각형의 두 변과 그 변에서의 좌표 차로 연립 방정식을 풀면, 표면 위에서 u가 커지는 방향과 v가 커지는 방향이 나옵니다. 여기에 법선을 더해 서로 수직인 세 축을 만듭니다
+- **법선 맵**: 색의 0에서 1을 -1에서 1로 풀면 그 세 축에서의 방향입니다. (0.5, 0.5, 1)은 법선 그대로이고, (0.8, 0.5, 0.9)는 접선 쪽으로 기운 (0.6, 0.8, 0)이 됩니다
+
+## 실제 렌더러에서는
+
+- **칸은 점 표본**: 물리 기반 렌더링 책은 이미지 텍스처를 점 표본의 2차원 배열로 보고, 그것으로 어느 자리에서나 값을 낼 수 있는 함수를 다시 만든다고 설명합니다
+- **가운데 맞추기**: 그 책도 칸의 좌표에서 0.5를 빼서 표본을 칸의 가운데에 맞춥니다
+- **세로의 방향**: 그 책은 세로 좌표를 뒤집어 읽습니다. 그림의 원점은 왼쪽 위이고 텍스처 좌표의 원점은 왼쪽 아래이기 때문입니다
+- **걸러내는 법**: 그 책에는 점, 두 방향 선형, 세 방향 선형, 그리고 품질이 가장 좋은 EWA의 네 가지가 있습니다. 미리 줄여 둔 그림들은 원본보다 3분의 1쯤 메모리를 더 씁니다
+- **한 번만 읽기**: 같은 파일과 같은 설정의 텍스처는 한 번만 읽어 나눠 씁니다
+- **색의 굽힘**: 그 책은 대부분의 RGB 그림 형식이 sRGB를 기본으로 한다고 적습니다. OpenGL의 sRGB 텍스처 확장 문서는 걸러내기 전에 곧은 값으로 풀어야 한다고 적습니다([「선형 색, 감마, 톤 매핑」](#/read/cpp-raytracer/img-color))
+- **법선 맵의 풀이**: 그 책에서 법선 맵은 z 축이 면의 법선인 자리의 방향을 담습니다. 채널마다 0에서 1을 -1에서 1로 바꾼 뒤 다시 정규화합니다. z 성분이 대개 가장 커서 법선 맵은 주로 파랗게 보인다고 적습니다
+- **높이로 적는 굴곡**: 범프 매핑은 법선 대신 높이를 텍스처에 담습니다. 자리를 u와 v로 조금씩 옮겨 읽은 높이의 차로 기울기를 구합니다. 도형 자체는 바뀌지 않습니다
+- **좌표가 겹친 삼각형**: 텍스처 좌표가 한 줄에 놓여 연립 방정식을 풀 수 없으면, 그 책은 법선에서 아무 수직 축 둘을 만들어 씁니다
+
+## 정할 것
+
+- **풀 것과 풀지 않을 것**: 색을 담은 텍스처는 굽은 값이어서 풀어 읽습니다. 법선이나 거칠기를 담은 텍스처는 풀지 않습니다. 텍스처마다 어느 쪽인지 적어 둡니다
+- **세로와 초록의 방향**: 그림의 위가 v의 0인지 1인지, 법선 맵의 초록이 위를 뜻하는지 아래를 뜻하는지가 도구마다 다릅니다. 한 가지로 정하고 읽을 때 맞춥니다
+- **밖으로 나간 자리**: 되풀이할지, 끝의 값을 이어 쓸지 정합니다
+- **멀리 있는 면**: 한 픽셀에 칸이 여럿 들어오면 무늬가 어른거립니다. 미리 줄여 둔 그림을 쓸지, 픽셀마다의 표본 수에 맡길지 정합니다([「밉맵」](#/read/cpp-vulkan/tex-mipmaps))
+- **기운 법선의 뒤탈**: 법선 맵으로 기울인 법선에서는 되튄 방향이 실제 면의 아래를 가리킬 수 있습니다. 그런 방향을 버릴지 고쳐 쓸지 정합니다
+- **메모리**: 큰 장면에서는 텍스처가 메모리의 대부분을 차지합니다
+
+<Note>
+칸의 가운데에서 읽은 값이 그 칸의 값과 같은지 봅니다. 왼쪽에서 오른쪽으로, 위에서 아래로 값이 커지는 작은 텍스처를 쓰면 뒤집힘이 바로 드러납니다. 법선 맵에서 (0.5, 0.5, 1)을 읽었을 때 법선이 그대로인지, 세 축이 서로 수직인지 확인합니다. 되풀이의 경계인 0과 1에서 값이 이어지는지도 봅니다.
+</Note>
+
+## 정리
+
+- 텍스처는 값의 격자다. 칸의 값은 칸의 가운데에 놓였다고 보고 이웃한 네 칸을 섞어 읽는다
+- 그림 위의 자리는 꼭짓점의 텍스처 좌표를 교차의 무게로 섞어 구한다
+- 법선 맵은 표면의 세 축에서의 방향을 색으로 적은 것이다. 풀어서 세상의 방향으로 옮긴다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Image Texture(칸, 가운데 맞추기, 세로의 방향, 걸러내는 법)](https://pbr-book.org/4ed/Textures_and_Materials/Image_Texture.html)
+- [Physically Based Rendering 4판: Material Interface and Implementations(법선 맵, 범프 매핑)](https://pbr-book.org/4ed/Textures_and_Materials/Material_Interface_and_Implementations.html)
+- [Physically Based Rendering 4판: Triangle Meshes(좌표가 겹친 삼각형)](https://pbr-book.org/4ed/Shapes/Triangle_Meshes.html)
+- [OpenGL 확장 EXT_texture_sRGB(걸러내기 전에 풀기)](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_sRGB.txt)

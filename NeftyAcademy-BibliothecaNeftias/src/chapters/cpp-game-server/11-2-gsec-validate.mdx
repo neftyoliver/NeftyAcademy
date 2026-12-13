@@ -1,0 +1,138 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '받은 꾸러미 거르기: 꼴과 길이, 지금 해도 되는 때인가, 박자와 범위, 번호의 차례, 가진 것인가';
+export const terms = [];
+
+서버에 닿는 바이트는 누가 보냈는지 모르는 것입니다. 잘 짠 클라이언트가 보냈을 수도 있고, 고친 클라이언트나 직접 만든 프로그램이 보냈을 수도 있습니다. 서버의 게임 코드는 입력이 말이 된다고 믿고 짜여 있으므로, 말이 안 되는 입력은 세계에 닿기 전에 걸러야 합니다. 거르는 자리는 한곳으로 모읍니다. 메시지를 처리하는 함수마다 흩어 두면 어느 하나가 빠집니다. 거르는 차례는 싼 것부터입니다.
+
+```cpp
+// 받은 꾸러미를 세계에 닿기 전에 거른다: 꼴, 때, 박자, 범위, 차례, 가진 것
+#include <cstdint>
+#include <map>
+#include <print>
+#include <random>
+#include <set>
+#include <span>
+#include <string>
+#include <vector>
+
+enum Type : std::uint8_t { kMove = 1, kUseItem = 2, kChat = 3, kTypeCount };
+struct Session {
+    bool logged_in = true, alive = true;
+    std::uint16_t last_seq = 0;
+    int moves_this_tick = 0, strikes = 0;
+    std::set<int> items{7, 12};
+};
+using Bytes = std::span<const std::uint8_t>;
+
+// 꾸러미: [종류 1][번호 2][내용...]. 돌려주는 것은 거절한 까닭, 통과면 빈 글
+std::string check(Session& s, Bytes p) {
+    if (p.size() < 3) return "머리보다 짧음";
+    if (p.size() > 64) return "너무 김";
+    Type type = Type(p[0]);
+    if (type == 0 || type >= kTypeCount) return "모르는 종류";
+    if (!s.logged_in) return "입장 전";
+    auto seq = std::uint16_t(p[1] | p[2] << 8);
+    if (std::int16_t(seq - s.last_seq) <= 0) return "지난 번호";   // 되보낸 꾸러미
+    s.last_seq = seq;
+    Bytes body = p.subspan(3);
+    if (type == kMove) {
+        if (body.size() != 2) return "길이가 맞지 않음";
+        if (!s.alive) return "죽은 채로 움직임";
+        if (++s.moves_this_tick > 2) return "한 틱에 너무 많음";
+        auto dx = std::int8_t(body[0]), dy = std::int8_t(body[1]);
+        if (dx < -1 || dx > 1 || dy < -1 || dy > 1) return "범위 밖의 값";
+    } else if (type == kUseItem) {
+        if (body.size() != 1) return "길이가 맞지 않음";
+        if (!s.items.contains(body[0])) return "갖지 않은 아이템";
+    } else if (body.empty() || body.size() > 40) {
+        return "채팅의 길이";
+    }
+    return "";
+}
+
+int main() {
+    Session s;
+    std::uint16_t seq = 0;
+    auto send = [&](const char* what, std::initializer_list<int> body, int type,
+                    int seq_override = -1) {
+        std::uint16_t n = seq_override >= 0 ? std::uint16_t(seq_override) : ++seq;
+        std::vector<std::uint8_t> p{std::uint8_t(type), std::uint8_t(n),
+                                    std::uint8_t(n >> 8)};
+        for (int b : body) p.push_back(std::uint8_t(b));
+        std::string why = check(s, p);
+        if (!why.empty()) ++s.strikes;
+        std::println("{} {}", what, why.empty() ? "통과" : "거절: " + why);
+    };
+    send("한 칸 움직임:        ", {1, 0}, kMove);
+    send("한 번에 100칸:       ", {100, 0}, kMove);
+    send("같은 틱에 세 번째:   ", {1, 0}, kMove);
+    send("가진 아이템 쓰기:    ", {7}, kUseItem);
+    send("없는 아이템 쓰기:    ", {99}, kUseItem);
+    send("없는 종류:           ", {0}, 9);
+    send("지난 번호를 다시:    ", {7}, kUseItem, 4);
+    send("내용이 모자란 이동:  ", {1}, kMove);
+    std::println("이 연결의 어긴 횟수 {}", s.strikes);
+
+    std::mt19937 rng(13);                        // 아무 바이트나 십만 번 넣어 본다
+    int passed = 0;
+    for (int i = 0; i < 100'000; ++i) {
+        std::vector<std::uint8_t> junk(rng() % 80);
+        for (auto& b : junk) b = std::uint8_t(rng());
+        Session fresh;
+        passed += check(fresh, junk).empty();
+    }
+    std::println("무작위 꾸러미 십만 개: 죽지 않았고, 우연히 통과한 것 {}개",
+                 passed);
+}
+```
+
+```text
+한 칸 움직임:         통과
+한 번에 100칸:        거절: 범위 밖의 값
+같은 틱에 세 번째:    거절: 한 틱에 너무 많음
+가진 아이템 쓰기:     통과
+없는 아이템 쓰기:     거절: 갖지 않은 아이템
+없는 종류:            거절: 모르는 종류
+지난 번호를 다시:     거절: 지난 번호
+내용이 모자란 이동:   거절: 길이가 맞지 않음
+이 연결의 어긴 횟수 6
+무작위 꾸러미 십만 개: 죽지 않았고, 우연히 통과한 것 90개
+```
+
+- **꼴부터 본다**: 길이의 아래위, 아는 종류인가, 종류에 맞는 길이인가를 먼저 봅니다. 내용이 한 바이트 모자란 이동은 값을 읽기 전에 걸렸습니다. 이 확인이 빠지면 버퍼의 끝을 넘어 읽습니다
+- **지금 해도 되는 때인가**: 입장하기 전, 죽어 있는 동안, 거래 창을 띄운 동안에는 할 수 있는 일이 다릅니다. 종류마다 받아 주는 상태를 적어 둡니다
+- **박자**: 한 틱에 이동 둘까지만 받았고 세 번째는 거절했습니다. 입력을 두 배로 보내 두 배로 빨리 움직이려는 것이 여기서 막힙니다
+- **범위**: 한 번에 100칸을 가겠다는 값은 꼴은 맞지만 뜻이 틀립니다. 칸마다 받을 수 있는 값의 범위가 있습니다
+- **번호의 차례**: 이미 지나간 번호의 꾸러미는 받지 않습니다. 아이템을 쓰는 꾸러미를 엿들어 다시 보내는 것을 막습니다. 번호는 16비트라 한 바퀴 도는 것을 셈에 넣어 견줍니다
+- **가진 것인가**: 가방에 없는 99번 아이템을 쓰겠다는 것은 서버의 상태와 맞춰 봐야 걸립니다. 가장 비싼 확인이라 맨 뒤에 둡니다
+- **아무 바이트에도 죽지 않는다**: 무작위 꾸러미 십만 개를 넣었고 서버는 죽지 않았습니다. 90개는 우연히 말이 되는 꾸러미여서 통과했습니다. 통과한 것은 규칙 안의 일만 할 수 있습니다
+
+## 문서가 말하는 것
+
+- **받은 데이터는 믿지 않는다**: Glenn Fiedler의 글은 받은 꾸러미의 데이터를 믿는 것이 큰 보안 위험이라고 적습니다. 누군가 개수 칸에 아주 큰 값을 넣은 꾸러미를 지어 보내면 어떻게 되느냐고 묻습니다
+- **비트 수로는 모자란다**: 같은 글의 예에서 6비트 칸에는 63까지 들어가므로, 원소가 32개까지인 배열의 개수로 쓰면 33에서 63이 배열 밖을 가리킵니다. 값마다 범위를 확인하고, 벗어나면 읽기 전체를 그만두는 표시를 세우라고 합니다. 그 확인이 꾸러미마다의 함수에 맡겨지지 않고 저절로 되게 하라고 덧붙입니다
+- **읽는 층에서 하는 것과 여기서 하는 것**: 꼴과 범위는 직렬화하는 층이 맡고, 때와 박자와 가진 것은 게임의 상태를 아는 이 층이 맡습니다([「직렬화」](#/read/cpp-game-server/proto-serialize), [「패킷 나누기」](#/read/cpp-game-server/proto-framing))
+
+## 정할 것
+
+- **어긴 것을 어떻게 하나**: 버리고 넘어갈 수도, 세었다가 끊을 수도 있습니다. 잘 짠 클라이언트는 꼴이 틀린 꾸러미를 보내지 않으므로 그런 것은 한 번에 끊어도 됩니다. 박자를 조금 넘는 것은 회선이 몰아 보낸 탓일 수 있어 너그럽게 봅니다
+- **끊을 때 까닭을 말하지 않는다**: 어느 확인에 걸렸는지를 알려 주면 다음 시도를 돕습니다. 클라이언트에는 끊겼다는 것만 알리고 까닭은 서버의 기록에 남깁니다([「게임 로그」](#/read/cpp-game-server/pers-logs))
+- **표로 만든다**: 종류마다의 길이, 받아 주는 상태, 틱마다의 한도를 표 하나에 적으면 새 메시지를 더할 때 빠뜨리지 않습니다. 표에 없는 종류는 받지 않습니다
+- **글자**: 이름과 채팅은 길이와 인코딩을 확인하고 제어 문자를 걸러 냅니다. DB의 문장에 이어 붙이지 않습니다([「채팅」](#/read/cpp-game-server/svc-chat), [「SQL 주입과 매개변수 바인딩」](#/read/cpp-database/injection))
+- **계산이 비싼 요청**: 길 찾기나 검색처럼 서버가 오래 계산해야 하는 요청은 틱마다의 한도와 따로 더 좁은 한도를 둡니다. 꾸러미 하나로 서버의 한 틱을 다 쓰게 할 수 있으면 그것이 공격의 길입니다([「DDoS」](#/read/cpp-game-server/gsec-ddos))
+- **운영 도구의 명령**: 운영자의 명령이 같은 통로로 들어온다면 그 종류는 권한을 따로 확인합니다. 클라이언트가 운영자의 꾸러미를 흉내 낼 수 있으면 안 됩니다([「라이브 운영 도구」](#/read/cpp-game-server/gops-tools))
+
+<Note>
+거르는 코드는 두 가지로 시험합니다. 하나는 이 예제의 목록처럼 "걸려야 하는 것"을 하나씩 넣는 것이고, 다른 하나는 무작위 바이트를 주소 새니타이저를 켠 채 수백만 번 넣는 것입니다. 뒤의 것은 사람이 떠올리지 못한 꼴을 찾아 줍니다. 운영에서는 거절한 까닭별로 수를 셉니다. 새 판을 낸 날 어떤 까닭이 갑자기 늘면 클라이언트의 버그이고, 한 계정에서만 늘면 누군가 시험해 보는 것입니다.
+</Note>
+
+## 정리
+
+- 받은 꾸러미는 세계에 닿기 전에 한곳에서 거른다. 꼴과 길이, 때, 박자, 범위, 번호, 가진 것의 차례로 싼 것부터 본다
+- 꼴은 맞고 뜻이 틀린 꾸러미가 더 많다. 종류마다 받아 주는 상태와 범위와 틱마다의 한도를 표로 적는다
+- 아무 바이트를 넣어도 죽지 않아야 한다. 거절한 것은 까닭별로 세어 둔다
+
+## 참고 문서
+
+- [Gaffer On Games: Reading and Writing Packets(받은 데이터를 믿지 않기, 범위 확인, 읽기를 그만두는 표시)](https://gafferongames.com/post/reading_and_writing_packets/)

@@ -1,0 +1,107 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '서버를 여럿 띄우는 조건: 메모리에 둔 것은 그 서버만 안다, 같은 서버로 보내기의 값, 바깥 저장소';
+export const terms = [];
+
+서비스 서버는 한 대로 끝나지 않습니다. 부하를 나누려고, 새 판을 내는 동안에도 받으려고, 한 대가 죽어도 버티려고 여럿을 띄웁니다. 그 순간 물음이 하나 생깁니다. 이 요청이 어느 서버로 가도 되는가. 답이 "된다"이려면 서버가 요청과 요청 사이에 기억하는 것이 없어야 합니다. 장바구니를 예로, 기억을 두는 세 자리를 견줍니다.
+
+```cpp
+// 서버가 둘일 때 장바구니를 두는 곳: 서버의 메모리, 같은 서버로만, 바깥 저장소.
+#include <cstddef>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+using Carts = std::map<std::string, std::vector<std::string>>;
+
+class Server {
+    Carts local_;                    // 이 프로세스의 메모리. 다시 뜨면 사라진다
+    Carts* shared_;                  // 모든 서버가 함께 쓰는 저장소(없으면 nullptr)
+    Carts& carts() { return shared_ ? *shared_ : local_; }
+
+public:
+    explicit Server(Carts* shared) : shared_(shared) {}
+    void add(const std::string& user, const std::string& item) {
+        carts()[user].push_back(item);
+    }
+    std::size_t count(const std::string& user) { return carts()[user].size(); }
+    void restart() { local_.clear(); }
+};
+
+enum class Route { round_robin, by_user };
+
+void run(const char* title, bool shared_store, Route route) {
+    Carts store;
+    std::vector<Server> servers(2, Server(shared_store ? &store : nullptr));
+    std::size_t next = 0;
+    auto pick = [&](const std::string& user) {
+        if (route == Route::by_user) return unsigned(user.size() % 2);
+        return unsigned(next++ % 2);
+    };
+    const std::string user = "garam";
+
+    std::println("{}:", title);
+    unsigned a = pick(user);
+    servers[a].add(user, "사과");
+    unsigned b = pick(user);
+    servers[b].add(user, "배");
+    unsigned c = pick(user);
+    std::println("  둘을 담고 본 장바구니: {}개", servers[c].count(user));
+    servers[c].restart();            // 방금 답한 서버가 새 판으로 다시 뜬다
+    std::println("  그 서버가 다시 뜬 뒤: {}개", servers[c].count(user));
+}
+
+int main() {
+    run("서버의 메모리에 두고 번갈아 보내기", false, Route::round_robin);
+    run("서버의 메모리에 두고 같은 사람은 같은 서버로", false, Route::by_user);
+    run("바깥 저장소에 두고 번갈아 보내기", true, Route::round_robin);
+}
+```
+
+```text
+서버의 메모리에 두고 번갈아 보내기:
+  둘을 담고 본 장바구니: 1개
+  그 서버가 다시 뜬 뒤: 0개
+서버의 메모리에 두고 같은 사람은 같은 서버로:
+  둘을 담고 본 장바구니: 2개
+  그 서버가 다시 뜬 뒤: 0개
+바깥 저장소에 두고 번갈아 보내기:
+  둘을 담고 본 장바구니: 2개
+  그 서버가 다시 뜬 뒤: 2개
+```
+
+- **메모리에 둔 것은 그 서버만 안다**: 요청을 두 서버에 번갈아 보내자, 사과는 한 서버에 배는 다른 서버에 담겼습니다. 장바구니를 보니 1개입니다. 어느 서버에 묻느냐에 따라 답이 다릅니다
+- **같은 사람을 같은 서버로**: 한 사람의 요청을 늘 같은 서버로 보내면 2개가 보입니다. 그런데 그 서버가 다시 뜨자 0개가 됐습니다. 새 판을 낼 때마다 누군가의 장바구니가 사라집니다
+- **바깥 저장소에 둔다**: 서버들이 함께 보는 저장소에 두면 어느 서버가 받아도 2개이고, 서버가 다시 떠도 2개입니다. 서버는 요청을 처리하는 동안만 값을 손에 쥡니다
+- **값이 든다**: 이 예제의 저장소는 포인터 하나지만 실제로는 네트워크 너머의 서비스입니다. 요청마다 왕복이 하나 늘고, 그 서비스가 느려지면 서버도 느려집니다
+
+## 문서가 말하는 것
+
+- **상태 없는 프로세스**: 널리 읽히는 열두 가지 원칙(The Twelve-Factor App)은 앱의 프로세스가 상태를 갖지 않고 서로 아무것도 나눠 갖지 않아야 한다고 합니다. 남아야 하는 데이터는 뒤에 붙는 서비스, 보통은 데이터베이스에 둡니다
+- **메모리는 잠깐의 자리**: 같은 글에서 메모리와 파일 시스템은 한 번의 처리 동안만 쓰는 짧은 캐시입니다. 다음 요청 때 그것이 남아 있으리라고 여기면 안 됩니다. 다시 떴을 수도 있고 다른 프로세스가 받을 수도 있기 때문입니다
+- **같은 서버로 보내는 세션**: 그 글은 세션을 한 프로세스의 메모리에 두고 같은 방문자를 그리로 보내는 방식을 원칙에 어긋나는 것으로 꼽습니다. 세션은 시간이 지나면 지워지는 저장소에 두라고 하고, Memcached와 Redis를 예로 듭니다
+
+## 정할 것
+
+- **무엇이 상태인가**: 로그인한 세션, 장바구니, 올리다 만 파일, 요청 수를 세는 카운터가 모두 상태입니다. 하나씩 어디에 둘지 정합니다([「세션과 JWT」](#/read/cpp-service-server/auth-session))
+- **없어져도 되는 것은 메모리에**: 다시 만들 수 있고 서버마다 조금 달라도 되는 값은 메모리의 캐시에 둡니다. 얼마나 낡아도 되는지를 함께 정합니다([「캐시」](#/read/cpp-service-server/sdata-cache))
+- **긴 연결**: WebSocket의 연결은 한 서버에 붙어 있습니다. 다른 서버가 받은 일을 그 사용자에게 알리려면 서버들 사이에 알림의 길이 있어야 합니다([「WebSocket」](#/read/cpp-service-server/api-websocket))
+- **올린 파일**: 서버의 디스크에 받은 파일은 그 서버에만 있습니다. 여럿이 함께 보는 저장소에 올립니다
+- **뒤로 미룬 일**: 응답을 보낸 뒤에 하려고 스레드에 맡긴 일은 서버가 내려가면 사라집니다. 꼭 해야 하는 일은 줄에 넣어 둡니다([「메시지 큐」](#/read/cpp-service-server/sdata-queue))
+- **하던 요청**: 내려가는 서버는 받은 요청을 끝까지 처리하고 내려갑니다([「우아한 종료」](#/read/cpp-service-server/srel-shutdown))
+- **상태 있는 서버도 있다**: 게임 서버는 세계를 메모리에 쥐고 있어 이 원칙을 따르지 않습니다. 그래서 늘리고 바꾸는 방법이 다릅니다([「틱과 권위」](#/read/cpp-game-server/gs-authority), [「무중단 패치」](#/read/cpp-game-server/scl-patch))
+
+<Note>
+메모리에 숨은 상태는 서버 한 대로 시험하면 보이지 않습니다. 시험 환경에 서버를 둘 띄우고 요청을 번갈아 보냅니다. 그리고 요청과 요청 사이에 서버를 다시 띄워 봅니다. 이 두 가지에서 깨지는 시험이 곧 숨은 상태의 목록입니다.
+</Note>
+
+## 정리
+
+- 서버를 여럿 띄우려면 요청이 어느 서버로 가도 같은 답이 나와야 한다. 서버의 메모리에 둔 것은 그 서버만 안다
+- 같은 사람을 같은 서버로 보내면 되는 듯 보이지만, 그 서버가 다시 뜨면 사라진다
+- 남아야 하는 것은 바깥 저장소에 두고, 메모리에는 없어져도 되는 것만 둔다
+
+## 참고 문서
+
+- [The Twelve-Factor App: Processes(상태 없는 프로세스, 메모리는 짧은 캐시, 같은 서버로 보내는 세션)](https://12factor.net/processes)

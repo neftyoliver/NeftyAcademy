@@ -1,0 +1,153 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '모듈과 분리 컴파일: 인터페이스와 몸통, 의존하는 차례, 인터페이스가 바뀔 때에만 다시 컴파일하기';
+export const terms = ['rmeta'];
+
+프로그램이 파일 하나일 때에는 고칠 때마다 전부를 다시 컴파일해도 됩니다. 파일이 수백이 되면 그럴 수 없습니다. 모듈을 따로 컴파일하려면 다른 모듈에 대해 알아야 할 것이 몸통과 떨어져 있어야 합니다. 밖에 보이는 함수의 이름과 타입입니다. 이것을 인터페이스라고 하고, 다시 컴파일할지는 인터페이스가 바뀌었는지로 정합니다.
+
+```cpp
+// 모듈과 분리 컴파일: 파일 하나를 고쳤을 때 전부를 다시 컴파일하지 않으려면
+// 모듈마다 "밖에 보이는 것"을 따로 적어 두고, 그것이 바뀌었을 때에만 퍼뜨린다.
+#include <map>
+#include <print>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Module {
+    std::string name;
+    std::vector<std::string> imports;
+    std::string interface;                       // 밖에 보이는 함수들의 시그니처
+    std::string body;                            // 몸통(밖에서는 보이지 않는다)
+};
+
+class Build {
+    std::map<std::string, Module> modules_;
+    std::map<std::string, std::string> built_interface_, built_body_;
+    std::map<std::string, std::set<std::string>> seen_;  // 지난번에 본 남의 것
+
+    // 의존하는 것을 먼저 놓는다. 고리가 있으면 그 이름을 돌려준다
+    std::string order(const std::string& name, std::map<std::string, int>& state,
+                      std::vector<std::string>& out) const {
+        if (state[name] == 2) return "";
+        if (state[name] == 1) return name;       // 돌아왔다: 고리
+        state[name] = 1;
+        for (const std::string& dep : modules_.at(name).imports)
+            if (std::string cycle = order(dep, state, out); !cycle.empty())
+                return cycle;
+        state[name] = 2;
+        out.push_back(name);
+        return "";
+    }
+
+public:
+    void set(const Module& m) { modules_[m.name] = m; }
+
+    void run(const char* title) {
+        std::println("{}", title);
+        std::map<std::string, int> state;
+        std::vector<std::string> sequence;
+        for (const auto& [name, m] : modules_)
+            if (std::string cycle = order(name, state, sequence); !cycle.empty()) {
+                std::println("  오류: 서로를 가져오는 고리에 든 모듈 {}", cycle);
+                return;
+            }
+        for (const std::string& name : sequence) {
+            const Module& m = modules_.at(name);
+            std::set<std::string> inputs;        // 이 모듈이 기대는 남의 인터페이스
+            for (const std::string& dep : m.imports)
+                inputs.insert(dep + ":" + built_interface_[dep]);
+            bool own = built_body_[name] != m.body ||
+                       built_interface_[name] != m.interface;
+            bool theirs = seen_[name] != inputs;
+            if (!own && !theirs) {
+                std::println("  {:<5} 그대로", name);
+                continue;
+            }
+            std::println("  {:<5} 다시 컴파일 ({})", name,
+                         own ? "자기 것이 바뀜" : "가져온 인터페이스가 바뀜");
+            built_body_[name] = m.body;
+            built_interface_[name] = m.interface;
+            seen_[name] = inputs;
+        }
+    }
+};
+
+int main() {
+    Build build;
+    const char* add2 = "fn add(a: int, b: int) -> int";
+    const char* add3 = "fn add(a: int, b: int, c: int) -> int";
+    build.set({"math", {}, add2, "return a + b;"});
+    build.set({"text", {"math"}, "fn width(n: int) -> int", "math.add(n, 1)"});
+    build.set({"main", {"math", "text"}, "fn main() -> int", "text.width(3)"});
+    build.run("처음");
+    build.run("아무것도 고치지 않음");
+
+    build.set({"math", {}, add2, "return b + a;"});
+    build.run("math의 몸통만 고침");
+
+    build.set({"math", {}, add3, "return a + b + c;"});
+    build.run("math의 시그니처를 고침");
+
+    build.set({"math", {"main"}, add3, "..."});
+    build.run("math가 main을 가져오게 함");
+}
+```
+
+```text
+처음
+  math  다시 컴파일 (자기 것이 바뀜)
+  text  다시 컴파일 (자기 것이 바뀜)
+  main  다시 컴파일 (자기 것이 바뀜)
+아무것도 고치지 않음
+  math  그대로
+  text  그대로
+  main  그대로
+math의 몸통만 고침
+  math  다시 컴파일 (자기 것이 바뀜)
+  text  그대로
+  main  그대로
+math의 시그니처를 고침
+  math  다시 컴파일 (자기 것이 바뀜)
+  text  다시 컴파일 (가져온 인터페이스가 바뀜)
+  main  다시 컴파일 (가져온 인터페이스가 바뀜)
+math가 main을 가져오게 함
+  오류: 서로를 가져오는 고리에 든 모듈 main
+```
+
+- **의존하는 것을 먼저**: `math`, `text`, `main`의 차례로 컴파일합니다. `text`를 컴파일하려면 `math`의 인터페이스가 먼저 있어야 합니다
+- **고치지 않았으면 아무것도 하지 않는다**: 둘째 빌드는 셋 모두 그대로입니다
+- **몸통만 고치면 그 모듈만**: `math`의 몸통을 고쳐도 인터페이스는 같습니다. `text`와 `main`이 본 것은 달라지지 않았으므로 다시 컴파일하지 않습니다. 링크는 다시 합니다
+- **인터페이스가 바뀌면 가져온 쪽도**: `add`의 인자가 셋이 되면 그것을 가져온 두 모듈을 다시 컴파일합니다. 부르는 코드가 달라져야 하고, 인자를 둘만 넘기던 곳은 오류가 되어야 합니다
+- **무엇을 보고 컴파일했는지 적어 둔다**: 모듈마다 지난번에 본 남의 인터페이스를 적어 두고 지금 것과 견줍니다
+- **서로를 가져오는 고리**: `math`가 `main`을 가져오면 누구를 먼저 컴파일할지 정할 수 없습니다. 예제는 오류로 합니다
+
+## 실제 컴파일러에서는
+
+- **인터페이스만 든 파일**: rustc가 내는 라이브러리 파일 가운데에는 크레이트의 메타데이터만 든 것이 있습니다. 컴파일된 코드가 없어서 링크할 수는 없고, 검사만 하는 빠른 빌드와 문서 만들기에 씁니다
+- **메타데이터에 든 것**: 컴파일러의 판, 해시, 그리고 내보낸 매크로와 타입과 항목입니다. 판이 다르면 읽기를 거부합니다. 함수의 중간 표현도 넣을 수 있지만 코드를 내는 데 필요할 때에만 넣습니다
+- **코드를 기다리지 않는다**: 위쪽 크레이트의 메타데이터 파일이 써지면, 그것을 쓰는 라이브러리는 위쪽의 코드가 다 만들어지기를 기다리지 않고 컴파일을 시작합니다. 링크는 모든 코드가 있어야 하므로 실행 파일에는 해당하지 않습니다
+- **결과가 같으면 멈춘다**: rustc는 한 크레이트 안에서도 같은 생각을 씁니다. 지난번에 한 계산의 결과와, 무엇이 무엇을 읽었는지를 저장해 둡니다. 읽은 것이 바뀌어 다시 계산했더라도 결과의 해시가 지난번과 같으면, 그 결과를 쓰는 쪽은 다시 계산하지 않습니다. 예제에서 몸통만 고친 경우가 이것입니다
+
+## 정할 것
+
+- **인터페이스를 누가 쓰는지**: C처럼 사람이 따로 파일에 쓰거나, 컴파일러가 모듈에서 뽑아냅니다. 뽑아내면 둘이 어긋날 수 없습니다
+- **인터페이스에 넣을 것**: 구조체의 배치가 들어가면 필드 하나를 더했을 때 쓰는 쪽이 모두 다시 컴파일됩니다. 다른 모듈에 넣을 수 있게 하려는 함수와 제네릭 함수는 몸통까지 들어가야 하고, 그러면 몸통을 고쳐도 퍼집니다([「인라이닝」](#/read/cpp-lang-impl/opt-inline), [「제네릭」](#/read/cpp-lang-impl/feat-generic))
+- **바뀌었는지를 아는 법**: 파일의 고친 시각으로 보면 빠르지만 내용이 같아도 다시 컴파일합니다. 내용의 해시로 보면 정확합니다
+- **이름이 겹치지 않게**: 두 모듈에 같은 이름의 함수가 있을 수 있으므로 링커가 보는 이름에 모듈의 이름을 넣습니다([「어셈블리 내보내기와 링크」](#/read/cpp-lang-impl/cg-emit))
+- **동시에 컴파일하기**: 서로 의존하지 않는 모듈은 함께 컴파일할 수 있습니다. 예제가 구한 차례를 층으로 나누면 됩니다
+
+<Note>
+고친 것마다 다시 컴파일되어야 할 모듈의 묶음을 기대한 값으로 적어 견줍니다. 그보다 중요한 성질이 하나 있습니다. 조금씩 고쳐 가며 한 빌드의 결과는 처음부터 다시 한 빌드의 결과와 같아야 합니다. 모듈을 마구 고치고 두 가지로 빌드해 실행 파일을 견줍니다. 다르면 다시 컴파일했어야 할 것을 빠뜨린 것입니다.
+</Note>
+
+## 정리
+
+- 모듈을 따로 컴파일하려면 밖에 보이는 것을 적은 인터페이스가 몸통과 떨어져 있어야 한다
+- 의존하는 모듈을 먼저 컴파일하고, 가져온 인터페이스가 바뀐 모듈만 다시 컴파일한다
+- 조금씩 고쳐 가며 한 빌드는 처음부터 다시 한 빌드와 같은 결과를 내야 한다
+
+## 참고 문서
+
+- [Rust Compiler Development Guide: Libraries and metadata(인터페이스만 든 파일, 메타데이터, 기다리지 않는 빌드)](https://rustc-dev-guide.rust-lang.org/backend/libs-and-metadata.html)
+- [Rust Compiler Development Guide: Incremental compilation(결과가 같으면 멈추기)](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation.html)

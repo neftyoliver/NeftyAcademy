@@ -1,0 +1,102 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '중첩 병렬: 영역 안의 영역, 활성 단계의 한도, 단계와 조상의 번호, 스레드가 불어나는 값';
+export const terms = [];
+
+`parallel` 영역 안에서 다시 `parallel`을 만나면 안쪽 팀이 생길 수 있습니다. 바깥 팀의 스레드마다 안쪽 팀을 하나씩 꾸리므로 스레드의 수가 곱으로 불어납니다. 그래서 기본으로는 막혀 있는 경우가 많습니다. 활성 단계의 한도가 1이면 안쪽 영역은 스레드 하나로 돕니다. 라이브러리 함수 안에 OpenMP가 있고 그 함수를 영역 안에서 부를 때 이 일이 생깁니다.
+
+```cpp flags=-fopenmp
+// 중첩 병렬: 영역 안에서 다시 parallel을 만나면 안쪽 팀이 생긴다.
+// 활성 단계의 한도가 1이면 안쪽 영역은 스레드 하나로 돈다.
+#include <omp.h>
+#include <algorithm>
+#include <print>
+#include <vector>
+
+struct Seen { int outer, inner, level, active, inner_size; };
+
+std::vector<Seen> run() {
+    std::vector<Seen> seen;
+#pragma omp parallel num_threads(2)
+    {
+#pragma omp parallel num_threads(3)
+        {
+            Seen s{omp_get_ancestor_thread_num(1), omp_get_thread_num(),
+                   omp_get_level(), omp_get_active_level(), omp_get_team_size(2)};
+#pragma omp critical(seen)
+            seen.push_back(s);
+        }
+    }
+    std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) {
+        return a.outer != b.outer ? a.outer < b.outer : a.inner < b.inner;
+    });
+    return seen;
+}
+
+void show(const std::vector<Seen>& seen) {
+    for (const Seen& s : seen)
+        std::println("  바깥 {} 안쪽 {}: 단계 {}, 활성 단계 {}, 안쪽 팀 크기 {}",
+                     s.outer, s.inner, s.level, s.active, s.inner_size);
+}
+
+int main() {
+    omp_set_dynamic(0);
+    omp_set_max_active_levels(1);
+    std::println("활성 단계의 한도 1");
+    show(run());
+    omp_set_max_active_levels(2);
+    std::println("활성 단계의 한도 2: 스레드 2 x 3");
+    show(run());
+}
+```
+
+```text
+활성 단계의 한도 1
+  바깥 0 안쪽 0: 단계 2, 활성 단계 1, 안쪽 팀 크기 1
+  바깥 1 안쪽 0: 단계 2, 활성 단계 1, 안쪽 팀 크기 1
+활성 단계의 한도 2: 스레드 2 x 3
+  바깥 0 안쪽 0: 단계 2, 활성 단계 2, 안쪽 팀 크기 3
+  바깥 0 안쪽 1: 단계 2, 활성 단계 2, 안쪽 팀 크기 3
+  바깥 0 안쪽 2: 단계 2, 활성 단계 2, 안쪽 팀 크기 3
+  바깥 1 안쪽 0: 단계 2, 활성 단계 2, 안쪽 팀 크기 3
+  바깥 1 안쪽 1: 단계 2, 활성 단계 2, 안쪽 팀 크기 3
+  바깥 1 안쪽 2: 단계 2, 활성 단계 2, 안쪽 팀 크기 3
+```
+
+- **한도 1**: 안쪽 `parallel`을 만나도 팀 크기가 1입니다. 단계는 2지만 활성 단계는 1입니다. 스레드 하나짜리 팀의 영역은 활성으로 세지 않습니다
+- **한도 2**: 바깥 스레드 둘이 저마다 셋짜리 팀을 꾸려 모두 여섯이 돕니다. 안쪽 스레드의 번호는 팀마다 0부터 다시 시작합니다
+- **조상의 번호**: `omp_get_ancestor_thread_num(1)`은 바깥 단계에서의 번호입니다. 안쪽 번호만으로는 어느 바깥 스레드의 팀인지 알 수 없습니다
+- **모으는 법**: 여섯 스레드가 한 벡터에 넣으므로 이름 붙인 `critical`로 지키고, 끝에서 정렬해 출력의 차례를 고정했습니다
+- **불어나는 수**: 바깥 8, 안쪽 8이면 64 스레드입니다. 코어보다 많으면 번갈아 돌 뿐입니다. 안쪽 팀 크기를 줄이거나 안쪽을 태스크로 바꿉니다
+
+## 문서가 말하는 것
+
+- **안쪽 팀**: 명세는 영역 안의 스레드가 다시 `parallel`을 만나면 새 팀을 꾸리고 그 팀의 첫 스레드가 된다고 적습니다
+- **한도**: 활성 단계가 내부 값 `max-active-levels-var`에 닿았으면 영역은 스레드 하나를 받습니다. 중첩한 영역은 이렇게 한 스레드로 돕니다
+- **OMP_MAX_ACTIVE_LEVELS**: GCC의 런타임 설명서는 이 환경 변수가 그 한도의 처음 값을 정한다고 적습니다. 정하지 않았을 때, `OMP_NUM_THREADS`나 `OMP_PROC_BIND`를 원소 둘 이상의 목록으로 주었거나 `OMP_NESTED`를 참으로 주었으면 지원하는 가장 큰 수이고, 아니면 1입니다
+- **목록의 뜻**: `OMP_NUM_THREADS=8,2`처럼 목록을 주면 단계마다의 팀 크기이고, 중첩이 저절로 켜집니다
+- **spread와 함께**: `spread`로 나눈 자리의 묶음은 안쪽 영역이 쓸 수 있는 자리를 제한합니다([「스레드 친화도」](#/read/cpp-openmp-mpi/omp-affinity))
+
+## 정할 것
+
+- **켤지 말지**: 대개는 한 단계에서만 나누는 편이 낫습니다. 바깥 반복이 코어보다 적어 놀 때만 안쪽도 나눕니다
+- **바깥과 안쪽의 크기**: 둘을 곱한 수가 코어의 수를 넘지 않게 합니다. `OMP_NUM_THREADS=4,3`처럼 단계마다 적습니다
+- **태스크로 바꾸기**: 안쪽 일을 태스크로 만들면 바깥 팀의 스레드가 그대로 나눠 돕니다. 스레드가 불어나지 않습니다([「task와 taskwait」](#/read/cpp-openmp-mpi/omp-task))
+- **라이브러리 안의 OpenMP**: 영역 안에서 OpenMP를 쓰는 라이브러리를 부르면 의도하지 않은 중첩이 생깁니다. 라이브러리의 스레드 수를 정하는 법을 확인합니다
+
+<Note>
+`OMP_MAX_ACTIVE_LEVELS`를 정하지 않은 채 `OMP_NUM_THREADS=2,3`을 주고 돌려 봅니다. 코드에서 한도를 정하므로 출력은 그대로입니다. 코드의 `omp_set_max_active_levels` 두 줄을 지우고 같은 환경 변수로 돌리면 두 번 다 여섯 스레드가 돌아야 합니다.
+</Note>
+
+## 정리
+
+- 영역 안의 영역은 바깥 스레드마다 안쪽 팀을 꾸려 스레드가 곱으로 불어난다
+- 활성 단계의 한도에 닿으면 안쪽 영역은 스레드 하나로 돈다
+- 대개는 한 단계에서 나누고, 안쪽 일은 태스크로 바꾸는 편이 낫다
+
+## 참고 문서
+
+- [OpenMP 5.1 명세: parallel Construct(안쪽 팀)](https://www.openmp.org/spec-html/5.1/openmpse14.html)
+- [OpenMP 5.1 명세: Determining the Number of Threads(활성 단계의 한도)](https://www.openmp.org/spec-html/5.1/openmpsu40.html)
+- [GNU libgomp: OMP_MAX_ACTIVE_LEVELS(처음 값)](https://gcc.gnu.org/onlinedocs/libgomp/OMP_005fMAX_005fACTIVE_005fLEVELS.html)
+- [GNU libgomp: OMP_NUM_THREADS(단계마다의 목록)](https://gcc.gnu.org/onlinedocs/libgomp/OMP_005fNUM_005fTHREADS.html)

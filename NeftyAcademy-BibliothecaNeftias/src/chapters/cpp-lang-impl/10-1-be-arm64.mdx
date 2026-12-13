@@ -1,0 +1,192 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'AArch64: 같은 중간 표현을 다른 기계로, 레지스터 셋으로 하는 셈, 레지스터에 담기는 돌아갈 주소';
+export const terms = [];
+
+뒷단을 하나 더 씁니다. 중간 표현은 계승을 구하던 그 함수 그대로이고, 바뀌는 것은 그것을 기계의 명령으로 옮기는 함수뿐입니다. 앞단과 중간 표현을 기계와 떼어 놓은 값을 여기서 돌려받습니다. AArch64는 맥과 라즈베리파이의 CPU가 쓰는 명령어 집합입니다.
+
+```cpp
+// AArch64: 같은 중간 표현을 다른 기계의 명령으로 옮긴다. 달라지는 것은 레지스터의
+// 이름, 명령의 꼴, 함수를 부르는 약속이다. 앞단과 중간 표현은 그대로다.
+#include <cctype>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Instr { std::string op, dst; std::vector<std::string> args; };
+struct Block { std::string name; std::vector<Instr> code; };
+struct Function {
+    std::string name;
+    std::vector<std::string> params;
+    std::vector<Block> blocks;
+};
+struct System { std::string prefix, local; };    // 이름 앞에 붙는 것, 이름표의 머리
+const System kMac{"_", "L"}, kLinux{"", ".L"};
+
+std::vector<std::string> compile(const Function& f, const System& os) {
+    std::map<std::string, int> slots;            // 이름 -> x29에서의 거리
+    std::vector<std::string> body;
+    auto emit = [&](const std::string& s) { body.push_back("    " + s); };
+    auto slot = [&](const std::string& v) {
+        if (!slots.contains(v)) slots[v] = -8 * (int(slots.size()) + 1);
+        return "[x29, #" + std::to_string(slots[v]) + "]";
+    };
+    auto load = [&](const std::string& reg, const std::string& v) {
+        bool number = std::isdigit(static_cast<unsigned char>(v[0])) != 0;
+        if (number) emit("mov " + reg + ", #" + v);
+        else emit("ldr " + reg + ", " + slot(v));        // 메모리는 읽기와 쓰기로만
+    };
+    auto label = [&](const std::string& b) { return os.local + f.name + "_" + b; };
+
+    for (std::size_t i = 0; i < f.params.size(); ++i)    // 인자는 x0부터 온다
+        emit("str x" + std::to_string(i) + ", " + slot(f.params[i]));
+    for (const Block& b : f.blocks) {
+        body.push_back(label(b.name) + ":");
+        for (const Instr& in : b.code) {
+            if (in.op == "call") {
+                for (std::size_t i = 1; i < in.args.size(); ++i)
+                    load("x" + std::to_string(i - 1), in.args[i]);
+                emit("bl " + os.prefix + in.args[0]);    // 돌아갈 주소는 x30에
+                emit("str x0, " + slot(in.dst));
+                continue;
+            }
+            load("x9", in.args[0]);
+            if (in.op == "ret") {
+                emit("mov x0, x9");
+                emit("mov sp, x29");             // 프레임을 걷는다
+                emit("ldp x29, x30, [sp], #16");
+                emit("ret");                     // x30에 담긴 주소로 간다
+            } else if (in.op == "br") {
+                emit("cbnz x9, " + label(in.args[1]));
+                emit("b " + label(in.args[2]));
+            } else {
+                load("x10", in.args[1]);         // 셈은 레지스터 셋으로 한다
+                if (in.op == "sub") emit("sub x9, x9, x10");
+                if (in.op == "mul") emit("mul x9, x9, x10");
+                if (in.op == "lt") emit("cmp x9, x10"), emit("cset x9, lt");
+                emit("str x9, " + slot(in.dst));
+            }
+        }
+    }
+    int size = (int(slots.size()) * 8 + 15) / 16 * 16;   // sp는 늘 16의 배수
+    std::vector<std::string> out{
+        "    .text", "    .globl " + os.prefix + f.name, "    .p2align 2",
+        os.prefix + f.name + ":",
+        "    stp x29, x30, [sp, #-16]!",             // x29와 돌아갈 주소를 민다
+        "    mov x29, sp", "    sub sp, sp, #" + std::to_string(size)};
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+int main(int argc, char**) {
+    // fn fact(n) { if n < 2 { return 1; } return n * fact(n - 1); }
+    Function fact{"fact", {"n"}, {
+        {"entry", {{"lt", "t", {"n", "2"}}, {"br", "", {"t", "base", "more"}}}},
+        {"base", {{"ret", "", {"1"}}}},
+        {"more", {{"sub", "a", {"n", "1"}},
+                  {"call", "r", {"fact", "a"}},
+                  {"mul", "p", {"n", "r"}},
+                  {"ret", "", {"p"}}}},
+    }};
+    std::vector<std::string> mac = compile(fact, kMac);
+    std::vector<std::string> other = compile(fact, kLinux);
+    if (argc > 1) {                              // 인자를 주면 리눅스의 꼴을 찍는다
+        for (const std::string& line : other) std::println("{}", line);
+        return 0;
+    }
+    for (const std::string& line : mac) std::println("{}", line);
+    std::println("// 리눅스의 꼴에서 달라지는 줄");
+    for (std::size_t i = 0; i < mac.size(); ++i)
+        if (mac[i] != other[i]) std::println("//{}", other[i]);
+}
+```
+
+```text
+    .text
+    .globl _fact
+    .p2align 2
+_fact:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #48
+    str x0, [x29, #-8]
+Lfact_entry:
+    ldr x9, [x29, #-8]
+    mov x10, #2
+    cmp x9, x10
+    cset x9, lt
+    str x9, [x29, #-16]
+    ldr x9, [x29, #-16]
+    cbnz x9, Lfact_base
+    b Lfact_more
+Lfact_base:
+    mov x9, #1
+    mov x0, x9
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    ret
+Lfact_more:
+    ldr x9, [x29, #-8]
+    mov x10, #1
+    sub x9, x9, x10
+    str x9, [x29, #-24]
+    ldr x0, [x29, #-24]
+    bl _fact
+    str x0, [x29, #-32]
+    ldr x9, [x29, #-8]
+    ldr x10, [x29, #-32]
+    mul x9, x9, x10
+    str x9, [x29, #-40]
+    ldr x9, [x29, #-40]
+    mov x0, x9
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    ret
+// 리눅스의 꼴에서 달라지는 줄
+//    .globl fact
+//fact:
+//.Lfact_entry:
+//    cbnz x9, .Lfact_base
+//    b .Lfact_more
+//.Lfact_base:
+//.Lfact_more:
+//    bl fact
+```
+
+- **셈은 레지스터 셋으로 한다**: `sub x9, x9, x10`은 결과가 갈 곳과 두 값을 따로 적습니다. 메모리의 값을 셈에 바로 쓸 수 없습니다. `ldr`로 읽어 오고 `str`로 씁니다. 상수도 `mov`로 레지스터에 먼저 넣습니다
+- **돌아갈 주소는 레지스터에 담긴다**: `bl`은 돌아갈 주소를 스택에 밀지 않고 `x30`에 넣습니다. 그 안에서 또 `bl`을 하면 덮어써지므로, 다른 함수를 부르는 함수는 `x30`을 스택에 넣어 둡니다
+- **프레임을 여는 꼴**: `stp`는 `x29`와 `x30`을 한 명령으로 밀면서 `sp`를 16 내립니다. 그 뒤 `x29`를 프레임의 바닥으로 삼고 칸의 자리를 잡습니다. 걷을 때에는 `sp`를 되돌리고 `ldp`로 둘을 꺼냅니다
+- **견주기와 분기**: `cmp` 뒤의 `cset`이 결과를 0이나 1로 만들고, `cbnz`는 레지스터가 0이 아니면 갑니다
+- **운영체제에 따라 달라지는 줄**: 맥에서는 이름 앞에 밑줄이 붙고 이름표가 `L`로 시작합니다. 명령은 한 줄도 다르지 않습니다
+- **확인**: 맥의 꼴은 이 책을 쓴 맥에서 어셈블하고 C의 `main`에 링크해 돌렸습니다. `fact(20)`이 2432902008176640000입니다. 리눅스의 꼴은 x86-64 리눅스에서 AArch64용으로 어셈블하고 에뮬레이터로 돌려 `fact(5)`가 120임을 종료 코드로 확인했습니다
+
+## 실제 컴파일러에서는
+
+- **레지스터의 역할**: Arm의 호출 표준에서 `r0`에서 `r7`까지는 인자와 결과를 나릅니다. `r19`에서 `r28`까지는 불린 쪽이 지킵니다. `r29`가 프레임 포인터이고 `r30`이 돌아갈 주소를 담는 레지스터입니다
+- **스택의 정렬**: `sp`는 그것으로 메모리에 닿을 때와 밖에 보이는 함수의 경계에서 16바이트에 맞아야 합니다
+- **프레임 기록**: 프레임마다 64비트 값 둘이 놓입니다. 낮은 쪽은 부른 쪽의 프레임 기록을 가리키고, 높은 쪽은 함수에 들어올 때의 돌아갈 주소입니다. 예제의 `stp`가 만드는 것이 이것입니다
+- **인자와 결과**: 정수와 포인터 인자는 `x0`부터 `x7`까지 차례로 가고, 그 뒤는 스택으로 갑니다. 정수 결과는 `x0`으로 옵니다
+- **애플 플랫폼이 다른 곳**: 애플의 문서는 표준과 다른 점을 적어 둡니다. `x18`은 쓰지 말아야 합니다. `x29`는 늘 올바른 프레임 기록을 가리켜야 하고, 그래서 디버그 정보가 없어도 스택을 거슬러 볼 수 있습니다. 인자의 수가 열린 함수에 넘기는 그 인자들은 스택으로 갑니다
+
+## 정할 것
+
+- **기계마다 다른 것을 모을 곳**: 인자가 가는 레지스터, 지키는 쪽, 이름의 꼴을 대상마다 표로 둡니다. 두 뒷단이 함께 쓰는 코드와 따로 쓰는 코드의 경계가 거기서 정해집니다([「명령어 집합과 호출 규약」](#/read/cpp-lang-impl/cg-target))
+- **무늬는 기계마다 다시**: 메모리를 셈에 바로 쓰는 무늬는 여기에 없습니다. 그 대신 한 명령으로 밀고 더하는 꼴이 있습니다([「명령 고르기」](#/read/cpp-lang-impl/cg-select))
+- **큰 상수와 먼 칸**: `mov`에 적을 수 있는 상수와 `ldr`에 적을 수 있는 거리에는 한도가 있습니다. 넘으면 여러 명령으로 나눠 냅니다. 예제는 작은 수만 다룹니다
+- **printf를 부르는 꼴**: 인자의 수가 열린 함수를 부르는 꼴이 맥과 리눅스에서 다릅니다. 런타임 함수를 거쳐 부르면 컴파일러는 그 차이를 몰라도 됩니다([「시작 코드와 C 라이브러리 붙이기」](#/read/cpp-lang-impl/rt-startup))
+
+<Note>
+같은 시험 묶음을 대상마다 돌립니다. 답은 기계와 상관없는 기준 인터프리터의 답과 견줍니다([「만들 언어와 범위」](#/read/cpp-lang-impl/cc-language)). 대상 기계가 손에 없으면 에뮬레이터로 돌립니다([「교차 컴파일: PC에서 라즈베리파이용으로」](#/read/c-mid/build-cross)). 한 대상에서만 틀리는 시험이 나오면 그 뒷단의 문제이고, 모든 대상에서 틀리면 그 앞의 문제입니다.
+</Note>
+
+## 정리
+
+- 뒷단을 하나 더 쓸 때 앞단과 중간 표현은 건드리지 않는다
+- AArch64에서 셈은 레지스터끼리만 하고, 메모리는 읽기와 쓰기 명령으로만 닿는다
+- 돌아갈 주소가 레지스터에 담기므로, 다른 함수를 부르는 함수는 그것을 프레임에 넣어 둔다
+
+## 참고 문서
+
+- [Arm: Procedure Call Standard for the Arm 64-bit Architecture(레지스터의 역할, 스택, 프레임 기록, 인자)](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst)
+- [Apple Developer: Writing ARM64 code for Apple platforms(애플 플랫폼이 표준과 다른 곳)](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)

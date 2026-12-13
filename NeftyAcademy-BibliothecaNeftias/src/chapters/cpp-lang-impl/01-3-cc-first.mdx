@@ -1,0 +1,118 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '가장 작은 컴파일러: 읽으면서 바로 어셈블리 찍기, 종료 코드로 답 보기, 이 방식의 한계';
+export const terms = [];
+
+끝에서 끝까지 도는 것을 먼저 만듭니다. 입력은 더하기와 빼기로 이어진 정수이고, 출력은 그 값을 종료 코드로 돌려주는 프로그램의 어셈블리입니다. 나무도 중간 표현도 없습니다. 읽으면서 바로 찍습니다. 서른 줄이지만 글을 받아 실행 파일이 될 것을 내놓으므로 컴파일러입니다.
+
+```cpp
+// 가장 작은 컴파일러: 더하기와 빼기로 이어진 정수를 읽어 x86-64 어셈블리를 찍는다.
+// 나무도 중간 표현도 없다. 읽으면서 바로 찍는다.
+#include <cctype>
+#include <format>
+#include <print>
+#include <string>
+#include <string_view>
+
+struct Compiler {
+    std::string_view src;
+    std::size_t at = 0;
+    std::string out, error;
+
+    void skip_spaces() {
+        while (at < src.size() && src[at] == ' ') ++at;
+    }
+    bool number(long& value) {                   // 수 하나를 읽는다
+        skip_spaces();
+        std::size_t start = at;
+        value = 0;
+        while (at < src.size() && std::isdigit(static_cast<unsigned char>(src[at])))
+            value = value * 10 + (src[at++] - '0');
+        if (at == start) error = std::format("{}번째 글자: 수가 와야 한다", at + 1);
+        return at != start;
+    }
+    bool compile() {
+        long value = 0;
+        if (!number(value)) return false;
+        out = std::format("    .globl main\nmain:\n    movl ${}, %eax\n", value);
+        for (skip_spaces(); at < src.size(); skip_spaces()) {
+            char op = src[at++];
+            if (op != '+' && op != '-') {
+                error = std::format("{}번째 글자: + 나 - 가 와야 한다", at);
+                return false;
+            }
+            if (!number(value)) return false;
+            const char* name = op == '+' ? "addl" : "subl";
+            out += std::format("    {} ${}, %eax\n", name, value);
+        }
+        out += "    ret\n";                      // main이 돌려준 값이 종료 코드
+        return true;
+    }
+};
+
+int main() {
+    for (std::string_view source : {"42", "10 + 32 - 5", "7 + * 2", "12 34"}) {
+        Compiler c;
+        c.src = source;
+        if (c.compile()) std::print("\"{}\"\n{}", source, c.out);
+        else std::println("\"{}\"\n    오류: {}", source, c.error);
+    }
+}
+```
+
+```text
+"42"
+    .globl main
+main:
+    movl $42, %eax
+    ret
+"10 + 32 - 5"
+    .globl main
+main:
+    movl $10, %eax
+    addl $32, %eax
+    subl $5, %eax
+    ret
+"7 + * 2"
+    오류: 5번째 글자: 수가 와야 한다
+"12 34"
+    오류: 4번째 글자: + 나 - 가 와야 한다
+```
+
+- **컴파일러의 출력은 글이다**: 기계어의 바이트를 직접 쓰지 않고 어셈블리를 찍습니다. 바이트로 바꾸고 실행 파일로 묶는 일은 어셈블러와 링커가 합니다
+- **main이 돌려준 값이 종료 코드다**: 값을 `%eax`에 두고 `ret`을 하면 그것이 프로그램의 종료 코드가 됩니다. 리눅스에서 어셈블해 돌리면 첫째는 42, 둘째는 37로 끝납니다
+- **읽으면서 바로 찍는다**: 수를 읽으면 `movl`을, 연산자와 수를 읽으면 `addl`이나 `subl`을 찍습니다. 기억해 두는 것이 없습니다
+- **오류는 자리를 말한다**: 수가 올 자리에 다른 것이 오면 몇째 글자인지를 알립니다
+- **틀린 입력에는 아무것도 내지 않는다**: 앞부분이 맞았더라도 반쯤 된 어셈블리를 남기지 않습니다
+- **이 방식은 곧 막힌다**: `2 + 3 * 4`를 읽으면서 바로 찍으면 2와 3을 먼저 더하게 됩니다. 뒤에 무엇이 오는지를 보고 묶는 차례를 정하려면 나무가 필요합니다
+
+## 실제 컴파일러에서는
+
+- **어디서 멈출지 고르는 옵션**: Clang에서 `-S`는 코드 생성까지 하고 어셈블리 파일을 냅니다. `-c`는 어셈블러까지 돌려 목적 파일을 내고, 아무것도 주지 않으면 링크까지 합니다. 위 예제는 `-S`에 해당하는 일만 합니다
+- **드라이버가 나머지를 부른다**: Clang의 가장 바깥은 컴파일러, 어셈블러, 링커를 차례로 부르는 작은 프로그램입니다
+- **한 번에 가는 컴파일러**: 언어 구현을 다룬 책은 나무를 만들지 않고 파싱하면서 출력을 내는 컴파일러를 지름길의 하나로 듭니다. 그 대신 언어의 설계가 묶인다고 적습니다. 쓰기 전에 미리 선언해야 하는 C의 규칙이 그 흔적입니다
+- **글로 내보내는 중간 표현**: LLVM의 중간 표현도 글의 꼴이 있어서, 앞단이 그것을 글로 찍어 최적화기와 코드 생성기에 넘길 수 있습니다
+
+## 정할 것
+
+- **종료 코드는 좁다**: 종료 코드는 아래 8비트만 전해집니다. 300을 돌려주는 프로그램을 리눅스에서 돌리면 44로 끝납니다. 큰 값을 보려면 찍는 함수를 불러야 합니다([「시작 코드와 C 라이브러리 붙이기」](#/read/cpp-lang-impl/rt-startup))
+- **어셈블리의 문법**: 예제는 상수 앞에 `$`, 레지스터 앞에 `%`를 붙이고 받는 쪽을 뒤에 쓰는 문법으로 찍습니다. 다른 문법도 있습니다([「어셈블리 내보내기와 링크」](#/read/cpp-lang-impl/cg-emit))
+- **운영체제마다 다른 곳**: 심벌 이름의 꼴이 다릅니다. 맥에서는 `main` 앞에 밑줄이 붙습니다([「Mach-O」](#/read/c-mid/exe-macho), [「ELF」](#/read/c-mid/exe-elf))
+- **큰 수**: `%eax`는 32비트입니다. 그보다 큰 상수가 오면 어떻게 할지 정합니다([「수, 문자열, 유니코드」](#/read/cpp-lang-impl/lex-literals))
+- **다음 걸음**: 글자를 토큰으로 자르는 일을 따로 떼고, 식을 나무로 만듭니다([「토큰과 원문 위치」](#/read/cpp-lang-impl/lex-tokens), [「재귀 하강」](#/read/cpp-lang-impl/parse-descent))
+
+<Note>
+이 컴파일러의 시험은 처음부터 끝까지 가는 것 하나입니다. 입력을 주고, 나온 어셈블리를 어셈블해 돌리고, 종료 코드를 기대한 값과 견줍니다. 이 틀을 지금 만들어 두면 컴파일러가 아무리 커져도 같은 틀을 씁니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden)). 틀린 입력에 대해서는 오류의 글과, 아무것도 나오지 않았다는 것을 함께 확인합니다.
+</Note>
+
+## 정리
+
+- 가장 작은 컴파일러는 수와 연산자를 읽으면서 바로 어셈블리를 찍는다. 어셈블러와 링커가 그것을 실행 파일로 만든다
+- 값을 종료 코드로 돌려주면 찍는 함수 없이도 답을 볼 수 있다. 전해지는 것은 아래 8비트뿐이다
+- 읽으면서 찍는 방식은 묶는 차례가 있는 식에서 막힌다. 나무가 필요해진다
+
+## 참고 문서
+
+- [Clang 문서: clang 명령(멈출 단계를 고르는 옵션, 드라이버)](https://clang.llvm.org/docs/CommandGuide/clang.html)
+- [Crafting Interpreters: A Map of the Territory(한 번에 가는 컴파일러)](https://craftinginterpreters.com/a-map-of-the-territory.html)
+- [The Architecture of Open Source Applications: LLVM(글의 꼴인 중간 표현)](https://aosabook.org/en/v1/llvm.html)

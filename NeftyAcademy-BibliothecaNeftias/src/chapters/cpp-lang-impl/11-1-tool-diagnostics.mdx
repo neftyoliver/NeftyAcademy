@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '읽기 좋은 진단 메시지: 오류를 자료로, 범위와 관련된 자리, 사실과 고치는 법, 비슷한 이름';
+export const terms = [];
+
+컴파일러를 쓰는 사람이 가장 자주 보는 출력은 오류 메시지입니다. 컴파일러가 아는 것을 얼마나 전해 주느냐에 따라 고치는 데 드는 시간이 달라집니다. 오류를 글이 아닌 자료로 만들어 두면 됩니다. 무엇이 틀렸는지, 원문의 어디인지, 관련된 다른 자리는 어디인지, 어떻게 고치는지를 자료에 담고, 찍는 일은 한곳에서 합니다.
+
+```cpp
+// 읽기 좋은 진단 메시지: 오류를 자료로 만들고, 찍는 일은 한곳에서 한다.
+// 자료에는 무엇이 틀렸는지, 원문의 어디인지, 관련된 다른 자리, 고치는 법이 든다.
+#include <algorithm>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct Span { int line, column, length; };       // 줄과 칸은 1부터, 칸은 글자 단위
+struct Label { Span span; std::string text; bool primary; };
+struct Diagnostic {
+    std::string message;
+    std::vector<Label> labels;                   // 첫째가 오류의 자리
+    std::string note;                            // 덧붙이는 사실
+    std::string replacement;                     // 고치는 법: 첫 라벨의 글 대신
+};
+
+// 두 이름이 몇 글자 다른가. 없는 이름에 비슷한 이름을 권할 때 쓴다
+std::size_t distance(std::string_view a, std::string_view b) {
+    std::vector<std::size_t> row(b.size() + 1);
+    for (std::size_t j = 0; j <= b.size(); ++j) row[j] = j;
+    for (std::size_t i = 1; i <= a.size(); ++i) {
+        std::size_t diagonal = row[0];
+        row[0] = i;
+        for (std::size_t j = 1; j <= b.size(); ++j) {
+            std::size_t keep = diagonal + (a[i - 1] != b[j - 1]);
+            diagonal = row[j];
+            row[j] = std::min({keep, row[j] + 1, row[j - 1] + 1});
+        }
+    }
+    return row[b.size()];
+}
+std::string closest(std::string_view name, const std::vector<std::string>& known) {
+    std::string best;
+    std::size_t best_distance = 3;               // 두 글자까지만 다르면 권한다
+    for (const std::string& k : known)
+        if (std::size_t d = distance(name, k); d < best_distance) {
+            best = k;
+            best_distance = d;
+        }
+    return best;
+}
+
+void render(const std::vector<std::string>& source, const Diagnostic& d) {
+    const Span& at = d.labels[0].span;
+    std::println("오류: {}", d.message);
+    std::println("  --> main.src:{}:{}", at.line, at.column);
+    std::vector<Label> labels = d.labels;        // 줄, 칸의 차례로 찍는다
+    std::ranges::sort(labels, {}, [](const Label& l) {
+        return std::pair(l.span.line, l.span.column);
+    });
+    auto line = [&](int n) { return source[std::size_t(n - 1)]; };
+    int shown = 0;
+    for (const Label& l : labels) {
+        if (l.span.line != shown)
+            std::println("{:>3} | {}", l.span.line, line(l.span.line));
+        shown = l.span.line;
+        std::string pad(std::size_t(l.span.column - 1), ' ');
+        std::string mark(std::size_t(l.span.length), l.primary ? '^' : '-');
+        std::println("    | {}{} {}", pad, mark, l.text);
+    }
+    if (!d.note.empty()) std::println("    = 참고: {}", d.note);
+    if (!d.replacement.empty()) {                // 고친 줄을 보여 준다
+        std::string fixed = line(at.line);
+        fixed.replace(std::size_t(at.column - 1), std::size_t(at.length),
+                      d.replacement);
+        std::println("    = 이렇게 고칩니다:\n{:>3} | {}", at.line, fixed);
+    }
+    std::println("");
+}
+
+int main() {
+    std::vector<std::string> source{
+        "fn area(width: int, ready: bool) -> int {",
+        "    let total = width + ready;",
+        "    return totl * 2;",
+        "}",
+    };
+    std::vector<Diagnostic> all;
+    all.push_back({"더하기의 두 쪽은 int여야 함",
+                   {{{2, 25, 5}, "여기는 bool", true},
+                    {{1, 20, 11}, "bool로 선언한 곳", false},
+                    {{2, 17, 5}, "이쪽은 int", false}},
+                   "bool은 저절로 int로 바뀌지 않음", ""});
+    std::string name = "totl";
+    std::string suggestion = closest(name, {"width", "ready", "total"});
+    all.push_back({"없는 이름 " + name,
+                   {{{3, 12, 4}, "선언한 적이 없음", true}},
+                   "", suggestion});
+    for (const Diagnostic& d : all) render(source, d);
+    std::println("오류 {}개. 코드를 내지 않음", all.size());
+}
+```
+
+```text
+오류: 더하기의 두 쪽은 int여야 함
+  --> main.src:2:25
+  1 | fn area(width: int, ready: bool) -> int {
+    |                    ----------- bool로 선언한 곳
+  2 |     let total = width + ready;
+    |                 ----- 이쪽은 int
+    |                         ^^^^^ 여기는 bool
+    = 참고: bool은 저절로 int로 바뀌지 않음
+
+오류: 없는 이름 totl
+  --> main.src:3:12
+  3 |     return totl * 2;
+    |            ^^^^ 선언한 적이 없음
+    = 이렇게 고칩니다:
+  3 |     return total * 2;
+
+오류 2개. 코드를 내지 않음
+```
+
+- **오류는 자료다**: 메시지, 라벨들, 참고, 고치는 법이 든 구조체입니다. 오류를 찾은 코드는 이것을 채우기만 하고 찍는 꼴은 모릅니다. 꼴을 바꾸려면 한 함수만 고칩니다
+- **자리는 범위다**: 첫 라벨이 오류의 자리이고 `^`로 밑줄을 긋습니다. 한 점이 아니라 틀린 식 전체를 가리킵니다
+- **관련된 자리를 함께 보인다**: 더하기의 오른쪽이 `bool`이라는 것만 말하지 않습니다. 그것을 `bool`로 선언한 곳과, 왼쪽은 `int`라는 것을 `-` 밑줄로 함께 보입니다. 컴파일러는 이것들을 이미 알고 있습니다
+- **사실과 고치는 법을 가른다**: 참고에는 왜 틀렸는지에 관한 사실을 적습니다. 고치는 법은 따로 두고, 고친 줄을 그대로 보여 줍니다
+- **비슷한 이름을 권한다**: 없는 이름 `totl`에는 보이는 이름 가운데 가장 적게 다른 `total`을 권합니다. 두 글자 넘게 다르면 권하지 않습니다. 엉뚱한 것을 권하느니 말하지 않는 편이 낫습니다
+- **오류가 있으면 코드를 내지 않는다**: 마지막 줄이 그것을 알립니다
+
+## 실제 컴파일러에서는
+
+- **진단의 구성**: rustc의 진단은 수준, 메시지, 주된 범위와 그 밖의 범위들로 이루어집니다. 범위마다 라벨을 붙일 수 있습니다. 길게 설명할 값이 있는 오류에는 코드를 주고, 그 코드로 긴 설명을 읽는 옵션을 둡니다
+- **도움과 참고의 구분**: rustc의 지침에서 도움은 사용자가 고칠 수 있는 것을, 참고는 그 밖의 사실을 적는 자리입니다. 오류의 글 자체는 고치는 법을 말하지 않습니다
+- **글투의 규칙**: 같은 지침은 소문자로 시작하고 마침표를 찍지 않으며, 쉬운 말로 짧게 쓰고, 코드는 따로 표시하라고 적습니다. 주된 범위는 그것만 보여도 알 수 있게, 그리고 되도록 좁게 잡습니다. 편집기에서는 범위만 보일 수 있기 때문입니다
+- **제안의 등급**: rustc는 제안마다 기계가 그대로 적용해도 되는지, 채워야 할 자리가 있는지, 틀릴 수 있는지를 표시합니다
+- **찍는 쪽을 갈아 끼운다**: Clang의 진단은 고유한 번호, 글, 가리킬 자리, 심각도로 되어 있고 범위와 고치는 법을 붙일 수 있습니다. 그것을 어떻게 찍을지는 받는 쪽이 정합니다. 터미널에 찍는 것은 그 가운데 하나입니다
+
+## 정할 것
+
+- **밑줄을 맞추는 폭**: 예제의 원문은 한 글자가 한 칸입니다. 한글이 든 줄에서는 화면의 폭으로 셈해야 합니다([「토큰과 원문 위치」](#/read/cpp-lang-impl/lex-tokens))
+- **기계가 읽는 꼴**: 같은 자료를 JSON으로도 낼 수 있게 합니다. 편집기와 다른 도구가 그것을 읽습니다([「편집기 지원」](#/read/cpp-lang-impl/tool-editor))
+- **차례와 한도**: 원문의 차례로 정렬해 내고, 같은 자리의 같은 오류는 하나로 합칩니다. 일정한 수를 넘으면 멈춥니다([「오류 보고와 회복」](#/read/cpp-lang-impl/parse-errors))
+- **경고**: 컴파일은 되지만 수상한 것을 알릴지, 끄는 방법을 어떻게 둘지 정합니다. 틀린 경고가 많으면 아무도 읽지 않게 됩니다
+- **색**: 출력이 터미널일 때에만 색을 넣습니다. 파일로 받을 때 색을 넣으면 시험이 깨집니다
+
+<Note>
+찍힌 글 전체를 기대한 글과 견줍니다. 메시지 하나의 말을 고치면 기대한 글 수백 개가 함께 바뀌므로, 기대한 글을 한꺼번에 다시 만드는 명령을 두고 바뀐 것을 사람이 훑어봅니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden)). 고치는 법은 따로 시험합니다. 적용한 뒤 다시 컴파일해서 그 오류가 사라지는지를 봅니다.
+</Note>
+
+## 정리
+
+- 오류를 메시지, 범위, 관련된 자리, 고치는 법이 든 자료로 만들고, 찍는 일은 한곳에서 한다
+- 컴파일러가 이미 아는 것을 메시지에 담는다. 선언한 곳, 다른 쪽의 타입, 비슷한 이름이 그렇다
+- 왜 틀렸는지와 어떻게 고치는지는 다른 칸에 적는다
+
+## 참고 문서
+
+- [Rust Compiler Development Guide: Errors and lints(진단의 구성, 도움과 참고, 글투, 제안의 등급)](https://rustc-dev-guide.rust-lang.org/diagnostics.html)
+- [Clang 문서: Internals Manual(진단의 자료와 찍는 쪽)](https://clang.llvm.org/docs/InternalsManual.html)

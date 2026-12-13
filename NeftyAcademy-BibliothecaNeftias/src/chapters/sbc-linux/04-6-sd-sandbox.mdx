@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '서비스가 볼 수 있는 파일, 장치, 권한을 유닛 파일의 몇 줄로 줄이는 법과 그 효과를 재는 법.';
+export const terms = ['ProtectSystem', 'ProtectHome', 'PrivateTmp', 'PrivateDevices', 'NoNewPrivileges'];
+
+아무것도 적지 않은 서비스는 루트로 돌고 시스템 전체를 읽고 쓸 수 있습니다. 센서 값을 읽어 서버에 올리는 프로그램에 그런 힘은 필요 없습니다. 프로그램에 버그가 있거나 네트워크로 들어온 누군가가 그 프로그램을 손에 넣었을 때, 할 수 있는 일이 애초에 적어야 피해가 작습니다. 유닛 파일에 몇 줄을 더해 서비스를 가둡니다.
+
+## 같은 스크립트를 가두고 돌리기
+
+아래 스크립트는 서비스가 할 필요 없는 일 몇 가지를 해 보고 결과를 적습니다.
+
+```sh
+#!/bin/sh
+# Tries a few things a service should not need to do, and reports.
+touch /usr/probe 2>/dev/null && echo "/usr: writable" || echo "/usr: read-only"
+ls /root >/dev/null 2>&1 && echo "/root: visible" || echo "/root: hidden"
+echo "/tmp holds $(ls /tmp | wc -l) entries"
+echo "/dev holds $(ls /dev | wc -l) entries"
+while read -r key value; do
+    case "$key" in NoNewPrivs:|CapBnd:) echo "$key $value" ;; esac
+done < /proc/self/status
+rm -f /usr/probe
+```
+
+아무 줄도 더하지 않은 유닛으로 돌린 것입니다.
+
+```text
+Starting plain.service - Probe, no sandboxing...
+/usr: writable
+/root: visible
+/tmp holds 3461 entries
+/dev holds 112 entries
+CapBnd: 000001fffeffffff
+NoNewPrivs: 0
+Finished plain.service - Probe, no sandboxing.
+```
+
+여섯 줄을 더한 유닛과, 그것으로 돌린 것입니다.
+
+```ini
+[Unit]
+Description=Probe, sandboxed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/probe.sh
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+```
+
+```text
+Starting hardened.service - Probe, sandboxed...
+/usr: read-only
+/root: hidden
+/tmp holds 0 entries
+/dev holds 17 entries
+CapBnd: 0000000000000000
+NoNewPrivs: 1
+Finished hardened.service - Probe, sandboxed.
+```
+
+| 줄 | 하는 일 | 위에서 달라진 것 |
+| --- | --- | --- |
+| `ProtectSystem=strict` | 파일 시스템 전체를 읽기 전용으로 | `/usr`에 쓰지 못한다 |
+| `ProtectHome=yes` | `/home`, `/root`를 못 보게 | `/root`가 숨었다 |
+| `PrivateTmp=yes` | 이 서비스만의 `/tmp`를 준다 | 3,461개가 0개로 |
+| `PrivateDevices=yes` | `/dev`에 기본 장치만 남긴다 | 112개가 17개로 |
+| `NoNewPrivileges=yes` | 실행 중에 권한을 더 얻지 못하게 | `NoNewPrivs`가 1로 |
+| `CapabilityBoundingSet=` | 가질 수 있는 capability를 비운다 | `CapBnd`가 0으로 |
+
+- **프로그램은 고치지 않았다**: 같은 스크립트입니다. 가두는 일은 systemd가 프로그램을 띄우기 전에 합니다
+- **`ProtectSystem=`의 단계**: `true`는 `/usr`와 `/boot`를, `full`은 거기에 `/etc`까지 읽기 전용으로 합니다. `strict`는 `/dev`, `/proc`, `/sys`를 뺀 전부입니다
+- **`NoNewPrivileges=`**: setuid가 붙은 프로그램을 불러 루트가 되는 길을 막습니다. 다른 줄들의 효과를 지키는 바탕입니다([「capabilities」](#/read/sbc-linux/usr-capabilities))
+
+## 쓸 곳은 따로 열어 준다
+
+전부 읽기 전용이면 프로그램이 자료를 둘 곳이 없습니다. 필요한 디렉터리만 엽니다.
+
+| 줄 | 생기는 디렉터리 | 멈추면 |
+| --- | --- | --- |
+| `StateDirectory=이름` | `/var/lib/이름` | 남는다 |
+| `LogsDirectory=이름` | `/var/log/이름` | 남는다 |
+| `RuntimeDirectory=이름` | `/run/이름` | 지워진다 |
+
+- **만들어 주고 주인도 맞춰 준다**: 서비스를 띄울 때 디렉터리가 없으면 만들고, `User=`의 사용자를 주인으로 합니다. 깔 때 `mkdir`와 `chown`을 따로 할 필요가 없습니다
+- **프로그램에서는 환경 변수로**: `STATE_DIRECTORY` 같은 변수에 경로가 들어옵니다
+- **이미 있는 경로를 열려면**: `ReadWritePaths=/경로`입니다
+
+## 장치를 다루는 서비스
+
+`PrivateDevices=yes`는 `/dev/i2c-1`도 `/dev/gpiochip0`도 가립니다. 장치를 여는 서비스에는 쓸 수 없습니다. 대신 열 장치를 하나씩 적습니다. 아래는 I2C 센서를 읽는 서비스에 줄 만한 유닛입니다.
+
+```ini
+[Unit]
+Description=Sensor reader
+
+[Service]
+ExecStart=/usr/local/bin/sensor-reader
+User=sensor
+SupplementaryGroups=i2c gpio
+StateDirectory=sensor
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+DevicePolicy=closed
+DeviceAllow=/dev/i2c-1 rw
+DeviceAllow=/dev/gpiochip0 rw
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- **`User=`와 `SupplementaryGroups=`**: 루트가 아닌 사용자로 돌리고, 장치 파일을 열 수 있는 그룹만 붙여 줍니다([「gpio, i2c, spi, video 그룹」](#/read/sbc-linux/usr-groups))
+- **`DevicePolicy=closed`와 `DeviceAllow=`**: 기본 장치와 적어 준 장치만 열 수 있게 합니다. 그룹 권한이 있어도 여기 없는 장치는 열리지 않습니다
+- **사용자를 만들기 귀찮으면**: `DynamicUser=yes`는 띄울 때 사용자를 하나 지어내고 멈출 때 없앱니다. `StateDirectory=`와 함께 쓰면 자료는 남습니다
+
+## 얼마나 열려 있나 재기
+
+```sh
+systemd-analyze security 이름.service              # 깔려 있는 유닛
+systemd-analyze security --offline=true 파일       # 깔기 전의 파일
+```
+
+위의 세 유닛 파일을 잰 출력의 마지막 줄입니다.
+
+```text
+→ Overall exposure level for plain.service: 9.4 UNSAFE :-{
+→ Overall exposure level for hardened.service: 5.8 MEDIUM :-|
+→ Overall exposure level for sensor.service: 5.8 MEDIUM :-|
+```
+
+- **0에서 10 사이**: 높을수록 많이 열려 있습니다. 출력의 위쪽에는 줄마다 무엇이 열려 있고 무엇이 닫혔는지 표가 나옵니다
+- **점수는 길잡이다**: 0을 만들 필요는 없습니다. 표에서 이 서비스에 필요 없는 것을 찾아 닫는 데 씁니다. 장치를 여는 서비스는 장치 때문에 점수가 남습니다
+
+## 가두다 막히면
+
+- **띄우지도 못한다**: 가두는 준비가 실패하면 프로그램은 돌아 보지도 못하고 `status=226/NAMESPACE`로 끝납니다. 없는 경로를 적었을 때 흔히 봅니다
+- **한 줄씩 켠다**: 여러 줄을 한꺼번에 넣으면 무엇이 프로그램을 막았는지 알 수 없습니다. 한 줄 넣고 프로그램의 기능을 모두 해 본 뒤 다음 줄을 넣습니다
+- **막힌 것은 프로그램의 오류로 보인다**: 읽기 전용이 된 곳에 쓰려던 프로그램은 `Read-only file system`을, 가려진 장치를 열려던 프로그램은 `No such file or directory`를 만납니다. 저널에서 이런 줄을 찾습니다
+
+<Note>
+스크립트와 두 유닛은 x86-64 리눅스 가상 머신에서 루트가 띄운 systemd 255의 사용자 관리자로 돌렸습니다([「유닛과 의존 관계」](#/read/sbc-linux/sd-units)의 알림 참고). 보통 사용자의 관리자에서는 이 옵션 가운데 여럿이 듣지 않습니다. `226/NAMESPACE`는 그 시험장에 systemd가 쓰는 보조 파일이 없어 처음에 만난 것입니다. 점수는 `--offline=true`로 유닛 파일만 보고 잰 것입니다. `sensor.service`는 문법 검사와 점수 재기만 했고, `User=`, `DeviceAllow=`, `StateDirectory=`, `DynamicUser=`가 실제로 듣는 것은 확인하지 못했습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이의 시스템 관리자에서 sensor.service 꼴의 유닛으로 I2C 를 읽을 수 있는지, DeviceAllow 에 없는 장치를 열었을 때의 오류, StateDirectory 의 주인 */}
+
+## 정리
+
+- 유닛 파일의 몇 줄이 서비스가 볼 수 있는 파일과 장치, 가질 수 있는 권한을 줄입니다. 프로그램은 고치지 않습니다
+- 전부 읽기 전용으로 하고 쓸 디렉터리만 `StateDirectory=` 같은 줄로 엽니다. 장치는 `DeviceAllow=`로 하나씩 엽니다
+- `systemd-analyze security`가 무엇이 열려 있는지 보여 줍니다. 한 줄씩 켜고 그때마다 기능을 해 봅니다
+
+## 참고 문서
+
+- [systemd.exec(5)](https://www.man7.org/linux/man-pages/man5/systemd.exec.5.html): ProtectSystem=, ProtectHome=, StateDirectory=, NoNewPrivileges=, CapabilityBoundingSet=, DynamicUser=
+- [systemd-analyze(1)](https://www.man7.org/linux/man-pages/man1/systemd-analyze.1.html): security

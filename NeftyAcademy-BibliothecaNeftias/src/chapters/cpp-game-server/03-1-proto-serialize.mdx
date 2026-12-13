@@ -1,0 +1,155 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '상태를 바이트로: 구조체를 그대로 보내면 안 되는 까닭, 칸마다 정한 꼴, 범위만큼의 비트, 안전하게 읽기';
+export const terms = ['ZigZag'];
+
+메모리 안의 구조체와 회선 위의 바이트는 같은 것이 아닙니다. 구조체를 통째로 복사해 보내는 것이 가장 쉽지만, 그 바이트는 컴파일러와 CPU가 정한 것이고 프로토콜이 정한 것이 아닙니다. 보내는 쪽과 받는 쪽이 한 비트도 다르지 않게 읽으려면 칸마다 크기와 차례를 프로그램이 정합니다. 그러고 나면 다음 물음이 옵니다. 1초에 수십 번 보내는 상태라면 몇 바이트까지 줄일 수 있는가.
+
+```cpp
+// 같은 상태를 세 가지로 싣는다: 구조체 그대로, 칸마다 정한 꼴로, 비트를 아껴서
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <print>
+#include <span>
+#include <vector>
+
+struct PlayerState {
+    std::uint8_t team;       // 0~3
+    std::uint32_t id;        // 한 판 안에서 0~65535
+    float x, y, z;           // 가로세로 0~1024m, 높이 0~256m
+    float yaw;               // 0~360도
+    std::uint16_t hp;        // 0~100
+    bool crouching, firing;
+};
+using Bytes = std::vector<std::uint8_t>;
+
+struct Writer {
+    Bytes out;
+    std::uint64_t hold = 0;  // 아직 바이트가 되지 못한 비트
+    int held = 0;
+    void bits(std::uint32_t value, int count) {
+        hold |= std::uint64_t(value) << held;
+        for (held += count; held >= 8; held -= 8, hold >>= 8)
+            out.push_back(std::uint8_t(hold));   // 낮은 바이트부터 싣는다
+    }
+    void real(float v) {
+        std::uint32_t raw;
+        std::memcpy(&raw, &v, 4);
+        bits(raw, 32);
+    }
+    Bytes finish() {
+        if (held > 0) bits(0, 8 - held);
+        return out;
+    }
+};
+struct Reader {
+    std::span<const std::uint8_t> in;
+    std::size_t at = 0;
+    std::uint64_t hold = 0;
+    int held = 0;
+    bool ok = true;
+    std::uint32_t bits(int count) {
+        for (; held < count; held += 8) {
+            if (at == in.size()) { ok = false; return 0; }   // 모자라면 멈춘다
+            hold |= std::uint64_t(in[at++]) << held;
+        }
+        auto v = std::uint32_t(hold & ((1ull << count) - 1));
+        hold >>= count, held -= count;
+        return v;
+    }
+};
+// 범위와 눈금을 아는 값은 눈금 번호만 보낸다
+std::uint32_t quantize(float v, float step) {
+    return std::uint32_t(std::lround(v / step));
+}
+
+Bytes fixed(const PlayerState& s) {              // 칸마다 크기와 차례를 정한다
+    Writer w;
+    w.bits(s.team, 8), w.bits(s.id, 32);
+    w.real(s.x), w.real(s.y), w.real(s.z), w.real(s.yaw);
+    w.bits(s.hp, 16), w.bits(s.crouching | s.firing << 1, 8);
+    return w.finish();
+}
+Bytes packed(const PlayerState& s) {             // 쓰는 범위만큼의 비트만
+    Writer w;
+    w.bits(s.team, 2), w.bits(s.id, 16);
+    w.bits(quantize(s.x, 1 / 64.f), 16), w.bits(quantize(s.y, 1 / 64.f), 16);
+    w.bits(quantize(s.z, 1 / 64.f), 14), w.bits(quantize(s.yaw, 360 / 1024.f), 10);
+    w.bits(s.hp, 7), w.bits(s.crouching, 1), w.bits(s.firing, 1);
+    return w.finish();
+}
+bool unpack(std::span<const std::uint8_t> in, PlayerState& s) {
+    Reader r{in};
+    s.team = std::uint8_t(r.bits(2)), s.id = r.bits(16);
+    s.x = float(r.bits(16)) / 64, s.y = float(r.bits(16)) / 64;
+    s.z = float(r.bits(14)) / 64, s.yaw = float(r.bits(10)) * 360 / 1024;
+    s.hp = std::uint16_t(r.bits(7)), s.crouching = r.bits(1), s.firing = r.bits(1);
+    return r.ok;
+}
+
+int main() {
+    PlayerState s{2, 0x0304, 512.3284f, 77.7519f, 12.0101f, 271.37f, 86, true,
+                  false};
+    std::println("구조체 그대로: {}바이트(칸의 합은 25바이트, 나머지는 채움)",
+                 sizeof s);
+    Bytes f = fixed(s);
+    std::println("칸마다 정한 꼴: {}바이트, id 0x{:04x}의 바이트는 {:02x} {:02x}",
+                 f.size(), s.id, f[1], f[2]);
+    Bytes p = packed(s);
+    PlayerState back{};
+    bool ok = unpack(p, back);
+    std::println("비트를 아껴서: {}바이트, 되읽기 {}", p.size(),
+                 ok ? "성공" : "실패");
+    std::println("  x {:.4f} -> {:.4f}, yaw {:.2f} -> {:.2f}, hp {} -> {}", s.x,
+                 back.x, s.yaw, back.yaw, s.hp, back.hp);
+    PlayerState junk{};
+    std::println("앞의 5바이트만 닿았을 때 되읽기: {}",
+                 unpack(std::span(p).first(5), junk) ? "성공" : "실패");
+}
+```
+
+```text
+구조체 그대로: 28바이트(칸의 합은 25바이트, 나머지는 채움)
+칸마다 정한 꼴: 24바이트, id 0x0304의 바이트는 04 03
+비트를 아껴서: 11바이트, 되읽기 성공
+  x 512.3284 -> 512.3281, yaw 271.37 -> 271.41, hp 86 -> 86
+앞의 5바이트만 닿았을 때 되읽기: 실패
+```
+
+- **구조체 그대로는 28바이트**: 칸의 합은 25바이트인데 컴파일러가 칸 사이에 채움을 넣었습니다. 채움의 자리와 크기, 정수의 바이트 차례는 기종과 컴파일러에 달려 있습니다. 채움에는 메모리에 있던 다른 값이 실려 나갈 수도 있습니다
+- **칸마다 정한 꼴은 24바이트**: 칸을 하나씩, 낮은 바이트부터 적었습니다. `0x0304`가 `04 03`으로 나간 것이 그것입니다. 어느 기계에서 쓰고 어느 기계에서 읽어도 같습니다
+- **범위를 알면 11바이트**: 좌표는 0에서 1024m 사이이고 1/64m보다 잘게 알 필요가 없으므로 눈금 번호 16비트면 됩니다. 체력은 100까지라 7비트, 참과 거짓은 1비트입니다. 1초에 60번, 수십 명에게 보내는 값이라 이 차이가 곧 회선의 값입니다
+- **줄인 만큼 잃는다**: 되읽은 x는 0.0003m, 방향은 0.04도 달라졌습니다. 눈금을 정하는 것은 얼마를 잃어도 되는지를 정하는 일입니다
+- **모자란 버퍼는 실패로 끝난다**: 앞의 5바이트만 준 읽기는 끝을 넘어 읽지 않고 실패를 돌려주었습니다. 받은 바이트는 누가 보냈는지 모르는 것입니다
+
+## 문서가 말하는 것
+
+- **글 형식을 쓰지 않는 까닭**: Glenn Fiedler의 글은 JSON 같은 형식이 데이터보다 데이터의 설명을 더 많이 싣는다고 적습니다. 32비트 정수의 가장 큰 값은 글자로 10자이고 바이트로는 4개입니다
+- **비트로 싣기**: 같은 글은 값을 그 범위에 필요한 비트만큼만 쓰고, 64비트 변수에 모았다가 찰 때마다 내보내는 방식을 설명합니다. 비트 수는 값의 한도에서 컴파일할 때 뽑아 손으로 맞추지 않게 하라고 권합니다
+- **읽을 때의 확인**: 비트 수만으로는 모자랍니다. 6비트 칸에는 63까지 들어가므로 원소 32개짜리 배열의 번호로 쓰면 넘칩니다. 값마다 범위를 확인하고, 벗어나면 읽기 전체를 그만두는 표시를 세우라고 적습니다
+- **작은 수는 짧게**: 프로토콜 버퍼는 정수를 한 바이트에 7비트씩 싣고 맨 윗비트로 뒤에 더 있는지를 알립니다. 150은 두 바이트입니다. 음수는 그대로 실으면 열 바이트가 되므로 ZigZag로 0, -1, 1, -2를 0, 1, 2, 3으로 바꿔 싣습니다
+- **칸의 번호**: 같은 형식은 칸마다 번호와 종류를 앞에 붙입니다. 모르는 번호의 칸을 건너뛸 수 있어서 옛 프로그램이 새 메시지를 읽습니다. 그 값으로 칸마다 한 바이트쯤이 더 듭니다
+
+## 정할 것
+
+- **손으로 짤 것인가 도구로 만들 것인가**: 틱마다 나가는 상태는 비트 단위로 손수 싣는 값이 있습니다. 로그인, 상점, 서버끼리의 메시지처럼 가끔 나가고 자주 바뀌는 것은 정의 파일에서 코드를 만들어 주는 도구가 맞습니다([「서버 사이의 통신」](#/read/cpp-game-server/scl-interserver))
+- **읽기와 쓰기를 한 함수로**: 쓰는 코드와 읽는 코드를 따로 두면 한쪽만 고치는 날이 옵니다. 칸의 목록을 한 번만 적고 쓰기와 읽기가 같은 목록을 따라가게 만듭니다
+- **판 번호**: 클라이언트와 서버의 판이 다르면 같은 바이트를 다르게 읽습니다. 연결할 때 프로토콜의 판을 맞춰 보고, 다르면 붙지 못하게 합니다([「무중단 패치」](#/read/cpp-game-server/scl-patch))
+- **무엇을 보내지 않을 것인가**: 가장 잘 줄이는 길은 안 보내는 것입니다. 바뀌지 않은 칸은 빼고 바뀐 것만 보냅니다([「스냅샷과 델타」](#/read/cpp-game-server/sim-snapshot))
+- **실수의 눈금**: 눈금을 줄이면 클라이언트와 서버가 보는 위치가 조금 다릅니다. 판정에 쓰는 값이라면 서버도 눈금을 거친 값으로 계산하게 맞춥니다([「클라이언트 예측과 서버 보정」](#/read/cpp-game-server/sim-prediction))
+
+<Note>
+직렬화 코드는 두 가지 시험으로 지킵니다. 하나는 무작위로 만든 값을 쓰고 되읽어 견주는 것으로, 칸을 더하고 한쪽만 고친 실수를 잡습니다. 다른 하나는 무작위 바이트를 읽히는 것입니다. 주소 새니타이저를 켠 채 아무 바이트나 수백만 번 읽혀도 죽지 않고 실패만 돌려주어야 합니다. 서버를 죽이는 꾸러미는 대개 이 시험으로 먼저 찾을 수 있습니다.
+</Note>
+
+## 정리
+
+- 구조체의 메모리는 컴파일러와 CPU가 정한 것이다. 회선에는 칸마다 크기와 바이트 차례를 정해서 싣는다
+- 값의 범위와 필요한 눈금을 알면 비트 수가 준다. 자주 보내는 상태일수록 이 차이가 크다
+- 받은 바이트는 믿지 않는다. 끝을 넘어 읽지 않고, 값마다 범위를 확인하고, 벗어나면 읽기를 그만둔다
+
+## 참고 문서
+
+- [Gaffer On Games: Reading and Writing Packets(글 형식의 낭비, 비트로 싣기, 읽을 때의 확인)](https://gafferongames.com/post/reading_and_writing_packets/)
+- [Protocol Buffers: Encoding(7비트씩 싣는 정수, ZigZag, 칸의 번호와 종류)](https://protobuf.dev/programming-guides/encoding/)

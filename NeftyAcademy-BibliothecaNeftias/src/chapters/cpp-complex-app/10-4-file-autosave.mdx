@@ -1,0 +1,168 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '옛것 아니면 새것만 남는 저장, 곁에 두는 자동 저장본과 잠금 파일, 다시 켤 때의 되살리기';
+export const terms = ['updatecount', 'fullfsync'];
+
+저장은 프로그램이 사용자의 몇 시간을 손에 쥐는 순간입니다. 그 순간에 전원이 나가거나 프로그램이 죽을 수 있습니다. 저장 사이의 긴 시간에도 죽을 수 있습니다. 앞의 것에는 파일이 중간 상태로 남지 않는 저장 방법이, 뒤의 것에는 사용자가 시키지 않아도 곁에 적어 두는 자동 저장이 답입니다. 실제 파일로 두 가지를 해 봅니다.
+
+```cpp
+// 저장하다 죽어도 남는 파일: 덮어쓰기와 바꿔치기, 자동 저장과 되살리기
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <print>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace fs = std::filesystem;
+struct Died {};                                  // 저장하다가 프로그램이 죽었다
+
+std::string slurp(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+void save_in_place(const fs::path& file, const std::string& text, bool die) {
+    std::ofstream out(file, std::ios::binary);   // 여는 순간 옛 내용이 사라진다
+    out << text.substr(0, text.size() / 2) << std::flush;
+    if (die) throw Died{};
+    out << text.substr(text.size() / 2);
+}
+void save_swap(const fs::path& file, const std::string& text, bool die = false) {
+    fs::path tmp = file;
+    tmp += ".tmp";
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    auto put = [&](std::size_t from, std::size_t n) {
+        if (::write(fd, text.data() + from, n) != ssize_t(n))
+            throw std::runtime_error("쓰지 못했다");
+    };
+    put(0, text.size() / 2);
+    if (die) throw (::close(fd), Died{});
+    put(text.size() / 2, text.size() - text.size() / 2);
+    ::fsync(fd);                                 // 이름을 바꾸기 전에 디스크로
+    ::close(fd);
+    fs::rename(tmp, file);                       // 옛것 아니면 새것. 중간은 없다
+}
+
+struct Session {
+    fs::path file, side, lock;
+    std::string text;
+    explicit Session(const fs::path& f) : file(f), side(f), lock(f) {
+        side += ".autosave", lock += ".lock";
+    }
+    std::string begin() {
+        std::string note = "깨끗하게 시작";
+        text = slurp(file);
+        if (fs::exists(lock)) {
+            pid_t owner = std::stoi(slurp(lock));
+            if (::kill(owner, 0) == 0) return "다른 창에서 열려 있다";
+            note = "잠금 파일의 주인이 없다";
+            if (fs::exists(side))
+                text = slurp(side), note += " -> 자동 저장본에서 되살림";
+        }
+        save_swap(lock, std::to_string(::getpid()));
+        return note;
+    }
+    void autosave() const { save_swap(side, text); }     // 원본은 건드리지 않는다
+    void save_and_close() const {
+        save_swap(file, text);
+        fs::remove(side), fs::remove(lock);
+    }
+};
+
+int main() {
+    fs::path dir = fs::temp_directory_path() / "na-autosave";
+    fs::remove_all(dir), fs::create_directory(dir);
+    fs::path file = dir / "report.txt";
+    const std::string v1 = "v1 draft.", v2 = "v2 with a second line.";
+    auto state = [&] {
+        std::string now = slurp(file);
+        std::string_view which = "어느 판도 아님";
+        if (now == v1) which = "옛 판";
+        if (now == v2) which = "새 판";
+        return std::format("{}바이트, {}", now.size(), which);
+    };
+    save_swap(file, v1);
+    try { save_in_place(file, v2, true); } catch (Died) {}
+    std::println("덮어쓰다 죽음: {}", state());
+    save_swap(file, v1);
+    try { save_swap(file, v2, true); } catch (Died) {}
+    std::println("바꿔치려다 죽음: {}", state());
+    save_swap(file, v2);
+    std::println("끝까지 감: {}", state());
+
+    if (pid_t child = ::fork(); child == 0) {    // 편집하다 죽는 프로그램
+        Session s(file);
+        s.begin();
+        s.text += " And three unsaved words.";
+        s.autosave();
+        ::_exit(1);                              // 저장도 정리도 못 하고 사라진다
+    } else {
+        ::waitpid(child, nullptr, 0);
+    }
+    std::println("편집하다 죽은 뒤 원본: '{}'", slurp(file));
+    Session s(file);
+    std::println("다시 켬: {}", s.begin());
+    std::println("  되살린 글: '{}'", s.text);
+    s.save_and_close();
+    auto left = std::distance(fs::directory_iterator(dir), {});
+    std::println("저장하고 닫음: '{}', 폴더의 파일 {}개", slurp(file), left);
+    fs::remove_all(dir);
+}
+```
+
+```text
+덮어쓰다 죽음: 11바이트, 어느 판도 아님
+바꿔치려다 죽음: 9바이트, 옛 판
+끝까지 감: 22바이트, 새 판
+편집하다 죽은 뒤 원본: 'v2 with a second line.'
+다시 켬: 잠금 파일의 주인이 없다 -> 자동 저장본에서 되살림
+  되살린 글: 'v2 with a second line. And three unsaved words.'
+저장하고 닫음: 'v2 with a second line. And three unsaved words.', 폴더의 파일 1개
+```
+
+- **덮어쓰기에는 중간이 있다**: 있던 파일을 열어 처음부터 쓰다가 죽자 11바이트가 남았습니다. 옛 판 9바이트도 새 판 22바이트도 아닙니다. 파일을 쓰려고 여는 순간에 옛 내용은 이미 사라졌습니다
+- **바꿔치기에는 중간이 없다**: 곁의 임시 파일에 쓰다가 죽었을 때 원본은 옛 판 그대로입니다. 끝까지 쓴 뒤에 이름을 바꾸는 한 번의 호출로 새 판이 됩니다. rename의 매뉴얼은 바꿀 이름이 이미 있으면 그것이 한 번에 바뀌고, 다른 프로세스가 그 이름이 없는 순간을 보는 일은 없다고 적습니다
+- **이름을 바꾸기 전에 디스크로 내려 보낸다**: `fsync` 없이 이름을 바꾸면 이름은 새것인데 내용은 아직 메모리에만 있는 순간이 생깁니다. 그때 전원이 나가면 빈 파일이 원본의 이름을 달고 있습니다
+- **자동 저장은 원본을 건드리지 않는다**: 편집하다 죽은 뒤에도 원본은 마지막으로 저장한 그대로입니다. 원본을 바꾸는 것은 사용자가 저장하라고 했을 때뿐입니다. 치던 글은 곁의 `.autosave` 파일에 있습니다
+- **잠금 파일이 지난 일을 말해 준다**: 문서를 열 때 프로세스 번호를 적은 잠금 파일을 만들고 닫을 때 지웁니다. 다시 켰을 때 잠금 파일이 있는데 그 번호의 프로세스가 없으면 제대로 끝나지 못한 것입니다. 프로세스가 살아 있으면 다른 창에서 열려 있는 것입니다
+- **되살린 뒤 저장하면 곁 파일이 사라진다**: 마지막 줄에서 폴더에 남은 것은 문서 하나입니다. 남은 자동 저장본은 다음에 켤 때마다 되살리겠느냐는 물음이 됩니다
+
+## 실제 프로그램들
+
+- **Vim**: 고친 것을 스왑 파일에 적습니다. 유닉스에서는 같은 폴더에 `.이름.swp`으로 둡니다. 200글자를 치거나 4초 동안 치지 않으면 갱신하고, 이 값은 `updatecount`와 `updatetime`으로 바꿉니다. 되살릴 때는 `vim -r 파일`이나 `:recover`를 쓰고, 설명서는 되살린 것을 다른 이름으로 적어 원본과 견준 뒤에 스왑 파일을 지우라고 합니다
+- **Krita**: 15분마다 자동 저장합니다. 저장한 적이 있는 문서는 같은 폴더에 숨긴 파일 `.myimage.kra-autosave.kra`로, 한 번도 저장하지 않은 문서는 홈 폴더나 임시 폴더에 둡니다. 정상으로 닫으면 지웁니다. 죽은 뒤에 원본을 다시 열면 자동 저장본을 대신 열지 묻는데, 아니라고 답하면 자동 저장본이 지워지고 마지막 저장 뒤의 일은 사라집니다. 저장할 때 직전 판을 `~`가 붙은 백업으로 남기는 기능도 따로 있습니다
+- **SQLite**: 파일의 일부만 고치는 형식이 같은 문제를 푸는 방법입니다. 고칠 쪽의 원래 내용을 먼저 저널 파일에 적어 디스크로 내려 보내고, 그다음에 데이터베이스를 고칩니다. 저널을 지우는 순간이 저장이 끝난 순간입니다. 그 전에 죽었다면 다음에 여는 쪽이 남은 저널로 원래 내용을 되돌립니다([「롤백 저널」](#/read/sqlite/du-journal))
+- **디스크로 내려 보내기가 늘 되는 것은 아니다**: SQLite의 글은 `fsync`가 약속대로 움직이지 않는 시스템이 있다고 적습니다. 맥에서는 `PRAGMA fullfsync`를 켜야 진짜로 내려가는데 아주 느립니다
+- **Qt**: `QSaveFile`이 임시 파일에 쓰고 이름을 바꾸는 일을 맡아 줍니다([「파일과 설정」](#/read/cpp-qt/core-files))
+
+## 정할 것
+
+- **바꿔치기가 바꾸는 것들**: 새 파일은 새로 만든 파일입니다. 원본의 권한과 소유자를 옮겨 적어야 하고, 원본이 심볼릭 링크였다면 링크가 아니라 가리키던 파일을 바꿔야 합니다. 임시 파일은 원본과 같은 파일시스템에 있어야 합니다. 다른 곳에 있으면 rename이 실패합니다
+- **언제 자동 저장하나**: 시간과 바뀐 양을 함께 봅니다. 문서가 크면 자동 저장 자체가 몇 초씩 걸리므로, 그 순간의 판을 붙잡아 두고 뒤에서 씁니다. 붙잡은 판은 그동안의 편집과 상관없이 그대로입니다([「불변 모델과 변경 추적」](#/read/cpp-complex-app/doc-immutable), [「백그라운드 작업과 취소」](#/read/cpp-complex-app/rsp-background))
+- **무엇을 적나**: 문서를 통째로 적으면 단순하고, 큰 문서에서는 느립니다. 마지막 저장 뒤의 명령만 적어 두었다가 다시 실행하는 방법은 빠르고, 명령이 다시 실행해도 같은 결과를 내야 합니다([「커맨드 패턴」](#/read/cpp-complex-app/cmd-pattern))
+- **저장한 적 없는 문서**: 곁에 둘 원본이 없습니다. 프로그램의 폴더에 두고 켤 때마다 그 폴더를 봅니다
+- **되살릴 때는 묻고, 바로 지우지 않는다**: 자동 저장본이 원본보다 옛것일 수 있습니다. 다른 기계에서 원본을 고쳐 왔을 때입니다. 두 파일의 때와 크기를 보여 주고 고르게 하며, 고르지 않은 쪽도 다음 저장까지는 남겨 둡니다
+- **문서만의 일이 아니다**: 창 배치와 설정 파일도 쓰다가 죽으면 깨집니다. 같은 바꿔치기로 씁니다([「작업 공간 저장」](#/read/cpp-complex-app/win-workspace))
+
+<Note>
+이 코드의 시험은 죽이는 것입니다. 저장을 되풀이하는 프로그램을 띄우고 임의의 순간에 강제로 끝낸 뒤, 남은 파일이 옛 판이나 새 판 가운데 하나인지를 보는 일을 수백 번 돌립니다. 디스크가 가득 찼을 때와 폴더에 쓸 권한이 없을 때도 봅니다. 두 경우 모두 원본이 그대로 있어야 하고 사용자가 저장이 안 되었다는 것을 알아야 합니다.
+</Note>
+
+## 정리
+
+- 저장은 곁의 임시 파일에 다 쓰고, 디스크로 내려 보낸 뒤, 이름을 바꾼다. 어느 순간에 죽어도 옛 판이나 새 판이 남는다
+- 자동 저장본은 원본 곁의 다른 파일에 두고, 잠금 파일로 지난번에 제대로 끝났는지를 안다. 원본은 사용자가 저장할 때에만 바뀐다
+- 되살릴 때는 두 파일을 견주어 고르게 하고 바로 지우지 않는다. 시험은 저장 도중에 죽이는 일을 되풀이하는 것이다
+
+## 참고 문서
+
+- [rename(2) 매뉴얼(바꿀 이름이 이미 있을 때 한 번에 바뀜, 다른 파일시스템이면 실패)](https://man7.org/linux/man-pages/man2/rename.2.html)
+- [Atomic Commit In SQLite(저널에 먼저 적고 내려 보내는 차례, 저널을 지우는 순간이 커밋, 남은 저널로 되돌리기, fsync가 약속대로 안 되는 경우)](https://www.sqlite.org/atomiccommit.html)
+- [Vim 도움말: recover.txt(스왑 파일의 이름과 자리, 갱신되는 때, 되살리기와 그 뒤에 할 일)](https://vimhelp.org/recover.txt.html)
+- [Krita 설명서: Saving, AutoSave and Backup Files(자동 저장의 간격과 파일 이름, 죽은 뒤의 물음, 백업 파일)](https://docs.krita.org/en/user_manual/autosave.html)

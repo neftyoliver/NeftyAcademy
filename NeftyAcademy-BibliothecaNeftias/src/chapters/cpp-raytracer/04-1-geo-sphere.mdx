@@ -1,0 +1,160 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '구와 평면: 만난 자리의 기록, 거리의 범위, 안에서 쏜 광선과 법선의 쪽, 가장 가까운 것 고르기';
+export const terms = [];
+
+도형이 할 일은 하나입니다. 광선을 받아 어느 거리에서 만나는지 답하는 것입니다. 도형마다 이 함수를 하나씩 두고, 만난 자리의 기록을 같은 구조체로 돌려주게 합니다. 장면은 그 답들 가운데 가장 가까운 것을 고릅니다. 식이 가장 짧은 구와 평면으로 이 틀을 만듭니다.
+
+```cpp
+// 구와 평면: 도형마다 "광선의 어느 거리에서 만나는가"에 답하는 함수를 둔다.
+// 만난 자리의 기록을 구조체로 돌려주고, 여러 도형 가운데 가장 가까운 것을 고른다.
+#include <cmath>
+#include <optional>
+#include <print>
+#include <vector>
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+    Vec3 operator-() const { return {-x, -y, -z}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+struct Ray {
+    Vec3 origin, direction;                      // 방향의 길이는 1
+    Vec3 at(double t) const { return origin + direction * t; }
+};
+
+struct Hit {
+    double t;                                    // 광선 위의 거리
+    Vec3 point, normal;                          // 법선은 광선을 마주 보는 쪽
+    bool front;                                  // 앞면(겉)으로 들어왔는가
+    const char* name = "";
+};
+struct Sphere { Vec3 center; double radius; const char* name; };
+struct Plane { Vec3 point, normal; const char* name; };
+
+// 광선이 t_min과 t_max 사이에서 구와 만나는가
+std::optional<Hit> intersect(const Sphere& s, Ray r, double t_min, double t_max) {
+    Vec3 oc = r.origin - s.center;
+    double b = dot(oc, r.direction), c = dot(oc, oc) - s.radius * s.radius;
+    double disc = b * b - c;
+    if (disc < 0) return std::nullopt;
+    double root = std::sqrt(disc), t = -b - root;        // 가까운 근부터
+    if (t <= t_min || t >= t_max) {
+        t = -b + root;                           // 안에서 쏘면 먼 근으로 나간다
+        if (t <= t_min || t >= t_max) return std::nullopt;
+    }
+    Vec3 p = r.at(t), outward = (p - s.center) * (1 / s.radius);
+    bool front = dot(r.direction, outward) < 0;
+    return Hit{t, p, front ? outward : -outward, front, s.name};
+}
+std::optional<Hit> intersect(const Plane& pl, Ray r, double t_min, double t_max) {
+    double facing = dot(r.direction, pl.normal);
+    if (std::abs(facing) < 1e-12) return std::nullopt;   // 평면과 나란하다
+    double t = dot(pl.point - r.origin, pl.normal) / facing;
+    if (t <= t_min || t >= t_max) return std::nullopt;
+    bool front = facing < 0;
+    return Hit{t, r.at(t), front ? pl.normal : -pl.normal, front, pl.name};
+}
+
+struct Scene {
+    std::vector<Sphere> spheres;
+    Plane ground;
+    std::optional<Hit> closest(Ray r, double t_max = 1e30) const {
+        std::optional<Hit> best;
+        auto consider = [&](std::optional<Hit> h) {
+            if (!h) return;
+            t_max = h->t;                        // 이보다 먼 것은 볼 필요가 없다
+            best = h;
+        };
+        for (const Sphere& s : spheres) consider(intersect(s, r, 0, t_max));
+        consider(intersect(ground, r, 0, t_max));
+        return best;
+    }
+};
+
+void show(const char* what, std::optional<Hit> h) {
+    std::println("{}", what);
+    if (!h) return std::println("  만나지 않음");
+    Vec3 n = h->normal + Vec3{};                 // -0을 0으로
+    std::println("  {}, t {:.3f}, 법선 ({:6.3f}, {:6.3f}, {:6.3f}), {}", h->name,
+                 h->t, n.x, n.y, n.z, h->front ? "앞면" : "뒷면");
+}
+
+int main() {
+    Scene scene{{{{0, 1, -9}, 2, "먼 공"}, {{0, 1, -5}, 1, "가까운 공"}},
+                {{0, 0, 0}, {0, 1, 0}, "바닥"}};
+    Vec3 eye{0, 1, 0}, ahead{0, 0, -1};
+    show("앞으로", scene.closest({eye, ahead}));
+    show("옆으로 0.6 비켜서", scene.closest({{0.6, 1, 0}, ahead}));
+    show("옆으로 1.2 비켜서", scene.closest({{1.2, 1, 0}, ahead}));
+    show("가까운 공의 안에서", scene.closest({{0, 1, -5}, ahead}));
+    show("뒤로", scene.closest({eye, {0, 0, 1}}));
+    show("아래로 비스듬히", scene.closest({eye, {0.6, -0.8, 0}}));
+    show("바닥 아래에서 위로", scene.closest({{5, -2, 0}, {0, 1, 0}}));
+    show("거리 3 안에서만", scene.closest({eye, ahead}, 3));
+}
+```
+
+```text
+앞으로
+  가까운 공, t 4.000, 법선 ( 0.000,  0.000,  1.000), 앞면
+옆으로 0.6 비켜서
+  가까운 공, t 4.200, 법선 ( 0.600,  0.000,  0.800), 앞면
+옆으로 1.2 비켜서
+  먼 공, t 7.400, 법선 ( 0.600,  0.000,  0.800), 앞면
+가까운 공의 안에서
+  가까운 공, t 1.000, 법선 ( 0.000,  0.000,  1.000), 뒷면
+뒤로
+  만나지 않음
+아래로 비스듬히
+  바닥, t 1.250, 법선 ( 0.000,  1.000,  0.000), 앞면
+바닥 아래에서 위로
+  바닥, t 2.000, 법선 ( 0.000, -1.000,  0.000), 뒷면
+거리 3 안에서만
+  만나지 않음
+```
+
+- **만난 자리의 기록**: `Hit`에 거리, 점, 법선, 앞면인지, 무엇과 만났는지를 담습니다. 색을 정하는 쪽은 도형의 종류를 몰라도 이것만 보면 됩니다
+- **구**: 광선의 식을 구의 식에 넣으면 거리에 대한 2차 방정식이 됩니다. 방향의 길이가 1이면 계수 하나가 사라집니다. 두 근 가운데 가까운 것부터 봅니다
+- **거리의 범위**: 교차는 `t_min`과 `t_max` 사이에서만 칩니다. 0보다 작은 근은 광선의 뒤쪽입니다. 뒤로 쏜 광선이 등 뒤의 공을 만나지 않는 것이 그 덕입니다
+- **안에서 쏜 광선**: 가까운 근이 범위 밖이면 먼 근을 봅니다. 공의 가운데에서 쏘면 거리 1에서 뒷면을 만납니다
+- **법선의 쪽**: 법선은 늘 광선을 마주 보게 돌려놓고, 앞면이었는지는 `front`에 따로 적습니다. 유리처럼 안과 밖을 가려야 하는 재질이 이것을 씁니다
+- **평면**: 평면 위의 한 점과 법선이면 됩니다. 광선이 평면과 나란하면 나누는 수가 0이므로 먼저 거릅니다
+- **가장 가까운 것**: 도형을 차례로 보면서 만날 때마다 `t_max`를 그 거리로 줄입니다. 옆으로 1.2 비켜선 광선은 가까운 공을 지나쳐 먼 공을 만납니다
+- **찾는 범위 줄이기**: `t_max`를 3으로 주면 거리 4의 공도 만나지 않습니다. 빛까지의 사이에 가리는 것이 있는지만 볼 때 이렇게 씁니다
+
+## 실제 렌더러에서는
+
+- **구는 원점에**: 물리 기반 렌더링 책은 구를 자기 자리의 원점에 놓고, 광선을 그 자리로 옮겨서 풉니다([「변환과 인스턴스」](#/read/cpp-raytracer/geo-instance))
+- **근을 구하는 식**: 그 책은 두 근을 근의 공식 그대로 구하지 않습니다. 한 근을 먼저 구하고 다른 근은 상수항을 그것으로 나눠서 얻습니다. 크기가 비슷한 두 수의 뺄셈을 피하는 꼴입니다
+- **판별식**: 판별식도 흔한 꼴로 셈하지 않고 정확도가 남는 꼴로 바꿔 셈합니다
+- **가까운 근이 안 될 때**: 가까운 근이 0보다 크지 않으면 먼 근을 씁니다. 예제와 같은 차례입니다
+- **점을 표면으로 당기기**: 만난 점을 중심에서 정확히 반지름만큼 떨어지게 다시 맞춥니다. 광선의 식에 거리를 넣어 얻은 점은 표면에서 조금 벗어나 있기 때문입니다([「부동소수 오차와 자기 교차」](#/read/cpp-raytracer/geo-precision))
+- **잘린 구**: 그 책의 구는 높이와 각으로 일부만 남길 수 있습니다. 가까운 근이 잘려 나간 곳이면 먼 근을 봅니다
+- **입문서의 법선**: 광선 추적 입문서도 법선의 길이를 1로 두고, 광선을 마주 보는 쪽으로 돌려놓는 함수를 따로 둡니다
+
+## 정할 것
+
+- **도형을 담는 법**: 종류마다 배열을 따로 둘지, 가상 함수로 한 배열에 섞을지 정합니다. 따로 두면 같은 종류가 메모리에 붙어 있습니다([「객체 배치와 캐시」](#/read/cpp-advanced/mm-layout))
+- **범위의 아래 끝**: 예제는 0입니다. 표면에서 다시 쏘는 광선에서는 0이 탈을 냅니다([「부동소수 오차와 자기 교차」](#/read/cpp-raytracer/geo-precision))
+- **도형이 많아지면**: 모든 도형을 다 보는 대신 볼 것을 추립니다([「BVH 짓기」](#/read/cpp-raytracer/acc-bvh))
+- **가림만 물을 때**: 가장 가까운 것을 찾지 않고 첫 교차에서 멈추는 함수를 따로 둡니다([「광원을 직접 겨누기」](#/read/cpp-raytracer/smp-light))
+- **기록에 더 담을 것**: 재질과 표면 위의 좌표를 담아야 색을 정할 수 있습니다([「텍스처와 법선 맵」](#/read/cpp-raytracer/mat-texture))
+
+<Note>
+답을 손으로 구할 수 있는 광선을 씁니다. 예제의 0.6과 1.2는 세 변이 3, 4, 5인 삼각형에서 나온 수여서 거리와 법선이 깔끔하게 떨어집니다. 앞에서, 안에서, 등지고, 스치듯이 쏜 광선을 하나씩 둡니다. 평면에는 나란한 광선과 뒤에서 온 광선을 넣습니다. 도형의 차례를 바꿔도 같은 답이 나오는지도 봅니다. 법선을 찍을 때는 -0이 나오지 않게 합니다.
+</Note>
+
+## 정리
+
+- 도형은 광선을 받아 만난 거리, 점, 법선을 돌려준다. 색을 정하는 쪽은 그 기록만 본다
+- 교차는 거리의 범위 안에서만 친다. 가장 가까운 것을 찾을 때는 범위의 위 끝을 줄여 간다
+- 법선은 광선을 마주 보게 돌려놓고 앞면이었는지를 따로 적는다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Spheres(구와의 교차, 근을 구하는 식)](https://pbr-book.org/4ed/Shapes/Spheres.html)
+- [Ray Tracing in One Weekend(구와의 교차, 법선의 쪽)](https://raytracing.github.io/books/RayTracingInOneWeekend.html)

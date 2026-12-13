@@ -1,0 +1,168 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '난수와 저불일치 수열: 어디서나 같은 수를 내는 생성기, 자릿수를 뒤집은 수열, 빈틈과 오차';
+export const terms = [];
+
+표본의 자리를 정하는 수는 두 가지 길로 만듭니다. 하나는 서로 상관없어 보이는 수를 내는 난수 생성기입니다. 다른 하나는 일부러 고르게 퍼지도록 짠 수열입니다. 난수는 어쩌다 한곳에 몰리고 빈 곳을 남깁니다. 수열은 그러지 않아서, 같은 수의 표본으로 오차가 더 작습니다.
+
+```cpp
+// 난수와 저불일치 수열: 표본의 자리를 정하는 수는 두 가지 길로 만든다. 서로
+// 상관없어 보이는 수를 내는 생성기와, 일부러 고르게 퍼지게 짠 수열이다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <vector>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+
+// 수 n을 base진법으로 적고, 소수점을 축으로 자릿수를 뒤집는다
+double radical_inverse(std::uint32_t n, std::uint32_t base) {
+    double result = 0, digit = 1.0 / base;
+    for (; n > 0; n /= base, digit /= base) result += (n % base) * digit;
+    return result;
+}
+
+// 0과 1 사이에 놓인 점들 사이의 가장 넓은 빈틈
+double widest_gap(std::vector<double> points) {
+    std::sort(points.begin(), points.end());
+    double gap = std::max(points.front(), 1 - points.back());
+    for (std::size_t i = 1; i < points.size(); ++i)
+        gap = std::max(gap, points[i] - points[i - 1]);
+    return gap;
+}
+
+// 네모 안의 두 함수: 매끄러운 언덕(적분 1)과, 원의 4분의 1(넓이 pi/4)
+double smooth(double x, double y) {
+    return kPi * kPi / 4 * std::sin(kPi * x) * std::sin(kPi * y);
+}
+double quarter(double x, double y) { return x * x + y * y < 1 ? 1.0 : 0.0; }
+
+double wrap(double v) { return v - std::floor(v); }
+
+int main() {
+    Rng check(42, 54);
+    std::print("씨앗 42, 줄기 54의 첫 값들:");
+    for (int i = 0; i < 4; ++i) std::print(" {:#010x}", check.next());
+    std::println("");
+
+    std::print("2진법으로 뒤집은 수:");
+    for (std::uint32_t n = 1; n <= 8; ++n) std::print(" {}", radical_inverse(n, 2));
+    std::print("\n3진법으로 뒤집은 수:");
+    for (std::uint32_t n = 1; n <= 6; ++n)
+        std::print(" {:.3f}", radical_inverse(n, 3));
+    std::println("");
+
+    Rng rng(2);
+    std::println("점 64개 사이의 가장 넓은 빈틈");
+    std::vector<double> random_points, sequence_points;
+    for (std::uint32_t n = 0; n < 64; ++n) {
+        random_points.push_back(rng.uniform());
+        sequence_points.push_back(radical_inverse(n, 2));
+    }
+    std::println("  난수 {:.4f}, 수열 {:.4f}", widest_gap(random_points),
+                 widest_gap(sequence_points));
+
+    // 수열의 점을 통째로 아무 만큼 밀어(끝을 넘으면 앞으로 돌려) 여러 번 어림한다
+    std::println("네모 위의 적분, 300번 되풀이한 오차");
+    std::println("  표본    매끄러운 함수        원의 4분의 1");
+    std::println("          난수      수열       난수      수열");
+    for (std::uint32_t count : {16u, 64u, 256u, 1024u}) {
+        double errors[4] = {};
+        for (int trial = 0; trial < 300; ++trial) {
+            double sums[4] = {};
+            double shift_x = rng.uniform();
+            double shift_y = rng.uniform();
+            for (std::uint32_t n = 0; n < count; ++n) {
+                double rx = rng.uniform();
+                double ry = rng.uniform();
+                double hx = wrap(radical_inverse(n, 2) + shift_x);
+                double hy = wrap(radical_inverse(n, 3) + shift_y);
+                sums[0] += smooth(rx, ry), sums[1] += smooth(hx, hy);
+                sums[2] += quarter(rx, ry), sums[3] += quarter(hx, hy);
+            }
+            for (int k = 0; k < 4; ++k) {
+                double miss = sums[k] / count - (k < 2 ? 1 : kPi / 4);
+                errors[k] += miss * miss;
+            }
+        }
+        std::println("  {:>4}    {:.5f}   {:.5f}    {:.5f}   {:.5f}", count,
+                     std::sqrt(errors[0] / 300), std::sqrt(errors[1] / 300),
+                     std::sqrt(errors[2] / 300), std::sqrt(errors[3] / 300));
+    }
+}
+```
+
+```text
+씨앗 42, 줄기 54의 첫 값들: 0xa15c02b7 0x7b47f409 0xba1d3330 0x83d2f293
+2진법으로 뒤집은 수: 0.5 0.25 0.75 0.125 0.625 0.375 0.875 0.0625
+3진법으로 뒤집은 수: 0.333 0.667 0.111 0.444 0.778 0.222
+점 64개 사이의 가장 넓은 빈틈
+  난수 0.0540, 수열 0.0156
+네모 위의 적분, 300번 되풀이한 오차
+  표본    매끄러운 함수        원의 4분의 1
+          난수      수열       난수      수열
+    16    0.17155   0.04048    0.10483   0.05691
+    64    0.09354   0.01503    0.04979   0.02283
+   256    0.04172   0.00238    0.02567   0.00764
+  1024    0.02251   0.00058    0.01271   0.00269
+```
+
+- **생성기의 확인**: 이 책의 `Rng`를 씨앗 42, 줄기 54로 만들면 첫 값들이 PCG 문서에 실린 시범 프로그램의 출력과 같습니다. 생성기를 옮겨 적을 때는 이렇게 알려진 값과 견줍니다
+- **뒤집은 수**: `radical_inverse`는 수를 2진법으로 적고 소수점을 축으로 자릿수를 뒤집습니다. 1, 2, 3이 0.5, 0.25, 0.75가 됩니다. 새 점이 늘 지금까지의 가장 넓은 빈틈에 떨어집니다
+- **빈틈**: 점 64개에서 난수의 가장 넓은 빈틈은 0.0540이고 수열은 0.0156입니다. 0.0156은 64분의 1로, 빈틈이 모두 같다는 뜻입니다
+- **두 차원**: 가로에는 2진법, 세로에는 3진법으로 뒤집은 수를 씁니다. 같은 밑을 쓰면 점들이 한 줄에 놓입니다
+- **오차**: 매끄러운 함수에서 난수는 표본 네 배에 오차가 절반이고, 수열은 훨씬 빨리 줍니다. 1024개에서 39배 차이입니다. 값이 뚝 끊기는 원의 4분의 1에서는 차이가 5배쯤으로 줍니다
+- **통째로 밀기**: 수열은 정해진 점이어서 되풀이해도 같은 값이 나옵니다. 예제는 점들을 통째로 아무 만큼 밀어서 되풀이할 때마다 다른 점이 되게 했습니다. 그래야 오차를 잴 수 있고, 픽셀마다 같은 무늬가 생기지 않습니다
+
+## 실제 렌더러에서는
+
+- **생성기의 씨앗**: PCG의 최소 C 구현 문서에 따르면 씨앗을 넣는 함수는 수 둘을 받습니다. 하나는 시작 자리를, 하나는 어느 줄기의 수를 낼지를 정합니다. 같은 수 둘을 넣으면 늘 같은 출력이 나옵니다
+- **범위 안의 정수**: 같은 문서는 뽑은 수를 나머지 연산으로 줄이면 범위가 2의 거듭제곱이 아닐 때 치우친다고 적고, 출력의 일부를 버려서 치우침을 없앤 함수를 따로 줍니다
+- **실수로 바꾸기**: 그 문서는 32비트 출력에 2의 -32제곱을 곱해 0 이상 1 미만의 실수를 얻는 방법을 적습니다. 이 책의 `uniform`이 그 방법입니다
+- **스레드**: 그 문서의 전역 생성기에는 잠금이 없어서, 스레드마다 생성기를 따로 두라고 적습니다
+- **수열의 이름**: 물리 기반 렌더링 책에서 2진법으로 뒤집은 수열은 판 데르 코르풋 수열이고, 차원마다 다른 소수를 밑으로 쓴 것이 핼턴 수열입니다. 밑들은 서로소여야 합니다
+- **큰 밑의 문제**: 차원이 늘어 밑이 커지면 점들이 눈에 띄는 규칙적인 무늬를 이룹니다. 그 책은 자릿수를 뒤섞어 이를 고칩니다
+- **얼마나 나은가**: 그 책은 종 모양 함수의 적분에서 표본 4,096개일 때 핼턴 점의 평균 제곱 오차가 독립 난수보다 2,000배 가까이 낮았다고 적습니다. 시험 장면의 그림에서는 1.09배였습니다
+- **이론의 빠르기**: 고른 난수의 분산은 표본 수에 반비례합니다. 그 책은 칸을 나눠 흔든 2차원 표본이 매끄러운 함수에서 표본 수의 제곱에 반비례한다고 적습니다([「픽셀 하나에 표본 여럿」](#/read/cpp-raytracer/cam-samples))
+- **주의**: 저불일치 점은 난수보다 계단 무늬가 눈에 더 띌 수 있다고 적습니다
+
+## 정할 것
+
+- **어느 것을 쓸지**: 난수는 쉽고 어디에나 맞습니다. 수열은 차원마다 어느 밑을 쓸지를 관리해야 합니다. 이 책의 예제는 난수를 씁니다
+- **차원의 배정**: 경로의 몇 번째 수가 무엇에 쓰이는지를 정해 둡니다. 픽셀 안의 자리, 되튐마다의 방향, 룰렛이 차례로 수를 가져갑니다([「러시안 룰렛」](#/read/cpp-raytracer/lt-roulette))
+- **픽셀마다의 씨앗**: 픽셀의 번호에서 씨앗을 만들면 어느 스레드가 그리든 같은 그림이 나옵니다([「타일과 스레드」](#/read/cpp-raytracer/perf-threads))
+- **표본 수를 미리 정할지**: 수열 가운데에는 개수를 미리 정해야 가장 고른 것이 있습니다. 잡음을 보며 더 쏘는 렌더러와는 맞지 않습니다([「분산과 수렴」](#/read/cpp-raytracer/dn-variance))
+
+<Note>
+생성기는 알려진 출력과 첫 몇 값을 견줍니다. 같은 씨앗이 같은 수를 내는지, 다른 줄기가 다른 수를 내는지 봅니다. 수열은 처음 몇 값을 손으로 구해 견줍니다. 점을 많이 뽑아 칸마다 든 수를 세면 치우침이 보입니다. 가장 넓은 빈틈을 재면 고른 정도가 한 수로 나옵니다.
+</Note>
+
+## 정리
+
+- 난수 생성기는 씨앗이 같으면 어디서나 같은 수를 내야 한다. 알려진 출력과 견줘 확인한다
+- 자릿수를 뒤집은 수열은 새 점이 늘 빈 곳에 떨어져 고르게 퍼진다. 차원마다 다른 밑을 쓴다
+- 고르게 퍼진 점은 매끄러운 함수에서 오차가 훨씬 빨리 준다. 끊긴 함수에서는 이득이 작다
+
+## 참고 문서
+
+- [PCG: 최소 C 구현 쓰는 법(씨앗, 범위 안의 정수, 실수로 바꾸기, 시범 출력)](https://www.pcg-random.org/using-pcg-c-basic.html)
+- [Physically Based Rendering 4판: Halton Sampler(뒤집은 수, 수열의 이름, 큰 밑의 문제, 비교)](https://pbr-book.org/4ed/Sampling_and_Reconstruction/Halton_Sampler.html)
+- [Physically Based Rendering 4판: Sampling and Integration(이론의 빠르기, 주의)](https://pbr-book.org/4ed/Sampling_and_Reconstruction/Sampling_and_Integration.html)

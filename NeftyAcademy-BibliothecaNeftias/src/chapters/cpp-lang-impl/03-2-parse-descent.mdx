@@ -1,0 +1,213 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '재귀 하강: 규칙 하나를 함수 하나로, 첫 토큰으로 갈래 고르기, 되풀이는 루프, 나무 만들기';
+export const terms = [];
+
+문법의 규칙 하나를 함수 하나로 옮기면 파서가 됩니다. 토큰은 맞춰 보고, 다른 규칙은 그 함수를 부르고, 고르는 곳은 `if`, 되풀이는 루프가 됩니다. 예제는 함수 하나를 읽어 나무로 만들고 그것을 들여 써서 찍습니다.
+
+```cpp
+// 재귀 하강: 문법의 규칙 하나를 함수 하나로 옮긴다. 여기서는 문장과 함수까지.
+//   Function = "fn" name "(" [name {"," name}] ")" Block
+//   Block    = "{" {Stmt} "}"
+//   Stmt     = "let" name "=" Expr ";" | "if" Expr Block ["else" Block]
+//            | "while" Expr Block | "return" Expr ";" | name "=" Expr ";"
+#include <cctype>
+#include <memory>
+#include <print>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct Node {                                    // 종류, 글, 자식들
+    std::string kind, text;
+    std::vector<std::unique_ptr<Node>> kids;
+};
+using Ptr = std::unique_ptr<Node>;
+
+std::vector<std::string> lex(const std::string& s) {
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < s.size();) {
+        auto word = [&](std::size_t k) {
+            return k < s.size() && std::isalnum(static_cast<unsigned char>(s[k]));
+        };
+        if (s[i] == ' ') { ++i; continue; }
+        std::size_t start = i++;
+        if (word(start))
+            while (word(i)) ++i;
+        out.push_back(s.substr(start, i - start));
+    }
+    out.push_back("(끝)");
+    return out;
+}
+
+class Parser {
+    std::vector<std::string> t_;
+    std::size_t at_ = 0;
+
+    const std::string& peek() const { return t_[at_]; }
+    std::string take() { return t_[at_++]; }
+    bool accept(const char* s) { return peek() == s ? (++at_, true) : false; }
+    void expect(const char* s) {
+        if (accept(s)) return;
+        throw std::runtime_error(std::string(s) + " 자리에 " + peek());
+    }
+    static Ptr node(std::string kind, std::string text = "") {
+        return std::make_unique<Node>(std::move(kind), std::move(text));
+    }
+    Ptr block() {
+        Ptr b = node("block");
+        expect("{");
+        while (!accept("}")) b->kids.push_back(statement());
+        return b;
+    }
+    Ptr statement() {                            // 첫 토큰이 갈래를 정한다
+        Ptr s;
+        if (accept("let")) {
+            s = node("let", take());
+            expect("=");
+            s->kids.push_back(expression());
+            expect(";");
+        } else if (accept("if")) {
+            s = node("if");
+            s->kids.push_back(expression());
+            s->kids.push_back(block());
+            if (accept("else")) s->kids.push_back(block());
+        } else if (accept("while")) {
+            s = node("while");
+            s->kids.push_back(expression());
+            s->kids.push_back(block());
+        } else if (accept("return")) {
+            s = node("return");
+            s->kids.push_back(expression());
+            expect(";");
+        } else {
+            s = node("assign", take());
+            expect("=");
+            s->kids.push_back(expression());
+            expect(";");
+        }
+        return s;
+    }
+    Ptr binary(Ptr (Parser::*next)(), std::initializer_list<const char*> ops) {
+        Ptr left = (this->*next)();
+        for (bool more = true; more;) {
+            more = false;
+            for (const char* op : ops)
+                if (accept(op)) {
+                    Ptr parent = node("op", op);
+                    parent->kids.push_back(std::move(left));
+                    parent->kids.push_back((this->*next)());
+                    left = std::move(parent);
+                    more = true;
+                }
+        }
+        return left;
+    }
+    Ptr expression() { return binary(&Parser::sum, {"<"}); }
+    Ptr sum() { return binary(&Parser::primary, {"+", "-"}); }
+    Ptr primary() {
+        Ptr p = node("value", take());
+        if (accept("(")) {                       // 이름 뒤에 괄호가 오면 부르기
+            p->kind = "call";
+            while (!accept(")")) {
+                p->kids.push_back(expression());
+                accept(",");
+            }
+        }
+        return p;
+    }
+
+public:
+    explicit Parser(const std::string& src) : t_(lex(src)) {}
+    Ptr function() {
+        expect("fn");
+        Ptr f = node("fn", take());
+        expect("(");
+        while (!accept(")")) {
+            f->kids.push_back(node("param", take()));
+            accept(",");
+        }
+        f->kids.push_back(block());
+        return f;
+    }
+};
+
+void print(const Node& n, int depth = 0) {
+    std::println("{}{}{}{}", std::string(std::size_t(depth) * 2, ' '), n.kind,
+                 n.text.empty() ? "" : " ", n.text);
+    for (const Ptr& kid : n.kids) print(*kid, depth + 1);
+}
+
+int main() {
+    std::string source = "fn fib(n) { if n < 2 { return n; } "
+                         "return fib(n - 1) + fib(n - 2); }";
+    print(*Parser(source).function());
+    try {
+        Parser("fn f() { let x 1; }").function();
+    } catch (const std::runtime_error& e) {
+        std::println("오류: {}", e.what());
+    }
+}
+```
+
+```text
+fn fib
+  param n
+  block
+    if
+      op <
+        value n
+        value 2
+      block
+        return
+          value n
+    return
+      op +
+        call fib
+          op -
+            value n
+            value 1
+        call fib
+          op -
+            value n
+            value 2
+오류: = 자리에 1
+```
+
+- **규칙 하나가 함수 하나**: 맨 위 주석의 문법과 `function`, `block`, `statement`가 한 줄씩 맞습니다. 문법을 고치면 고칠 함수가 어느 것인지 바로 보입니다
+- **첫 토큰이 갈래를 정한다**: `statement`는 `let`, `if`, `while`, `return`을 차례로 맞춰 보고, 어느 것도 아니면 대입으로 읽습니다
+- **있으면 넘기와 있어야 하기**: `accept`는 맞으면 넘어가고 아니면 그대로 둡니다. `expect`는 없으면 오류입니다. 틀린 입력에서 `=` 자리에 `1`이 왔다고 알립니다
+- **되풀이는 루프**: 블록은 닫는 괄호가 올 때까지 문장을 읽습니다. 왼쪽부터 묶이는 식도 루프입니다. 읽은 것을 왼쪽 자식으로 삼은 새 노드를 만들기를 되풀이합니다
+- **우선순위는 부르는 차례**: 견주기가 더하기를 부르고 더하기가 값을 부릅니다. 깊이 불린 쪽이 먼저 묶이므로 `n < 2`보다 `n - 1`이 나무의 아래에 놓입니다
+- **나무는 돌아오면서 선다**: 자식을 다 읽은 뒤에 부모에 붙입니다. 함수가 돌려주는 것이 그 규칙의 나무입니다
+
+## 실제 컴파일러에서는
+
+- **쓰는 곳**: 언어 구현을 다룬 책은 GCC, V8, Roslyn을 비롯한 여러 구현이 재귀 하강을 쓴다고 적습니다. 문법의 맨 바깥 규칙에서 시작해 잎으로 내려가는 방식이어서 하향식이라고 부릅니다
+- **옮기는 법**: 같은 책이 적은 대응은 이렇습니다. 토큰은 맞춰 보는 코드, 다른 규칙은 함수 호출, 고르기는 `if`나 `switch`, 되풀이는 루프입니다
+- **파서가 내는 것**: rustc의 파서는 토큰의 흐름을 구문 트리로 바꿉니다. 나무의 뿌리는 크레이트 하나입니다. 파싱하다 만난 매크로는 따로 두었다가 뒤에서 풉니다
+- **문법만으로 정해지지 않는 언어**: Clang의 렉서는 타입에 붙인 이름과 변수의 이름을 가리지 않습니다. 그 판단은 파서가 뒤에서 합니다. C에서는 이름이 타입인지에 따라 같은 토큰열이 선언도 되고 식도 되어서입니다
+
+## 정할 것
+
+- **재귀의 깊이**: 괄호를 수만 겹 겹친 입력은 함수를 그만큼 깊이 부르게 해서 스택을 넘깁니다. 깊이를 세어 한도에서 오류를 냅니다
+- **첫 오류 뒤**: 예제는 예외를 던지고 끝납니다. 한 번에 여러 오류를 보이려면 다시 읽기 시작할 곳을 정해야 합니다([「오류 보고와 회복」](#/read/cpp-lang-impl/parse-errors))
+- **식의 층**: 연산자의 층마다 함수가 하나씩 늘어납니다. 층이 많으면 표로 바꿉니다([「연산자 우선순위와 프랫 파서」](#/read/cpp-lang-impl/parse-pratt))
+- **나무의 꼴**: 예제의 노드는 종류를 글로 들고 자식마다 따로 할당합니다. 보여 주기에는 좋고 쓰기에는 무겁습니다([「구문 트리의 설계」](#/read/cpp-lang-impl/parse-ast))
+- **자리 붙이기**: 예제의 토큰은 글뿐입니다. 노드마다 원문의 범위를 붙여야 뒤 단계가 오류의 자리를 말할 수 있습니다([「토큰과 원문 위치」](#/read/cpp-lang-impl/lex-tokens))
+
+<Note>
+파서의 시험은 나무를 글로 찍어 기대한 글과 견주는 것입니다. 들여 쓴 꼴이면 무엇이 달라졌는지 눈에 보입니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden)). 틀린 입력에 대해서는 오류의 글과 자리를 견줍니다. 여는 괄호만 십만 개인 입력도 넣어서, 죽지 않고 오류로 끝나는지를 봅니다.
+</Note>
+
+## 정리
+
+- 재귀 하강은 문법의 규칙 하나를 함수 하나로 옮긴 파서다. 다음 토큰을 보고 갈래를 고른다
+- 되풀이와 왼쪽부터 묶이는 식은 루프로 쓴다. 우선순위는 함수가 서로를 부르는 차례에 들어 있다
+- 깊이 겹친 입력은 스택을 넘긴다. 깊이의 한도를 둔다
+
+## 참고 문서
+
+- [Crafting Interpreters: Parsing Expressions(재귀 하강, 문법을 코드로 옮기는 법)](https://craftinginterpreters.com/parsing-expressions.html)
+- [Rust Compiler Development Guide: Lexing and parsing(파서가 내는 것)](https://rustc-dev-guide.rust-lang.org/the-parser.html)
+- [Clang 문서: Internals Manual(타입의 이름과 변수의 이름)](https://clang.llvm.org/docs/InternalsManual.html)

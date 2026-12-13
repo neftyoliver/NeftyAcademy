@@ -1,0 +1,146 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '양쪽이 아무 때나 보내는 연결: HTTP에서 넘어가는 악수, 프레임과 가리개, 붙어 있는 연결의 값';
+export const terms = [];
+
+HTTP에서는 클라이언트가 물어야 서버가 답합니다. 채팅의 새 글, 바뀐 시세, 끝난 작업을 서버가 먼저 알리려면 다른 길이 필요합니다. WebSocket은 HTTP 요청 하나로 시작해서, 그 연결을 양쪽이 아무 때나 메시지를 보낼 수 있는 것으로 바꿉니다. 같은 포트와 같은 TLS를 그대로 씁니다. 바뀌는 것은 그 뒤의 바이트가 HTTP가 아니라 프레임이라는 점입니다.
+
+```cpp pkg=openssl
+// WebSocket: HTTP 요청 하나로 시작해서, 그 뒤로는 같은 연결에 프레임을 주고받는다.
+#include <openssl/evp.h>
+#include <cstdint>
+#include <print>
+#include <string>
+#include <string_view>
+
+using uchar = unsigned char;
+
+// 클라이언트가 보낸 키에 정해진 글을 붙여 SHA-1을 내고 base64로 적는다
+std::string accept_key(const std::string& client_key) {
+    std::string in = client_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    uchar digest[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    EVP_Digest(in.data(), in.size(), digest, &n, EVP_sha1(), nullptr);
+    uchar out[64];
+    int len = EVP_EncodeBlock(out, digest, int(n));
+    return std::string(reinterpret_cast<char*>(out), std::size_t(len));
+}
+
+// 프레임 하나. 클라이언트가 보내는 것은 mask가 있어야 한다
+std::string frame(uchar opcode, std::string_view payload,
+                  const uchar* mask = nullptr) {
+    std::string out;
+    out += char(0x80 | opcode);                           // FIN + 종류
+    uchar mask_bit = mask ? 0x80 : 0;
+    if (payload.size() < 126) {
+        out += char(mask_bit | payload.size());
+    } else if (payload.size() < 65536) {
+        out += char(mask_bit | 126);
+        out += char(payload.size() >> 8);
+        out += char(payload.size());
+    } else {
+        out += char(mask_bit | 127);
+        for (int shift = 56; shift >= 0; shift -= 8)
+            out += char(std::uint64_t(payload.size()) >> shift);
+    }
+    if (mask) out.append(reinterpret_cast<const char*>(mask), 4);
+    for (std::size_t i = 0; i < payload.size(); ++i)
+        out += char(uchar(payload[i]) ^ (mask ? mask[i % 4] : 0));
+    return out;
+}
+
+// 서버가 받은 프레임을 푼다. 길이가 125 이하인 것만 다루는 줄인 꼴
+bool parse(std::string_view in, uchar& opcode, std::string& payload) {
+    if (in.size() < 6 || !(uchar(in[1]) & 0x80)) return false;  // mask 없으면 거절
+    opcode = uchar(in[0]) & 0x0f;
+    std::size_t len = uchar(in[1]) & 0x7f;
+    if (len > 125 || in.size() < 6 + len) return false;
+    payload.clear();
+    for (std::size_t i = 0; i < len; ++i)
+        payload += char(uchar(in[6 + i]) ^ uchar(in[2 + i % 4]));
+    return true;
+}
+
+std::string hex(std::string_view bytes) {
+    std::string s;
+    for (char c : bytes)
+        s += std::format("{}{:02x}", s.empty() ? "" : " ", uchar(c));
+    return s;
+}
+
+int main() {
+    std::println("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==");
+    std::string accept = accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    std::println("Sec-WebSocket-Accept: {}", accept);
+
+    const uchar mask[4] = {0x37, 0xfa, 0x21, 0x3d};
+    std::string from_server = frame(0x1, "Hello");
+    std::string from_client = frame(0x1, "Hello", mask);
+    std::println("서버가 보내는 \"Hello\": {}", hex(from_server));
+    std::println("클라이언트가 보내는 \"Hello\": {}", hex(from_client));
+
+    uchar opcode = 0;
+    std::string text;
+    bool ok = parse(from_client, opcode, text);
+    std::println("서버가 푼 것: {}, 종류 {}, \"{}\"", ok ? "됨" : "안 됨", opcode,
+                 text);
+    std::println("mask 없는 프레임을 서버가 받으면: {}",
+                 parse(from_server, opcode, text) ? "받음" : "거절");
+
+    for (std::size_t size : {125u, 126u, 65536u})
+        std::println("본문 {}바이트의 머리: {}바이트", size,
+                     frame(0x2, std::string(size, 'x')).size() - size);
+}
+```
+
+```text
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+서버가 보내는 "Hello": 81 05 48 65 6c 6c 6f
+클라이언트가 보내는 "Hello": 81 85 37 fa 21 3d 7f 9f 4d 51 58
+서버가 푼 것: 됨, 종류 1, "Hello"
+mask 없는 프레임을 서버가 받으면: 거절
+본문 125바이트의 머리: 2바이트
+본문 126바이트의 머리: 4바이트
+본문 65536바이트의 머리: 10바이트
+```
+
+- **악수는 HTTP 요청 하나다**: 클라이언트가 키를 보내면 서버는 그 키에 정해진 글을 붙여 SHA-1을 내고 base64로 적어 돌려줍니다. 비밀이 아닙니다. 이 서버가 WebSocket을 알아듣고 답한다는 확인입니다
+- **프레임의 머리는 2바이트부터다**: 서버가 보내는 "Hello"는 7바이트입니다. `81`은 끝 조각이라는 비트와 글이라는 종류, `05`는 길이입니다
+- **클라이언트는 가려서 보낸다**: 같은 글이 클라이언트에서는 11바이트입니다. `85`의 맨 위 비트가 가렸다는 표시이고, 4바이트 열쇠가 따라오며, 본문은 그 열쇠와 XOR한 값입니다
+- **서버는 가리지 않은 것을 받지 않는다**: 서버가 만든 프레임을 서버의 읽는 함수에 넣자 거절했습니다
+- **길이는 세 꼴이다**: 본문이 125바이트까지는 머리가 2바이트, 126바이트부터는 4바이트, 65536바이트부터는 10바이트입니다
+- **메시지에 경계가 있다**: TCP와 달리 받는 쪽은 보낸 쪽이 끊은 대로 메시지를 받습니다. 길이를 세어 자르는 일을 프로토콜이 해 줍니다
+
+## 문서가 말하는 것
+
+- **악수의 꼴**: RFC 6455에서 클라이언트는 `Upgrade`와 키와 버전 13을 실은 GET을 보내고, 서버는 101로 답하며 계산한 값을 돌려줍니다. 위 예제의 키와 답은 그 문서에 실린 예와 같은 값입니다
+- **가리는 규칙**: 클라이언트가 보내는 프레임은 반드시 가려야 하고, 서버는 가리지 않은 프레임을 받으면 연결을 닫아야 합니다. 서버가 보내는 프레임은 가리지 않습니다
+- **가리는 까닭**: 같은 문서는 사이에 낀 프록시가 헷갈리지 않게 하려는 것이라고 설명합니다. 그래서 열쇠는 미리 알아맞힐 수 없어야 합니다. 전선에 실릴 바이트를 나쁜 스크립트가 고르지 못하게 하려는 것입니다
+- **길이의 규칙**: 0에서 125는 그 값이 길이입니다. 126이면 뒤의 2바이트가, 127이면 뒤의 8바이트가 길이입니다. 가장 짧은 꼴로 적어야 합니다
+- **종류**: 1은 글, 2는 이진, 8은 닫기, 9는 살아 있는지 묻기, 10은 그 답입니다
+
+## 정할 것
+
+- **연결이 한 서버에 붙는다**: 연결을 쥔 서버만 그 사용자에게 보낼 수 있습니다. 다른 서버에서 생긴 일을 그 서버에 전할 길을 둡니다([「상태 없는 서버」](#/read/cpp-service-server/ss-stateless), [「메시지 큐」](#/read/cpp-service-server/sdata-queue), [「채팅」](#/read/cpp-game-server/svc-chat))
+- **살아 있는지 묻는다**: 말이 없는 연결이 살아 있는지는 물어야 압니다. 묻는 간격과 답을 기다리는 시간을 정합니다([「하트비트」](#/read/cpp-game-server/sess-heartbeat))
+- **느린 상대**: 받는 쪽이 느리면 보낼 것이 서버의 메모리에 쌓입니다. 연결마다 쌓을 수 있는 한도를 두고, 넘으면 낡은 것을 버리거나 끊습니다([「백프레셔」](#/read/cpp-service-server/aio-backpressure))
+- **서버가 내려갈 때**: 닫는 프레임을 보내 다시 붙게 합니다. 수만 연결이 같은 순간에 다시 붙지 않게 클라이언트는 무작위로 기다렸다가 붙습니다([「우아한 종료」](#/read/cpp-service-server/srel-shutdown), [「재접속」](#/read/cpp-game-server/sess-reconnect))
+- **누구인지는 악수에서**: 악수가 HTTP 요청이므로 표의 확인은 거기서 합니다. 한번 맺은 뒤의 프레임에는 헤더가 없습니다([「세션과 JWT」](#/read/cpp-service-server/auth-session))
+- **크기의 한도**: 길이의 칸은 64비트까지 적을 수 있습니다. 메시지 하나의 크기에 한도를 두고 넘는 것은 읽기 전에 닫습니다([「입력 검증」](#/read/cpp-service-server/ssec-input))
+- **꼭 이것이어야 하나**: 서버에서 클라이언트로만 흐르는 알림이라면 HTTP 응답 하나를 길게 열어 두고 흘려보내는 방식으로도 됩니다. 양쪽이 자주 주고받을 때 WebSocket의 값이 나옵니다
+- **직접 짜지 않는다**: 조각난 메시지, 닫는 차례, 압축까지 다루려면 라이브러리의 것을 씁니다([「서버 라이브러리」](#/read/cpp-service-server/http-libraries))
+
+<Note>
+읽는 함수에는 깨진 프레임을 넣어 봅니다. 가리지 않은 것, 가장 짧은 꼴이 아닌 길이, 한도를 넘는 길이, 중간에 끊긴 머리가 그것입니다. 연결을 다루는 쪽은 클라이언트가 인사 없이 사라지는 경우를 시험합니다. 살아 있는지 묻는 기한이 지났을 때 서버가 그 연결의 메모리를 돌려받는지를 봅니다.
+</Note>
+
+## 정리
+
+- WebSocket은 HTTP 요청 하나로 시작해 그 연결을 양쪽이 아무 때나 보내는 길로 바꾼다. 그 뒤로는 프레임이 오간다
+- 클라이언트가 보내는 프레임은 가려야 하고, 서버는 가리지 않은 것을 받지 않는다. 길이는 본문의 크기에 따라 세 꼴로 적는다
+- 붙어 있는 연결은 서버에 상태를 만든다. 살아 있는지 묻기, 느린 상대, 내려갈 때의 절차를 정한다
+
+## 참고 문서
+
+- [RFC 6455: The WebSocket Protocol(악수, 가리는 규칙과 까닭, 길이와 종류)](https://www.rfc-editor.org/rfc/rfc6455)

@@ -1,0 +1,133 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '커널이 실제로 받은 트리를 /proc/device-tree에서 읽는 법과, 오버레이가 안 들을 때 볼 곳.';
+export const terms = ['vclog', 'of_node'];
+
+오버레이를 올렸는데 장치가 나타나지 않으면 어디서 끊겼는지 알아야 합니다. 펌웨어가 오버레이를 붙이지 못했을 수도, 붙었지만 노드가 엉뚱한 곳에 생겼을 수도, 노드는 맞는데 드라이버가 없을 수도 있습니다. 커널이 받은 트리는 `/proc/device-tree`에 그대로 펼쳐져 있어서, 추측하지 않고 눈으로 확인할 수 있습니다.
+
+## 디렉터리가 노드, 파일이 속성
+
+`/proc/device-tree` 아래에서는 노드 하나가 디렉터리 하나이고 속성 하나가 파일 하나입니다. 파일의 내용은 속성의 값 그대로입니다.
+
+```sh
+cd /proc/device-tree
+tr '\0' '\n' < model
+tr '\0' '\n' < soc/serial@7e201000/compatible
+tr '\0' '\n' < soc/i2c@7e804000/status
+xxd soc/i2c@7e804000/reg
+```
+
+- **글자열은 `\0`으로 끝난다**: 그냥 `cat` 해도 보이지만 끝에 보이지 않는 글자가 붙어 있고, 여러 개가 이어진 `compatible`은 한 줄로 붙어 나옵니다. `tr '\0' '\n'`이 줄로 나눠 줍니다
+- **숫자는 글자가 아니다**: 셀은 4바이트 이진수라 `cat`으로는 읽을 수 없습니다. `xxd`나 `hexdump -C`로 봅니다
+- **바이트 차례**: 높은 자리 바이트가 먼저 옵니다. CPU가 어느 쪽이든 디바이스 트리는 늘 이 차례입니다
+
+아래 예제는 속성 파일 하나를 셀로 풀어 적습니다.
+
+```c nocheck
+// A property under /proc/device-tree is a file holding the raw value.
+// Numbers are 32-bit cells, most significant byte first, whatever the CPU.
+// This prints a property file as cells.     ./cells <property file>
+#include <stdint.h>
+#include <stdio.h>
+
+int main(int argc, char **argv)
+{
+    FILE *file = argc == 2 ? fopen(argv[1], "rb") : NULL;
+    if (file == NULL) {
+        fprintf(stderr, "usage: %s <property file>\n", argv[0]);
+        return 2;
+    }
+    unsigned char b[4];
+    int count = 0;
+    while (fread(b, 1, 4, file) == 4) {
+        uint32_t cell = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16
+                        | (uint32_t)b[2] << 8 | b[3];
+        printf("cell %d: 0x%08x (%u)\n", count++, cell, cell);
+    }
+    fclose(file);
+    return 0;
+}
+```
+
+앞 쪽에서 센서 오버레이를 붙인 트리를 같은 모양의 디렉터리로 풀어 놓고, 위의 네 명령과 예제를 돌린 출력입니다. 예제는 `reg`와 `clock-frequency`에 돌렸습니다.
+
+```text
+Example Board
+arm,pl011
+arm,primecell
+okay
+00000000: 7e80 4000 0000 1000                      ~.@.....
+cell 0: 0x7e804000 (2122334208)
+cell 1: 0x00001000 (4096)
+cell 0: 0x000186a0 (100000)
+```
+
+## 통째로 소스로 풀기
+
+```sh
+dtc -I fs /proc/device-tree
+```
+
+`dtc`는 이 디렉터리를 입력으로 받아 소스로 풀어 줍니다. 오버레이와 매개변수가 모두 반영된, 커널이 지금 쓰는 트리입니다. 같은 디렉터리에 돌린 출력에서 I2C 노드만 뽑은 것입니다.
+
+```text
+        i2c1: i2c@7e804000 {
+            #size-cells = <0x00>;
+            reg = <0x7e804000 0x1000>;
+            compatible = "example,soc-i2c";
+            phandle = <0x03>;
+            status = "okay";
+            #address-cells = <0x01>;
+            clock-frequency = <0x186a0>;
+
+            sensor@76 {
+                reg = <0x76>;
+                compatible = "bosch,bme280";
+            };
+        };
+```
+
+- **`grep`으로 찾는다**: 실제 보드의 출력은 길므로 파일로 받아 두고 노드 이름이나 `compatible` 값으로 찾습니다
+- **앞뒤를 견준다**: 오버레이를 넣기 전과 넣은 뒤의 출력을 파일로 받아 `diff` 하면 오버레이가 바꾼 것만 남습니다
+- **속성의 차례는 뜻이 없다**: 소스에 적은 차례와 다르게 나옵니다
+
+## 차례로 볼 곳
+
+| 볼 것 | 명령 | 여기서 끊겼다면 |
+| --- | --- | --- |
+| 펌웨어가 붙였나 | `sudo vclog --msg` | 파일 이름이나 매개변수가 틀렸다 |
+| 노드가 생겼나 | `ls /proc/device-tree/soc/i2c@…/` | 라벨이나 붙일 자리가 틀렸다 |
+| 켜져 있나 | `status` 파일 | 컨트롤러를 켜지 않았다 |
+| 드라이버가 붙었나 | `ls -l /sys/bus/i2c/devices/1-0076/driver` | 드라이버가 없거나 이름이 틀렸다 |
+| 드라이버가 무슨 말을 했나 | `dmesg` | 부품이 대답하지 않거나 핀이 겹친다 |
+
+- **펌웨어의 말**: `config.txt`에 `dtdebug=1`을 넣고 다시 켜면 펌웨어가 오버레이를 붙이며 한 일을 더 자세히 남깁니다. `sudo vclog --msg`로 읽습니다. 펌웨어는 없는 오버레이나 틀린 매개변수를 건너뛰고 계속 켜므로, 화면에는 아무 표시가 없습니다
+- **켜진 뒤에 붙인 것**: `dtoverlay -l`이 `dtoverlay` 명령으로 붙인 것들을 보여 줍니다
+- **sysfs의 장치**: I2C 장치는 `/sys/bus/i2c/devices/` 아래에 `버스-주소` 꼴의 이름으로 생깁니다. 1번 버스의 0x76은 `1-0076`입니다. 그 안의 `driver` 링크가 있으면 드라이버가 붙은 것이고, `of_node` 링크는 이 장치가 나온 트리의 노드를 가리킵니다
+- **노드는 있는데 `driver`가 없다**: `compatible`의 이름을 받는 드라이버가 실리지 않은 것입니다. `modinfo`로 그 드라이버 모듈이 있는지, 별명에 그 이름이 있는지 봅니다([「커널 모듈 싣고 내리기」](#/read/sbc-linux/dev-modules))
+- **`driver`는 있는데 동작하지 않는다**: 트리는 할 일을 다 한 것입니다. `dmesg`에서 그 드라이버가 남긴 줄을 찾습니다. 부품이 버스에서 대답하는지는 [「i2cdetect」](#/read/i2c-dev/tl-detect)로 따로 봅니다
+
+## 켜지 않고 확인하기
+
+보드를 다시 켜기 전에 PC에서 미리 볼 수 있는 것도 많습니다.
+
+- **붙는지**: `fdtoverlay`나 `dtmerge`로 보드의 기본 `.dtb`에 붙여 봅니다([「오버레이 직접 쓰기」](#/read/sbc-linux/dt-write))
+- **무엇이 바뀌는지**: `dtdiff 기본.dtb 붙인것.dtb`입니다
+- **값 하나**: `fdtget`으로 꺼냅니다([「dts 읽는 법」](#/read/sbc-linux/dt-syntax))
+
+<Note>
+이 쪽의 출력은 보드의 `/proc/device-tree`가 아닙니다. 지어낸 보드의 트리에 센서 오버레이를 붙인 `.dtb`를, 맥에서 libfdt로 짠 작은 도구로 노드마다 디렉터리, 속성마다 파일로 풀어 놓고 거기에 명령을 돌렸습니다. `dtc -I fs`도 그 디렉터리에 돌린 것이고, 탭은 빈칸으로 바꿨습니다. `vclog`, `dtdebug`, `dtoverlay -l`은 돌려 보지 못했고 라즈베리파이 공식 문서에서 옮겼습니다. sysfs의 경로는 보드에서 확인하지 못했습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이에서 dtc -I fs /proc/device-tree 의 출력, sudo vclog --msg 에 남는 글, /sys/bus/i2c/devices/1-0076 아래의 driver 와 of_node 링크 */}
+
+## 정리
+
+- `/proc/device-tree`는 커널이 받은 트리입니다. 글자열은 `tr '\0' '\n'`으로, 숫자는 `xxd`로 읽고, 통째로는 `dtc -I fs`로 풉니다
+- 숫자는 4바이트 셀이고 높은 자리 바이트가 먼저 옵니다
+- 장치가 안 나타나면 펌웨어의 기록, 노드, `status`, 드라이버 링크, `dmesg`의 차례로 끊긴 곳을 찾습니다
+
+## 참고 문서
+
+- [Raspberry Pi configuration](https://www.raspberrypi.com/documentation/computers/configuration.html): Device Trees의 Debugging, Test overlays using dtmerge, dtdiff
+- [Devicetree Specification: The Devicetree](https://devicetree-specification.readthedocs.io/en/stable/devicetree-basics.html): 값의 꼴과 바이트 차례

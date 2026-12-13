@@ -1,0 +1,144 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '재현성: 번호로 정해지는 난수, 블록 단위로 차례를 고정한 합, 나누는 법과 상관없는 결과';
+export const terms = [];
+
+같은 입력에 같은 답이 나와야 버그를 다시 볼 수 있고, 고친 뒤에 같은지 견줄 수 있습니다. 병렬 프로그램에서 답을 흔드는 것은 주로 둘입니다. 스레드나 프로세스마다 따로 두는 난수 생성기, 그리고 묶는 차례가 바뀌는 실수의 합입니다. 둘 다 나누는 법에 따라 결과가 달라집니다. 아래 예제는 둘을 나누는 법과 상관없게 만들고, 그렇지 않은 판과 견줍니다.
+
+```cpp mpi=4 flags=-fopenmp
+// 재현성: 같은 입력이면 같은 답이 나와야 디버깅할 수 있다. 프로세스와 스레드의
+// 수에 따라 답이 바뀌는 곳은 난수와 실수의 합이다.
+// 둘을 나누는 법과 상관없게 만든다.
+// 실행: mpirun -n 4 ./a.out
+#include <mpi.h>
+#include <omp.h>
+#include <cstdint>
+#include <print>
+#include <random>
+#include <vector>
+
+// 반복의 번호만으로 정해지는 난수: 누가 언제 계산해도 같은 값
+double uniform_at(std::uint64_t seed, std::uint64_t index) {
+    std::uint64_t z = seed + index * 0x9E3779B97F4A7C15ULL;     // splitmix64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return double(z >> 11) * 0x1.0p-53;
+}
+
+const long kN = 1 << 16, kBlock = 1024;    // 합은 늘 1024칸짜리 블록 단위로
+
+// 블록마다의 합: 블록 안에서는 차례대로 더한다
+double block_sum(long block) {
+    double s = 0;
+    for (long i = block * kBlock; i < (block + 1) * kBlock; ++i)
+        s += uniform_at(42, i);
+    return s;
+}
+
+// p개로 나눴다고 치고 같은 계산을 한다(블록을 나누는 법만 다르다)
+double total_for(int p) {
+    long blocks = kN / kBlock;
+    std::vector<double> partial(blocks);
+    for (int r = 0; r < p; ++r)
+        for (long k = blocks * r / p; k < blocks * (r + 1) / p; ++k)
+            partial[k] = block_sum(k);
+    double t = 0;
+    for (double x : partial) t += x;           // 블록의 차례대로 더한다
+    return t;
+}
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    omp_set_dynamic(0);
+
+    // 이 실행: 블록을 프로세스에, 프로세스 안에서 스레드에 나눈다
+    long blocks = kN / kBlock;
+    long first = blocks * rank / size, last = blocks * (rank + 1) / size;
+    std::vector<double> mine(last - first);
+#pragma omp parallel for num_threads(2) schedule(dynamic)
+    for (long k = first; k < last; ++k) mine[k - first] = block_sum(k);
+    std::vector<int> counts(size), starts(size);
+    for (int r = 0; r < size; ++r) {
+        starts[r] = int(blocks * r / size);
+        counts[r] = int(blocks * (r + 1) / size) - starts[r];
+    }
+    std::vector<double> partial(blocks);
+    MPI_Gatherv(mine.data(), int(mine.size()), MPI_DOUBLE, partial.data(),
+                counts.data(), starts.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
+    // 대조: 스레드마다 자기 난수 생성기를 쓰면 스레드 수가 답을 바꾼다
+    auto per_thread = [](int threads) {
+        double s = 0;
+#pragma omp parallel num_threads(threads) reduction(+ : s)
+        {
+            std::mt19937_64 gen(42 + omp_get_thread_num());
+            std::uniform_real_distribution<double> u(0, 1);
+#pragma omp for schedule(static)
+            for (long i = 0; i < kN; ++i) s += u(gen);
+        }
+        return s;
+    };
+
+    if (rank == 0) {
+        double t = 0;
+        for (double x : partial) t += x;
+        std::println("이 실행(프로세스 {}개 x 스레드 2개)의 합: {:.17g}", size, t);
+        for (int p : {1, 3, 8})
+            std::println("  {}개로 나눈 셈의 합이 같은가: {}", p,
+                         total_for(p) == t ? "비트까지 같다" : "다르다");
+        std::println("스레드마다 생성기를 둔 판: 1개 {:.6f}, 2개 {:.6f}",
+                     per_thread(1), per_thread(2));
+    }
+    MPI_Finalize();
+}
+```
+
+```text
+이 실행(프로세스 4개 x 스레드 2개)의 합: 32736.185546177148
+  1개로 나눈 셈의 합이 같은가: 비트까지 같다
+  3개로 나눈 셈의 합이 같은가: 비트까지 같다
+  8개로 나눈 셈의 합이 같은가: 비트까지 같다
+스레드마다 생성기를 둔 판: 1개 32698.451224, 2개 32662.147813
+```
+
+- **번호로 정해지는 난수**: `uniform_at(seed, i)`는 반복의 번호 i만으로 값이 정해집니다. 어느 프로세스, 어느 스레드가 언제 계산하든 i번째 값은 같습니다
+- **블록 단위의 합**: 칸 65536개를 1024칸짜리 블록 64개로 나누고, 블록 안은 늘 차례대로, 블록끼리도 늘 블록의 차례대로 더합니다. 프로세스와 스레드에 나누는 단위가 블록이라서 묶는 차례가 바뀌지 않습니다
+- **비트까지 같다**: 이 실행은 프로세스 넷에 스레드 둘, 그것도 `dynamic` 스케줄로 돌았습니다. 그래도 하나, 셋, 여덟으로 나눈 셈과 비트까지 같았습니다
+- **흔들리는 판**: 스레드마다 `std::mt19937_64`를 스레드 번호로 시드해 두면, 스레드 하나와 둘의 답이 다릅니다. 같은 스레드 수로는 같지만, 수를 바꾸면 다른 난수열을 쓰게 됩니다
+- **값이 드는 곳**: 블록의 합을 모아 0번이 차례대로 더하는 만큼 `MPI_Reduce`보다 느립니다. 블록이 충분히 크면 그 값은 작습니다
+
+## 문서가 말하는 것
+
+- **OpenMP의 reduction**: OpenMP 명세는 합치는 차례가 정해져 있지 않아서, 차례로 돈 결과와 나눠 돈 결과, 같은 스레드 수로 두 번 돈 결과도 비트까지 같다는 보장이 없다고 적습니다
+- **MPI의 reduce**: MPI 명세는 구현이 결합 법칙과 교환 법칙으로 차례를 바꿀 수 있어 실수의 결과가 달라질 수 있다고 적습니다. 같은 인자를 같은 차례로 주면 같은 결과가 나오기를 권고합니다
+- **차례를 고정하려면**: MPI 명세는 피연산자를 한 프로세스에 모아 바라는 차례대로 합친 뒤 나눠 주라고 적습니다. 예제의 방법이 그것입니다
+- **스케줄**: OpenMP 명세는 덩이 크기 없는 `static`의 정확한 나눔을 정하지 않았다고 적습니다. 결과가 나눔에 기대지 않게 해야 합니다
+- **점대점의 차례**: 스레드 하나에 `MPI_ANY_SOURCE`를 쓰지 않으면 메시지가 맞물리는 차례가 정해집니다
+
+## 정할 것
+
+- **무엇을 고정할지**: 시드, 프로세스 수, 스레드 수, 스케줄, 컴파일러와 그 옵션을 결과와 함께 남깁니다([「작업 스케줄러」](#/read/cpp-openmp-mpi/clu-slurm))
+- **얼마나 같아야 하나**: 비트까지 같아야 하는 시험과, 허용하는 차이 안이면 되는 시험을 나눕니다. 블록 단위의 합처럼 비트까지 같게 만들 수 있는 곳은 그렇게 합니다
+- **난수**: 반복의 번호에서 바로 난수를 만드는 방식을 씁니다. 생성기를 스레드마다 두려면 시드를 스레드가 아니라 일의 조각에 붙입니다
+- **컴파일러가 바꾸는 것**: `-ffast-math`나 곱셈과 덧셈을 합치는 최적화는 같은 코드의 끝자리를 바꿉니다. 비트까지 견주는 시험은 같은 컴파일러와 옵션으로 돌립니다
+
+<Note>
+`mpirun -n 1`, `-n 2`, `-n 3`으로 돌리고 `num_threads(2)`를 1과 4로 바꿔 봅니다. 첫 줄의 합이 모든 조합에서 같아야 합니다. `block_sum`의 반복을 거꾸로 돌리게 바꾸면 합이 달라지지만, 바뀐 판끼리는 다시 모든 조합에서 같아야 합니다.
+</Note>
+
+## 정리
+
+- 병렬 프로그램의 답을 흔드는 것은 주로 스레드마다의 난수와 차례가 바뀌는 실수의 합이다
+- 반복의 번호로 난수를 만들고, 정해진 블록 단위로 정해진 차례에 더하면 나누는 법과 상관없어진다
+- 결과와 함께 시드, 프로세스와 스레드의 수, 컴파일러의 옵션을 남긴다
+
+## 참고 문서
+
+- [OpenMP 5.1 명세: Reduction Clauses and Directives(합치는 차례)](https://www.openmp.org/spec-html/5.1/openmpsu117.html)
+- [OpenMP 5.1 명세: Worksharing-Loop Construct(static의 나눔)](https://www.openmp.org/spec-html/5.1/openmpsu48.html)
+- [MPI 5.0 명세: Reduce(계산의 차례, 차례를 고정하려면)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node132.htm)
+- [MPI 5.0 명세: Semantics of Point-to-Point Communication(맞물리는 차례)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node70.htm)

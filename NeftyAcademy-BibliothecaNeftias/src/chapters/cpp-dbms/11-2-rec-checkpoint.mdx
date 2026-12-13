@@ -1,0 +1,145 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '체크포인트: 되살리기를 시작할 자리 표시하기, 한꺼번에 쓰는 것과 조금씩 쓰는 것, 버려도 되는 로그';
+export const terms = ['checkpoint_timeout', 'checkpoint_completion_target'];
+
+로그만 있으면 무엇이든 되살릴 수 있지만, 그러려면 로그를 처음부터 다 읽어야 합니다. 한 달 돈 서버가 죽으면 한 달 치를 다시 해야 하고, 로그도 한 달 치를 쥐고 있어야 합니다. 체크포인트는 "여기까지의 변경은 페이지에 다 들어갔다"는 표시입니다. 되살리기는 그 표시부터 시작하고, 그 앞의 로그는 버려도 됩니다.
+
+```cpp
+// 체크포인트: 로그를 처음부터 다 다시 읽지 않으려고, 가끔 "여기까지는 페이지에
+// 다 들어갔다"는 표시를 남긴다. 되살리기는 그 표시부터 시작한다.
+#include <algorithm>
+#include <map>
+#include <print>
+#include <random>
+#include <vector>
+
+struct Record { int lsn, page, value; };
+
+struct Database {
+    std::map<int, int> pages, disk_pages;
+    std::map<int, int> dirty;                    // 더러운 페이지 -> 처음 더럽힌 lsn
+    std::vector<Record> log;
+    int redo_from = 1;                           // 되살리기를 시작할 lsn
+    long page_writes = 0;
+
+    void update(int page, int value) {
+        int lsn = int(log.size()) + 1;
+        log.push_back({lsn, page, value});
+        pages[page] = value;
+        dirty.try_emplace(page, lsn);            // 이미 더러우면 그대로 둔다
+    }
+    void write_page(int page) {
+        disk_pages[page] = pages[page];
+        dirty.erase(page);
+        ++page_writes;
+    }
+    // 날카로운 체크포인트: 더러운 것을 모두 쓰고 나서 표시한다
+    void sharp_checkpoint() {
+        while (!dirty.empty()) write_page(dirty.begin()->first);
+        redo_from = int(log.size()) + 1;
+    }
+    // 흐릿한 체크포인트: 쓰지 않고, 어느 페이지가 언제부터 더러운지만 적는다
+    void fuzzy_checkpoint() {
+        redo_from = int(log.size()) + 1;
+        for (const auto& [page, first_lsn] : dirty)
+            redo_from = std::min(redo_from, first_lsn);
+    }
+    void background_write(int count) {           // 가장 오래 더러웠던 것부터 조금씩
+        for (; count > 0 && !dirty.empty(); --count) {
+            auto oldest = std::ranges::min_element(
+                dirty, {}, [](const auto& kv) { return kv.second; });
+            write_page(oldest->first);
+        }
+    }
+    int crash_and_recover() {                    // 다시 한 기록의 수를 돌려준다
+        pages = disk_pages;
+        int redone = 0;
+        for (const Record& r : log)
+            if (r.lsn >= redo_from) {
+                pages[r.page] = r.value;
+                ++redone;
+            }
+        return redone;
+    }
+};
+
+int main() {
+    enum Mode { none, sharp, fuzzy };
+    const char* names[] = {"체크포인트 없음", "날카로운 체크포인트",
+                           "흐릿한 체크포인트"};
+    for (Mode mode : {none, sharp, fuzzy}) {
+        Database db;
+        std::mt19937 rng(7);
+        long biggest_burst = 0;
+        for (int i = 1; i <= 9'500; ++i) {
+            db.update(int(rng() % 200), i);
+            if (mode == fuzzy && i % 10 == 0) db.background_write(1);
+            if (i % 2'000 != 0) continue;        // 기록 2000개마다 체크포인트
+            long before = db.page_writes;
+            if (mode == sharp) db.sharp_checkpoint();
+            if (mode == fuzzy) db.fuzzy_checkpoint();
+            biggest_burst = std::max(biggest_burst, db.page_writes - before);
+        }
+        std::map<int, int> expected = db.pages;
+        int redone = db.crash_and_recover();
+        std::println("{}:", names[mode]);
+        std::println("  다시 한 기록 {:>4}, 버려도 되는 로그 {:>4}줄, 맞는가 {}",
+                     redone, db.redo_from - 1,
+                     db.pages == expected ? "예" : "아니오");
+        std::println("  페이지 쓰기 {:>4}번, 체크포인트 한 번에 몰린 쓰기 {}번",
+                     db.page_writes, biggest_burst);
+    }
+}
+```
+
+```text
+체크포인트 없음:
+  다시 한 기록 9500, 버려도 되는 로그    0줄, 맞는가 예
+  페이지 쓰기    0번, 체크포인트 한 번에 몰린 쓰기 0번
+날카로운 체크포인트:
+  다시 한 기록 1500, 버려도 되는 로그 8000줄, 맞는가 예
+  페이지 쓰기  800번, 체크포인트 한 번에 몰린 쓰기 200번
+흐릿한 체크포인트:
+  다시 한 기록 3311, 버려도 되는 로그 6189줄, 맞는가 예
+  페이지 쓰기  950번, 체크포인트 한 번에 몰린 쓰기 0번
+```
+
+- **없으면 처음부터 다시 한다**: 기록 9500개를 모두 다시 했고, 로그는 한 줄도 버릴 수 없습니다
+- **날카로운 체크포인트**: 더러운 페이지를 모두 쓴 뒤에 표시합니다. 마지막 표시 뒤의 1500개만 다시 하면 되고, 앞의 8000줄은 버려도 됩니다
+- **그 값은 몰린 쓰기다**: 체크포인트마다 200페이지를 한꺼번에 썼습니다. 그동안 디스크는 그 일로 바쁘고, 다른 질의가 밀립니다
+- **흐릿한 체크포인트**: 그 자리에서 쓰지 않고, 어느 페이지가 언제부터 더러운지만 적습니다. 되살리기는 가장 오래 더러웠던 페이지의 첫 기록부터 시작합니다. 쓰기는 뒤에서 조금씩 해서 몰린 쓰기가 없습니다
+- **맞바꾼 것**: 흐릿한 쪽은 3311개를 다시 했습니다. 다시 할 양이 조금 는 대신 쓰기가 고르게 펴졌습니다
+- **어느 쪽이든 되살린 값은 같다**: 체크포인트는 되살리기를 빠르게 할 뿐, 옳고 그름과는 상관이 없습니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 정의**: 문서는 체크포인트를 그 앞에 쓰인 모든 정보가 데이터 파일에 반영된 시점이라고 적습니다. 그때 더러운 데이터 페이지를 모두 내리고, 특별한 기록을 로그에 씁니다
+- **되살릴 때**: 가장 최근의 체크포인트 기록에서 다시 하기를 시작할 로그의 자리를 찾습니다. 그 앞의 로그 조각은 더 필요 없어 다시 쓰거나 지웁니다
+- **언제 하나**: `checkpoint_timeout`이 지나거나 로그가 정해 둔 크기에 이르려 할 때, 둘 가운데 먼저 오는 쪽입니다. 기본값은 5분과 1GB입니다
+- **자주 하면**: 되살리기는 빨라지지만 페이지를 더 자주 내립니다. 또 체크포인트 뒤에 페이지를 처음 고칠 때마다 그 페이지 전체를 로그에 적으므로 로그도 늡니다
+- **쓰기를 펴는 손잡이**: `checkpoint_completion_target`은 체크포인트의 쓰기를 다음 체크포인트까지의 시간에 걸쳐 펼칩니다. 기본값은 0.9입니다. 날카로운 체크포인트의 몰림을 무디게 하는 것입니다
+- **SQLite의 WAL에서는**: 체크포인트가 WAL 파일의 변경을 데이터베이스 파일로 옮기는 일입니다. WAL이 1000페이지에 이르면 저절로 합니다. 읽는 중인 트랜잭션이 있으면 그것이 보는 곳을 넘어 옮기지 못하므로, 겹치는 읽기가 끊이지 않으면 WAL이 끝없이 자랍니다
+
+## 정할 것
+
+- **얼마나 자주**: 죽은 뒤 되살아나는 데 걸려도 되는 시간에서 거꾸로 셈합니다. 다시 할 로그의 양이 그 시간을 정합니다
+- **표시를 언제 적나**: 체크포인트가 다 끝난 뒤에 적습니다. 도중에 죽으면 그 체크포인트는 없던 것이고, 앞의 것을 씁니다. 마지막으로 끝난 체크포인트의 자리는 늘 같은 곳에 적어 둡니다([「페이지 파일」](#/read/cpp-dbms/stor-file))
+- **로그를 어디까지 버리나**: 체크포인트 앞이라도, 아직 끝나지 않은 트랜잭션의 첫 기록보다 뒤는 버리면 안 됩니다. 그 트랜잭션을 되돌릴 때 필요합니다([「ARIES: 분석, 재실행, 취소」](#/read/cpp-dbms/rec-aries))
+- **뒤에서 쓰는 일꾼과의 사이**: 평소에 더러운 페이지를 미리 써 두면 체크포인트가 할 일이 줄어듭니다([「더티 페이지 쓰기」](#/read/cpp-dbms/bp-flush))
+- **체크포인트가 막힐 때**: 오래 열린 트랜잭션이 체크포인트나 로그 버리기를 막는 설계라면, 그 나이를 지표로 내놓습니다([「WAL」](#/read/sqlite/du-wal))
+
+<Note>
+체크포인트의 시험은 위 예제의 "맞는가"입니다. 체크포인트를 아무 때나 끼워 넣고 아무 때나 죽인 뒤, 되살린 값이 죽기 직전의 값과 같은지를 봅니다. 체크포인트를 쓰는 도중, 표시를 적기 직전과 직후에 죽이는 경우를 꼭 넣습니다. 그리고 버려도 된다고 한 로그를 실제로 지우고 나서 되살려 봅니다. 필요한 로그를 버린 버그는 그때에만 드러납니다.
+</Note>
+
+## 정리
+
+- 체크포인트는 되살리기를 시작할 자리를 정한다. 그 앞의 변경은 페이지에 있으므로 다시 하지 않고, 그 앞의 로그는 버린다
+- 더러운 페이지를 한꺼번에 쓰면 다시 할 양이 가장 적고 쓰기가 몰린다. 조금씩 쓰면 그 반대다
+- 체크포인트는 속도의 장치다. 있든 없든 되살린 결과는 같아야 한다
+
+## 참고 문서
+
+- [PostgreSQL 문서: WAL Configuration(체크포인트의 정의, 때, 맞바꿈)](https://www.postgresql.org/docs/current/wal-configuration.html)
+- [SQLite: Write-Ahead Logging(WAL의 체크포인트와 그것을 막는 읽기)](https://www.sqlite.org/wal.html)

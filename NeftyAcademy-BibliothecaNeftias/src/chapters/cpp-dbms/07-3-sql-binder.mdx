@@ -1,0 +1,197 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '이름 묶기와 타입 검사: 나무의 이름을 표와 열의 번호로, 어느 표의 열인지, 안 맞는 타입 거절';
+export const terms = [];
+
+파서가 낸 나무에는 `name`, `users.id` 같은 이름이 글자로 들어 있습니다. 그것이 어느 표의 몇째 열인지, 타입이 무엇인지는 카탈로그에 물어야 압니다. 이름을 실제의 것에 잇는 걸음을 이름 묶기라고 하고, 그러면서 식마다 타입을 붙여 맞지 않는 것을 걸러 냅니다. 문법은 맞지만 뜻이 틀린 문장이 여기서 걸립니다.
+
+```cpp
+// 이름 묶기와 타입 검사: 나무의 이름을 카탈로그의 표와 열에 잇고, 타입을 맞춰 본다.
+#include <cctype>
+#include <format>
+#include <map>
+#include <optional>
+#include <print>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+enum class Type { integer, text, boolean };
+const char* name(Type t) {
+    return t == Type::integer ? "int" : t == Type::text ? "text" : "bool";
+}
+
+struct Column { std::string name; Type type; };
+const std::map<std::string, std::vector<Column>> kCatalog{
+    {"users",
+     {{"id", Type::integer}, {"name", Type::text}, {"age", Type::integer}}},
+    {"orders",
+     {{"id", Type::integer}, {"user_id", Type::integer}, {"total", Type::integer}}},
+};
+
+struct Expr { std::string op; std::vector<Expr> kids; };     // 구문 분석이 낸 나무
+struct Query {
+    std::vector<Expr> columns;
+    std::vector<std::string> tables;
+    std::optional<Expr> where;
+};
+struct Bound { std::string text; Type type; };               // 묶인 식
+using Error = std::runtime_error;
+
+struct Binder {
+    const std::vector<std::string>& tables;
+
+    Bound column(const std::string& ref) const {             // "열" 또는 "표.열"
+        auto dot = ref.find('.');
+        std::string table = dot == ref.npos ? "" : ref.substr(0, dot);
+        std::string col = ref.substr(dot == ref.npos ? 0 : dot + 1);
+        std::optional<Bound> found;
+        std::string seen;
+        for (std::size_t t = 0; t < tables.size(); ++t) {
+            if (!table.empty() && tables[t] != table) continue;
+            const auto& columns = kCatalog.at(tables[t]);
+            for (std::size_t c = 0; c < columns.size(); ++c) {
+                if (columns[c].name != col) continue;
+                if (found)                       // 어느 표의 것인지 정할 수 없다
+                    throw Error(std::format("여러 표에 있는 열: {} ({}, {})", col,
+                                            seen, tables[t]));
+                found = Bound{std::format("#{}.{}", t, c), columns[c].type};
+                seen = tables[t];
+            }
+        }
+        if (!found) throw Error("없는 열: " + ref);
+        return *found;                           // 이름이 번호가 됐다
+    }
+    Bound bind(const Expr& e) const {
+        if (e.kids.empty()) {
+            unsigned char first = static_cast<unsigned char>(e.op[0]);
+            if (std::isdigit(first)) return {e.op, Type::integer};
+            if (first == '\'') return {e.op, Type::text};
+            return column(e.op);
+        }
+        Bound a = bind(e.kids[0]), b = bind(e.kids[1]);
+        bool logic = e.op == "AND" || e.op == "OR";
+        bool math = e.op == "+" || e.op == "*";
+        bool ok = logic  ? a.type == Type::boolean && b.type == Type::boolean
+                  : math ? a.type == Type::integer && b.type == Type::integer
+                         : a.type == b.type;     // 견주기: 같은 타입끼리
+        if (!ok)
+            throw Error(std::format("타입이 맞지 않음: {} {} {}", name(a.type),
+                                    e.op, name(b.type)));
+        return {std::format("({} {} {})", e.op, a.text, b.text),
+                math ? Type::integer : Type::boolean};
+    }
+};
+
+void run(const char* sql, const Query& q) {
+    std::println("{}", sql);
+    try {
+        for (const std::string& t : q.tables)
+            if (!kCatalog.contains(t)) throw Error("없는 표: " + t);
+        Binder binder{q.tables};
+        for (const Expr& c : q.columns) {
+            if (c.op == "*") {                   // 별표는 모든 열로 편다
+                for (std::size_t t = 0; t < q.tables.size(); ++t) {
+                    std::size_t count = kCatalog.at(q.tables[t]).size();
+                    for (std::size_t i = 0; i < count; ++i)
+                        std::println("  열    #{}.{}", t, i);
+                }
+                continue;
+            }
+            Bound b = binder.bind(c);
+            std::println("  열    {} : {}", b.text, name(b.type));
+        }
+        if (q.where) {
+            Bound w = binder.bind(*q.where);
+            if (w.type != Type::boolean)
+                throw Error(std::format("조건이 참·거짓이 아님: {}", name(w.type)));
+            std::println("  조건  {}", w.text);
+        }
+    } catch (const Error& e) {
+        std::println("  오류  {}", e.what());
+    }
+}
+
+int main() {
+    auto leaf = [](const char* s) { return Expr{s, {}}; };
+    auto op = [](const char* o, Expr a, Expr b) { return Expr{o, {a, b}}; };
+
+    run("SELECT name, total FROM users, orders\n"
+        "  WHERE users.id = user_id AND age >= 18",
+        {{leaf("name"), leaf("total")},
+         {"users", "orders"},
+         op("AND", op("=", leaf("users.id"), leaf("user_id")),
+            op(">=", leaf("age"), leaf("18")))});
+    run("SELECT * FROM orders", {{leaf("*")}, {"orders"}, {}});
+    run("SELECT id FROM users, orders", {{leaf("id")}, {"users", "orders"}, {}});
+    run("SELECT nickname FROM users", {{leaf("nickname")}, {"users"}, {}});
+    run("SELECT name FROM members", {{leaf("name")}, {"members"}, {}});
+    run("SELECT name FROM users WHERE name > 18",
+        {{leaf("name")}, {"users"}, op(">", leaf("name"), leaf("18"))});
+    run("SELECT name FROM users WHERE age + 1",
+        {{leaf("name")}, {"users"}, op("+", leaf("age"), leaf("1"))});
+}
+```
+
+```text
+SELECT name, total FROM users, orders
+  WHERE users.id = user_id AND age >= 18
+  열    #0.1 : text
+  열    #1.2 : int
+  조건  (AND (= #0.0 #1.1) (>= #0.2 18))
+SELECT * FROM orders
+  열    #0.0
+  열    #0.1
+  열    #0.2
+SELECT id FROM users, orders
+  오류  여러 표에 있는 열: id (users, orders)
+SELECT nickname FROM users
+  오류  없는 열: nickname
+SELECT name FROM members
+  오류  없는 표: members
+SELECT name FROM users WHERE name > 18
+  열    #0.1 : text
+  오류  타입이 맞지 않음: text > int
+SELECT name FROM users WHERE age + 1
+  열    #0.1 : text
+  오류  조건이 참·거짓이 아님: int
+```
+
+- **이름이 번호가 된다**: `name`이 `#0.1`, 곧 0번 표의 1번 열이 됐습니다. 뒤의 걸음들은 이름을 다시 찾지 않고 이 번호로 값을 꺼냅니다
+- **어느 표의 열인지를 찾는다**: `user_id`는 `orders`에만 있으므로 표의 이름 없이도 정해집니다. `id`는 두 표에 다 있어서 거절했습니다. `users.id`처럼 밝혀 써야 합니다
+- **없는 것은 돌리기 전에 걸린다**: 없는 열과 없는 표가 여기서 오류가 됩니다. 행을 하나도 읽기 전입니다
+- **식마다 타입이 붙는다**: 잎에서 시작해 위로 올라가며 정해집니다. 글자와 수를 견주는 식은 타입이 맞지 않아 거절했습니다
+- **조건은 참과 거짓이어야 한다**: `age + 1`은 수이므로 WHERE에 올 수 없습니다
+- **별표를 편다**: `*`는 그 표의 모든 열로 바뀝니다. 실행기는 별표를 모릅니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 변환 걸음**: 파서의 나무를 받아, 문장이 가리키는 표와 함수와 연산자가 무엇인지를 정합니다. 그 결과를 질의 나무라고 부릅니다
+- **구조는 비슷하고 세부가 다르다**: 문서가 드는 예로, 함수 호출을 나타내는 노드는 그 이름이 보통 함수인지 집계 함수인지에 따라 서로 다른 노드로 바뀝니다. 이름만으로는 알 수 없고 카탈로그를 봐야 아는 것입니다
+- **타입을 덧붙인다**: 열과 식의 결과가 실제로 어떤 데이터 타입인지를 이 걸음이 나무에 적습니다
+- **트랜잭션 안에서 한다**: 카탈로그를 보는 일이므로, 이 걸음은 트랜잭션이 시작된 뒤에 불립니다
+- **검사가 느슨한 설계도 있다**: SQLite에서는 타입이 열이 아니라 값에 붙으므로, 이 걸음에서 거절하는 것이 훨씬 적습니다([「타입 친화성」](#/read/sqlite/sq-types))
+
+## 정할 것
+
+- **타입을 얼마나 맞춰 줄 것인가**: 수와 글자를 견줄 때 거절할지, 한쪽을 바꿔 줄지 정합니다. 바꿔 주는 규칙이 많을수록 쓰기는 편하고 놀랄 일도 늡니다
+- **없는 값의 타입**: NULL은 어느 타입과도 맞아야 합니다. 그리고 NULL이 낀 견주기의 결과는 참도 거짓도 아닙니다([「고르기」](#/read/sqlite/sq-select))
+- **별명과 범위**: 표에 붙인 별명, 열에 붙인 별명, 안쪽 질의에서 바깥쪽 표의 열을 가리키는 것을 다루려면, 이름을 찾는 범위를 층으로 쌓습니다
+- **모으는 함수의 규칙**: GROUP BY에 없는 열을 그냥 고르면 어느 행의 값인지 정할 수 없습니다. 이 걸음에서 거절합니다([「집계와 정렬」](#/read/cpp-dbms/exec-aggregate))
+- **묶은 것은 낡는다**: 묶은 뒤에 표가 바뀌면 번호가 틀려집니다. 묶을 때의 카탈로그 판을 적어 두고, 다르면 다시 묶습니다([「테이블과 열의 정보」](#/read/cpp-dbms/cat-schema))
+- **한 번 묶어 여러 번 돌린다**: 준비된 문장은 여기까지 해 둔 것을 값만 바꿔 다시 쓰는 것입니다([「prepare」](#/read/sqlite/sm-prepare))
+- **다음 걸음**: 묶인 나무를 할 일의 나무로 바꿉니다([「논리 계획」](#/read/cpp-dbms/plan-logical))
+
+<Note>
+이 걸음의 시험은 대부분 오류의 시험입니다. 없는 표, 없는 열, 두 표에 있는 열, 맞지 않는 타입마다 문장을 하나씩 두고, 오류의 글이 무엇이 틀렸는지를 말하는지 봅니다. 맞는 문장에서는 묶인 나무를 글로 찍어 견줍니다. 위 예제처럼 나무를 손으로 지어 넣으면 파서 없이 이 걸음만 시험할 수 있습니다.
+</Note>
+
+## 정리
+
+- 이름 묶기는 나무의 이름을 카탈로그의 표와 열의 번호로 바꾼다. 뒤의 걸음들은 이름을 다시 찾지 않는다
+- 어느 표의 열인지 정할 수 없거나 없는 이름이면 돌리기 전에 거절한다
+- 식마다 타입을 붙여 올라가며, 맞지 않는 연산과 참·거짓이 아닌 조건을 걸러 낸다
+
+## 참고 문서
+
+- [PostgreSQL 문서: The Parser Stage(변환 걸음과 질의 나무)](https://www.postgresql.org/docs/current/parser-stage.html)

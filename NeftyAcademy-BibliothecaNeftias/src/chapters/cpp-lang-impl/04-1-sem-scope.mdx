@@ -1,0 +1,168 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '이름과 스코프: 겹쳐 쌓이는 표, 안쪽부터 찾기, 가리기, 함수 이름 먼저 모으기, 이름을 칸 번호로';
+export const terms = ['rustc_resolve'];
+
+이름을 쓴 곳마다 그것이 어느 선언을 가리키는지를 정합니다. 이 일이 끝나면 뒤 단계는 이름을 다시 찾지 않습니다. 예제는 주석에 적은 프로그램을 미리 잘라 둔 것을 두 번 훑습니다. 처음에는 함수의 이름만 모으고, 다음에 몸통을 차례로 봅니다.
+
+```cpp
+// 이름과 스코프: 이름을 쓴 곳마다 "어느 선언을 가리키는가"를 정한다.
+// 스코프는 겹쳐 쌓이는 표이고, 찾을 때는 안쪽 표부터 바깥으로 본다.
+#include <algorithm>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Item {                                    // 미리 잘라 둔 프로그램의 한 줄
+    enum Kind { fn, open, close, let, use } kind;
+    std::string name;
+    int line;
+};
+
+class Resolver {
+    std::map<std::string, int> functions_;       // 함수 이름 -> 정의된 줄
+    std::vector<std::map<std::string, int>> scopes_;     // 이름 -> 칸 번호
+    int next_slot_ = 0, max_slots_ = 0, errors_ = 0;
+
+    void error(int line, const std::string& what) {
+        ++errors_;
+        std::println("  {:>2}줄: 오류: {}", line, what);
+    }
+
+public:
+    int errors() const { return errors_; }
+
+    void collect(const std::vector<Item>& program) {     // 1: 함수 이름부터
+        for (const Item& it : program) {
+            if (it.kind != Item::fn) continue;
+            if (!functions_.emplace(it.name, it.line).second)
+                error(it.line, "이미 있는 함수 " + it.name);
+        }
+    }
+    void resolve(const std::vector<Item>& program) {     // 2: 몸통을 차례로 본다
+        for (const Item& it : program) switch (it.kind) {
+            case Item::fn:
+                std::println("함수 {}", it.name);
+                next_slot_ = max_slots_ = 0;
+                break;
+            case Item::open:
+                scopes_.emplace_back();
+                break;
+            case Item::close:                    // 블록이 끝나면 칸을 돌려준다
+                next_slot_ -= int(scopes_.back().size());
+                scopes_.pop_back();
+                if (scopes_.empty()) std::println("  필요한 칸 {}개", max_slots_);
+                break;
+            case Item::let:
+                if (scopes_.back().contains(it.name)) {
+                    error(it.line, "같은 블록에 이미 있는 이름 " + it.name);
+                    break;
+                }
+                scopes_.back()[it.name] = next_slot_++;
+                max_slots_ = std::max(max_slots_, next_slot_);
+                std::println("  {:>2}줄: 선언 {} -> 칸 {}", it.line, it.name,
+                             next_slot_ - 1);
+                break;
+            case Item::use: {
+                bool found = false;              // 안쪽 블록부터 바깥으로
+                for (auto s = scopes_.rbegin(); s != scopes_.rend(); ++s)
+                    if (auto hit = s->find(it.name); hit != s->end()) {
+                        std::println("  {:>2}줄: 사용 {} -> 칸 {}", it.line,
+                                     it.name, hit->second);
+                        found = true;
+                        break;
+                    }
+                if (found) break;
+                if (auto f = functions_.find(it.name); f != functions_.end())
+                    std::println("  {:>2}줄: 사용 {} -> {}줄의 함수", it.line,
+                                 it.name, f->second);
+                else
+                    error(it.line, "없는 이름 " + it.name);
+            }
+        }
+    }
+};
+
+int main() {
+    using enum Item::Kind;
+    // fn main() {
+    //   let x = 1; print(x);
+    //   { let x = 2; print(x); print(y); let y = 3; }
+    //   { let z = 4; }
+    //   print(x); helper(); let x = 5; print(z);
+    // }
+    // fn helper() { let a = 1; }
+    std::vector<Item> program{
+        {fn, "main", 1},    {open, "", 1},     {let, "x", 2},  {use, "x", 2},
+        {open, "", 3},      {let, "x", 3},     {use, "x", 3},  {use, "y", 3},
+        {let, "y", 3},      {close, "", 3},    {open, "", 4},  {let, "z", 4},
+        {close, "", 4},     {use, "x", 5},     {use, "helper", 5},
+        {let, "x", 5},      {use, "z", 5},     {close, "", 6},
+        {fn, "helper", 7},  {open, "", 7},     {let, "a", 7},  {close, "", 7},
+    };
+    Resolver r;
+    r.collect(program);
+    r.resolve(program);
+    std::println("오류 {}개", r.errors());
+}
+```
+
+```text
+함수 main
+   2줄: 선언 x -> 칸 0
+   2줄: 사용 x -> 칸 0
+   3줄: 선언 x -> 칸 1
+   3줄: 사용 x -> 칸 1
+   3줄: 오류: 없는 이름 y
+   3줄: 선언 y -> 칸 2
+   4줄: 선언 z -> 칸 1
+   5줄: 사용 x -> 칸 0
+   5줄: 사용 helper -> 7줄의 함수
+   5줄: 오류: 같은 블록에 이미 있는 이름 x
+   5줄: 오류: 없는 이름 z
+  필요한 칸 3개
+함수 helper
+   7줄: 선언 a -> 칸 0
+  필요한 칸 1개
+오류 3개
+```
+
+- **스코프는 겹쳐 쌓이는 표다**: 블록이 열리면 표를 하나 쌓고 닫히면 내립니다. 이름은 가장 안쪽 표부터 바깥으로 찾습니다
+- **안쪽 선언이 바깥 것을 가린다**: 3줄 블록 안의 `x`는 칸 1이고, 블록이 끝난 5줄의 `x`는 다시 칸 0입니다
+- **지역 변수는 선언한 뒤부터 보인다**: 3줄에서 `y`를 쓴 것은 선언보다 앞이어서 없는 이름입니다. 블록 밖에서 쓴 `z`도 없는 이름입니다
+- **함수는 차례와 상관없이 보인다**: `helper`는 7줄에 있지만 5줄에서 부를 수 있습니다. 함수의 이름을 먼저 모아 두었기 때문입니다. 서로를 부르는 두 함수도 이렇게 해야 됩니다
+- **같은 블록에 같은 이름은 오류다**: 5줄의 `let x`가 그렇습니다. 안쪽 블록에서 가리는 것과는 다른 일입니다
+- **이름을 칸 번호로 바꾼다**: 블록이 끝나면 그 블록의 칸을 돌려주므로 4줄의 `z`는 앞 블록이 쓰던 칸 1을 다시 씁니다. `main`에 필요한 칸은 셋이고, 이 수가 뒤에서 스택에 잡을 자리의 크기가 됩니다([「스택 프레임과 함수 호출」](#/read/cpp-lang-impl/cg-frame))
+
+## 실제 컴파일러에서는
+
+- **두 번에 걸친 이름 찾기**: rustc는 이름을 두 단계로 풉니다. 첫 단계는 매크로를 펴는 동안 가져오기와 매크로의 이름만 풀고, 둘째 단계는 구문 트리가 다 선 뒤에 나머지 이름을 모두 풉니다
+- **보이는 이름이 바뀌는 곳마다 표 하나**: rustc에서 스코프를 나타내는 것은 보이는 이름의 집합이 바뀔 수 있는 곳마다 새로 쌓입니다. 블록의 중괄호, 함수의 경계, 모듈, `let`이 그런 곳입니다. 찾을 때에는 가장 안쪽부터 바깥으로 갑니다
+- **let마다 새 표**: `let`이 표를 새로 쌓으므로 Rust에서는 같은 블록 안의 뒤쪽 사용이 새 선언을 가리킵니다. 위 예제가 오류로 삼은 것을 Rust는 받아들입니다
+- **항목은 먼저 훑는다**: rustc는 블록마다 함수 같은 항목을 먼저 훑어서, 선언보다 앞에서 쓸 수 있게 합니다
+- **이름 공간**: rustc는 타입, 값, 매크로의 이름을 따로 둡니다. 그래서 타입과 변수가 같은 이름을 쓸 수 있습니다
+- **초기화 식 안의 자신**: 언어 구현을 다룬 책의 구현은 표에 선언만 된 상태와 쓸 수 있는 상태를 따로 적습니다. 지역 변수의 초기화 식에서 자신을 읽으면 오류로 삼습니다
+
+## 정할 것
+
+- **초기화 식에서 자신이 보이는지**: `let x = x + 1;`의 오른쪽 `x`가 바깥의 것인지, 오류인지 정합니다. 이름을 표에 넣는 때가 식을 본 앞인지 뒤인지에 달렸습니다
+- **함수와 변수가 같은 이름을 쓸 때**: 예제는 변수를 먼저 찾습니다. 이름 공간을 나눌지, 겹치면 오류로 할지 정합니다
+- **없는 이름 하나에 오류 하나**: 없는 이름을 열 번 쓰면 오류가 열 개 나옵니다. 한 번 알린 이름을 표에 넣어 두면 한 번으로 줄어듭니다([「오류 보고와 회복」](#/read/cpp-lang-impl/parse-errors))
+- **결과를 둘 곳**: 사용 노드마다 가리키는 선언을 옆 표에 적습니다([「구문 트리의 설계」](#/read/cpp-lang-impl/parse-ast))
+- **쓰지 않은 변수**: 선언하고 한 번도 쓰지 않은 것을 알릴지 정합니다. 표에 쓰인 횟수를 함께 적으면 됩니다
+
+<Note>
+프로그램과, 사용마다 가리켜야 할 선언을 표로 적어 견줍니다. 가리기, 선언보다 앞에서 쓰기, 블록 밖에서 쓰기, 서로를 부르는 함수, 같은 블록의 겹친 선언을 하나씩 넣습니다. 블록이 끝난 뒤 칸이 다시 쓰이는지, 함수마다 필요한 칸의 수가 맞는지도 견줍니다.
+</Note>
+
+## 정리
+
+- 스코프는 겹쳐 쌓이는 표이고 이름은 안쪽부터 찾는다. 안쪽 선언이 바깥 것을 가린다
+- 함수의 이름은 몸통을 보기 전에 먼저 모은다. 지역 변수는 선언한 뒤부터 보인다
+- 이름 찾기의 결과는 이름마다의 칸 번호다. 뒤 단계는 이름을 다시 찾지 않는다
+
+## 참고 문서
+
+- [Rust Compiler Development Guide: Name resolution(두 단계, 스코프를 쌓는 곳, 이름 공간)](https://rustc-dev-guide.rust-lang.org/name-resolution.html)
+- [Crafting Interpreters: Resolving and Binding(표의 스택, 초기화 식 안의 자신)](https://craftinginterpreters.com/resolving-and-binding.html)

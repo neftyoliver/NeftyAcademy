@@ -1,0 +1,123 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '병렬 입출력과 원격 메모리 접근: 한 파일의 제자리에 함께 쓰기, 창과 fence, Put과 Get';
+export const terms = [];
+
+프로세스마다 결과를 갖고 있을 때, 0번에 모아 한 파일로 쓰면 0번의 메모리와 시간이 병목이 됩니다. MPI의 입출력은 모든 프로세스가 한 파일을 함께 열고 저마다 제자리에 쓰게 합니다. 원격 메모리 접근은 다른 방향의 도구입니다. 프로세스가 메모리의 일부를 창으로 내놓으면, 다른 프로세스가 받는 쪽의 받기 호출 없이 그 창에 값을 넣거나 꺼냅니다.
+
+```cpp mpi=4
+// 병렬 입출력과 원격 메모리 접근: 프로세스마다 한 파일의 제 자리에 함께 쓰고,
+// 남의 메모리 창에 직접 값을 넣고 꺼낸다. 받는 쪽이 받기를 부르지 않는다.
+// 실행: mpirun -n 4 ./a.out
+#include <mpi.h>
+#include <print>
+#include <vector>
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // 1) 한 파일에 함께 쓰기: 랭크 r의 4칸은 파일의 4r번째 칸부터
+    const int each = 4;
+    int mine[each];
+    for (int i = 0; i < each; ++i) mine[i] = rank * 100 + i;
+    MPI_File file;
+    MPI_File_open(MPI_COMM_WORLD, "numbers.bin",
+                  MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &file);
+    MPI_Offset at = MPI_Offset(rank) * each * sizeof(int);
+    MPI_File_write_at_all(file, at, mine, each, MPI_INT, MPI_STATUS_IGNORE);
+    MPI_File_close(&file);
+
+    // 다시 열어 0번 혼자 전체를 읽는다. 닫을 때 파일을 지운다
+    MPI_File_open(MPI_COMM_WORLD, "numbers.bin",
+                  MPI_MODE_RDONLY | MPI_MODE_DELETE_ON_CLOSE, MPI_INFO_NULL,
+                  &file);
+    std::vector<int> whole(each * size, -1);
+    if (rank == 0)
+        MPI_File_read_at(file, 0, whole.data(), each * size, MPI_INT,
+                         MPI_STATUS_IGNORE);
+    MPI_File_close(&file);
+
+    // 2) 창: 프로세스마다 칸 size + 1개를 남에게 내놓는다.
+    //    0칸에는 자기 값을 미리 적어 두고, 나머지는 남이 넣을 자리다
+    std::vector<int> window_memory(size + 1, 0);
+    window_memory[0] = rank * 10 + 7;
+    MPI_Win win;
+    MPI_Win_create(window_memory.data(), (size + 1) * sizeof(int), sizeof(int),
+                   MPI_INFO_NULL, MPI_COMM_WORLD, &win);
+    MPI_Win_fence(0, win);                        // 여기부터 원격 접근
+    int square = rank * rank;
+    MPI_Put(&square, 1, MPI_INT, 0, 1 + rank, 1, MPI_INT, win);  // 0번의 1+r칸
+    MPI_Win_fence(0, win);                        // 여기서 모든 Put이 끝난다
+    int peeked = -1;
+    int right = (rank + 1) % size;                // 오른쪽 이웃의 0칸을 꺼낸다
+    MPI_Get(&peeked, 1, MPI_INT, right, 0, 1, MPI_INT, win);
+    MPI_Win_fence(0, win);
+    std::vector<int> all_peeked(size);
+    MPI_Gather(&peeked, 1, MPI_INT, all_peeked.data(), 1, MPI_INT, 0,
+               MPI_COMM_WORLD);
+
+    if (rank == 0) {
+        std::print("파일에서 읽은 {}칸:", each * size);
+        for (int x : whole) std::print(" {}", x);
+        std::print("\n0번의 창 1칸부터 남이 넣은 값:");
+        for (int r = 0; r < size; ++r) std::print(" {}", window_memory[1 + r]);
+        std::print("\n오른쪽 이웃의 창 0칸에서 꺼낸 값:");
+        for (int x : all_peeked) std::print(" {}", x);
+        std::println("");
+    }
+    MPI_Win_free(&win);
+    MPI_Finalize();
+}
+```
+
+```text
+파일에서 읽은 16칸: 0 1 2 3 100 101 102 103 200 201 202 203 300 301 302 303
+0번의 창 1칸부터 남이 넣은 값: 0 1 4 9
+오른쪽 이웃의 창 0칸에서 꺼낸 값: 17 27 37 7
+```
+
+- **함께 열기**: `MPI_File_open`은 집합 호출입니다. 네 프로세스가 같은 이름과 같은 모드로 엽니다
+- **제자리에 쓰기**: 랭크 r은 파일의 바이트 `r * 4 * sizeof(int)`부터 자기 4칸을 씁니다. `_all`이 붙은 판은 모두가 함께 부르는 집합 쓰기라서, 구현이 여러 프로세스의 작은 쓰기를 모아 큰 쓰기로 바꿀 수 있습니다
+- **읽어서 확인**: 다시 열어 0번이 16칸을 읽었습니다. 랭크의 차례대로 놓여 있습니다. `MPI_MODE_DELETE_ON_CLOSE`로 열었으므로 닫을 때 파일이 지워집니다
+- **창**: `MPI_Win_create`로 프로세스마다 정수 다섯 칸을 내놓았습니다. 넷째 인자 `sizeof(int)`가 칸의 단위라서, 원격 접근의 자리를 칸 번호로 적습니다
+- **fence**: 두 `MPI_Win_fence` 사이가 원격 접근의 구간입니다. 앞의 fence 뒤에 넣은 `MPI_Put`은 뒤의 fence에서 끝납니다. 그 전에 0번이 자기 창을 읽으면 아직 들어오지 않았을 수 있습니다
+- **Put과 Get**: 모두가 0번의 창 1+r칸에 자기 랭크의 제곱을 넣었고, 오른쪽 이웃의 창 0칸에 미리 적힌 값을 꺼냈습니다. 0번도 받기를 부르지 않았습니다
+
+## 문서가 말하는 것
+
+- **파일 열기**: MPI 명세는 `MPI_FILE_OPEN`이 커뮤니케이터의 모든 프로세스에서 파일을 여는 집합 호출이고, 모두가 같은 모드를 주어야 한다고 적습니다. 한 프로세스만 열려면 `MPI_COMM_SELF`를 씁니다
+- **모드**: 읽기 전용, 쓰기 전용, 읽기와 쓰기 가운데 정확히 하나를 고르고, 만들기, 닫을 때 지우기 같은 값을 더합니다
+- **처음의 보기**: 처음 연 파일은 프로세스마다 바이트가 이어진 것으로 보입니다. `MPI_FILE_SET_VIEW`로 바꿀 수 있습니다
+- **닫기**: `MPI_FILE_OPEN`으로 연 파일은 `MPI_FINALIZE` 전에 모두 닫아야 합니다
+- **자리를 주는 읽기와 쓰기**: `MPI_FILE_WRITE_AT`과 `MPI_FILE_READ_AT`은 주어진 자리에서 읽고 씁니다. `_ALL`이 붙은 판은 파일의 커뮤니케이터에 든 모두가 참여하는 집합 판입니다
+- **창**: `MPI_WIN_CREATE`는 집합 호출이고, 프로세스마다 이미 있는 메모리의 한 구역을 내놓습니다. 원격 접근의 자리는 받는 쪽이 정한 단위로 곱해집니다
+- **fence**: 앞서 시작한 원격 접근은 fence에서 보낸 쪽과 받는 쪽 모두에서 끝납니다. fence는 원격 접근의 앞뒤에 모두 둡니다
+- **Put**: 보내는 쪽이 모든 인자를 줍니다. 데이터는 받는 쪽 창의 시작에서 자리와 단위를 곱한 곳에 놓입니다
+
+## 정할 것
+
+- **파일의 모양**: 격자를 파일에 쓸 때는 부분 배열 타입을 파일의 보기로 정하면, 프로세스마다 자기 블록을 그대로 씁니다([「영역 분할」](#/read/cpp-openmp-mpi/mpi-decomp))
+- **집합인가 따로인가**: 모두가 같은 때에 쓰면 `_all` 판을 씁니다. 구현이 쓰기를 모을 수 있습니다
+- **파일 시스템**: 클러스터의 병렬 파일 시스템에서 효과가 큽니다. 노트북에서는 차이가 작습니다([「Open MPI 설치와 mpirun」](#/read/cpp-openmp-mpi/clu-openmpi))
+- **원격 접근을 쓸 때**: 받는 쪽이 언제 받을지 모르는 불규칙한 통신에 맞습니다. 동기화를 잘못 잡으면 경쟁이 생기므로, 규칙적인 통신은 점대점이나 집합 통신이 낫습니다([「경쟁 찾기」](#/read/cpp-openmp-mpi/hdbg-races))
+
+<Note>
+`MPI_MODE_DELETE_ON_CLOSE`를 빼고 돌린 뒤 `od -t d4 numbers.bin`으로 파일을 직접 봅니다. 16칸이 차례대로 있어야 합니다. 둘째 `MPI_Win_fence`를 지우고 0번이 곧바로 창을 읽게 하면, 넣은 값이 아직 없는 때가 생길 수 있습니다.
+</Note>
+
+## 정리
+
+- MPI 입출력은 모두가 한 파일을 함께 열고 저마다 제자리에 읽고 쓴다
+- 원격 메모리 접근은 창으로 내놓은 메모리에 받는 쪽의 호출 없이 넣고 꺼낸다
+- fence 사이에 시작한 원격 접근은 다음 fence에서 끝난다
+
+## 참고 문서
+
+- [MPI 5.0 명세: Opening a File(집합 열기, 모드, 처음의 보기)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node354.htm)
+- [MPI 5.0 명세: Data Access with Explicit Offsets(READ_AT, WRITE_AT, _ALL)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node370.htm)
+- [MPI 5.0 명세: Window Creation(창)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node311.htm)
+- [MPI 5.0 명세: Put](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node319.htm)
+- [MPI 5.0 명세: Fence](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node330.htm)

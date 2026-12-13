@@ -1,0 +1,104 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '멈추지 않고 새 판으로: 한 대씩 물려 가며 바꾸기, 하던 게임은 끝까지, 옛 판과 새 판이 함께 도는 동안';
+export const terms = ['allocationOverflow'];
+
+서버를 새 판으로 바꾸는 가장 쉬운 방법은 점검입니다. 모두를 내보내고, 바꾸고, 다시 엽니다. 세계 어디선가는 늘 저녁인 게임에서는 그 시간이 곧 손해이고, 급한 버그를 고친 판을 내일 새벽까지 기다릴 수도 없습니다. 멈추지 않고 바꾸려면 서버를 한 대씩 바꾸면 됩니다. 그러는 동안 옛 판과 새 판이 함께 돕니다. 어려움은 모두 거기에서 나옵니다.
+
+```cpp
+// 멈추지 않고 서버를 새 판으로 바꾼다: 새 게임은 받지 않고, 하던 게임은 끝까지
+#include <algorithm>
+#include <print>
+#include <vector>
+
+struct Server {
+    int version;
+    int match_ends = -1;             // 하고 있는 판이 끝나는 때. -1이면 비어 있다
+    bool draining = false;           // 새 판을 받지 않는다
+    bool busy(int now) const { return match_ends > now; }
+};
+struct Result { int kicked = 0, refused = 0, done_at = -1; };
+
+Result update(bool drain) {
+    std::vector<Server> fleet(10, Server{1});
+    Result r;
+    for (int now = 0; now < 3000; ++now) {
+        // 60초마다 새 게임 하나가 시작된다. 길이는 10분
+        if (now % 60 == 0) {
+            auto free = std::ranges::find_if(fleet, [&](const Server& s) {
+                return !s.busy(now) && !s.draining;
+            });
+            if (free == fleet.end()) ++r.refused;
+            else free->match_ends = now + 600;
+        }
+        if (now < 300) continue;                 // 300초에 2판의 배포를 시작한다
+        if (!drain) {                            // 한꺼번에 끄고 켠다
+            if (now == 300)
+                for (Server& s : fleet) {
+                    r.kicked += s.busy(now);
+                    s = Server{2};
+                }
+        } else if (now % 30 == 0) {              // 30초마다 한 대씩 물러나게 한다
+            auto old = std::ranges::find_if(fleet, [](const Server& s) {
+                return s.version == 1 && !s.draining;
+            });
+            if (old != fleet.end()) old->draining = true;
+        }
+        for (Server& s : fleet)                  // 물러난 서버가 비면 바꾼다
+            if (s.draining && !s.busy(now)) s = Server{2};
+        bool all_new = std::ranges::all_of(fleet, [](const Server& s) {
+            return s.version == 2;
+        });
+        if (all_new && r.done_at < 0) r.done_at = now;
+    }
+    return r;
+}
+
+int main() {
+    Result abrupt = update(false), rolling = update(true);
+    std::println("한꺼번에 바꿈:  끊긴 게임 {}개, 못 연 게임 {}개, {}초에 끝남",
+                 abrupt.kicked, abrupt.refused, abrupt.done_at);
+    std::println("물려 가며 바꿈: 끊긴 게임 {}개, 못 연 게임 {}개, {}초에 끝남",
+                 rolling.kicked, rolling.refused, rolling.done_at);
+}
+```
+
+```text
+한꺼번에 바꿈:  끊긴 게임 6개, 못 연 게임 0개, 300초에 끝남
+물려 가며 바꿈: 끊긴 게임 0개, 못 연 게임 1개, 1140초에 끝남
+```
+
+- **한꺼번에 바꾸면 하던 게임이 끊긴다**: 300초에 열 대를 모두 껐다 켰습니다. 그때 하고 있던 게임 6개가 끊겼습니다. 바꾸는 일 자체는 그 자리에서 끝났습니다
+- **물러나게 하고 기다린다**: 30초마다 옛 서버 한 대에 "새 게임을 받지 말라"고 표시합니다. 하던 게임은 끝까지 가고, 비면 그때 새 판으로 바꿉니다. 끊긴 게임이 0입니다
+- **값은 시간과 자리다**: 다 바꾸는 데 1140초가 걸렸습니다. 게임 하나가 10분이므로 마지막으로 물러난 서버가 비기를 기다린 것입니다. 그 사이에 새 게임을 받을 수 있는 서버가 줄어 게임 하나를 열지 못했습니다. 바꾸는 동안 쓸 서버를 몇 대 더 띄워 두면 이 하나도 없어집니다
+- **그동안 두 판이 함께 돈다**: 300초부터 1140초까지는 옛 서버와 새 서버가 함께 게임을 받았습니다. 이 예제가 보여 주지 않는 어려움이 여기에 있습니다. 두 판이 같은 DB를 읽고, 같은 다른 서버를 부르고, 저마다의 클라이언트를 받습니다
+
+## 실제 도구
+
+- **조금씩 바꾸는 방식**: Agones의 문서에서 기본 방식은 새 판의 서버를 조금 더 띄우고 준비되면 옛것을 그만큼 내리는 일을 되풀이합니다. 예로 든 값은 한 번에 4분의 1입니다. 준비된 서버만 쓸 수 있는 것으로 치므로 새 서버가 준비될 때까지 기다렸다가 다음으로 갑니다
+- **하고 있는 서버는 건너뛴다**: 같은 문서는 배정된 서버가 스스로 끝낼 때까지 지워지지 않고, 조금씩 바꾸는 과정이 그것을 건너뛴다고 적습니다
+- **옛 서버에 알려 주기**: 판이 바뀌면 배정되어 있는 옛 서버에 표시를 붙이게 할 수 있습니다. `allocationOverflow`라는 설정이고, 게임 서버는 그 표시를 지켜보다가 알맞은 때에 스스로 끝냅니다. 긴 게임이 끝나기를 무작정 기다리지 않고 "이번 라운드가 끝나면 내린다"를 할 수 있습니다
+- **두 무리로 조금만 먼저**: 새 판의 무리를 따로 만들어 조금만 띄우고, 배정할 때 새 무리를 먼저 찾되 없으면 옛 무리에서 받게 합니다. 문제가 보이면 새 무리를 지우고 돌아갑니다
+
+## 정할 것
+
+- **클라이언트와 서버의 짝**: 프로토콜이 바뀌는 판에서는 옛 클라이언트가 새 서버에, 새 클라이언트가 옛 서버에 들어가면 안 됩니다. 연결할 때 판을 맞춰 보고, 매치메이커가 같은 판끼리만 묶습니다. 프로토콜을 바꾸지 않는 판은 이 걱정 없이 서버만 바꿉니다([「직렬화」](#/read/cpp-game-server/proto-serialize), [「로그인, 매치메이킹, 로비」](#/read/cpp-game-server/svc-login))
+- **DB는 넓혔다가 좁힌다**: 두 판이 같은 표를 씁니다. 열을 바꿀 때에는 먼저 새 열을 더해 옛 판과 새 판이 둘 다 돌 수 있게 하고, 옛 판이 모두 사라진 다음 배포에서 옛 열을 지웁니다. 한 번에 바꾸지 않습니다([「DB 설계」](#/read/cpp-game-server/pers-schema), [「스키마 바꾸기」](#/read/sqlite/sc-migrate))
+- **서버끼리의 메시지**: 옛 서버가 새 서버를 부르고 그 반대도 일어납니다. 모르는 칸을 건너뛸 수 있는 꼴로 메시지를 짜 두면 칸을 더하는 것은 안전합니다([「서버 사이의 통신」](#/read/cpp-game-server/scl-interserver))
+- **끝나지 않는 세계**: 채널이나 열린 세계에는 끝나는 때가 없습니다. 플레이어를 새 판의 채널로 옮기거나, 연결을 문지기 서버가 쥔 채 뒤의 서버를 바꾸고 상태를 넘겨줍니다. 넘겨주는 일은 저장하고 불러오는 길을 그대로 씁니다([「재접속」](#/read/cpp-game-server/sess-reconnect), [「캐시」](#/read/cpp-game-server/pers-cache))
+- **돌아갈 길**: 새 판에 문제가 있으면 옛 판으로 돌아갑니다. 새 판이 DB에 써 놓은 것을 옛 판이 읽을 수 있어야 돌아갈 수 있습니다. 돌아갈 수 없게 되는 걸음이 어디인지를 배포 전에 압니다
+- **데이터만 바꾸기**: 아이템의 수치나 행사 일정 같은 것은 서버를 바꾸지 않고 데이터만 새로 읽게 합니다. 가장 자주 하는 바꿈이 가장 가벼워야 합니다([「라이브 운영 도구」](#/read/cpp-game-server/gops-tools))
+
+<Note>
+배포는 운영에 넣기 전에 시험 환경에서 옛 판 위에 그대로 해 봅니다. 봇이 게임을 하고 있는 동안 바꾸고, 끊긴 게임과 못 연 게임을 셉니다. 두 판이 섞여 도는 구간에서 거래와 우편처럼 DB에 쓰는 일을 일부러 시킵니다. 돌아가는 것도 연습합니다. 한 번도 해 보지 않은 되돌리기는 정작 필요한 날에 되지 않습니다.
+</Note>
+
+## 정리
+
+- 서버를 한 대씩 물러나게 해서 하던 게임이 끝나면 바꾼다. 끊기는 게임이 없고, 값은 시간과 바꾸는 동안의 자리다
+- 바꾸는 동안 옛 판과 새 판이 함께 돈다. 클라이언트와의 짝, DB의 꼴, 서버끼리의 메시지가 두 판 모두에서 맞아야 한다
+- DB는 넓혔다가 좁히는 두 걸음으로 바꾸고, 돌아갈 길이 끊기는 자리를 배포 전에 알아 둔다
+
+## 참고 문서
+
+- [Agones: Fleet Updates(조금씩 바꾸기, 배정된 서버 건너뛰기, 옛 서버에 알리기, 두 무리로 먼저 내보내기)](https://agones.dev/site/docs/guides/fleet-updates/)

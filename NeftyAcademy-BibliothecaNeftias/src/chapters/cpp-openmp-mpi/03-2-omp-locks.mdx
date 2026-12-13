@@ -1,0 +1,121 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '락: 데이터 곁에 두는 락, 잠그고 푸는 일을 객체에 맡기기, 기다리지 않는 test, 중첩 락';
+export const terms = [];
+
+`critical`의 이름은 코드에 박혀 있습니다. 통이 여덟 개이고 통마다 따로 지키고 싶다면 이름 여덟 개를 적어야 하고, 통의 수가 실행 중에 정해지면 그것도 안 됩니다. OpenMP의 락은 값으로 들고 다니는 잠금입니다. 데이터 곁에 하나씩 두고, 고칠 데이터의 락만 잠급니다.
+
+```cpp flags=-fopenmp
+// 락: critical은 이름이 코드에 박혀 있다. 지킬 것이 데이터마다 다르면
+// 락을 데이터 곁에 두고 필요한 것만 잠근다.
+#include <omp.h>
+#include <print>
+#include <vector>
+
+// 예외가 나도 풀리도록 잠그고 푸는 일을 객체에 맡긴다
+class Hold {
+public:
+    explicit Hold(omp_lock_t& lock) : lock_(lock) { omp_set_lock(&lock_); }
+    ~Hold() { omp_unset_lock(&lock_); }
+    Hold(const Hold&) = delete;
+    Hold& operator=(const Hold&) = delete;
+private:
+    omp_lock_t& lock_;
+};
+
+struct Bucket {
+    omp_lock_t lock;
+    std::vector<int> items;
+};
+
+int main() {
+    omp_set_dynamic(0);
+    const int kBuckets = 8, kItems = 10'000;
+    std::vector<Bucket> buckets(kBuckets);
+    for (Bucket& b : buckets) omp_init_lock(&b.lock);
+
+    // 통 여덟 개에 락이 하나씩: 서로 다른 통에 넣는 스레드는 막지 않는다
+#pragma omp parallel for num_threads(4)
+    for (int i = 0; i < kItems; ++i) {
+        Bucket& b = buckets[i * 31 % kBuckets];
+        Hold hold(b.lock);
+        b.items.push_back(i);
+    }
+    int total = 0;
+    std::print("통마다 든 수:");
+    for (Bucket& b : buckets) {
+        std::print(" {}", b.items.size());
+        total += int(b.items.size());
+        omp_destroy_lock(&b.lock);
+    }
+    std::println("\n모두 {}개", total);
+
+    // test: 기다리지 않고 한 번 잡아 본다
+    omp_lock_t gate;
+    omp_init_lock(&gate);
+    omp_set_lock(&gate);
+    int got = -1;
+#pragma omp parallel num_threads(2)
+    if (omp_get_thread_num() == 1) got = omp_test_lock(&gate);
+    std::println("다른 스레드가 쥔 락을 test로 잡았나: {}", got ? "예" : "아니오");
+    omp_unset_lock(&gate);
+    bool again = omp_test_lock(&gate);
+    std::println("푼 뒤에 test로 잡았나: {}", again ? "예" : "아니오");
+    omp_unset_lock(&gate);
+    omp_destroy_lock(&gate);
+
+    // 중첩 락: 쥔 스레드가 다시 잡을 수 있고, 잡은 만큼 풀어야 한다
+    omp_nest_lock_t nest;
+    omp_init_nest_lock(&nest);
+    omp_set_nest_lock(&nest);
+    omp_set_nest_lock(&nest);
+    int depth = omp_test_nest_lock(&nest);       // 잡히면 새 깊이를 돌려준다
+    std::println("중첩 락의 깊이: {}", depth);
+    for (int i = 0; i < depth; ++i) omp_unset_nest_lock(&nest);
+    omp_destroy_nest_lock(&nest);
+}
+```
+
+```text
+통마다 든 수: 1250 1250 1250 1250 1250 1250 1250 1250
+모두 10000개
+다른 스레드가 쥔 락을 test로 잡았나: 아니오
+푼 뒤에 test로 잡았나: 예
+중첩 락의 깊이: 3
+```
+
+- **통마다 하나**: 서로 다른 통에 넣는 스레드는 서로를 기다리지 않습니다. 같은 통을 고르는 스레드끼리만 줄을 섭니다. `critical` 하나로 지켰다면 모두가 한 줄에 섭니다
+- **처음과 끝**: 락은 `omp_init_lock`으로 쓸 수 있게 만들고, 다 쓰면 `omp_destroy_lock`으로 치웁니다. 만들기 전이나 치운 뒤에 쓰면 안 됩니다
+- **객체에 맡기기**: `Hold`는 만들 때 잠그고 사라질 때 풉니다. 블록 안에서 예외가 나거나 `return`으로 빠져도 풀립니다. 푸는 일을 잊으면 다음 스레드가 영영 기다립니다
+- **test**: 기다리지 않고 한 번 잡아 봅니다. 다른 쪽이 쥐고 있으면 거짓을 돌려줍니다. 기다리는 동안 다른 일을 할 수 있을 때 씁니다
+- **중첩 락**: 쥔 쪽이 다시 잡을 수 있습니다. 두 번 잡은 뒤 `test`로 한 번 더 잡자 깊이 3을 돌려줬습니다. 잡은 만큼 풀어야 다른 쪽이 잡습니다
+- **std::mutex와**: 표준 C++의 뮤텍스와 `std::lock_guard`도 OpenMP 영역 안에서 쓸 수 있습니다. OpenMP의 락은 C로 된 코드나 OpenMP의 태스크와 함께 쓸 때 맞습니다
+
+## 문서가 말하는 것
+
+- **두 가지 락**: 명세는 단순 락과 중첩 락을 나눕니다. 중첩 락은 같은 태스크가 풀기 전에 여러 번 잡을 수 있고, 그만큼 풀어야 합니다. 단순 락은 이미 쥔 쪽이 다시 잡을 수 없습니다
+- **상태**: 락은 초기화 전, 풀림, 잠김의 세 상태입니다. 풀린 락을 잡으면 잠기고, 잡은 태스크가 주인이 됩니다
+- **주인만 푼다**: 주인만 풀 수 있고, 남이 쥔 락을 푸는 프로그램은 명세를 어긴 것입니다. 상태나 주인의 조건을 어기고 부르면 무슨 일이 일어날지 정해져 있지 않습니다
+- **test**: `omp_test_lock`은 기다리지 않습니다. 잡으면 참, 못 잡으면 거짓입니다. `omp_test_nest_lock`은 잡으면 새 깊이를, 못 잡으면 0을 돌려줍니다. 이미 쥔 단순 락을 `test`하는 일은 정해져 있지 않습니다
+
+## 정할 것
+
+- **락의 굵기**: 통마다 하나면 다툼이 적지만 락이 많아집니다. 통 여럿이 락 하나를 나눠 쓰게 하는 중간도 있습니다
+- **잡는 차례**: 락 둘을 잡는 코드가 있으면 늘 같은 차례로 잡습니다. 두 스레드가 반대 차례로 잡으면 서로를 영영 기다립니다([「교착 상태」](#/read/cpp-openmp-mpi/hdbg-deadlock))
+- **중첩 락은 아껴서**: 다시 잡을 수 있게 되면 어디서 잡혔는지 따라가기 어렵습니다. 대개는 잠근 채로 부르는 함수를 따로 두어 피할 수 있습니다
+- **락이 필요 없게**: 스레드마다 자기 통을 두고 끝에 합치면 락이 아예 없습니다. 넣는 차례가 상관없는 일이면 먼저 생각합니다([「reduction」](#/read/cpp-openmp-mpi/omp-reduction))
+
+<Note>
+`Hold hold(b.lock);` 줄을 지워 봅니다. 여러 스레드가 한 벡터에 넣다가 개수가 틀리거나 AddressSanitizer가 잘못된 메모리 접근을 짚습니다. 락을 하나만 두고 모든 통을 지키는 판과 통마다 두는 판의 시간을 바깥에서 재어 견줘 봅니다. 시간은 기계마다 다르므로 예제의 출력에는 넣지 않았습니다.
+</Note>
+
+## 정리
+
+- 락은 값이라서 데이터 곁에 여럿 둘 수 있다
+- 잠그고 푸는 일을 객체에 맡기면 예외가 나도 풀린다
+- 단순 락은 쥔 쪽도 다시 잡을 수 없고, 중첩 락은 잡은 만큼 풀어야 한다
+
+## 참고 문서
+
+- [OpenMP 5.1 명세: Lock Routines(두 가지 락, 상태, 주인)](https://www.openmp.org/spec-html/5.1/openmpse39.html)
+- [OpenMP 5.1 명세: omp_test_lock and omp_test_nest_lock(기다리지 않기, 돌려주는 값)](https://www.openmp.org/spec-html/5.1/openmpsu184.html)

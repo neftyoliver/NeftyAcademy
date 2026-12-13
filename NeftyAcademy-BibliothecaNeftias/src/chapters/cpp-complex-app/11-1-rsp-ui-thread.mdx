@@ -1,0 +1,148 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '한 스레드가 사건을 차례로 처리한다는 약속: 붙잡는 시간과 입력의 지연, 조각내기, 다른 스레드의 부탁';
+export const terms = ['PostTask', 'IsHungAppWindow'];
+
+데스크톱 프로그램의 창, 메뉴, 문서의 뷰는 스레드 하나가 맡습니다. 그 스레드는 큐에서 사건을 하나 꺼내 처리하고 다음 것을 꺼내는 일을 되풀이합니다. 이 구조에서 규칙 둘이 나옵니다. 그 스레드를 오래 붙잡으면 그동안 프로그램 전체가 멈춘 것처럼 보이고, 다른 스레드는 화면의 객체를 직접 만지지 못합니다. 앞의 것은 흉내 낸 시계로, 뒤의 것은 진짜 스레드로 봅니다.
+
+```cpp
+// UI 스레드의 규칙: 한 스레드가 사건을 차례로 처리하고, 다른 스레드는 부탁만 한다
+#include <algorithm>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <print>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+// 흉내 낸 시계로 도는 사건 루프. 50ms마다 키가 눌리고, 일은 큐의 차례대로 한다
+struct Task {
+    int cost;                        // 이 일이 UI 스레드를 붙잡는 시간(ms)
+    int pressed = -1;                // 키 입력이면 눌린 시각
+    int more = 0;                    // 조각낸 일이면 뒤에 남은 조각 수
+};
+struct Sim {
+    std::deque<Task> queue;
+    int clock = 0, next_key = 0, worst = 0;
+    void keys() {                    // 지금까지 눌린 키를 큐 뒤에 넣는다
+        for (; next_key <= clock && next_key < 500; next_key += 50)
+            queue.push_back({1, next_key});
+    }
+    void run() {
+        for (keys(); !queue.empty() || next_key < 500; keys()) {
+            if (queue.empty()) { clock = next_key; continue; }
+            Task t = queue.front();
+            queue.pop_front();
+            if (t.pressed >= 0) worst = std::max(worst, clock - t.pressed);
+            clock += t.cost;
+            if (t.more > 0)          // 다음 조각은 큐의 맨 뒤로 간다
+                queue.push_back({t.cost, -1, t.more - 1});
+        }
+    }
+};
+void measure(const char* how, Task job) {
+    Sim sim;
+    sim.queue.push_back(job);
+    sim.run();
+    std::println("{}: 키 입력이 가장 오래 기다린 시간 {}ms", how, sim.worst);
+}
+
+// 진짜 스레드: UI 객체는 주인 스레드에서만 만지고, 다른 스레드는 큐에 일을 넣는다
+struct Loop {
+    std::thread::id owner = std::this_thread::get_id();
+    std::mutex m;
+    std::deque<std::function<void()>> inbox;
+    void post(std::function<void()> task) {      // 어느 스레드에서 불러도 된다
+        std::scoped_lock lock(m);
+        inbox.push_back(std::move(task));
+    }
+    void check() const {                         // UI 객체의 함수마다 먼저 부른다
+        if (std::this_thread::get_id() != owner)
+            throw std::logic_error("UI 스레드가 아닌 곳에서 불렀다");
+    }
+    int drain() {                                // 주인 스레드가 큐를 비운다
+        std::deque<std::function<void()>> batch;
+        { std::scoped_lock lock(m); batch.swap(inbox); }
+        for (auto& task : batch) task();         // 잠금을 푼 채로 돌린다
+        return int(batch.size());
+    }
+};
+struct Label {
+    Loop& loop;
+    std::string text = "계산 중";
+    void set_text(std::string s) { loop.check(), text = std::move(s); }
+};
+
+int main() {
+    measure("300ms를 통째로", {300});
+    measure("10ms 조각 30개", {10, -1, 29});
+    measure("작업 스레드로 보내고 2ms짜리 반영만", {2});
+
+    Loop loop;
+    Label label{loop};
+    std::jthread worker([&] {
+        try {
+            label.set_text("끝");                // 작업 스레드가 직접 고치려 한다
+        } catch (const std::logic_error& e) {
+            std::string why = e.what();
+            loop.post([why] { std::println("거절: {}", why); });
+        }
+        loop.post([&] { label.set_text("끝"); });    // 옳은 길: 부탁한다
+    });
+    worker.join();
+    std::println("받기 전의 레이블: {}", label.text);
+    int handled = loop.drain();
+    std::println("큐의 일 {}개를 UI 스레드가 처리, 레이블: {}", handled,
+                 label.text);
+}
+```
+
+```text
+300ms를 통째로: 키 입력이 가장 오래 기다린 시간 300ms
+10ms 조각 30개: 키 입력이 가장 오래 기다린 시간 15ms
+작업 스레드로 보내고 2ms짜리 반영만: 키 입력이 가장 오래 기다린 시간 2ms
+받기 전의 레이블: 계산 중
+거절: UI 스레드가 아닌 곳에서 불렀다
+큐의 일 2개를 UI 스레드가 처리, 레이블: 끝
+```
+
+- **붙잡은 시간이 곧 입력의 지연이다**: 300ms짜리 일을 사건 하나 안에서 하면 그 사이에 눌린 키는 300ms를 기다립니다. 루프가 다음 사건을 꺼내지 못하기 때문입니다. 창을 다시 그리는 것도 사건이어서 화면도 그동안 멈춥니다
+- **조각내면 사이에 입력이 끼어든다**: 같은 일을 10ms 조각 서른 개로 나누고 조각마다 다음 조각을 큐의 맨 뒤에 넣었습니다. 기다림이 15ms로 줄었습니다. 일 전체가 끝나는 때는 늦어지지만 사용자는 그것을 느끼지 못합니다
+- **보내 버리면 반영만 남는다**: 계산을 작업 스레드로 보내면 UI 스레드가 하는 일은 결과를 화면에 옮기는 2ms뿐입니다. 조각내기는 문서를 UI 스레드에서만 만져도 되어 단순하고, 보내기는 코어를 더 쓰지만 문서를 두 스레드가 보게 됩니다([「백그라운드 작업과 취소」](#/read/cpp-complex-app/rsp-background))
+- **다른 스레드에서 만지면 거절한다**: 레이블의 함수는 맨 앞에서 주인 스레드인지를 봅니다. 작업 스레드가 직접 부르자 예외가 났습니다. 이 검사가 없으면 대부분 멀쩡히 돌다가 가끔 깨지는 프로그램이 됩니다
+- **부탁은 큐로 한다**: 다른 스레드가 할 수 있는 일은 `post`로 큐에 일을 넣는 것 하나입니다. 큐만 잠금으로 지키고, 꺼낸 일은 잠금을 푼 채로 돌립니다. 일이 큐에 들어간 때와 실제로 도는 때가 다르다는 것도 보입니다. 받기 전의 레이블은 아직 "계산 중"입니다
+
+## 실제 플랫폼의 문턱
+
+- **Windows**: 입력을 기다리는 중도 시작하는 중도 아닌 프로그램이 5초 동안 메시지를 꺼내 가지 않으면 응답하지 않는 것으로 칩니다. `IsHungAppWindow`가 그것을 묻는 함수입니다
+- **Android**: 메인 스레드가 오래 막히면 ANR이 됩니다. 키나 터치에 5초 안에 답하지 않는 것이 그 조건 가운데 하나이고, 앞에 떠 있는 앱이면 사용자에게 강제로 끝낼지를 묻는 창이 뜹니다. 문서가 꼽는 흔한 까닭은 메인 스레드에서 한 느린 입출력과 긴 계산, 다른 스레드가 쥔 잠금을 기다리는 것입니다
+- **사람의 문턱은 훨씬 낮다**: 5초는 운영체제가 끼어드는 선입니다. 사람은 0.1초 안에 답이 오면 바로 반응했다고 느끼고, 1초를 넘으면 기다린다고 느낍니다([「진행 표시」](#/read/cpp-complex-app/rsp-progress))
+- **Chromium**: 설계 문서의 규칙은 UI 스레드에서 비싼 계산이나 막히는 입출력을 하지 말라는 것입니다. 그런 일은 `PostTask`로 스레드 풀에 보내고, 끝나면 답이 처음 부탁한 쪽에서 돌게 합니다. 잠금으로 데이터를 나눠 쓰기보다 일을 주고받는 쪽을 권합니다
+- **Qt**: 다른 스레드에 사는 객체의 슬롯에 시그널을 보내면 Qt가 호출을 그 스레드의 큐에 넣어 줍니다. 예제의 `post`가 하는 일입니다([「스레드를 건너는 시그널」](#/read/cpp-qt/qthr-signals), [「이벤트 루프」](#/read/cpp-qt/obj-eventloop))
+
+## 정할 것
+
+- **무엇이 UI 스레드에 남는가**: 사건을 받아 명령으로 바꾸는 일, 문서를 고치는 일, 화면에 그릴 것을 정하는 일이 남습니다. 파일과 네트워크, 가져오기와 내보내기, 큰 그림의 필터, 맞춤법 검사처럼 얼마나 걸릴지 모르는 일은 내보냅니다
+- **문서는 누가 고치는가**: 고치는 쪽을 UI 스레드 하나로 두면 실행 취소와 뷰의 알림이 한 차례로 줄을 섭니다. 작업 스레드에는 그때의 판을 넘겨 읽게만 합니다([「불변 모델과 변경 추적」](#/read/cpp-complex-app/doc-immutable))
+- **조각의 크기**: 한 프레임이 16ms쯤이므로 조각은 그보다 충분히 짧게 잡습니다. 줄 수나 타일 수로 자르지 말고 시계를 보고 멈춥니다. 같은 천 줄이 문서에 따라 열 배씩 다르게 걸립니다
+- **큐에 넣은 일은 나중에 돈다**: 돌 때에는 넣을 때 본 객체가 없을 수 있습니다. 창이 닫혔거나 문서가 바뀌었을 수 있습니다. 일이 붙들 것을 약한 참조나 번호로 넘기고, 돌 때 다시 찾습니다
+- **플러그인도 같은 규칙을 따른다**: 플러그인이 자기 스레드에서 본체를 부르지 못하게 하고, 본체가 부탁을 받아 메인 스레드에서 다시 불러 주는 함수를 약속에 넣습니다([「ABI가 안정된 인터페이스」](#/read/cpp-complex-app/plg-abi))
+- **기다리는 호출을 UI 스레드에서 하지 않는다**: 작업 스레드가 끝나기를 UI 스레드가 기다리면 내보낸 보람이 없고, 그 작업이 UI 스레드에 부탁을 넣고 답을 기다리는 중이라면 둘 다 영원히 멈춥니다
+
+<Note>
+개발하는 빌드에서는 UI 스레드가 사건 하나에 쓴 시간을 재서 문턱(이를테면 50ms)을 넘으면 그때의 호출 스택을 적게 합니다. 멈춤은 사용자의 큰 문서에서만 일어나고 개발자의 작은 문서에서는 보이지 않으므로, 재지 않으면 모릅니다. 주인 스레드 검사는 배포하는 빌드에도 남겨 둘 만합니다. 가끔 깨지는 문서보다 바로 드러나는 오류가 낫습니다.
+</Note>
+
+## 정리
+
+- UI 스레드는 사건을 하나씩 차례로 처리한다. 사건 하나가 붙잡은 시간만큼 입력과 그리기가 밀린다
+- 오래 걸리는 일은 짧은 조각으로 나눠 큐의 뒤에 다시 넣거나 작업 스레드로 보낸다. 화면의 객체는 주인 스레드만 만지고, 다른 스레드는 큐에 부탁을 넣는다
+- 큐에 넣은 일은 나중에 돈다. 그때 대상이 아직 있는지 다시 확인하고, UI 스레드에서 다른 스레드를 기다리지 않는다
+
+## 참고 문서
+
+- [Chromium: Threading and Tasks(UI 스레드에서 하지 말 것, 스레드 풀에 보내고 답을 돌려받기, 잠금보다 일 주고받기)](https://chromium.googlesource.com/chromium/src/+/main/docs/threading_and_tasks.md)
+- [Microsoft Learn: IsHungAppWindow(응답하지 않는다고 치는 조건과 5초)](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-ishungappwindow)
+- [Android 개발자 문서: ANRs(ANR이 되는 조건, 흔한 까닭, 메인 스레드에서 하지 말 것)](https://developer.android.com/topic/performance/vitals/anr)
+- [Nielsen Norman Group: Response Times: The 3 Important Limits(0.1초, 1초, 10초)](https://www.nngroup.com/articles/response-times-3-important-limits/)

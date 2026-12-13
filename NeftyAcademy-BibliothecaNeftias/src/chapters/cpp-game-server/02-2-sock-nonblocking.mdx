@@ -1,0 +1,138 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '막지 않는 소켓: 올 것이 없으면 바로 돌아오기, 다 못 보낸 것을 담는 보내기 큐, 느린 상대를 끊는 한도';
+export const terms = ['O_NONBLOCK', 'EWOULDBLOCK'];
+
+소켓의 받기는 올 것이 없으면 올 때까지 기다리고, 보내기는 자리가 없으면 자리가 날 때까지 기다립니다. 연결 하나에 스레드 하나를 붙이면 그래도 됩니다. 게임 서버는 틱마다 모든 연결을 돌아봐야 하는데, 한 사람이 조용하다고 틱 전체가 멈출 수는 없습니다. 그래서 소켓을 막지 않는 방식으로 바꿉니다. 그러면 기다리던 일이 모두 프로그램의 몫이 됩니다. 받기는 쉽고 보내기에 일이 생깁니다.
+
+```cpp
+// 막지 않는 소켓: 올 것이 없으면 바로 돌아오고, 다 못 보낸 것은 내가 지닌다
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <print>
+#include <string>
+
+void unblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
+bool would_block() { return errno == EAGAIN || errno == EWOULDBLOCK; }
+
+struct Connection {
+    static constexpr std::size_t kLimit = 1'000'000;
+    int fd;
+    std::string outbox;                          // 커널이 아직 받아 주지 않은 것
+    bool dropped = false;
+    int blocked = 0;                             // 다 못 보내고 돌아온 횟수
+    explicit Connection(int fd) : fd(fd) {}
+
+    void post(const std::string& message) {
+        if (dropped) return;
+        outbox += message;
+        flush();
+        if (outbox.size() > kLimit) dropped = true;   // 너무 느린 상대는 끊는다
+    }
+    void flush() {
+        while (!outbox.empty()) {
+            ssize_t n = send(fd, outbox.data(), outbox.size(), 0);
+            if (n > 0) {
+                outbox.erase(0, std::size_t(n)); // 일부만 나갈 수도 있다
+            } else {
+                if (would_block()) ++blocked;
+                else dropped = true;
+                return;
+            }
+        }
+    }
+};
+std::size_t drain(int fd) {                      // 지금 와 있는 것을 다 읽는다
+    char buf[65536];
+    std::size_t total = 0;
+    for (ssize_t n; (n = recv(fd, buf, sizeof buf, 0)) > 0;)
+        total += std::size_t(n);
+    return total;
+}
+const char* yes(bool b) { return b ? "예" : "아니오"; }
+
+int main() {
+    int fds[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+    int server = fds[0], client = fds[1];
+    unblock(server), unblock(client);
+
+    for (int tick = 1; tick <= 3; ++tick) {      // 서버의 틱 루프
+        if (tick == 3) send(client, "MOVE", 4, 0);
+        char buf[64];
+        ssize_t n = recv(server, buf, sizeof buf, 0);
+        if (n > 0) std::println("틱 {}: {}바이트를 받음", tick, n);
+        else if (would_block())
+            std::println("틱 {}: 온 것이 없어 바로 돌아옴", tick);
+    }
+
+    const std::string snapshot(64'000, 's');
+    Connection slow(server);                     // 상대가 읽지 않는데 계속 보낸다
+    for (int i = 0; i < 100; ++i) slow.post(snapshot);
+    std::println("읽지 않는 상대: 막힌 적 {}, 쌓인 것이 한도를 넘어 끊음 {}",
+                 yes(slow.blocked > 0), yes(slow.dropped));
+    drain(client);
+
+    Connection steady(server);                   // 이번에는 상대가 읽어 간다
+    std::size_t received = 0;
+    for (int i = 0; i < 100; ++i) {
+        steady.post(snapshot);
+        while (!steady.outbox.empty()) {         // 읽어 간 만큼 자리가 난다
+            received += drain(client);
+            steady.flush();
+        }
+    }
+    received += drain(client);
+    std::println("읽는 상대: 막힌 적 {}, 끊음 {}, 6400000바이트 가운데 닿은 것 {}",
+                 yes(steady.blocked > 0), yes(steady.dropped), received);
+    close(server), close(client);
+}
+```
+
+```text
+틱 1: 온 것이 없어 바로 돌아옴
+틱 2: 온 것이 없어 바로 돌아옴
+틱 3: 4바이트를 받음
+읽지 않는 상대: 막힌 적 예, 쌓인 것이 한도를 넘어 끊음 예
+읽는 상대: 막힌 적 예, 끊음 아니오, 6400000바이트 가운데 닿은 것 6400000
+```
+
+- **올 것이 없으면 바로 돌아온다**: 틱 1과 2에서 받기는 기다리지 않고 돌아왔고, 서버는 그 틱의 일을 이어 갈 수 있습니다. 온 것이 없다는 것은 오류가 아니라 흔한 경우입니다
+- **보내기는 다 나가지 않을 수 있다**: 상대가 읽지 않으면 운영체제의 버퍼가 차고, 보내기는 일부만 받아들이거나 아무것도 받지 않고 돌아옵니다. 남은 바이트는 사라지지 않게 `outbox`에 지니고 있다가 다시 보냅니다
+- **느린 상대에게는 한도를 둔다**: 읽지 않는 상대에게 스냅샷 100개를 보내자 쌓인 것이 한도를 넘어 끊었습니다. 한도가 없으면 느린 클라이언트 하나가 서버의 메모리를 다 가져갑니다
+- **읽는 상대에게는 다 닿는다**: 같은 양을 보냈고 도중에 막힌 적도 있었지만, 상대가 읽어 간 만큼 다시 보내어 640만 바이트가 모두 닿았습니다
+- **얼마나 들어가는지는 가정하지 않는다**: 버퍼의 크기는 운영체제와 설정마다 다릅니다. 그래서 출력에도 몇 개째에서 막혔는지를 적지 않았습니다
+
+## 문서가 말하는 것
+
+- **막지 않는 방식**: socket(7)은 `O_NONBLOCK`을 세우면 막혔을 연산이 `EAGAIN`으로 실패한다고 적습니다. 연결을 거는 일도 끝나기 전에 돌아옵니다
+- **보내기가 실패하는 때**: send(2)는 메시지가 보내기 버퍼에 들어가지 않을 때 보통은 막히고, 막지 않는 방식에서는 `EAGAIN`이나 `EWOULDBLOCK`으로 실패한다고 적습니다. 두 값을 모두 확인합니다
+- **버퍼의 크기**: `SO_SNDBUF`와 `SO_RCVBUF`로 버퍼의 한도를 정합니다. 리눅스는 준 값을 두 배로 잡습니다
+- **끊긴 상대에게 쓰기**: 닫힌 연결에 쓰면 `SIGPIPE`가 오고 그대로 두면 프로세스가 죽습니다. `MSG_NOSIGNAL`을 주면 신호 없이 `EPIPE`만 돌아옵니다
+- **자리가 났을 때**: 같은 문서의 표는 보낼 자리가 생기면 `POLLOUT`으로 알려 준다고 적습니다
+
+## 정할 것
+
+- **언제 다시 보내나**: 이 예제는 상대가 읽은 바로 뒤에 다시 보냈습니다. 실제 서버는 운영체제가 자리가 났다고 알려 줄 때 보냅니다. 그 알림은 보낼 것이 쌓여 있을 때에만 청합니다([「epoll, IOCP, io_uring」](#/read/cpp-game-server/sock-multiplex))
+- **한도를 넘으면 무엇을 하나**: 끊는 것이 가장 단순합니다. 상태를 보내는 서버라면 쌓인 낡은 스냅샷을 버리고 가장 새것만 남기는 길도 있습니다. 채팅처럼 빠지면 안 되는 것은 버릴 수 없습니다([「스냅샷과 델타」](#/read/cpp-game-server/sim-snapshot))
+- **받는 쪽의 한도**: 받은 바이트를 메시지가 될 때까지 모아 두는 버퍼에도 한도를 둡니다. 길이를 크게 속인 메시지 하나가 메모리를 잡지 못하게 합니다([「패킷 나누기」](#/read/cpp-game-server/proto-framing))
+- **한 틱에 얼마나 읽나**: 한 연결에서 끝까지 읽으면 말이 많은 클라이언트 하나가 틱을 차지합니다. 연결마다 한 틱에 읽는 양을 정합니다([「패킷 검증」](#/read/cpp-game-server/gsec-validate))
+- **UDP에서는**: 받기는 같습니다. 보내기는 연결마다 쌓아 두지 않습니다. 못 나간 꾸러미는 잃은 것으로 치고, 다시 보낼지는 그 위의 층이 정합니다([「믿을 수 있는 UDP」](#/read/cpp-game-server/proto-reliable))
+
+<Note>
+보내기 큐의 버그는 빠른 망에서는 드러나지 않습니다. 시험에서는 상대가 일부러 읽지 않게 하거나 아주 천천히 읽게 합니다. 그 상태에서 서버의 메모리가 한도에서 멈추는지, 느린 연결 하나가 다른 연결의 틱을 늦추지 않는지를 봅니다. 운영체제의 버퍼를 작게 잡아 두면 같은 상황이 더 빨리 옵니다.
+</Note>
+
+## 정리
+
+- 막지 않는 소켓에서 받기는 올 것이 없으면 바로 돌아오고, 보내기는 일부만 나가거나 하나도 나가지 않을 수 있다
+- 못 나간 바이트는 연결마다의 보내기 큐에 지니고 있다가 자리가 나면 보낸다
+- 보내기 큐와 받기 버퍼에는 한도를 둔다. 한도를 넘는 상대는 끊거나 낡은 것을 버린다
+
+## 참고 문서
+
+- [socket(7)(O_NONBLOCK, 버퍼 크기 옵션, POLLOUT, SIGPIPE)](https://man7.org/linux/man-pages/man7/socket.7.html)
+- [send(2)(버퍼에 들어가지 않을 때의 동작, MSG_NOSIGNAL)](https://man7.org/linux/man-pages/man2/send.2.html)

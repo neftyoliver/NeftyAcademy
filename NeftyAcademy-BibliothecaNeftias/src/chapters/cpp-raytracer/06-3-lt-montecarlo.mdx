@@ -1,0 +1,167 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '몬테카를로 적분: 아무 데나 잰 값의 평균, 스스로 재는 오차, 표본 네 배에 오차 절반, 차원';
+export const terms = [];
+
+렌더링 방정식의 적분은 손으로 풀 수 없습니다. 대신 아무 데나 찍어서 잰 값의 평균으로 어림합니다. 이 방법은 느리게 다가가지만, 변수가 몇 개든 같은 빠르기로 다가갑니다. 얼마나 믿을 수 있는지도 같은 표본에서 함께 구할 수 있습니다.
+
+```cpp
+// 몬테카를로 적분: 넓이나 평균을 구하기 어려운 식은 아무 데나 찍어 본 값의
+// 평균으로 어림한다. 얼마나 믿을 수 있는지도 같은 표본에서 함께 구한다.
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+
+// 0과 1 사이에서 적분하면 1이 되는 함수 하나
+double bump(double x) { return kPi / 2 * std::sin(kPi * x); }
+// 변수 여러 개의 함수: bump를 차원마다 곱한 것. 적분은 몇 차원이든 1이다
+double product(const double* x, int dims) {
+    double value = 1;
+    for (int d = 0; d < dims; ++d) value *= bump(x[d]);
+    return value;
+}
+
+struct Estimate { double mean, error; };         // 어림과, 그 어림의 표준오차
+Estimate integrate(int dims, int n, Rng& rng) {
+    double sum = 0, squares = 0, x[8];
+    for (int i = 0; i < n; ++i) {
+        for (int d = 0; d < dims; ++d) x[d] = rng.uniform();
+        double f = product(x, dims);
+        sum += f, squares += f * f;
+    }
+    double mean = sum / n, variance = (squares - sum * mean) / (n - 1);
+    return {mean, std::sqrt(variance / n)};
+}
+
+// 격자의 칸 가운데마다 값을 재는 옛 방법. 차원마다 side칸이면 side^dims번 잰다
+double grid(int dims, int side) {
+    long total = 1;
+    for (int d = 0; d < dims; ++d) total *= side;
+    double sum = 0, x[8];
+    for (long i = 0; i < total; ++i) {
+        long rest = i;
+        for (int d = 0; d < dims; ++d, rest /= side)
+            x[d] = (double(rest % side) + 0.5) / side;
+        sum += product(x, dims);
+    }
+    return sum / double(total);
+}
+
+int main() {
+    Rng rng(4);
+    std::println("1차원, 답은 1");
+    std::println("  표본       어림     스스로 잰 오차   실제 오차");
+    for (int n : {16, 256, 4096, 65536, 1048576}) {
+        Estimate e = integrate(1, n, rng);
+        std::println("  {:>7}   {:.4f}      {:.4f}        {:.4f}", n, e.mean,
+                     e.error, std::abs(e.mean - 1));
+    }
+
+    std::println("표본 수와 오차 (1차원, 2000번 되풀이)");
+    double previous = 0;
+    for (int n : {16, 64, 256, 1024}) {
+        double squares = 0;
+        for (int trial = 0; trial < 2000; ++trial) {
+            double miss = integrate(1, n, rng).mean - 1;
+            squares += miss * miss;
+        }
+        double rms = std::sqrt(squares / 2000);
+        std::print("  {:>4}개: {:.4f}", n, rms);
+        if (previous > 0) std::print("  (앞의 {:.2f}배)", rms / previous);
+        std::println("");
+        previous = rms;
+    }
+
+    std::println("차원을 늘리면 (값을 4096번 잴 때의 오차)");
+    std::println("  차원   격자          아무 데나");
+    for (int dims : {1, 2, 3, 6}) {
+        int side = dims == 1 ? 4096 : dims == 2 ? 64 : dims == 3 ? 16 : 4;
+        double squares = 0;
+        for (int trial = 0; trial < 200; ++trial) {
+            double miss = integrate(dims, 4096, rng).mean - 1;
+            squares += miss * miss;
+        }
+        std::println("  {}      {:.6f}      {:.6f}", dims,
+                     std::abs(grid(dims, side) - 1), std::sqrt(squares / 200));
+    }
+}
+```
+
+```text
+1차원, 답은 1
+  표본       어림     스스로 잰 오차   실제 오차
+       16   0.9482      0.1414        0.0518
+      256   0.9608      0.0309        0.0392
+     4096   0.9979      0.0076        0.0021
+    65536   1.0006      0.0019        0.0006
+  1048576   0.9997      0.0005        0.0003
+표본 수와 오차 (1차원, 2000번 되풀이)
+    16개: 0.1177
+    64개: 0.0598  (앞의 0.51배)
+   256개: 0.0306  (앞의 0.51배)
+  1024개: 0.0150  (앞의 0.49배)
+차원을 늘리면 (값을 4096번 잴 때의 오차)
+  차원   격자          아무 데나
+  1      0.000000      0.007805
+  2      0.000201      0.011476
+  3      0.004832      0.015151
+  6      0.167673      0.022385
+```
+
+- **어림**: `integrate`는 0과 1 사이에서 아무 점이나 뽑아 함수의 값을 재고 평균합니다. 고르게 뽑지 않을 때는 값을 뽑힐 밀도로 나눈 뒤에 평균합니다([「난반사」](#/read/cpp-raytracer/mat-diffuse))
+- **스스로 재는 오차**: 같은 표본에서 값들이 퍼진 정도를 구하고, 표본 수의 제곱근으로 나누면 어림이 얼마나 틀릴지의 눈금이 나옵니다. 출력에서 실제 오차가 이 눈금과 같은 크기입니다
+- **네 배에 절반**: 표본을 네 배로 늘릴 때마다 오차가 0.51배, 0.51배, 0.49배가 됩니다. 오차를 10분의 1로 줄이려면 표본이 100배 필요합니다
+- **격자와 견주면**: 격자의 칸 가운데마다 재는 방법은 1차원에서 4096번으로 여섯 자리까지 맞습니다. 6차원에서는 같은 4096번이 차원마다 4칸뿐이어서 0.168 틀립니다. 아무 데나 찍는 쪽은 6차원에서도 0.022입니다
+- **렌더러의 차원**: 경로 하나는 픽셀 안의 자리에 둘, 되튈 때마다 방향에 둘을 씁니다. 렌즈와 시각이 더해지고, 다섯 번 되튀면 차원이 열을 훌쩍 넘습니다. 격자를 짤 수 없는 넓이입니다
+- **잡음**: 이 오차가 픽셀마다 따로 나타나서 그림에서는 얼룩으로 보입니다
+
+## 실제 렌더러에서는
+
+- **어림의 식**: 물리 기반 렌더링 책이 주는 식도 같습니다. 값을 그 표본이 뽑힐 밀도로 나눈 것의 평균입니다. 밀도는 함수가 0이 아닌 모든 곳에서 0이 아니어야 합니다
+- **차원**: 그 책은 표본 수를 차원과 상관없이 고를 수 있다는 점을 장점으로 듭니다. 정해진 자리에서 재는 방법은 필요한 표본이 차원에 따라 지수로 늡니다
+- **다가가는 빠르기**: 분산은 표본 수에 반비례해 줄고, 그래서 오차는 표본 수의 제곱근에 반비례해 줍니다
+- **효율**: 그 책은 어림 방법의 효율을 분산과 걸린 시간의 곱의 역수로 정의합니다. 분산이 절반이어도 시간이 세 배면 손해입니다
+- **치우침**: 어림의 기댓값이 참값과 다르면 치우친 것입니다. 그 책은 치우친 방법도 쓸모가 있을 수 있다고 적고, 자기 렌더러의 어림은 대부분 치우치지 않았다고 밝힙니다
+- **스스로 잰 오차의 한계**: 표본에서 구한 분산은 그 자체가 흔들립니다. 드물게 나오는 큰 값이 아직 안 나왔다면 분산을 낮게 어림한다고 그 책은 주의를 줍니다
+- **칸 나누기**: 그 책에 따르면 영역을 칸으로 나눠 칸마다 뽑는 방법은 분산을 늘리는 일이 없습니다([「픽셀 하나에 표본 여럿」](#/read/cpp-raytracer/cam-samples))
+
+## 정할 것
+
+- **표본 수**: 바라는 오차에서 거꾸로 셈합니다. 스스로 잰 오차가 절반이 되려면 네 배를 더 쏘아야 합니다
+- **분산을 줄이는 길**: 표본을 늘리는 것 말고, 값이 큰 곳을 더 자주 뽑는 방법이 있습니다([「중요도 샘플링」](#/read/cpp-raytracer/smp-importance)). 표본이 고르게 퍼지게 뽑는 방법도 있습니다([「난수와 저불일치 수열」](#/read/cpp-raytracer/smp-sequence))
+- **픽셀마다의 오차**: 픽셀마다 분산을 모아 두면 잡음이 많은 곳에만 더 쏠 수 있습니다([「분산과 수렴」](#/read/cpp-raytracer/dn-variance))
+- **치우침을 받아들일지**: 이웃 픽셀을 섞어 잡음을 줄이면 그림이 빨리 깨끗해지지만 치우칩니다([「보조 버퍼와 필터」](#/read/cpp-raytracer/dn-filter))
+
+<Note>
+답을 아는 적분으로 확인합니다. 표본을 네 배로 늘렸을 때 오차가 절반쯤이 되는지, 여러 번 되풀이한 어림의 대부분이 스스로 잰 오차의 두 배 안에 드는지 봅니다. 평균은 맞는데 오차가 줄지 않으면 난수가 되풀이되고 있는 것입니다. 표본을 아무리 늘려도 평균이 답에서 비켜 있으면 밀도로 나누는 일이 틀린 것입니다.
+</Note>
+
+## 정리
+
+- 적분은 아무 데나 뽑은 점에서 잰 값을 밀도로 나눠 평균한 것으로 어림한다
+- 오차는 표본 수의 제곱근에 반비례한다. 표본 네 배에 오차가 절반이다
+- 이 빠르기는 차원과 상관없다. 변수가 많은 렌더링에서 격자 대신 쓰는 까닭이다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Monte Carlo: Basics(어림의 식, 다가가는 빠르기, 효율, 치우침)](https://pbr-book.org/4ed/Monte_Carlo_Integration/Monte_Carlo_Basics.html)
+- [Physically Based Rendering 4판: Improving Efficiency(칸 나누기)](https://pbr-book.org/4ed/Monte_Carlo_Integration/Improving_Efficiency.html)

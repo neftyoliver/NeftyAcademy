@@ -1,0 +1,185 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '구문 트리 낮추기: for를 while로, 복합 대입을 대입으로, 한 번만 셈할 것은 임시 변수에';
+export const terms = [];
+
+쓰기 편하라고 둔 문법은 뜻이 새롭지 않습니다. 더 기본이 되는 문법으로 풀어 쓸 수 있습니다. 그것을 나무에서 미리 해 두면 뒤 단계가 알아야 할 노드의 종류가 줄어듭니다. 예제는 네 가지를 풀어 쓰고, 앞뒤의 나무를 코드의 꼴로 찍습니다.
+
+```cpp
+// 구문 트리 낮추기: 편하라고 둔 문법을 더 적은 종류의 노드로 풀어 쓴다.
+// 뒤 단계는 풀어 쓴 나무만 보므로, 알아야 할 노드의 종류가 줄어든다.
+#include <memory>
+#include <print>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Node {
+    std::string kind, text;                      // kind: 노드의 종류
+    std::vector<std::shared_ptr<Node>> kids;
+};
+using Ptr = std::shared_ptr<Node>;
+Ptr N(std::string kind, std::string text = "", std::vector<Ptr> kids = {}) {
+    return std::make_shared<Node>(std::move(kind), std::move(text),
+                                  std::move(kids));
+}
+
+int g_temps = 0;
+Ptr temp() { return N("name", "_t" + std::to_string(g_temps++)); }
+bool simple(const Ptr& n) { return n->kind == "name" || n->kind == "number"; }
+
+Ptr lower(const Ptr& n) {
+    std::vector<Ptr> k;
+    for (const Ptr& kid : n->kids) k.push_back(lower(kid));  // 자식부터 낮춘다
+
+    if (n->kind == "for") {                      // for i in a..b { body }
+        Ptr i = N("name", n->text), end = temp();
+        Ptr step = N("assign", "", {i, N("binary", "+", {i, N("number", "1")})});
+        Ptr body = N("block", "", {k[2], step});
+        return N("block", "",
+                 {N("let", i->text, {k[0]}), N("let", end->text, {k[1]}),
+                  N("while", "", {N("binary", "<", {i, end}), body})});
+    }
+    if (n->kind == "compound") {                 // target op= value
+        Ptr target = k[0];
+        std::vector<Ptr> before;
+        if (target->kind == "index" && !simple(target->kids[1])) {
+            Ptr t = temp();                      // 첨자 식은 한 번만 셈해야 한다
+            before.push_back(N("let", t->text, {target->kids[1]}));
+            target = N("index", "", {target->kids[0], t});
+        }
+        Ptr sum = N("binary", n->text, {target, k[1]});
+        before.push_back(N("assign", "", {target, sum}));
+        return before.size() == 1 ? before[0] : N("block", "", before);
+    }
+    if (n->kind == "and")                        // a && b: a가 거짓이면 b는 안 본다
+        return N("if", "", {k[0], k[1], N("name", "false")});
+    if (n->kind == "negate")                     // -a
+        return N("binary", "-", {N("number", "0"), k[0]});
+    return N(n->kind, n->text, k);
+}
+
+std::string show(const Ptr& n, int depth = 0) {
+    std::string pad(std::size_t(depth) * 2, ' ');
+    auto kid = [&](std::size_t i) { return show(n->kids[i]); };
+    const std::string& k = n->kind;
+    if (k == "name" || k == "number") return n->text;
+    if (k == "binary") return "(" + kid(0) + " " + n->text + " " + kid(1) + ")";
+    if (k == "and") return "(" + kid(0) + " && " + kid(1) + ")";
+    if (k == "negate") return "-" + kid(0);
+    if (k == "call") return n->text + "()";
+    if (k == "index") return kid(0) + "[" + kid(1) + "]";
+    if (k == "if")
+        return "if " + kid(0) + " { " + kid(1) + " } else { " + kid(2) + " }";
+    if (k == "let") return pad + "let " + n->text + " = " + kid(0) + ";\n";
+    if (k == "assign") return pad + kid(0) + " = " + kid(1) + ";\n";
+    if (k == "compound")
+        return pad + kid(0) + " " + n->text + "= " + kid(1) + ";\n";
+    std::string head;
+    if (k == "while") head = "while " + kid(0) + " ";
+    if (k == "for") head = "for " + n->text + " in " + kid(0) + ".." + kid(1) + " ";
+    const Ptr& body = k == "block" ? n : n->kids.back();
+    std::string out = pad + head + "{\n";
+    for (const Ptr& s : body->kids) out += show(s, depth + 1);
+    return out + pad + "}\n";
+}
+
+void kinds(const Ptr& n, std::set<std::string>& out) {
+    out.insert(n->kind);
+    for (const Ptr& kid : n->kids) kinds(kid, out);
+}
+
+int main() {
+    auto name = [](const char* s) { return N("name", s); };
+    Ptr total = name("total"), v = name("v"), i = name("i");
+    Ptr program = N("block", "", {
+        N("for", "i", {N("number", "0"), name("n"), N("block", "", {
+            N("compound", "+", {total, N("index", "", {v, i})}),
+        })}),
+        N("compound", "+",
+          {N("index", "", {v, N("call", "next")}), N("number", "1")}),
+        N("assign", "",
+          {name("ok"), N("and", "", {name("ready"), N("call", "check")})}),
+        N("assign", "", {name("d"), N("negate", "", {total})}),
+    });
+    Ptr lowered = lower(program);
+    std::set<std::string> before, after;
+    kinds(program, before);
+    kinds(lowered, after);
+    std::print("-- 쓴 그대로\n{}-- 낮춘 뒤\n{}", show(program), show(lowered));
+    std::print("-- 사라진 노드 종류:");
+    for (const std::string& kind : before)
+        if (!after.contains(kind)) std::print(" {}", kind);
+    std::println("");
+}
+```
+
+```text
+-- 쓴 그대로
+{
+  for i in 0..n {
+    total += v[i];
+  }
+  v[next()] += 1;
+  ok = (ready && check());
+  d = -total;
+}
+-- 낮춘 뒤
+{
+  {
+    let i = 0;
+    let _t0 = n;
+    while (i < _t0) {
+      {
+        total = (total + v[i]);
+      }
+      i = (i + 1);
+    }
+  }
+  {
+    let _t1 = next();
+    v[_t1] = (v[_t1] + 1);
+  }
+  ok = if ready { check() } else { false };
+  d = (0 - total);
+}
+-- 사라진 노드 종류: and compound for negate
+```
+
+- **for는 while로**: 변수를 만들고, 조건을 보고, 몸통 끝에서 1을 더합니다. 끝 값은 임시 변수에 한 번 담습니다. 조건에 그대로 두면 돌 때마다 다시 셈합니다
+- **복합 대입은 대입과 연산으로**: `total += v[i]`는 `total`에 `total + v[i]`를 넣는 것으로 풉니다
+- **한 번만 셈할 것은 임시 변수에**: `v[next()] += 1`을 같은 식으로 풀면 `next`가 두 번 불립니다. 첨자를 임시 변수에 먼저 담고 그 변수를 두 번 씁니다
+- **&&는 if로**: 왼쪽이 거짓이면 오른쪽을 보지 않는다는 규칙이 `if`의 꼴에 그대로 담깁니다. `check`는 `ready`가 참일 때에만 불립니다
+- **자식부터 낮춘다**: `for` 안에 있던 복합 대입도 함께 풀렸습니다
+- **종류 넷이 사라진다**: 낮춘 나무에는 `for`, 복합 대입, `&&`, 앞에 붙는 빼기가 없습니다. 이 뒤의 단계는 그 넷을 다루는 코드를 쓰지 않아도 됩니다
+
+## 실제 컴파일러에서는
+
+- **낮춘 나무를 따로 둔다**: rustc의 주된 중간 표현 하나는 구문 트리를 컴파일러가 다루기 좋게 바꾼 것입니다. 파싱, 매크로 펴기, 이름 찾기가 끝난 뒤에 만듭니다. 겉 문법에 가깝지만 몇 가지 식은 풀려 있습니다. `for` 루프는 `loop`으로 바뀌어 거기에는 나타나지 않습니다
+- **명세에 적힌 풀어 쓰기**: Rust의 문서는 `for`가 무엇과 같은지를 코드로 적어 둡니다. 반복자를 만들고, `loop` 안에서 다음 값을 꺼내 `match`로 가르는 꼴입니다. 거기 쓰인 표준 라이브러리의 이름은 지금 스코프에서 다른 것을 가리키더라도 늘 표준 라이브러리의 것이고, 설명에 쓴 변수의 이름은 사용자가 부를 수 없는 것이라고 덧붙입니다
+- **복합 대입은 똑같지 않다**: 파이썬의 문서는 `x += 1`을 `x = x + 1`로 고쳐 쓰면 비슷하지만 똑같지는 않다고 적습니다. `x`는 한 번만 셈합니다. `a[i] += f(x)`에서는 `a[i]`를 먼저 찾고, `f(x)`를 셈해 더한 뒤 `a[i]`에 다시 씁니다
+- **낮춘 꼴을 찍어 보는 옵션**: rustc에는 낮춘 나무를 원문에 가까운 꼴로, 또는 나무의 꼴로 찍는 옵션이 있습니다
+
+## 정할 것
+
+- **타입 검사의 앞인지 뒤인지**: 앞에서 낮추면 검사기가 작아집니다. 그 대신 오류 메시지가 사용자가 쓰지 않은 코드를 두고 나올 수 있습니다. 이 책은 검사한 뒤에 낮춥니다
+- **임시 변수의 이름**: 예제는 밑줄로 시작하는 이름을 만듭니다. 사용자가 같은 이름을 쓰면 겹칩니다. 이름이 아닌 칸 번호를 바로 주면 겹칠 일이 없습니다([「이름과 스코프」](#/read/cpp-lang-impl/sem-scope))
+- **만들어 낸 노드의 자리**: 풀어 쓴 노드에 원래 노드의 원문 범위를 물려줍니다. 그래야 디버거가 줄을 찾습니다([「디버그 정보」](#/read/cpp-lang-impl/tool-debuginfo))
+- **같다고 믿은 것이 같은지**: `-a`와 `0 - a`는 정수에서는 같습니다. 실수를 넣으면 0의 부호 때문에 달라집니다
+- **낮추지 않을 것**: 뒷단이 직접 더 잘 다룰 수 있는 것은 그대로 둡니다. `&&`는 값이 아닌 분기로 바로 옮기는 편이 나은 코드가 됩니다([「세 주소 코드와 기본 블록」](#/read/cpp-lang-impl/ir-design))
+
+<Note>
+낮추기 전의 나무와 뒤의 나무를 같은 인터프리터로 돌려 답을 견줍니다([「만들 언어와 범위」](#/read/cpp-lang-impl/cc-language)). 한 번만 셈해야 하는 곳은 불린 횟수를 세는 함수를 넣어 확인합니다. `next`가 부를 때마다 다른 값을 내게 하면 두 번 불렸을 때 답이 달라집니다. 낮춘 나무를 찍은 글도 기대한 글과 견줍니다.
+</Note>
+
+## 정리
+
+- 편하라고 둔 문법을 기본이 되는 노드로 풀어 쓰면 뒤 단계가 다룰 노드의 종류가 줄어든다
+- 원래 한 번 셈하던 것은 풀어 쓴 뒤에도 한 번만 셈해야 한다. 임시 변수에 담는다
+- 낮추기 전과 뒤의 나무는 같은 답을 내야 한다. 인터프리터로 견준다
+
+## 참고 문서
+
+- [Rust Compiler Development Guide: The HIR(낮춘 나무, 찍어 보는 옵션)](https://rustc-dev-guide.rust-lang.org/hir.html)
+- [The Rust Reference: Loops(for를 풀어 쓴 꼴)](https://doc.rust-lang.org/reference/expressions/loop-expr.html)
+- [Python 문서: Simple statements(복합 대입의 셈하는 차례)](https://docs.python.org/3/reference/simple_stmts.html)

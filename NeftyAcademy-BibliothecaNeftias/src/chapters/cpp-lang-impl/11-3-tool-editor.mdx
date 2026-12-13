@@ -1,0 +1,144 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '편집기 지원: 언어 서버와 메시지, 길이로 자르는 본문, UTF-16 단위의 자리, 앞단으로 답하기';
+export const terms = [];
+
+편집기에서 선언으로 가기, 오류에 밑줄 긋기, 이름 채워 주기가 되려면 누군가 그 언어를 알아야 합니다. 편집기마다 언어를 가르치는 대신, 언어를 아는 프로그램을 하나 두고 편집기가 정해진 메시지로 묻게 합니다. 그 프로그램을 언어 서버라고 합니다. 답하는 데 쓰는 것은 컴파일러의 앞단입니다. 예제는 서버가 맨 먼저 부딪히는 세 가지를 보입니다.
+
+```cpp
+// 편집기 지원: 편집기는 언어를 모른다. 언어를 아는 프로그램(서버)을 따로 띄워
+// 메시지로 묻는다. 서버가 할 일: 메시지를 잘라 읽기, 편집기의 자리 단위를 자기
+// 단위로 바꾸기, 물음에 답하기. 답하는 데 쓰는 것은 컴파일러의 앞단이다.
+#include <cctype>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// ---- 1: 메시지 자르기. "Content-Length: N\r\n\r\n" 뒤에 N바이트의 JSON ----
+std::vector<std::string> split_messages(std::string_view stream) {
+    std::vector<std::string> out;
+    const std::string_view key = "Content-Length: ";
+    while (stream.starts_with(key)) {
+        std::size_t end = stream.find("\r\n\r\n");
+        std::string digits(stream.substr(key.size(), end - key.size()));
+        std::size_t length = std::stoul(digits);
+        out.emplace_back(stream.substr(end + 4, length));
+        stream.remove_prefix(end + 4 + length);
+    }
+    return out;
+}
+// 필요한 칸만 꺼낸다. 제대로 하려면 JSON 파서를 쓴다
+std::string text_of(std::string_view json, std::string_view key) {
+    std::size_t at = json.find(key) + key.size() + 3;    // "key":"
+    return std::string(json.substr(at, json.find('"', at) - at));
+}
+std::size_t number_of(std::string_view json, std::string_view key) {
+    return std::stoul(std::string(json.substr(json.find(key) + key.size() + 2)));
+}
+
+// ---- 2: 자리 바꾸기. 편집기는 한 줄 안의 자리를 UTF-16 단위로 센다 ----
+std::size_t utf16_to_byte(std::string_view line, std::size_t units) {
+    std::size_t byte = 0;
+    while (units > 0 && byte < line.size()) {
+        unsigned char c = static_cast<unsigned char>(line[byte]);
+        std::size_t bytes = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        units -= bytes == 4 ? 2 : 1;             // 네 바이트 글자는 UTF-16으로 둘
+        byte += bytes;
+    }
+    return byte;
+}
+std::size_t byte_to_utf16(std::string_view line, std::size_t byte) {
+    std::size_t units = 0;
+    for (std::size_t i = 0; i < byte; ++i) {
+        unsigned char c = static_cast<unsigned char>(line[i]);
+        if ((c & 0xC0) != 0x80) units += c >= 0xF0 ? 2 : 1;
+    }
+    return units;
+}
+
+// ---- 3: 답하기. 커서 아래의 이름을 선언한 곳을 찾는다 ----
+bool word(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+std::string definition(std::string_view line, std::size_t units) {
+    std::size_t at = utf16_to_byte(line, units), start = at, end = at;
+    while (start > 0 && word(line[start - 1])) --start;
+    while (end < line.size() && word(line[end])) ++end;
+    std::string name(line.substr(start, end - start));
+    std::size_t found = line.find("let " + name);        // 앞단의 이름 찾기를 쓴다
+    if (name.empty() || found == line.npos) return "null";
+    std::size_t from = byte_to_utf16(line, found + 4);
+    return std::format("{{\"line\":0,\"start\":{},\"end\":{}}}", from,
+                       from + name.size());
+}
+
+int main() {
+    const std::string source = "let 값 = '🙂'; let total = 1; print(total);";
+    std::string open = "{\"method\":\"open\",\"text\":\"" + source + "\"}";
+    std::string ask = "{\"method\":\"definition\",\"character\":35}";
+    std::string stream;
+    for (const std::string& body : {open, ask})
+        stream += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+                  body;
+
+    std::string document;
+    for (const std::string& message : split_messages(stream)) {
+        std::string method = text_of(message, "method");
+        if (method == "open") {
+            document = text_of(message, "text");
+            std::println("open: 문서 {}바이트를 받음", document.size());
+        } else if (method == "definition") {
+            std::size_t units = number_of(message, "character");
+            std::println("definition: UTF-16 자리 {} = 바이트 자리 {}", units,
+                         utf16_to_byte(document, units));
+            std::println("  답: {}", definition(document, units));
+        }
+    }
+}
+```
+
+```text
+open: 문서 46바이트를 받음
+definition: UTF-16 자리 35 = 바이트 자리 39
+  답: {"line":0,"start":18,"end":23}
+```
+
+- **메시지는 길이로 자른다**: 메시지마다 본문의 길이를 적은 머리가 먼저 오고, 빈 줄 뒤에 그만큼의 JSON이 옵니다. 메시지 둘이 한 흐름에 붙어 와도 길이대로 잘라 냅니다
+- **길이는 바이트다**: 첫 메시지의 본문에는 한글과 그림 글자가 들어 있습니다. 글자 수로 세면 다음 메시지의 머리가 잘립니다
+- **문서는 편집기가 보낸 것을 쓴다**: 서버는 디스크의 파일을 읽지 않습니다. 저장하지 않은 내용이 편집기에 있기 때문입니다
+- **자리의 단위가 다르다**: 편집기는 줄 안의 자리를 UTF-16 단위로 셉니다. 한글 한 글자는 하나, 그림 글자는 둘입니다. 편집기가 보낸 35는 이 문서에서 바이트로 39입니다. 바꾸지 않고 쓰면 엉뚱한 글자를 가리킵니다
+- **답도 그 단위로 돌려준다**: 선언의 자리 18에서 23은 다시 UTF-16으로 센 것입니다
+- **답하는 것은 앞단이다**: 커서 아래의 이름이 어느 선언을 가리키는지는 이름 찾기 단계가 이미 구한 것입니다. 예제는 글자 찾기로 흉내만 냈습니다([「이름과 스코프」](#/read/cpp-lang-impl/sem-scope))
+
+## 실제 컴파일러에서는
+
+- **메시지의 틀**: 언어 서버 프로토콜의 명세에 따르면 머리와 본문은 줄바꿈 두 번으로 나뉩니다. 본문의 길이를 바이트로 적은 머리는 꼭 있어야 합니다. 본문은 JSON-RPC이고 UTF-8로 보냅니다
+- **자리의 뜻**: 줄과 줄 안의 자리는 모두 0부터 셉니다. 줄 안의 자리가 무슨 단위인지는 양쪽이 처음에 맞춘 것을 따릅니다. UTF-16이 기본이고 늘 받아야 합니다. 3.17판부터는 UTF-8이나 UTF-32로 맞출 수 있습니다
+- **첫 메시지**: 서버가 맨 먼저 받는 요청은 초기화입니다. 그 전에 온 다른 요청에는 오류로 답합니다
+- **진단도 같은 길로**: 프로토콜의 진단에는 범위, 메시지, 심각도, 코드, 관련된 다른 자리가 듭니다. 컴파일러의 오류 자료와 거의 같은 칸입니다([「읽기 좋은 진단 메시지」](#/read/cpp-lang-impl/tool-diagnostics))
+- **쓴 그대로 남긴 나무**: Clang의 구문 트리는 괄호까지 쓴 그대로 남깁니다. 코드를 고쳐 주는 도구가 쓰기 좋은 꼴입니다
+
+## 정할 것
+
+- **틀린 코드가 보통이다**: 서버가 받는 문서는 대개 치는 도중의 것입니다. 첫 오류에서 멈추는 앞단으로는 아무것도 답할 수 없습니다([「오류 보고와 회복」](#/read/cpp-lang-impl/parse-errors))
+- **얼마나 다시 할지**: 글자를 칠 때마다 문서 전체를 다시 분석하면 큰 파일에서 느립니다. 바뀐 부분에 기대는 것만 다시 하는 방법을 씁니다([「모듈과 분리 컴파일」](#/read/cpp-lang-impl/feat-module))
+- **앞단을 라이브러리로**: 서버가 앞단을 부르려면 앞단이 전역 상태를 쓰지 않고, 오류를 찍지 않고 자료로 돌려줘야 합니다. 오류가 나면 프로세스를 끝내는 앞단은 서버에 넣을 수 없습니다
+- **단위를 맞출지**: UTF-8로 맞추면 바꾸는 일이 사라집니다. 편집기가 받아 주지 않을 때를 위해 바꾸는 코드는 남겨야 합니다
+- **JSON**: 예제는 필요한 칸을 글자 찾기로 꺼냈습니다. 값 안에 따옴표가 있으면 틀립니다. 파서를 씁니다
+
+<Note>
+편집기가 실제로 보낸 메시지를 받아 적어 두고, 그것을 그대로 먹여 답을 기대한 글과 견줍니다. 자리를 바꾸는 함수는 영문, 한글, 그림 글자가 섞인 줄에서 바이트와 UTF-16 사이를 오가며 처음 값으로 돌아오는지를 봅니다. 줄의 끝을 넘는 자리도 넣습니다. 머리만 오고 본문이 아직 덜 온 흐름도 넣어서, 서버가 기다리는지를 봅니다. 예제의 자르는 함수는 이때 틀립니다.
+</Note>
+
+## 정리
+
+- 언어 서버는 편집기의 물음에 컴파일러의 앞단으로 답하는 프로그램이다
+- 메시지는 머리에 적힌 바이트 수로 잘라 읽는다
+- 편집기가 말하는 줄 안의 자리는 기본이 UTF-16 단위다. 받을 때와 돌려줄 때 모두 바꿔야 한다
+
+## 참고 문서
+
+- [Language Server Protocol Specification 3.17(메시지의 틀, 자리의 단위, 초기화, 진단)](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)
+- [Clang 문서: Introduction to the Clang AST(쓴 그대로 남긴 나무)](https://clang.llvm.org/docs/IntroductionToTheClangAST.html)

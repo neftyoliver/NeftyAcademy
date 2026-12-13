@@ -1,0 +1,124 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '서버가 판정한다는 것: 위치가 아니라 입력을 받기, 정해진 박자의 틱, 틱 수가 기다림과 CPU에 하는 일';
+export const terms = ['tickrate', 'cl_updaterate'];
+
+게임 서버의 설계에서 되풀이해 나오는 낱말이 둘 있습니다. 권위는 무엇이 일어났는지를 누가 정하느냐이고, 틱은 그것을 1초에 몇 번 정하느냐입니다. 클라이언트는 플레이어의 손에 있는 프로그램이라 고쳐질 수 있습니다. 그래서 서버는 클라이언트가 말하는 결과를 받지 않고 입력만 받아 스스로 계산합니다. 그 계산은 아무 때나 하지 않고 정해진 박자에 합니다.
+
+```cpp
+// 누가 판정하는가, 그리고 판정을 1초에 몇 번 하는가
+#include <algorithm>
+#include <print>
+#include <random>
+#include <vector>
+
+constexpr double kSpeed = 5.0;                   // 1초에 5미터가 한도
+constexpr double kStep = 0.05;                   // 클라이언트는 50ms마다 보낸다
+struct Message { bool is_position; double value; };   // 위치 또는 방향
+using Stream = std::vector<Message>;
+
+Stream honest() { return Stream(40, {false, 1.0}); }       // 2초 동안 앞으로
+Stream fake_positions() {                        // "나는 여기 있다"를 세 배 빠르게
+    Stream out;
+    for (int i = 1; i <= 40; ++i) out.push_back({true, i * kStep * kSpeed * 3});
+    return out;
+}
+Stream fake_inputs() { return Stream(40, {false, 3.0}); }  // 방향 값을 부풀린다
+
+double trusting(const Stream& in) {              // 들은 대로 믿는 서버
+    double x = 0;
+    for (const Message& m : in)
+        x = m.is_position ? m.value : x + m.value * kSpeed * kStep;
+    return x;
+}
+double judging(const Stream& in) {               // 스스로 계산하는 서버
+    double x = 0;
+    for (const Message& m : in) {
+        if (m.is_position) continue;             // 위치는 받지 않고 입력만 받는다
+        x += std::clamp(m.value, -1.0, 1.0) * kSpeed * kStep;
+    }
+    return x;
+}
+
+int main() {
+    std::println("2초 뒤의 위치          믿는 서버  판정하는 서버");
+    auto row = [](const char* who, const Stream& s) {
+        std::println("{} {:>7.1f}m {:>11.1f}m", who, trusting(s), judging(s));
+    };
+    row("정직한 클라이언트     ", honest());
+    row("위치를 속여 보냄      ", fake_positions());
+    row("입력을 부풀려 보냄    ", fake_inputs());
+
+    // 틱: 서버는 정해진 박자에만 세계를 한 걸음 나아가게 한다
+    std::mt19937 rng(7);
+    std::vector<double> arrivals;                // 입력이 닿은 때(ms)
+    for (int i = 0; i < 10000; ++i)
+        arrivals.push_back(double(rng() % 100000) / 100);
+    constexpr double kWorkMs = 3.0;              // 틱 한 번에 하는 일
+    std::println("틱    간격     기다림(평균/최대)   틱의 일이 차지하는 몫");
+    for (int hz : {10, 20, 60, 128}) {
+        double step = 1000.0 / hz, sum = 0, worst = 0;
+        for (double t : arrivals) {
+            double wait = (double(int(t / step)) + 1) * step - t;  // 다음 틱까지
+            sum += wait;
+            worst = std::max(worst, wait);
+        }
+        std::println("{:>3}Hz {:>5.1f}ms {:>8.1f} / {:>5.1f}ms {:>14.0f}%", hz,
+                     step, sum / double(arrivals.size()), worst,
+                     kWorkMs / step * 100);
+    }
+}
+```
+
+```text
+2초 뒤의 위치          믿는 서버  판정하는 서버
+정직한 클라이언트         10.0m        10.0m
+위치를 속여 보냄          30.0m         0.0m
+입력을 부풀려 보냄        30.0m        10.0m
+틱    간격     기다림(평균/최대)   틱의 일이 차지하는 몫
+ 10Hz 100.0ms     50.1 / 100.0ms              3%
+ 20Hz  50.0ms     25.2 /  50.0ms              6%
+ 60Hz  16.7ms      8.3 /  16.7ms             18%
+128Hz   7.8ms      3.9 /   7.8ms             38%
+```
+
+- **들은 대로 믿는 서버**: "나는 여기 있다"를 받아 적는 서버에서는 위치를 세 배 빠르게 말한 클라이언트가 30m에 가 있습니다. 방향 값을 3으로 부풀린 클라이언트도 같습니다
+- **판정하는 서버는 위치를 받지 않는다**: 위치를 말하는 메시지는 버렸으므로 그 클라이언트는 한 걸음도 가지 못했습니다. 받는 것은 무엇을 눌렀는가뿐입니다
+- **입력도 범위 안에서만**: 방향은 -1에서 1 사이로 잘랐습니다. 부풀린 입력은 정직한 입력과 같은 10m가 됐습니다. 속도의 한도는 서버의 코드에만 있습니다
+- **정직한 쪽은 잃는 것이 없다**: 두 서버에서 똑같이 10m입니다
+- **틱의 기다림**: 입력은 아무 때나 닿지만 다음 틱에야 처리됩니다. 평균으로 반 틱, 길면 한 틱을 기다립니다. 20Hz에서는 25ms와 50ms이고 128Hz에서는 3.9ms와 7.8ms입니다
+- **틱의 값**: 틱 한 번의 일이 3ms라면 20Hz에서는 코어의 6%이고 128Hz에서는 38%입니다. 틱을 올리면 코어 하나에 올릴 수 있는 판의 수가 그만큼 줍니다
+
+## 실제 게임들
+
+- **위치를 받지 않는 까닭**: Glenn Fiedler의 글은 클라이언트가 자기 위치를 알려 주는 구조라면 속이기가 아주 쉬우므로, 자기 캐릭터를 먼저 움직이는 예측을 쓰더라도 서버가 권위를 지닌다고 적습니다
+- **엔진의 틀**: Unreal Engine의 문서는 권위 있는 상태가 서버에 하나 있고, 클라이언트는 받은 상태로 서버의 게임을 어림해 보여 준다고 적습니다
+- **틱 수의 예**: Valve의 개발자 위키는 Source 엔진의 게임들이 정해진 틱으로 돈다고 적고, 카운터 스트라이크: 소스와 팀 포트리스 2는 66, 레프트 4 데드는 30을 듭니다
+- **보내는 박자는 따로**: 같은 위키에 따르면 클라이언트는 `cl_updaterate`(기본 20)로 1초에 받을 스냅샷의 수를 청하고, 서버는 계산한 틱보다 많이 보내지 않습니다. 계산하는 박자와 보내는 박자가 다른 값입니다
+- **틱과 버퍼**: Riot은 발로란트에서 서버가 프레임 둘쯤, 클라이언트가 셋쯤의 버퍼를 지닌다고 셈하고, 틱이 높을수록 이 버퍼가 줄어 화면이 더 새로워진다고 적습니다. 128틱과 회선의 개선으로 먼저 내다보는 쪽의 이점을 40ms쯤 줄였다고 합니다
+
+## 정할 것
+
+- **틱 수**: 장르가 바라는 빠르기, 한 판의 사람 수, 서버의 값을 놓고 정합니다. 처음에는 낮게 잡고 재 보면서 올립니다([「장르에 따른 구조」](#/read/cpp-game-server/gs-genres))
+- **간격은 고정한다**: 틱의 길이가 그때그때 달라지면 같은 입력에서 다른 결과가 나옵니다. 물리와 판정은 고정된 걸음으로 나아갑니다([「틱 루프」](#/read/cpp-game-server/sim-tick))
+- **틱이 밀릴 때**: 틱의 일이 간격을 넘으면 세계가 느려지거나 틱을 건너뜁니다. 어느 쪽으로 할지를 정하고, 틱마다 걸린 시간을 잽니다([「모니터링」](#/read/cpp-game-server/gops-monitor))
+- **입력에 번호를 단다**: 클라이언트는 입력마다 번호를 붙여 보내고 서버는 어디까지 처리했는지를 돌려줍니다. 예측을 고치는 일이 이 번호 위에 섭니다([「클라이언트 예측과 서버 보정」](#/read/cpp-game-server/sim-prediction))
+- **클라이언트에 맡기는 것**: 카메라, 소리, 화면 효과처럼 판정에 들지 않는 것은 클라이언트가 합니다. 맞았는지, 주웠는지, 죽었는지는 서버가 정합니다([「패킷 검증」](#/read/cpp-game-server/gsec-validate))
+- **서버가 따로 없는 구조**: 리슨 서버와 P2P에서는 참가자의 컴퓨터가 판정합니다. 이 쪽의 원칙이 그대로는 서지 않습니다([「전용 서버, P2P, 릴레이」](#/read/cpp-game-server/gs-topology))
+
+<Note>
+권위가 제대로 섰는지는 고친 클라이언트로 시험합니다. 시험용 클라이언트가 범위 밖의 값, 차례가 틀린 번호, 있을 수 없는 위치를 보내게 하고 서버의 상태가 흔들리지 않는지를 봅니다. 이 시험은 서버의 코드에 "클라이언트가 보낸 값을 그대로 쓰는 곳"이 남아 있는지를 찾아 줍니다. 틱은 틱마다 걸린 시간의 분포로 봅니다. 평균이 아니라 가장 길었던 틱이 플레이어가 느끼는 끊김입니다.
+</Note>
+
+## 정리
+
+- 서버는 클라이언트가 말하는 결과를 받지 않고 입력만 받아 스스로 계산한다. 한도와 규칙은 서버의 코드에만 둔다
+- 서버는 고정된 간격의 틱으로 세계를 나아가게 한다. 입력은 다음 틱까지 평균으로 반 틱을 기다린다
+- 틱을 올리면 기다림과 버퍼가 줄고 CPU의 몫이 는다. 계산하는 박자와 보내는 박자는 따로 정한다
+
+## 참고 문서
+
+- [Gaffer On Games: What Every Programmer Needs To Know About Game Networking(클라이언트의 위치를 받지 않는 까닭)](https://gafferongames.com/post/what_every_programmer_needs_to_know_about_game_networking/)
+- [Unreal Engine: Networking Overview(권위 있는 상태는 서버에 하나)](https://dev.epicgames.com/documentation/en-us/unreal-engine/networking-overview-for-unreal-engine)
+- [Valve Developer Community: Source Multiplayer Networking(틱, 게임별 틱 수, cl_updaterate)](https://developer.valvesoftware.com/wiki/Source_Multiplayer_Networking)
+- [Riot Games: Peeking into VALORANT's Netcode(128틱, 서버와 클라이언트의 버퍼)](https://www.riotgames.com/en/news/peeking-valorants-netcode)

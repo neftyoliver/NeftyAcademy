@@ -1,0 +1,177 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '퍼징: 무작위로 만든 식을 두 구현에 넣어 다른 답 찾기, 버그가 사는 꼴을 자주 만들기, 찾은 것을 줄이기';
+export const terms = [];
+
+사람이 쓰는 시험은 사람이 떠올린 경우만 봅니다. 최적화기의 버그는 아무도 떠올리지 못한 식의 꼴에 삽니다. 퍼징은 입력을 기계가 무작위로 만들게 합니다. 정답을 미리 알 수 없다는 문제는 구현을 둘 두어 풉니다. 느리지만 믿을 만한 구현과 최적화한 구현에 같은 식을 넣고, 답이 갈리는 것을 찾습니다.
+
+```cpp
+// 퍼징: 식을 무작위로 만들어, 믿을 만한 느린 구현과 최적화한 구현에 함께 넣고
+// 답이 다른 것을 찾는다. 찾은 식은 가장 작은 꼴로 줄인다.
+#include <memory>
+#include <optional>
+#include <print>
+#include <random>
+#include <string>
+
+struct Expr;
+using Ptr = std::unique_ptr<Expr>;
+struct Expr {
+    char op;                                     // 'n' 수, 'a' 'b' 변수, + - * /
+    int value = 0;
+    Ptr left, right;
+};
+Ptr leaf(char op, int value = 0) { return std::make_unique<Expr>(op, value); }
+Ptr node(char op, Ptr l, Ptr r) {
+    return std::make_unique<Expr>(op, 0, std::move(l), std::move(r));
+}
+Ptr clone(const Expr& e) {
+    if (!e.left) return leaf(e.op, e.value);
+    return node(e.op, clone(*e.left), clone(*e.right));
+}
+std::string show(const Expr& e) {
+    if (e.op == 'n') return std::to_string(e.value);
+    if (!e.left) return std::string(1, e.op);
+    return "(" + show(*e.left) + " " + e.op + " " + show(*e.right) + ")";
+}
+
+using Value = std::optional<long>;               // 0으로 나누면 값이 없다
+Value eval(const Expr& e, long a, long b) {
+    if (e.op == 'n') return e.value;
+    if (e.op == 'a') return a;
+    if (e.op == 'b') return b;
+    Value l = eval(*e.left, a, b), r = eval(*e.right, a, b);
+    if (!l || !r) return {};
+    if (e.op == '+') return *l + *r;
+    if (e.op == '-') return *l - *r;
+    if (e.op == '*') return *l * *r;
+    return *r == 0 ? Value{} : Value{*l / *r};
+}
+
+// 최적화: 같은 것끼리의 뺄셈과 나눗셈을 미리 접는다. 하나는 틀렸다
+Ptr optimize(const Expr& e) {
+    if (!e.left) return clone(e);
+    Ptr l = optimize(*e.left), r = optimize(*e.right);
+    bool same = show(*l) == show(*r);
+    if (e.op == '-' && same && l->op == 'n') return leaf('n', 0);
+    if (e.op == '/' && same) return leaf('n', 1);        // x가 0이면?
+    return node(e.op, std::move(l), std::move(r));
+}
+
+Ptr random_expr(std::mt19937& rng, int depth) {
+    if (depth == 0 || rng() % 3 == 0) {
+        unsigned pick = rng() % 4;
+        if (pick < 2) return leaf(pick == 0 ? 'a' : 'b');
+        return leaf('n', int(rng() % 4));
+    }
+    Ptr l = random_expr(rng, depth - 1);
+    Ptr r = rng() % 4 == 0 ? clone(*l) : random_expr(rng, depth - 1);
+    return node("+-*/"[rng() % 4], std::move(l), std::move(r));
+}
+
+bool differs(const Expr& e, long& a_out, long& b_out) {
+    Ptr fast = optimize(e);
+    for (long a : {-1, 0, 1, 2})
+        for (long b : {-1, 0, 1, 2})
+            if (eval(e, a, b) != eval(*fast, a, b)) {
+                a_out = a;
+                b_out = b;
+                return true;
+            }
+    return false;
+}
+
+// 줄이기: 식을 그 자식으로 바꿔도 여전히 틀리면 바꾼다. 더 못 줄일 때까지
+Ptr shrink(Ptr e) {
+    long a, b;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (Ptr* kid : {&e->left, &e->right}) {
+            if (*kid && differs(**kid, a, b)) {
+                Ptr smaller = std::move(*kid);   // 틀린 것이 자식 안에 있다
+                e = std::move(smaller);
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (e->left) {                               // 손자를 끌어올려도 틀리면 올린다
+        for (Ptr* kid : {&e->left, &e->right}) {
+            if (!(*kid)->left) continue;
+            for (Ptr* grand : {&(*kid)->left, &(*kid)->right}) {
+                Ptr trial = node(e->op, clone(*e->left), clone(*e->right));
+                Ptr& slot = kid == &e->left ? trial->left : trial->right;
+                slot = clone(**grand);
+                if (differs(*trial, a, b)) return shrink(std::move(trial));
+            }
+        }
+    }
+    return e;
+}
+
+int main() {
+    std::mt19937 rng(7);
+    for (int tried = 1; tried <= 100'000; ++tried) {
+        Ptr e = random_expr(rng, 4);
+        long a = 0, b = 0;
+        if (!differs(*e, a, b)) continue;
+        std::println("{}번째 식에서 답이 갈림", tried);
+        std::println("  찾은 식: {}", show(*e));
+        Ptr small = shrink(std::move(e));
+        differs(*small, a, b);
+        Value slow = eval(*small, a, b), fast = eval(*optimize(*small), a, b);
+        std::println("  줄인 식: {}   (a = {}, b = {})", show(*small), a, b);
+        auto text = [](Value v) { return v ? std::to_string(*v) : "없음"; };
+        std::println("  느린 구현: {}, 최적화한 구현: {}", text(slow), text(fast));
+        return 0;
+    }
+    std::println("다른 답을 찾지 못함");
+}
+```
+
+```text
+2번째 식에서 답이 갈림
+  찾은 식: (((3 - 3) / ((b + 2) + a)) - (((2 + 0) - (a / a)) / ((2 + 0) - (a / a))))
+  줄인 식: (a / a)   (a = 0, b = -1)
+  느린 구현: 없음, 최적화한 구현: 1
+```
+
+- **정답 없이 시험한다**: 식의 값이 무엇이어야 하는지는 몰라도 됩니다. 두 구현의 답이 같은지만 봅니다
+- **글자가 아니라 나무를 만든다**: 글자를 무작위로 이으면 거의 다 문법 오류에서 걸립니다. 문법에 맞는 나무를 바로 만들어야 최적화기까지 닿습니다
+- **버그가 사는 꼴을 자주 만든다**: 연산자의 양쪽에 같은 식이 오는 꼴을 넷에 한 번 일부러 만듭니다. 고르게 뽑으면 그런 꼴은 거의 나오지 않습니다
+- **찾은 식은 길다**: 둘째 식에서 답이 갈렸지만, 그 식만 봐서는 무엇이 틀렸는지 알기 어렵습니다
+- **줄인다**: 식을 그 자식으로 바꿔도 여전히 답이 갈리면 바꿉니다. 더 못 줄일 때까지 하자 `(a / a)`가 남았습니다
+- **버그가 드러난다**: 최적화기는 같은 것끼리의 나눗셈을 1로 접습니다. a가 0이면 원래의 답은 "값 없음"입니다
+- **씨앗을 고정한다**: 난수의 씨앗이 같으면 같은 식이 나옵니다. 찾은 것을 언제든 다시 만들 수 있습니다
+
+## 실제 DBMS에서는
+
+- **SQLite의 SQL 퍼징**: 문법은 맞지만 뜻은 없는 SQL을 만들어 넣습니다. 문서는 퍼징 도구와 공개된 퍼징 서비스를 여러 해 동안 돌려 왔다고 적습니다
+- **데이터베이스 파일도 함께 바꾼다**: SQLite에는 SQL과 데이터베이스 파일을 동시에 바꿔 보는 퍼저가 있습니다. 입력은 SQL만이 아니라 디스크의 바이트이기도 하기 때문입니다
+- **망가진 파일에 대한 약속**: 상한 바이트는 오류 코드로 답해야 하고, 버퍼를 넘치거나 빈 포인터를 따라가서는 안 됩니다
+- **DuckDB의 견주기**: 시험을 돌릴 때 최적화한 질의의 결과와 최적화하지 않은 결과를 견주는 검사를 켤 수 있습니다. 위 예제와 같은 생각입니다
+- **덮은 넓이를 잰다**: SQLite는 시험 가운데 한 묶음으로 모든 갈래를 다 지난다는 목표를 둡니다. 퍼징이 어디를 못 가는지는 덮은 넓이로 봅니다
+
+## 정할 것
+
+- **무엇과 견주나**: 느린 기준 구현, 최적화를 끈 자기 자신, 다른 DBMS가 후보입니다. 뜻이 같은 두 질의를 만들어 답이 같은지 보는 길도 있습니다
+- **죽는지만 보는 퍼징**: 견줄 상대가 없어도, 어떤 입력에도 죽지 않는지는 볼 수 있습니다. 새니타이저를 켜고 돌립니다([「새니타이저」](#/read/cpp-advanced/tool-sanitizers), [「단위 테스트와 퍼징」](#/read/cpp-advanced/tool-testing))
+- **어느 층에 넣나**: SQL의 글은 파서를, 식의 나무는 최적화기를, 바이트는 레코드와 프로토콜을 읽는 코드를 겨눕니다([「레코드 형식」](#/read/cpp-dbms/stor-record), [「프로토콜」](#/read/cpp-dbms/srv-protocol))
+- **줄이기는 꼭 만든다**: 줄이지 못하면 찾은 것을 고치는 데 며칠이 듭니다. 줄인 식은 고정 시험으로 남깁니다([「sqllogictest」](#/read/cpp-dbms/dtest-logic))
+- **없는 값과 넘침을 넣는다**: 최적화기의 버그는 0, 없는 값, 정수의 끝에서 가장 많이 납니다. 값의 후보에 그것들을 꼭 넣습니다
+- **얼마나 오래 돌리나**: 고칠 때마다 짧게 돌리고, 밤새 길게 돌리는 것을 따로 둡니다
+
+<Note>
+퍼저가 일하는지는 위 예제처럼 확인합니다. 아는 버그를 하나 넣고, 정해 둔 시간 안에 찾아내는지 봅니다. 못 찾으면 만드는 식의 꼴이 그 버그의 자리에 닿지 않는 것입니다. 만든 식들의 통계도 봅니다. 깊이가 얼마인지, 연산자마다 몇 번 나왔는지, 오류로 끝난 것이 몇 할인지입니다. 거의 다 오류로 끝난다면 깊은 곳은 시험되지 않고 있습니다.
+</Note>
+
+## 정리
+
+- 퍼징은 입력을 무작위로 만들고, 두 구현의 답을 견줘 정답 없이 버그를 찾는다
+- 문법에 맞는 나무를 만들고, 버그가 사는 꼴을 일부러 자주 만든다. 고른 무작위는 깊은 곳에 닿지 못한다
+- 찾은 입력은 가장 작은 꼴로 줄여 고정 시험으로 남긴다
+
+## 참고 문서
+
+- [SQLite: How SQLite Is Tested(SQL 퍼징, 파일을 함께 바꾸는 퍼저, 덮은 넓이)](https://www.sqlite.org/testing.html)
+- [DuckDB 문서: sqllogictest Introduction(최적화한 결과와 안 한 결과를 견주는 검사)](https://duckdb.org/docs/stable/dev/sqllogictest/intro.html)

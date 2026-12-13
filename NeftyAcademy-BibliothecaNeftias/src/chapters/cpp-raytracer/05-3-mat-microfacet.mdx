@@ -1,0 +1,175 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '미세면 모델: 작은 거울 조각의 분포, 서로 가리는 몫, 거칠기와 반짝임의 넓이, 잃는 빛';
+export const terms = [];
+
+완전히 매끄러운 면과 완전히 고르게 흩는 면 사이에 대부분의 물건이 있습니다. 미세면 모델은 거친 면을 아주 작은 거울 조각들의 모임으로 봅니다. 조각 하나하나는 거울이지만 향한 쪽이 조금씩 달라서 반짝임이 퍼집니다. 조각들이 어느 쪽을 얼마나 보는지를 분포 하나로 적으면, 수 하나가 반짝임의 넓이를 정합니다.
+
+```cpp
+// 미세면 모델: 거친 면을 아주 작은 거울 조각들의 모임으로 본다. 조각들이 어느
+// 쪽을 얼마나 보는지를 분포 하나로 적으면, 수 하나가 반짝임의 넓이를 정한다.
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+
+struct Vec3 { double x = 0, y = 0, z = 0; };     // 표면의 자리. z가 법선 쪽
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 at_angle(double deg, double side = 1) {     // xz 면에서 법선과 이루는 각
+    return {side * std::sin(deg * kPi / 180), 0, std::cos(deg * kPi / 180)};
+}
+
+// 법선이 m인 조각이 얼마나 많은가(GGX). alpha가 클수록 거칠다
+double D(Vec3 m, double alpha) {
+    double a2 = alpha * alpha, t = m.z * m.z * (a2 - 1) + 1;
+    return a2 / (kPi * t * t);
+}
+// 방향 w에서 볼 때 조각들이 서로 가리는 정도
+double lambda(Vec3 w, double alpha) {
+    double tan2 = (1 - w.z * w.z) / (w.z * w.z);
+    return (std::sqrt(1 + alpha * alpha * tan2) - 1) / 2;
+}
+double G(Vec3 wo, Vec3 wi, double alpha) {
+    return 1 / (1 + lambda(wo, alpha) + lambda(wi, alpha));
+}
+// 보는 쪽 wo와 빛 쪽 wi 사이의 반사. 조각의 반사율은 1로 둔다
+double brdf(Vec3 wo, Vec3 wi, double alpha) {
+    Vec3 m{wo.x + wi.x, wo.y + wi.y, wo.z + wi.z};       // 둘의 가운데 방향
+    double len = std::sqrt(dot(m, m));
+    m = {m.x / len, m.y / len, m.z / len};
+    return D(m, alpha) * G(wo, wi, alpha) / (4 * wo.z * wi.z);
+}
+
+// 조각의 법선을 D * cos에 비례하게 뽑고, 거기에 되튀긴 방향으로 반사율을 어림
+double albedo(Vec3 wo, double alpha, Rng& rng) {
+    double sum = 0;
+    const int n = 200000;
+    for (int i = 0; i < n; ++i) {
+        double u = rng.uniform();
+        double phi = 2 * kPi * rng.uniform();
+        double cos2 = (1 - u) / (1 + (alpha * alpha - 1) * u);
+        double sin_m = std::sqrt(1 - cos2);
+        Vec3 m{sin_m * std::cos(phi), sin_m * std::sin(phi), std::sqrt(cos2)};
+        double om = dot(wo, m);
+        Vec3 wi{2 * om * m.x - wo.x, 2 * om * m.y - wo.y, 2 * om * m.z - wo.z};
+        if (wi.z <= 0 || om <= 0) continue;      // 면 아래로 간 것은 잃는다
+        sum += G(wo, wi, alpha) * om / (wo.z * m.z);     // brdf * cos / pdf
+    }
+    return sum / n;
+}
+
+int main() {
+    std::println("조각 분포의 합 (1이어야 한다)");
+    for (double alpha : {0.1, 0.4, 1.0}) {
+        double sum = 0;
+        const int steps = 100000;                // 각을 잘게 나눠 더한다
+        for (int i = 0; i < steps; ++i) {
+            double theta = (i + 0.5) / steps * kPi / 2;
+            sum += D(at_angle(theta * 180 / kPi), alpha) * std::cos(theta) *
+                   std::sin(theta) * 2 * kPi * (kPi / 2 / steps);
+        }
+        std::println("  alpha {:.1f}: {:.4f}", alpha, sum);
+    }
+
+    std::println("45도에서 볼 때, 빛의 각에 따른 밝기 (brdf * cos)");
+    std::println("  빛의 각   alpha 0.1   alpha 0.4");
+    Vec3 wo = at_angle(45);
+    for (double deg : {15.0, 35.0, 43.0, 45.0, 47.0, 55.0, 75.0}) {
+        Vec3 wi = at_angle(deg, -1);
+        std::println("  {:>4}도    {:8.3f}    {:8.3f}", deg,
+                     brdf(wo, wi, 0.1) * wi.z, brdf(wo, wi, 0.4) * wi.z);
+    }
+
+    std::println("되돌리는 빛의 몫 (조각의 반사율이 1일 때)");
+    std::println("  alpha   정면에서   70도에서");
+    Rng rng(5);
+    for (double alpha : {0.1, 0.4, 0.7, 1.0}) {
+        double front = albedo(at_angle(0), alpha, rng);
+        double grazing = albedo(at_angle(70), alpha, rng);
+        std::println("  {:.1f}      {:.3f}      {:.3f}", alpha, front, grazing);
+    }
+}
+```
+
+```text
+조각 분포의 합 (1이어야 한다)
+  alpha 0.1: 1.0000
+  alpha 0.4: 1.0000
+  alpha 1.0: 1.0000
+45도에서 볼 때, 빛의 각에 따른 밝기 (brdf * cos)
+  빛의 각   alpha 0.1   alpha 0.4
+    15도       0.193       0.370
+    35도       3.653       0.615
+    43도      10.556       0.654
+    45도      11.198       0.653
+    47도      10.548       0.648
+    55도       3.639       0.584
+    75도       0.186       0.268
+되돌리는 빛의 몫 (조각의 반사율이 1일 때)
+  alpha   정면에서   70도에서
+  0.1      0.988      0.946
+  0.4      0.786      0.770
+  0.7      0.503      0.650
+  1.0      0.307      0.534
+```
+
+- **조각의 분포**: `D`는 법선이 `m`인 조각이 얼마나 많은지입니다. `alpha`가 작으면 조각들이 면의 법선 가까이에 몰리고, 크면 퍼집니다
+- **분포의 합**: `D`에 cos을 곱해 반구에서 모두 더하면 1입니다. 조각들을 위에서 내려다본 넓이의 합이 면의 넓이와 같다는 뜻입니다. 세 거칠기 모두에서 1.0000이 나옵니다
+- **가운데 방향**: 보는 쪽과 빛 쪽의 가운데 방향을 법선으로 가진 조각만이 그 빛을 눈으로 보냅니다. `brdf`가 그 방향의 `D`를 읽습니다
+- **가림**: `G`는 조각이 다른 조각에 가려 빛을 못 받거나 눈에 안 보이는 몫을 뺍니다. 스치는 각일수록 많이 가립니다
+- **반짝임의 넓이**: `alpha`가 0.1이면 거울 방향인 45도에서 11.2이고 10도만 벗어나도 3.6입니다. 좁고 높습니다. 0.4이면 15도에서 75도까지 0.27과 0.65 사이로 넓고 낮습니다
+- **방향 뽑기**: `albedo`는 조각의 법선을 `D`와 cos의 곱에 비례하게 뽑고, 보는 방향을 그 조각에 되튀겨 빛 쪽 방향을 얻습니다. 밀도의 대부분이 식과 지워져 가림과 cos 몇 개만 남습니다
+- **잃는 빛**: 조각의 반사율을 1로 두어도 면이 받은 빛을 다 되돌리지 못합니다. `alpha`가 0.1이면 0.988이지만 1.0이면 정면에서 0.307입니다. 조각에서 한 번 되튄 뒤 다른 조각에 막힌 빛을 이 모델은 버립니다
+
+## 실제 렌더러에서는
+
+- **모델의 생각**: 물리 기반 렌더링 책은 거친 면을 하나하나 가려 볼 수 없을 만큼 작은 거울 조각들로 보고, 조각들의 통계만 있으면 된다고 설명합니다
+- **분포의 조건**: 그 책도 분포에 cos을 곱해 반구에서 적분한 값이 1이어야 한다는 조건을 둡니다
+- **분포의 이름**: 예제의 분포는 그 책이 쓰는 트로브리지-라이츠 분포이고 GGX라고도 부릅니다. 꼬리가 천천히 떨어져 실제 표면과 잘 맞는다고 적습니다. 두 방향의 거칠기를 따로 주면 결 있는 금속 같은 면이 됩니다
+- **가림의 꼴**: 그 책은 보는 쪽의 가림과 빛 쪽의 가림을 곱하지 않고 예제처럼 한 식으로 묶습니다. 둘을 곱하면 지나치게 어두워진다고 적습니다
+- **반사의 식**: 분포, 프레넬, 가림을 곱하고 두 cos의 곱의 4배로 나눕니다. 프레넬은 면의 법선이 아니라 조각의 법선과 이루는 각으로 셈합니다
+- **밀도의 변환**: 조각의 법선을 뽑은 밀도를 빛 쪽 방향의 밀도로 바꿀 때 보는 방향과 조각 법선의 내적의 4배로 나눕니다
+- **더 나은 뽑기**: 그 책은 보는 쪽에서 실제로 보이는 조각만 뽑습니다. 분포를 그대로 뽑는 것보다 잡음이 적다고 적습니다
+- **아주 매끄러운 면**: 거칠기가 0.001보다 작으면 수치 문제를 피하려고 완전한 거울로 다룹니다
+- **잃는 빛**: 그 책도 이 모델이 한 번의 되튐만 흉내 내어 거친 금속이 너무 어둡게 보일 수 있다고 적습니다
+
+## 정할 것
+
+- **거칠기의 눈금**: 장면 파일에 `alpha`를 그대로 적을지, 손으로 다루기 좋은 다른 눈금을 두고 바꿔 쓸지 정합니다
+- **뽑는 법**: 예제처럼 분포를 뽑을지, 보이는 조각만 뽑을지 정합니다. 스치는 각에서 차이가 큽니다([「중요도 샘플링」](#/read/cpp-raytracer/smp-importance))
+- **잃은 빛을 돌려줄지**: 거친 금속이 어두워지는 것을 그대로 둘지, 모자란 만큼을 더해 줄지 정합니다([「에너지 보존 확인」](#/read/cpp-raytracer/ptt-furnace))
+- **난반사와 겹치기**: 플라스틱 같은 면은 난반사 위에 반짝임이 얹힌 꼴입니다. 둘을 어떤 몫으로 더할지 정합니다([「물리 기반 조명」](#/read/cpp-vulkan/tech-pbr))
+- **금속의 색**: 조각의 반사율을 색마다 다르게 두면 금이나 구리가 됩니다([「거울과 유리」](#/read/cpp-raytracer/mat-specular))
+- **0으로 나누기**: 보는 방향이나 빛의 방향이 면에 거의 붙으면 cos이 0에 가까워집니다. 그런 방향은 0을 돌려주고 끝냅니다
+
+<Note>
+분포의 합이 1인지를 각을 잘게 나눠 더해서 확인합니다. 반사율 1인 면을 고른 흰 하늘 아래에 두면 되돌리는 몫이 1을 넘지 않아야 합니다. 보는 쪽과 빛 쪽을 바꿔 넣어도 `brdf`의 값이 같아야 합니다. `alpha`가 1이고 정면에서 볼 때의 답은 손으로 구할 수 있습니다. 1에서 2의 자연로그를 뺀 값, 곧 0.307입니다. 예제의 어림이 이 값과 맞습니다.
+</Note>
+
+## 정리
+
+- 거친 면을 작은 거울 조각의 모임으로 본다. 조각의 법선이 퍼진 정도가 반짝임의 넓이를 정한다
+- 반사는 조각의 분포, 프레넬, 가림의 곱이다. 가운데 방향을 법선으로 가진 조각만 빛을 눈으로 보낸다
+- 한 번 되튄 빛만 세기 때문에 거칠수록 빛을 잃는다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Roughness Using Microfacet Theory(분포, 가림, 반사의 식, 뽑기, 잃는 빛)](https://pbr-book.org/4ed/Reflection_Models/Roughness_Using_Microfacet_Theory.html)

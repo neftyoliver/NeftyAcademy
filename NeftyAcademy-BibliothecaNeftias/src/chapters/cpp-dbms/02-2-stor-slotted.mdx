@@ -1,0 +1,136 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '슬롯 페이지: 길이가 제각각인 레코드를 한 칸에 담기, 두 끝에서 자라는 배치, 움직여도 변하지 않는 번호';
+export const terms = ['ItemIdData', 'pd_lower'];
+
+페이지 한 칸에 레코드 여럿을 담습니다. 길이가 모두 같으면 배열처럼 나란히 놓으면 되지만, 이름과 주소는 길이가 제각각입니다. 그리고 인덱스는 레코드를 "몇 번 페이지의 몇 번째"로 가리키는데, 페이지 안을 정리하느라 레코드가 움직여도 그 번호는 변하면 안 됩니다. 이 둘을 한 번에 푸는 것이 슬롯 페이지입니다.
+
+```cpp
+// 슬롯 페이지: 길이가 제각각인 레코드를 한 칸에 담는다.
+// 앞에서는 슬롯(자리와 길이)이 자라고, 뒤에서는 레코드가 자란다.
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <print>
+#include <string>
+#include <string_view>
+
+class SlottedPage {
+    static constexpr std::uint16_t kSize = 128;  // 보이려고 작게 잡았다
+    struct Header { std::uint16_t slots, free_end; };
+    struct Slot { std::uint16_t offset, length; };   // length 0은 지운 자리
+    alignas(8) std::array<char, kSize> bytes_{}; // 구조체로 읽으려면 정렬이 맞아야
+
+    Header& header() { return *reinterpret_cast<Header*>(bytes_.data()); }
+    Slot& slot(std::uint16_t i) {
+        char* at = bytes_.data() + sizeof(Header) + i * sizeof(Slot);
+        return *reinterpret_cast<Slot*>(at);
+    }
+
+public:
+    SlottedPage() { header() = {0, kSize}; }
+
+    std::uint16_t free_space() {                 // 슬롯 배열의 끝과 레코드 사이
+        std::uint16_t slots_end = sizeof(Header) + header().slots * sizeof(Slot);
+        return std::uint16_t(header().free_end - slots_end);
+    }
+    std::optional<std::uint16_t> insert(std::string_view record) {
+        if (free_space() < record.size() + sizeof(Slot)) return {};
+        header().free_end = std::uint16_t(header().free_end - record.size());
+        char* to = bytes_.data() + header().free_end;
+        std::memcpy(to, record.data(), record.size());
+        std::uint16_t id = header().slots++;
+        slot(id) = {header().free_end, std::uint16_t(record.size())};
+        return id;
+    }
+    std::string get(std::uint16_t id) {
+        return std::string(bytes_.data() + slot(id).offset, slot(id).length);
+    }
+    void erase(std::uint16_t id) { slot(id).length = 0; }    // 번호는 그대로
+    void compact() {                             // 산 레코드를 뒤로 다시 붙인다
+        std::array<char, kSize> old = bytes_;
+        header().free_end = kSize;
+        for (std::uint16_t i = 0; i < header().slots; ++i) {
+            Slot& s = slot(i);
+            if (s.length == 0) continue;
+            header().free_end = std::uint16_t(header().free_end - s.length);
+            std::memcpy(bytes_.data() + header().free_end, old.data() + s.offset,
+                        s.length);
+            s.offset = header().free_end;
+        }
+    }
+};
+
+int main() {
+    SlottedPage page;
+    std::println("빈 칸의 빈자리 {}", page.free_space());
+    auto a = page.insert("garam,seoul");
+    auto b = page.insert(std::string(60, 'x'));
+    auto c = page.insert("daon,daejeon");
+    std::println("셋을 넣음: 슬롯 {}, {}, {}. 빈자리 {}", *a, *b, *c,
+                 page.free_space());
+
+    page.erase(*b);
+    std::println("가운데 것을 지움. 빈자리 {} (구멍은 아직 못 씀)",
+                 page.free_space());
+    bool fit = page.insert(std::string(50, 'y')).has_value();
+    std::println("50바이트를 넣으면: {}", fit ? "됨" : "안 됨");
+
+    page.compact();
+    std::println("다시 붙인 뒤 빈자리 {}", page.free_space());
+    auto d = page.insert(std::string(50, 'y'));
+    std::println("50바이트를 넣으면: {} (슬롯 {})", d ? "됨" : "안 됨", *d);
+    std::println("슬롯 {}은 그대로: {}", *c, page.get(*c));
+}
+```
+
+```text
+빈 칸의 빈자리 124
+셋을 넣음: 슬롯 0, 1, 2. 빈자리 29
+가운데 것을 지움. 빈자리 29 (구멍은 아직 못 씀)
+50바이트를 넣으면: 안 됨
+다시 붙인 뒤 빈자리 89
+50바이트를 넣으면: 됨 (슬롯 3)
+슬롯 2은 그대로: daon,daejeon
+```
+
+- **두 끝에서 가운데로 자란다**: 슬롯의 배열은 앞에서 뒤로, 레코드는 뒤에서 앞으로 자랍니다. 가운데가 빈자리입니다. 슬롯과 레코드에 자리를 얼마씩 줄지 미리 정하지 않아도 됩니다
+- **슬롯은 자리와 길이다**: 레코드를 넣으면 그 길이에 슬롯의 4바이트가 더 듭니다. 11, 60, 12바이트를 넣자 빈자리가 124에서 29가 됐습니다
+- **지워도 빈자리가 늘지 않는다**: 지우는 것은 슬롯의 길이를 0으로 적는 것입니다. 60바이트의 구멍은 레코드들 사이에 있어서, 50바이트를 넣을 수 없습니다
+- **다시 붙이면 쓸 수 있다**: 살아 있는 레코드를 뒤쪽으로 다시 붙이자 빈자리가 89가 되고 50바이트가 들어갔습니다
+- **슬롯 번호는 변하지 않는다**: 레코드의 자리는 바뀌었지만 2번 슬롯은 여전히 같은 레코드를 가리킵니다. 밖에서는 페이지 번호와 슬롯 번호로만 가리키므로, 페이지 안의 정리가 밖에 보이지 않습니다
+- **바이트를 구조체로 읽는다**: 예제는 페이지의 앞부분을 머리 구조체로 바로 읽습니다. 그러려면 버퍼의 정렬이 맞아야 해서 `alignas`를 붙였습니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 페이지**: 다섯 부분으로 이루어집니다. 24바이트의 머리, 항목 식별자의 배열, 빈자리, 항목들, 그리고 인덱스 접근 방법이 쓰는 특별한 자리입니다. 보통의 표에서는 마지막 것이 비어 있습니다
+- **항목 식별자**: 하나가 4바이트이고 항목의 자리와 길이를 담습니다. 새 식별자는 빈자리의 앞에서, 새 항목은 빈자리의 뒤에서 잡습니다. 머리의 `pd_lower`와 `pd_upper`가 빈자리의 두 끝입니다
+- **행을 가리키는 포인터**: 페이지 번호와 식별자의 번호로 이루어집니다. CTID라고도 부릅니다
+- **번호가 오래 가는 까닭**: 문서는 식별자가 풀려날 때까지 움직이지 않는다고 적습니다. 빈자리를 모으느라 항목을 옮겨도 그 번호로 계속 가리킬 수 있습니다
+- **SQLite도 같은 꼴이다**: B-트리 페이지는 머리, 2바이트짜리 셀 포인터의 배열, 안 쓴 자리, 그리고 페이지의 끝 쪽으로 채워 가는 셀의 내용으로 이루어집니다
+
+## 정할 것
+
+- **머리에 더 넣을 것**: 체크섬, 이 페이지를 마지막으로 고친 로그의 번호([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal)), 페이지의 종류를 넣습니다
+- **지운 슬롯을 다시 쓴다**: 예제는 늘 새 슬롯을 줍니다. 길이가 0인 슬롯을 먼저 찾아 쓰면 배열이 덜 자랍니다. 다만 그 번호를 가리키는 인덱스 항목이 모두 없어진 뒤여야 합니다
+- **언제 다시 붙이나**: 넣을 자리가 모자라고 구멍을 합치면 충분할 때 합니다. 그러려면 구멍의 합을 머리에 적어 둡니다
+- **고쳐서 길어진 레코드**: 제자리에 안 들어가면 다른 페이지로 옮기고, 원래 슬롯에는 옮겨 간 곳을 적어 둡니다. 슬롯 번호를 지키려는 것입니다
+- **자리가 있는 페이지 찾기**: 레코드를 넣을 때 모든 페이지를 열어 볼 수는 없습니다. 페이지마다의 빈자리를 따로 적어 둔 지도를 둡니다
+- **구조체로 읽지 않는 길**: 파일을 다른 기계와 나눌 것이면 필드를 하나씩 `memcpy`로 읽고 바이트 순서를 정합니다([「레코드 형식」](#/read/cpp-dbms/stor-record))
+- **같은 꼴을 다시 쓴다**: B+트리의 노드도 키의 길이가 제각각이면 이 배치를 씁니다([「노드의 구조」](#/read/cpp-dbms/bt-node))
+
+<Note>
+슬롯 페이지는 옆에 답안지를 두고 시험합니다. 슬롯 번호에서 내용으로 가는 `std::map`을 따로 두고, 넣기와 지우기와 다시 붙이기를 무작위로 수천 번 한 뒤 걸음마다 모든 슬롯을 읽어 견줍니다. 그리고 셈이 맞는지 봅니다. 머리, 슬롯 배열, 살아 있는 레코드, 구멍, 빈자리를 더하면 언제나 페이지의 크기여야 합니다.
+</Note>
+
+## 정리
+
+- 슬롯 배열은 앞에서, 레코드는 뒤에서 자란다. 길이가 제각각인 레코드를 담으면서 빈자리를 하나로 유지한다
+- 지우면 구멍이 생기고, 살아 있는 레코드를 다시 붙여야 그 자리를 쓴다
+- 레코드가 페이지 안에서 움직여도 슬롯 번호는 그대로다. 밖에서는 페이지 번호와 슬롯 번호로 가리킨다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Database Page Layout(페이지의 다섯 부분, 항목 식별자, CTID)](https://www.postgresql.org/docs/current/storage-page-layout.html)
+- [SQLite: Database File Format(B-트리 페이지의 배치)](https://www.sqlite.org/fileformat2.html)

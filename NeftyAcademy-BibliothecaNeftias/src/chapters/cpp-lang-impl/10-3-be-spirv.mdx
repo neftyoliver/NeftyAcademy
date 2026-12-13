@@ -1,0 +1,210 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SPIR-V로 내보내기: 정해진 구역의 차례, id가 있는 타입, phi, 구조를 적어야 하는 루프';
+export const terms = [];
+
+SPIR-V는 GPU에서 돌 코드를 드라이버에 넘길 때 쓰는 중간 표현입니다. SSA 꼴이고 phi가 있어서 이 책의 중간 표현을 옮기기 쉽습니다. 다른 점은 셋입니다. 타입도 id를 받는 명령입니다. 모듈 안에서 구역의 차례가 정해져 있습니다. 루프는 어디로 빠져나가고 어디서 돌아오는지를 적어야 합니다. 예제는 0부터 더하는 루프를 컴퓨트 셰이더로 냅니다.
+
+```cpp
+// SPIR-V로 내보내기: GPU가 받는 중간 표현으로 옮긴다. SSA 꼴이고 phi가 있어서
+// 이 책의 중간 표현과 닮았다. 다른 점: 타입도 id가 있는 명령이고, 구역의 차례가
+// 정해져 있고, 루프는 어디서 빠져나와 어디로 돌아가는지를 적어야 한다.
+#include <cctype>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Instr { std::string op, dst; std::vector<std::string> args; };
+struct Block {
+    std::string name;
+    std::vector<Instr> code;
+    std::string merge, continues;                // 루프의 머리: 나가는 곳, 도는 곳
+};
+
+class Module {
+    std::vector<std::string> types_;             // 타입과 상수: 한 번씩만 선언한다
+    std::map<std::string, std::string> declared_;
+
+public:
+    std::vector<std::string> body;
+    // 같은 타입을 두 번 선언하면 틀린 모듈이다. 이미 있으면 그 id를 돌려준다
+    std::string type(const std::string& id, const std::string& text) {
+        if (!declared_.contains(text)) {
+            declared_[text] = id;
+            types_.push_back(id + " = " + text);
+        }
+        return declared_[text];
+    }
+    std::string value(const std::string& v) {    // 수는 상수로 선언해야 쓸 수 있다
+        if (!std::isdigit(static_cast<unsigned char>(v[0]))) return "%" + v;
+        return type("%int_" + v, "OpConstant %int " + v);
+    }
+    void op(const std::string& text) { body.push_back(text); }
+
+    void block(const Block& b) {
+        op("%" + b.name + " = OpLabel");
+        for (const Instr& in : b.code) {
+            std::string dst = "%" + in.dst + " = ";
+            if (in.op == "phi") {                // (값, 온 곳)의 쌍을 늘어놓는다
+                std::string pairs;
+                for (std::size_t i = 0; i < in.args.size(); i += 2)
+                    pairs += " " + value(in.args[i + 1]) + " %" + in.args[i];
+                op(dst + "OpPhi %int" + pairs);
+            } else if (in.op == "add") {
+                op(dst + "OpIAdd %int " + value(in.args[0]) + " " +
+                   value(in.args[1]));
+            } else if (in.op == "lt") {
+                op(dst + "OpSLessThan %bool " + value(in.args[0]) + " " +
+                   value(in.args[1]));
+            } else if (in.op == "jmp") {
+                op("OpBranch %" + in.args[0]);
+            } else if (in.op == "br") {          // 루프의 머리는 구조를 먼저 적는다
+                if (!b.merge.empty())
+                    op("OpLoopMerge %" + b.merge + " %" + b.continues + " None");
+                op("OpBranchConditional %" + in.args[0] + " %" + in.args[1] + " %" +
+                   in.args[2]);
+            }
+        }
+    }
+    void print() const {
+        for (const std::string& line : types_) std::println("{}", line);
+        for (const std::string& line : body) std::println("{}", line);
+    }
+};
+
+int main() {
+    Module m;                                    // 타입은 쓰기 전에 선언한다
+    m.type("%void", "OpTypeVoid");
+    m.type("%fn", "OpTypeFunction %void");
+    m.type("%int", "OpTypeInt 32 1");
+    m.type("%uint", "OpTypeInt 32 0");
+    m.type("%bool", "OpTypeBool");
+    m.type("%vec3", "OpTypeVector %uint 3");
+    m.type("%in_vec3", "OpTypePointer Input %vec3");
+    m.type("%in_uint", "OpTypePointer Input %uint");
+    m.type("%id", "OpVariable %in_vec3 Input");
+    m.type("%uint_0", "OpConstant %uint 0");
+    m.type("%array", "OpTypeRuntimeArray %int");
+    m.type("%Data", "OpTypeStruct %array");
+    m.type("%buf_Data", "OpTypePointer StorageBuffer %Data");
+    m.type("%buf_int", "OpTypePointer StorageBuffer %int");
+    m.type("%data", "OpVariable %buf_Data StorageBuffer");
+
+    m.op("%main = OpFunction %void None %fn");   // n = 이 실행의 번호
+    Block entry{"entry", {}, "", ""};
+    m.block(entry);
+    m.op("%p = OpAccessChain %in_uint %id %uint_0");
+    m.op("%x = OpLoad %uint %p");
+    m.op("%n = OpBitcast %int %x");
+    m.op("OpBranch %head");
+    m.block({"head", {{"phi", "i2", {"entry", "0", "body", "i3"}},
+                      {"phi", "s2", {"entry", "0", "body", "s3"}},
+                      {"lt", "t1", {"i2", "n"}},
+                      {"br", "", {"t1", "body", "done"}}}, "done", "body"});
+    m.block({"body", {{"add", "s3", {"s2", "i2"}}, {"add", "i3", {"i2", "1"}},
+                      {"jmp", "", {"head"}}}, "", ""});
+    m.block({"done", {}, "", ""});               // 결과를 버퍼의 n번 칸에 쓴다
+    m.op("%slot = OpAccessChain %buf_int %data " + m.value("0") + " %n");
+    m.op("OpStore %slot %s2");
+    m.op("OpReturn");
+    m.op("OpFunctionEnd");
+
+    std::println("OpCapability Shader\nOpMemoryModel Logical GLSL450");
+    std::println("OpEntryPoint GLCompute %main \"main\" %id %data");
+    std::println("OpExecutionMode %main LocalSize 1 1 1");
+    std::println("OpDecorate %id BuiltIn GlobalInvocationId");
+    std::println("OpDecorate %array ArrayStride 4\nOpDecorate %Data Block");
+    std::println("OpMemberDecorate %Data 0 Offset 0");
+    std::println("OpDecorate %data DescriptorSet 0\nOpDecorate %data Binding 0");
+    m.print();
+}
+```
+
+```text
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %id %data
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %id BuiltIn GlobalInvocationId
+OpDecorate %array ArrayStride 4
+OpDecorate %Data Block
+OpMemberDecorate %Data 0 Offset 0
+OpDecorate %data DescriptorSet 0
+OpDecorate %data Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%uint = OpTypeInt 32 0
+%bool = OpTypeBool
+%vec3 = OpTypeVector %uint 3
+%in_vec3 = OpTypePointer Input %vec3
+%in_uint = OpTypePointer Input %uint
+%id = OpVariable %in_vec3 Input
+%uint_0 = OpConstant %uint 0
+%array = OpTypeRuntimeArray %int
+%Data = OpTypeStruct %array
+%buf_Data = OpTypePointer StorageBuffer %Data
+%buf_int = OpTypePointer StorageBuffer %int
+%data = OpVariable %buf_Data StorageBuffer
+%int_0 = OpConstant %int 0
+%int_1 = OpConstant %int 1
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%p = OpAccessChain %in_uint %id %uint_0
+%x = OpLoad %uint %p
+%n = OpBitcast %int %x
+OpBranch %head
+%head = OpLabel
+%i2 = OpPhi %int %int_0 %entry %i3 %body
+%s2 = OpPhi %int %int_0 %entry %s3 %body
+%t1 = OpSLessThan %bool %i2 %n
+OpLoopMerge %done %body None
+OpBranchConditional %t1 %body %done
+%body = OpLabel
+%s3 = OpIAdd %int %s2 %i2
+%i3 = OpIAdd %int %i2 %int_1
+OpBranch %head
+%done = OpLabel
+%slot = OpAccessChain %buf_int %data %int_0 %n
+OpStore %slot %s2
+OpReturn
+OpFunctionEnd
+```
+
+- **구역의 차례**: 쓰는 기능, 메모리 모델, 들어가는 함수, 실행 방식, 장식, 타입과 상수와 전역 변수, 함수의 차례로 냅니다. 예제가 함수를 다 만든 뒤에 찍는 것은 타입과 상수가 함수를 만드는 동안 늘어나기 때문입니다
+- **타입은 한 번만 선언한다**: `%int`는 32비트 부호 있는 정수라는 명령의 결과입니다. 같은 선언이 이미 있으면 그 id를 다시 씁니다. 수도 그냥 쓸 수 없고 상수로 선언해야 합니다. `%int_0`과 `%int_1`이 그렇게 생겼습니다
+- **phi가 그대로 간다**: `OpPhi`에 값과 온 곳의 쌍을 늘어놓습니다. 이 책의 표현과는 쌍 안의 차례가 반대입니다
+- **루프의 머리는 구조를 적는다**: 분기 바로 앞의 `OpLoopMerge`가 나가는 블록 `done`과 돌아오기 전에 거치는 블록 `body`를 이름으로 듭니다
+- **입력과 출력은 전역 변수다**: 몇 번째 실행인지를 내장 변수에서 읽어 `n`으로 삼고, 결과를 버퍼의 `n`번 칸에 씁니다. 그 변수가 무엇인지는 장식으로 적습니다
+- **확인**: 찍힌 글을 어셈블해 검증기에 넣으면 통과합니다. 같은 정수 타입을 한 번 더 선언하면 검증기가 거부하고, `OpLoopMerge`를 빼면 되돌아가는 화살표는 루프의 머리로만 갈 수 있다는 오류가 납니다. GPU에서 돌려 보지는 못했습니다
+
+## 실제 컴파일러에서는
+
+- **명세가 정한 차례**: SPIR-V의 명세는 모듈 안의 명령이 놓일 차례를 정해 둡니다. 예제가 지킨 것이 그 차례이고, 디버그용 이름을 적는 구역이 장식의 앞에 더 있습니다
+- **id는 한 번만**: id마다 그것을 결과로 내는 명령이 꼭 하나입니다. 값을 만드는 곳이 쓰는 곳을 지배해야 하고, `OpPhi`는 그 예외입니다
+- **타입의 중복**: 여러 값을 묶은 타입도 포인터도 아닌 타입을 같은 내용으로 두 번 선언하면 틀린 모듈입니다. 묶은 타입과 포인터 타입은 여러 번 선언할 수 있는데, 서로 다른 장식을 붙이기 위해서입니다
+- **첫 블록**: 함수의 첫 블록은 어떤 분기의 목적지도 될 수 없습니다. 블록은 자기가 지배하는 블록보다 앞에 나와야 합니다
+- **구조가 있는 제어 흐름**: 루프의 머리는 나가는 블록과 돌아오는 길의 블록을 적은 명령을 가집니다. 되돌아가는 화살표는 루프의 머리로만 가고, 머리마다 꼭 하나입니다. 셰이더에서는 루프가 이 구조를 지켜야 합니다
+
+## 정할 것
+
+- **언어의 어느 부분을 보낼지**: 자신을 부르는 함수나 마음대로 쓰는 포인터는 셰이더로 갈 수 없습니다. 보낼 수 있는 부분을 정하고 나머지는 컴파일할 때 오류로 합니다
+- **구조를 어디서 얻을지**: 이 책의 중간 표현에는 블록과 분기만 있습니다. 나무에서 낮출 때 루프의 구조를 적어 두거나, 그래프에서 되찾아야 합니다([「제어 흐름 그래프와 지배 관계」](#/read/cpp-lang-impl/ir-cfg))
+- **최적화가 구조를 깨지 않게**: 블록을 합치거나 분기를 접는 패스는 구조를 깨뜨릴 수 있습니다. 이 뒷단으로 갈 때에는 그런 패스를 가려 씁니다
+- **실제로 돌리는 일**: 낸 모듈을 파이프라인에 올리고 버퍼를 묶는 일은 Vulkan의 몫입니다([「모듈의 구조」](#/read/cpp-vulkan/spv-module), [「컴퓨트와 GPGPU」](#/read/cpp-vulkan/compute))
+- **셰이더 언어를 거칠지**: 셰이더 언어의 글로 내고 기존 컴파일러에 맡기는 길도 있습니다([「glslang과 shaderc」](#/read/cpp-vulkan/spv-compile))
+
+<Note>
+낸 모듈은 빠짐없이 검증기에 넣습니다. 같은 셰이더를 셰이더 언어로도 써서 기존 컴파일러가 낸 것을 풀어 놓고 견주면, 빠뜨린 장식이나 틀린 저장 종류를 찾기 쉽습니다. 이 쪽의 예제도 그렇게 맞췄습니다. GPU가 있으면 버퍼를 읽어 기준 인터프리터의 답과 견줍니다. 실행의 번호마다 답이 하나씩 나오므로 한 번 돌려 여러 입력을 확인할 수 있습니다.
+</Note>
+
+## 정리
+
+- SPIR-V는 SSA 꼴이고 phi가 있다. 이 책의 중간 표현에서 명령을 거의 하나씩 옮길 수 있다
+- 타입과 상수는 id를 받는 선언이고 한 번씩만 한다. 모듈 안에서 구역의 차례가 정해져 있다
+- 루프의 머리에는 나가는 블록과 돌아오는 길의 블록을 적는다. 낸 모듈은 검증기에 넣어 확인한다
+
+## 참고 문서
+
+- [Khronos: SPIR-V Specification(모듈의 차례, id와 타입, 구조가 있는 제어 흐름)](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html)

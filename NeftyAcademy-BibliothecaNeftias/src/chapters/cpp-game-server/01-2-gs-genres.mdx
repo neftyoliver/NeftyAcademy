@@ -1,0 +1,120 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장르가 구조를 정한다: 상태를 보내는 값과 입력을 보내는 값, 기다림, 숨길 정보, 사람 수';
+export const terms = [];
+
+게임 서버에 하나의 정답 구조는 없습니다. 슈터의 서버와 전략 게임의 서버와 카드 게임의 서버는 서로 닮지 않았습니다. 가르는 것은 무엇을 주고받는가입니다. 서버가 세계의 상태를 보내 줄 수도 있고, 모두가 입력만 주고받고 저마다 같은 계산을 할 수도 있습니다. 두 방식의 값을 장르 다섯에 넣어 셈해 봅니다. 숫자는 지어낸 것이고 볼 것은 자릿수입니다.
+
+```cpp
+// 장르마다 무엇을 보낼까: 상태를 보내는 값과 입력을 보내는 값을 견준다
+#include <print>
+#include <string>
+#include <vector>
+
+struct Game {
+    std::string name;
+    int players;
+    int objects;             // 한 사람에게 보여야 하는 움직이는 것의 수
+    int hz;                  // 1초에 몇 번 보내나
+    int slowest_ms;          // 가장 느린 사람의 왕복 시간
+    bool turns = false;      // 차례가 있는 게임
+    bool hidden = false;     // 남에게 보이면 안 되는 정보가 있다
+};
+constexpr int kStateBytes = 12;      // 물건 하나의 바뀐 상태
+constexpr int kInputBytes = 4;       // 한 사람의 입력 한 번
+
+double state_kbps(const Game& g) {
+    return g.objects * kStateBytes * g.hz * 8 / 1000.0;
+}
+double input_kbps(const Game& g) {
+    return g.players * kInputBytes * g.hz * 8 / 1000.0;
+}
+
+// 입력만 주고받으면 모두가 같은 입력을 가질 때까지 기다려야 한다
+int lockstep_delay_ms(const Game& g) { return g.slowest_ms / 2 + 1000 / g.hz; }
+
+std::string choose(const Game& g) {
+    if (g.turns) return "요청과 응답";
+    if (g.hidden || g.players > 16) return "서버가 상태를 보냄";
+    if (g.players == 2) return "입력을 보내고 되감기";
+    if (state_kbps(g) > 20 * input_kbps(g)) return "입력을 보내고 함께 계산";
+    return "서버가 상태를 보냄";
+}
+
+int main() {
+    std::vector<Game> games = {
+        {"슈터 10명", 10, 24, 60, 120, false, true},
+        {"전략 8명, 유닛 1600", 8, 1600, 20, 160},
+        {"격투 2명", 2, 2, 60, 90},
+        {"MMO, 둘레 80명", 3000, 80, 10, 400, false, true},
+        {"카드 2명", 2, 60, 1, 300, true, true},
+    };
+    std::println("{:<22}{:>10}{:>10}{:>9}  고른 것", "", "상태", "입력", "기다림");
+    for (const Game& g : games) {
+        if (g.turns) {
+            std::println("{:<22}{:>29}  {}", g.name, "차례마다 한 번", choose(g));
+            continue;
+        }
+        std::println("{:<22}{:>6.0f}kbps{:>6.1f}kbps{:>7}ms  {}", g.name,
+                     state_kbps(g), input_kbps(g), lockstep_delay_ms(g), choose(g));
+    }
+
+    Game mmo = games[3];
+    mmo.objects = mmo.players;                   // 관심 영역 없이 모두를 보낸다면
+    std::println("3000명을 모두 보내면 한 사람에게 {:.0f}kbps, 서버는 {:.0f}Mbps",
+                 state_kbps(mmo), state_kbps(mmo) * mmo.players / 1000);
+    std::println("둘레 80명만 보내면 서버는 {:.0f}Mbps",
+                 state_kbps(games[3]) * games[3].players / 1000);
+}
+```
+
+```text
+                            상태      입력   기다림  고른 것
+슈터 10명                138kbps  19.2kbps     76ms  서버가 상태를 보냄
+전략 8명, 유닛 1600     3072kbps   5.1kbps    130ms  입력을 보내고 함께 계산
+격투 2명                  12kbps   3.8kbps     61ms  입력을 보내고 되감기
+MMO, 둘레 80명            77kbps 960.0kbps    300ms  서버가 상태를 보냄
+카드 2명                             차례마다 한 번  요청과 응답
+3000명을 모두 보내면 한 사람에게 2880kbps, 서버는 8640Mbps
+둘레 80명만 보내면 서버는 230Mbps
+```
+
+- **슈터**: 입력만 보내는 쪽이 훨씬 쌉니다. 그런데 그 방식은 모두의 입력이 모일 때까지 기다려야 하고, 76ms가 조준마다 얹힙니다. 벽 뒤에 있는 적의 위치도 모든 클라이언트가 알아야 계산이 됩니다. 숨길 정보가 있으므로 서버가 보여도 되는 상태만 골라 보냅니다
+- **전략**: 유닛 1600개의 상태는 3072kbps인데 여덟 사람의 입력은 5kbps입니다. 명령하고 130ms 뒤에 움직이는 것은 전략 게임에서 견딜 만합니다. 입력을 보내고 모두가 함께 계산합니다. 대가는 모든 컴퓨터의 계산이 한 비트도 다르지 않아야 한다는 것입니다
+- **격투**: 둘뿐이라 무엇을 보내든 쌉니다. 문제는 61ms의 기다림이 이 장르에서는 길다는 것입니다. 기다리지 않고 상대의 입력을 짐작해 먼저 나아가고, 틀렸으면 되감습니다
+- **MMO**: 3000명의 입력을 모두에게 보내면 상태보다 비쌉니다. 상태를 보내되 둘레의 80명만 보냅니다. 모두를 보내면 서버의 회선이 8640Mbps, 둘레만 보내면 230Mbps입니다
+- **카드**: 차례마다 한 번 주고받습니다. 박자가 없으므로 요청과 응답으로 충분합니다. 상대의 패는 서버에만 있습니다
+- **물음의 차례**: `choose`는 차례가 있는가, 숨길 것이 있거나 사람이 많은가, 둘뿐인가, 상태가 입력보다 훨씬 비싼가를 이 차례로 묻습니다
+
+## 실제 게임들
+
+- **전략 게임의 길**: Glenn Fiedler의 글은 커맨드 앤 컨커, 에이지 오브 엠파이어, 스타크래프트 같은 전략 게임이 명령만 주고받고 같은 처음 상태에서 같은 명령을 돌리는 방식을 썼다고 적습니다. 계산이 정확히 같아야 하고, 모든 사람의 지연이 가장 느린 사람의 지연과 같아지며, 판 도중에 들어오기 어렵다는 것을 대가로 듭니다
+- **슈터의 길**: 같은 글은 퀘이크에서 클라이언트가 입력을 서버 하나에 보내고 서버가 상태를 돌려주는 구조가 자리 잡았고, 뒤이어 자기 캐릭터를 먼저 움직여 왕복 시간을 감추는 예측이 들어왔다고 적습니다
+- **격투 게임의 길**: GGPO는 입력에 지연을 얹는 대신 내 입력을 바로 실행하고, 아직 오지 않은 상대의 입력은 앞의 입력으로 짐작합니다. 진짜 입력이 와서 짐작과 다르면 상태를 되돌려 그 자리부터 다시 계산합니다. 그러려면 계산이 결정적이어야 하고, 상태를 저장하고 불러올 수 있어야 하며, 그리지 않고 한 프레임을 돌릴 수 있어야 한다고 적습니다
+- **숫자의 크기**: Riot은 발로란트의 서버를 1초에 128번 돌리고, 플레이어의 70%에게 35ms의 핑을 주는 것을 목표로 삼았다고 적습니다. 시험에서 총싸움의 승패가 20~50ms 차이로 갈렸다고 합니다
+- **보낼 것을 고르는 장치**: Unreal Engine은 액터마다 어느 연결에 의미가 있는지와 얼마나 중요한지를 따져 보낼 것을 고릅니다. MMO의 둘레만 보내기와 같은 생각입니다
+
+## 정할 것
+
+- **지연을 어디에 둘 것인가**: 지연은 없앨 수 없고 자리만 옮깁니다. 입력에 얹거나, 먼저 움직이고 틀렸을 때 고치거나, 남의 모습을 조금 늦게 보여 줍니다([「클라이언트 예측과 서버 보정」](#/read/cpp-game-server/sim-prediction), [「락스텝과 롤백」](#/read/cpp-game-server/sim-lockstep))
+- **같은 계산을 지킬 수 있나**: 입력만 보내는 방식은 기종과 컴파일러가 달라도 계산이 같아야 합니다. 실수 연산 하나가 어긋나도 판이 갈라집니다
+- **숨길 정보**: 안개 뒤의 유닛, 벽 뒤의 적, 상대의 패가 있으면 그 정보를 클라이언트에 주지 않는 구조여야 합니다. 입력만 보내는 방식에서는 모든 정보가 모든 컴퓨터에 있습니다([「서버 권위」](#/read/cpp-game-server/gsec-authority))
+- **도중에 들어오기와 다시 보기**: 상태를 보내는 서버는 지금의 상태를 주면 됩니다. 입력을 보내는 방식은 처음부터의 입력이 있어야 하고, 그 대신 입력의 기록만으로 판 전체를 다시 볼 수 있습니다
+- **한 게임 안의 여러 구조**: 로비와 상점은 요청과 응답이고 전투는 박자가 있는 판입니다. 게임 하나가 서버 여럿으로 나뉘는 것이 보통입니다([「스냅샷과 델타」](#/read/cpp-game-server/sim-snapshot), [「관심 영역」](#/read/cpp-game-server/wld-aoi))
+
+<Note>
+장르를 정했으면 표의 두 열을 자기 게임의 숫자로 다시 셈해 봅니다. 한 사람에게 보여야 하는 물건의 수, 물건 하나의 크기, 1초에 보내는 횟수를 곱하면 회선의 값이 나옵니다. 이 셈을 만들기 전에 하면 구조를 고를 수 있고, 만든 뒤에 하면 구조에 맞춰 게임을 깎아야 합니다.
+</Note>
+
+## 정리
+
+- 서버가 상태를 보내는 방식의 값은 보이는 물건의 수에 비례하고, 입력을 주고받는 방식의 값은 사람 수에 비례한다
+- 입력을 주고받으면 모두의 입력을 기다려야 하고 계산이 정확히 같아야 하며 숨길 정보를 둘 수 없다
+- 슈터와 MMO는 서버가 상태를 골라 보내고, 전략은 입력을 보내 함께 계산하고, 격투는 짐작하고 되감고, 차례가 있는 게임은 요청과 응답으로 간다
+
+## 참고 문서
+
+- [Gaffer On Games: What Every Programmer Needs To Know About Game Networking(전략 게임의 방식과 대가, 슈터의 구조와 예측)](https://gafferongames.com/post/what_every_programmer_needs_to_know_about_game_networking/)
+- [GGPO(되감기 방식이 하는 일과 게임이 갖춰야 할 것)](https://www.ggpo.net/)
+- [Riot Games: Peeking into VALORANT's Netcode(128틱, 핑의 목표, 승패를 가르는 시간의 크기)](https://www.riotgames.com/en/news/peeking-valorants-netcode)
+- [Unreal Engine: Networking Overview(보낼 것을 고르는 장치)](https://dev.epicgames.com/documentation/en-us/unreal-engine/networking-overview-for-unreal-engine)

@@ -1,0 +1,142 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'B+트리 탐색: 노드마다 가지 하나를 골라 내려가기, 이분 탐색과 견준 페이지 수, 아래에서 위로 쌓기';
+export const terms = ['innodb_fill_factor'];
+
+찾기는 뿌리에서 시작합니다. 노드의 키들을 보고 찾는 키가 속한 가지 하나를 골라 내려가고, 잎에 닿으면 거기에 키가 있는지를 봅니다. 읽는 페이지의 수가 나무의 높이와 같습니다. 정렬된 배열을 이분 탐색해도 찾을 수는 있습니다. 둘이 건드리는 페이지의 수를 견줍니다.
+
+```cpp
+// B+트리 탐색: 뿌리에서 잎까지 내려가며 노드마다 가지 하나를 고른다.
+// 정렬된 배열의 이분 탐색과, 건드리는 페이지의 수로 견준다.
+#include <algorithm>
+#include <print>
+#include <set>
+#include <vector>
+
+struct Node {
+    bool leaf = true;
+    std::vector<int> keys;
+    std::vector<int> kids;                       // 안쪽 노드: 가지 = 키 + 1
+};
+
+struct Tree {
+    std::vector<Node> nodes;
+    int root = 0, height = 1;
+
+    // 정렬된 키를 잎에 채우고, 아래에서 위로 층을 쌓는다
+    Tree(const std::vector<int>& sorted, std::size_t fan) {
+        std::vector<int> level, firsts;          // 이 층의 노드와 저마다의 첫 키
+        for (std::size_t i = 0; i < sorted.size(); i += fan) {
+            std::size_t end = std::min(i + fan, sorted.size());
+            nodes.push_back({true, {sorted.begin() + i, sorted.begin() + end}, {}});
+            level.push_back(int(nodes.size() - 1));
+            firsts.push_back(sorted[i]);
+        }
+        while (level.size() > 1) {
+            std::vector<int> up, up_firsts;
+            for (std::size_t i = 0; i < level.size(); i += fan + 1) {
+                Node inner{false, {}, {}};
+                std::size_t end = std::min(i + fan + 1, level.size());
+                for (std::size_t j = i; j < end; ++j) {
+                    inner.kids.push_back(level[j]);
+                    if (j > i) inner.keys.push_back(firsts[j]);  // 가르는 키
+                }
+                nodes.push_back(inner);
+                up.push_back(int(nodes.size() - 1));
+                up_firsts.push_back(firsts[i]);
+            }
+            level = up;
+            firsts = up_firsts;
+            ++height;
+        }
+        root = level[0];
+    }
+
+    bool contains(int key, int& visited) const {
+        int n = root;
+        while (!nodes[n].leaf) {
+            ++visited;
+            const auto& k = nodes[n].keys;       // key보다 큰 첫 키의 왼쪽 가지
+            n = nodes[n].kids[std::ranges::upper_bound(k, key) - k.begin()];
+        }
+        ++visited;
+        return std::ranges::binary_search(nodes[n].keys, key);
+    }
+};
+
+// 정렬된 배열을 1024개씩 페이지에 담았을 때, 이분 탐색이 건드리는 페이지
+bool array_contains(const std::vector<int>& a, int key, int& pages) {
+    std::set<std::size_t> touched;
+    std::size_t lo = 0, hi = a.size();
+    while (lo < hi) {
+        std::size_t mid = lo + (hi - lo) / 2;
+        touched.insert(mid / 1024);
+        if (a[mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    pages = int(touched.size());
+    return lo < a.size() && a[lo] == key;
+}
+
+int main() {
+    std::vector<int> keys;
+    for (int k = 0; k < 1'000'000; ++k) keys.push_back(k * 2);   // 짝수만
+    Tree tree(keys, 100);
+    std::println("키 100만 개, 노드에 키 100개: 높이 {}, 노드 {}개", tree.height,
+                 tree.nodes.size());
+
+    for (int key : {0, 777'776, 777'777, 1'999'998}) {
+        int visited = 0, pages = 0;
+        bool a = tree.contains(key, visited), b = array_contains(keys, key, pages);
+        std::println("  {:>7}: {} (노드 {}개) | 배열의 이분 탐색: {} (페이지 {}개)",
+                     key, a ? "있음" : "없음", visited, b ? "있음" : "없음", pages);
+    }
+}
+```
+
+```text
+키 100만 개, 노드에 키 100개: 높이 3, 노드 10101개
+        0: 있음 (노드 3개) | 배열의 이분 탐색: 있음 (페이지 10개)
+   777776: 있음 (노드 3개) | 배열의 이분 탐색: 있음 (페이지 10개)
+   777777: 없음 (노드 3개) | 배열의 이분 탐색: 없음 (페이지 10개)
+  1999998: 있음 (노드 3개) | 배열의 이분 탐색: 있음 (페이지 11개)
+```
+
+- **노드마다 가지 하나를 고른다**: 찾는 키보다 큰 첫 키의 왼쪽 가지로 갑니다. 가르는 키와 같으면 오른쪽입니다. 가르는 키가 오른쪽 가지의 가장 작은 키이기 때문입니다
+- **높이만큼만 읽는다**: 키 100만 개에서 어느 키든 노드 셋을 읽었습니다. 없는 키도 잎까지 가야 없다는 것을 알므로 같은 값이 듭니다
+- **이분 탐색은 페이지를 더 읽는다**: 정렬된 배열에서는 스무 번쯤 견주는데, 처음 열 번은 서로 멀리 떨어진 곳을 봅니다. 그래서 페이지 열 개를 건드렸습니다. B+트리는 견주기를 줄인 것이 아니라, 여러 번의 견주기를 한 페이지 안에 모은 것입니다
+- **위층은 작다**: 노드 10101개 가운데 잎이 10000개이고 그 위는 101개입니다. 위층은 늘 메모리에 있다고 봐도 되므로, 실제로 디스크에 가는 것은 잎 하나쯤입니다
+- **아래에서 위로 쌓았다**: 이 예제는 정렬된 키를 잎에 채우고, 잎들의 첫 키로 위층을 만들었습니다. 하나씩 넣는 것보다 빠르고 노드가 꽉 찹니다
+
+## 실제 DBMS에서는
+
+- **깊이는 모두 같다**: SQLite의 형식 문서는 잘 만들어진 데이터베이스에서 안쪽 페이지의 자식들은 모두 같은 깊이를 가진다고 적습니다
+- **대부분이 잎이다**: PostgreSQL 문서는 보통 99%가 넘는 페이지가 잎이라고 적습니다. 위의 예제에서도 그렇습니다
+- **쌓을 때의 채움**: InnoDB는 정렬해서 인덱스를 지을 때 페이지를 얼마나 채울지를 `innodb_fill_factor`로 정합니다. 나머지는 뒤에 들어올 것을 위해 남깁니다. 100으로 두어도 클러스터드 인덱스의 페이지는 1/16을 비워 둡니다
+- **내려가기를 건너뛰기**: PostgreSQL은 마지막으로 넣은 잎이 가장 오른쪽 잎이었으면 그것을 기억해 둡니다. 다음에 넣을 때 그 잎이 여전히 맞는 자리면 뿌리부터 내려가지 않습니다
+
+## 정할 것
+
+- **같은 키일 때의 약속**: 가르는 키와 같으면 어느 쪽으로 갈지를 하나로 정하고, 넣기와 나누기와 찾기가 모두 같은 약속을 씁니다. 이것이 어긋나면 넣은 키를 못 찾습니다
+- **꽉 채워 쌓을 것인가**: 가득 채우면 읽기에는 가장 좋지만, 그 뒤 첫 삽입이 곧바로 노드를 나눕니다. 넣을 일이 남았으면 조금 비워 둡니다
+- **위층을 붙들어 둔다**: 뿌리와 그 아래 층은 모든 찾기가 지나갑니다. 버퍼 풀에서 밀려나지 않게 합니다([「교체 정책」](#/read/cpp-dbms/bp-replace))
+- **크기를 견주는 찾기**: 어떤 값 이상인 첫 키를 찾아 거기서부터 읽는 것은 같은 내려가기에 옆으로 가기를 더한 것입니다([「범위 스캔」](#/read/cpp-dbms/bt-scan))
+- **열이 여럿인 키**: 앞의 열부터 견주므로, 앞 열에 조건이 없으면 이 탐색을 쓸 수 없습니다([「인덱스 설계」](#/read/cpp-database/dbperf-index))
+- **내려가는 도중에 바뀌면**: 읽는 동안 다른 스레드가 노드를 나눌 수 있습니다([「동시 접근: 래치 크래빙」](#/read/cpp-dbms/bt-latch))
+
+<Note>
+탐색은 경계에서 틀립니다. 가장 작은 키, 가장 큰 키, 가르는 키와 꼭 같은 키, 그 바로 앞과 뒤, 모든 키보다 작은 것과 큰 것을 찾아 봅니다. 위 예제에서 짝수만 넣고 홀수를 찾은 것이 사이의 키를 보는 시험입니다. 그리고 같은 키들을 `std::set`에 넣어 두고, 무작위로 고른 키 수만 개의 있고 없음을 둘에서 견줍니다.
+</Note>
+
+## 정리
+
+- 탐색은 노드마다 가지 하나를 골라 잎까지 내려간다. 읽는 페이지의 수는 높이와 같고, 없는 키도 같다
+- B+트리는 견주는 횟수가 아니라 건드리는 페이지의 수를 줄인다. 위층은 작아서 메모리에 머문다
+- 정렬된 키가 있으면 아래에서 위로 쌓는다. 얼마나 채워 쌓을지는 뒤에 넣을 양을 보고 정한다
+
+## 참고 문서
+
+- [SQLite: Database File Format(B-트리 페이지와 깊이)](https://www.sqlite.org/fileformat2.html)
+- [PostgreSQL 문서: B-Tree Indexes(잎 페이지의 비율)](https://www.postgresql.org/docs/current/btree.html)
+- [MySQL 문서: The Physical Structure of an InnoDB Index(채움 비율)](https://dev.mysql.com/doc/refman/8.4/en/innodb-physical-structure.html)
+- [PostgreSQL 소스: src/backend/access/nbtree/README(가장 오른쪽 잎을 기억하는 지름길)](https://github.com/postgres/postgres/blob/master/src/backend/access/nbtree/README)

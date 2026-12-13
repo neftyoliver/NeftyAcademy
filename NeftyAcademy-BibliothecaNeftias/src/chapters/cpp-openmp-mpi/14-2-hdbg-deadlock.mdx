@@ -1,0 +1,105 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '교착 상태: 서로를 기다리는 두 송신, 동기 송신으로 드러내기, 차례로 풀기, 멈춘 곳 보기';
+export const terms = [];
+
+교착 상태는 프로세스들이 서로를 기다리며 아무도 나아가지 못하는 것입니다. MPI에서 가장 흔한 꼴은 둘이 서로에게 먼저 보내는 것입니다. 메시지가 작으면 MPI가 버퍼에 담아 주어 넘어가고, 크면 멈춥니다. 그래서 시험할 때는 되다가 실제 데이터에서 멈춥니다. 동기 송신은 버퍼에 담지 않고 상대가 받기를 시작할 때까지 기다리므로, 이런 교착을 크기와 상관없이 늘 드러냅니다.
+
+```cpp mpi=2
+// 교착 상태: 두 프로세스가 서로가 받아 주기를 기다리며 둘 다 멈춘다.
+// 동기 송신(Issend)은 상대가 받기를 시작해야 끝나므로, 버퍼 덕에 가려지던
+// 교착을 늘 드러낸다. 끝나지 않는 것을 몇 번 확인하고, 받기를 걸어 푼다.
+// 실행: mpirun -n 2 ./a.out
+#include <mpi.h>
+#include <print>
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    int other = 1 - rank;
+
+    // 1) 둘 다 먼저 보낸다. 동기 송신이라 상대가 받기 전에는 끝나지 않는다
+    int mine = rank * 10 + 1, theirs = -1;
+    MPI_Request send;
+    MPI_Issend(&mine, 1, MPI_INT, other, 0, MPI_COMM_WORLD, &send);
+    int done = 0, checks = 0;
+    for (; checks < 1000 && !done; ++checks)
+        MPI_Test(&send, &done, MPI_STATUS_IGNORE);
+    int stuck = !done;                          // 블로킹이었다면 여기서 멈췄다
+    // 둘 다 확인을 마칠 때까지 아무도 받기를 걸지 않게 한다
+    MPI_Barrier(MPI_COMM_WORLD);
+    // 받기를 걸면 상대의 송신이 끝날 수 있다
+    MPI_Recv(&theirs, 1, MPI_INT, other, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    MPI_Wait(&send, MPI_STATUS_IGNORE);
+
+    // 2) 차례를 정해 푼다: 짝수가 먼저 보내고, 홀수가 먼저 받는다
+    int a = rank * 100, b = -1;
+    if (rank % 2 == 0) {
+        MPI_Ssend(&a, 1, MPI_INT, other, 1, MPI_COMM_WORLD);
+        MPI_Recv(&b, 1, MPI_INT, other, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    } else {
+        MPI_Recv(&b, 1, MPI_INT, other, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        MPI_Ssend(&a, 1, MPI_INT, other, 1, MPI_COMM_WORLD);
+    }
+
+    int both_stuck = 0;
+    MPI_Reduce(&stuck, &both_stuck, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    int seen[2] = {theirs, b}, all[4];
+    MPI_Gather(seen, 2, MPI_INT, all, 2, MPI_INT, 0, MPI_COMM_WORLD);
+    if (rank == 0) {
+        std::println("둘 다 먼저 보낸 판: 받기 전 {}번 확인하는 동안 끝나지 않은 "
+                     "송신 {}개", checks, both_stuck);
+        std::println("  받기를 건 뒤 받은 값: 랭크 0은 {}, 랭크 1은 {}", all[0],
+                     all[2]);
+        std::println("차례를 정한 판: 랭크 0은 {}, 랭크 1은 {}", all[1], all[3]);
+    }
+    MPI_Finalize();
+}
+```
+
+```text
+둘 다 먼저 보낸 판: 받기 전 1000번 확인하는 동안 끝나지 않은 송신 2개
+  받기를 건 뒤 받은 값: 랭크 0은 11, 랭크 1은 1
+차례를 정한 판: 랭크 0은 100, 랭크 1은 0
+```
+
+- **드러내기**: 둘 다 `MPI_Issend`로 먼저 보냈습니다. 논블로킹이라 멈추지는 않고, 천 번 확인하는 동안 두 송신 모두 끝나지 않았습니다. `MPI_Ssend`였다면 둘 다 그 자리에서 멈췄을 것입니다
+- **확인을 맞추기**: 한 프로세스가 먼저 확인을 마치고 받기를 걸면 상대의 송신이 끝나 버립니다. 그래서 둘 다 확인을 마친 뒤 `MPI_Barrier`를 지나고서야 받기를 겁니다. 그래야 출력이 늘 같습니다
+- **풀기**: 받기를 걸자 두 송신이 끝났고, 서로의 값 11과 1을 받았습니다
+- **차례를 정하기**: 짝수 랭크가 먼저 보내고 홀수 랭크가 먼저 받으면 동기 송신으로도 멈추지 않습니다. 고리처럼 여럿이 이어질 때도 같은 방법이 됩니다
+- **다른 길**: `MPI_Sendrecv`나 논블로킹 통신으로 바꾸면 차례를 따지지 않아도 됩니다([「점대점 송수신」](#/read/cpp-openmp-mpi/mpi-p2p))
+- **집합 통신의 교착**: 커뮤니케이터의 프로세스들이 집합 통신을 서로 다른 차례로 부르거나, 일부가 건너뛰어도 멈춥니다([「broadcast, scatter, gather」](#/read/cpp-openmp-mpi/mpi-bcast))
+
+## 문서가 말하는 것
+
+- **안전하지 않은 교환**: MPI 명세는 두 랭크가 모두 받기 전에 보내는 프로그램은 시스템이 그만큼 담아 줄 때만 된다고 적습니다. 동기 송신으로 바꾸거나 논블로킹을 쓰라고 합니다
+- **동기 모드**: 동기 송신은 맞는 받기가 메시지를 받기 시작한 뒤에야 끝납니다
+- **진행**: 맞는 송신과 받기가 모두 시작되었으면 적어도 하나는 끝납니다
+- **gdb로 붙기**: Open MPI의 설명서는 멈춘 프로세스에 gdb를 프로세스 번호로 붙이는 법을 적습니다. 시작할 때 호스트 이름과 프로세스 번호를 출력하고 `volatile int`가 0인 동안 잠드는 고리를 두었다가, 붙은 뒤 그 변수를 바꿔 이어 가는 방법입니다
+- **프로세스마다 디버거**: `mpirun -n 4 xterm -e gdb ./a.out`은 프로세스마다 디버거 창을 엽니다. 개인 컴퓨터에서는 되지만 클러스터에서는 실패하기 쉽다고 적습니다
+- **MUST**: MPI 호출을 가로채 인자를 살피는 실행 중 검사 도구입니다. MPI 호출이 만드는 교착, 주고받는 타입의 어긋남, 끝날 때 풀지 않은 자원을 찾아 기록 파일에 남깁니다
+
+## 정할 것
+
+- **시험은 동기 송신으로**: 시험 빌드에서 `MPI_Send`를 `MPI_Ssend`로 바꿔 돌리면 버퍼에 기대던 곳이 드러납니다. PMPI 층으로 바꿔치기하면 코드를 고치지 않아도 됩니다([「프로파일러」](#/read/cpp-openmp-mpi/hperf-profilers))
+- **멈췄을 때 볼 것**: 각 프로세스가 어느 MPI 호출에서 기다리는지를 봅니다. 모든 프로세스의 스택을 모으면 누가 누구를 기다리는지 보입니다
+- **기다림에 한도를**: 작업 스케줄러의 시간 한도가 마지막 그물입니다. 멈춘 작업이 자원을 계속 쥐지 않게 합니다([「작업 스케줄러」](#/read/cpp-openmp-mpi/clu-slurm))
+- **오류는 모두와 함께**: 한 프로세스가 회복할 수 없는 오류로 혼자 끝나면 남은 프로세스가 영영 기다립니다. `MPI_Abort`로 모두를 끝냅니다
+
+<Note>
+1번 판의 `MPI_Issend`를 `MPI_Ssend`로 바꾸면 이 프로그램은 거기서 멈춥니다. 멈춘 동안 다른 터미널에서 `ps`로 프로세스 번호를 찾아 `gdb -p`나 `lldb -p`로 붙고 `bt`로 스택을 봅니다. 두 프로세스 모두 `MPI_Ssend` 안에서 기다리고 있어야 합니다. 끝낼 때는 `mpirun`에 `Ctrl+C`를 보냅니다.
+</Note>
+
+## 정리
+
+- 둘이 서로에게 먼저 보내는 코드는 버퍼가 모자라면 멈춘다
+- 동기 송신은 버퍼에 기대는 교착을 크기와 상관없이 드러낸다
+- 차례를 정하거나 `MPI_Sendrecv`, 논블로킹으로 바꿔 푼다
+
+## 참고 문서
+
+- [MPI 5.0 명세: Semantics of Point-to-Point Communication(안전하지 않은 교환, 진행)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node70.htm)
+- [MPI 5.0 명세: Communication Modes(동기 모드)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node69.htm)
+- [Open MPI 5.0: Using Serial Debuggers(gdb로 붙기, 프로세스마다 디버거)](https://docs.open-mpi.org/en/v5.0.x/app-debug/serial-debug.html)
+- [RWTH Aachen: MUST(MPI 실행 중 검사)](https://www.i12.rwth-aachen.de/go/id/nrbe)

@@ -1,0 +1,124 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '기록을 필드로 적기: 한 사건에 한 줄, 요청 번호로 잇기, 끼워 넣은 줄바꿈 막기, 적지 않을 것';
+export const terms = [];
+
+서버가 무슨 일을 했는지는 기록으로 남습니다. 서버가 한 대일 때는 파일을 열어 눈으로 읽으면 됐습니다. 서버가 수십 대이고 요청이 초당 수천이면 기록은 사람이 읽는 글이 아니라 프로그램이 검색하는 데이터입니다. 그래서 줄글로 적지 않고 필드로 적습니다. 한 사건을 한 줄에, 그 한 줄을 이름과 값의 묶음으로 적습니다. 흔히 JSON을 씁니다.
+
+```cpp
+// 기록을 줄글이 아니라 필드로 적는다. 한 사건이 한 줄, 한 줄이 JSON 객체 하나.
+#include <format>
+#include <print>
+#include <string>
+#include <string_view>
+
+std::string escape(std::string_view in) {        // JSON 문자열 안에 넣을 수 있게
+    std::string out;
+    for (char c : in) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (static_cast<unsigned char>(c) < 0x20)
+            out += std::format("\\u{:04x}", static_cast<unsigned char>(c));
+        else out += c;
+    }
+    return out;
+}
+
+enum class Level { debug, info, warn, error };
+const char* name_of(Level l) {
+    const char* names[] = {"debug", "info", "warn", "error"};
+    return names[static_cast<int>(l)];
+}
+
+class Logger {
+    Level min_;
+    std::string context_;                        // 이 요청의 모든 줄에 붙는 필드
+    int dropped_ = 0;
+
+public:
+    explicit Logger(Level min) : min_(min) {}
+    Logger with(std::string_view key, std::string_view value) const {
+        Logger child = *this;
+        child.context_ += std::format(R"(,"{}":"{}")", key, escape(value));
+        return child;
+    }
+    void log(Level level, int t, std::string_view msg,
+             std::string_view fields = "") {
+        if (level < min_) { ++dropped_; return; }
+        std::println(R"({{"t":{},"lvl":"{}","msg":"{}"{}{}}})", t, name_of(level),
+                     escape(msg), context_, fields);
+    }
+    int dropped() const { return dropped_; }
+};
+
+int main() {
+    // 사용자가 넣은 이름. 줄바꿈 뒤에 그럴듯한 기록 한 줄을 붙여 놓았다
+    std::string name = "kim\n101 INFO ok admin";
+
+    std::println("줄글로 적으면:");
+    std::println("100 INFO bad login user={}", name);
+
+    std::println("필드로 적으면:");
+    Logger root(Level::info);
+    Logger log = root.with("req", "r7");         // 요청 하나에 번호를 붙인다
+    std::string who = std::format(R"(,"name":"{}")", escape(name));
+    log.log(Level::warn, 100, "bad login", who);
+    log.log(Level::debug, 101, "cache miss", R"(,"key":"u:42")");
+    log.log(Level::info, 102, "order accepted", R"(,"user":42,"ms":12)");
+    log.log(Level::error, 103, "payment declined", R"(,"user":42,"code":"E402")");
+    std::println("찍지 않고 넘긴 줄: {}", log.dropped());
+}
+```
+
+```text
+줄글로 적으면:
+100 INFO bad login user=kim
+101 INFO ok admin
+필드로 적으면:
+{"t":100,"lvl":"warn","msg":"bad login","req":"r7","name":"kim\n101 INFO ok admin"}
+{"t":102,"lvl":"info","msg":"order accepted","req":"r7","user":42,"ms":12}
+{"t":103,"lvl":"error","msg":"payment declined","req":"r7","user":42,"code":"E402"}
+찍지 않고 넘긴 줄: 1
+```
+
+- **줄글은 속일 수 있다**: 사용자가 넣은 이름에 줄바꿈과 그럴듯한 한 줄이 들어 있었습니다. 줄글 기록에는 관리자가 로그인에 성공했다는 줄이 진짜처럼 찍혔습니다
+- **필드로 적으면 한 줄로 남는다**: 같은 이름이 JSON에서는 값의 자리에 들어가고, 줄바꿈은 두 글자로 바뀝니다. 한 사건이 한 줄이라는 약속이 지켜집니다
+- **프로그램이 고를 수 있다**: 수준이 `error`인 줄, `user`가 42인 줄을 정규식 없이 고릅니다. 수는 수로, 글은 글로 적혀 있습니다
+- **요청 번호가 줄마다 붙는다**: `with`로 만든 기록기는 넘겨받은 필드를 모든 줄에 붙입니다. 한 요청이 남긴 줄들을 `req` 하나로 모을 수 있습니다
+- **같은 이름에는 같은 꼴의 값**: 로그인에 쓴 글은 `name`에, 사용자의 번호는 `user`에 적었습니다. 한 이름에 수와 글이 섞이면 모으는 쪽에서 탈이 납니다
+- **수준으로 거른다**: `debug` 줄은 찍지 않고 넘겼습니다. 운영에서는 보통 `info`부터 찍습니다
+
+## 문서가 말하는 것
+
+- **적을 사건**: OWASP의 정리는 인증의 성공과 실패, 권한 확인의 실패, 입력 검증의 실패, 오류, 시작과 종료, 권한을 바꾸는 것 같은 위험한 행동을 적으라고 합니다
+- **줄마다 들어갈 것**: 같은 문서에서 기록 한 줄은 언제, 어디서, 누가, 무엇을 했는지를 담습니다. 서로 이어지는 사건을 묶는 번호도 "언제"에 넣습니다
+- **적지 않을 것**: 암호, 세션 번호, 접근 표, 암호화 열쇠, 데이터베이스의 연결 문자열, 카드 정보는 적지 않습니다. 세션을 따라가야 하면 번호의 해시를 적습니다
+- **끼워 넣기를 막는 법**: 믿을 수 없는 입력의 줄바꿈 문자와 구분 문자를 걸러 내라고 하고, JSON 같은 구조화된 형식을 권합니다
+- **어디에 쓰는가**: 열두 가지 원칙의 글은 기록을 시간 차례로 흐르는 사건의 줄로 봅니다. 앱은 그것을 어디로 보내고 어디에 쌓을지 신경 쓰지 않고, 버퍼 없이 표준 출력에 씁니다. 모으고 보내는 일은 실행 환경이 합니다
+
+## 정할 것
+
+- **필드의 이름을 맞춘다**: 시각, 수준, 요청 번호, 서비스 이름, 판 번호의 이름을 모든 서비스가 같게 씁니다. 서비스마다 다르면 한 번에 검색할 수 없습니다
+- **요청 번호의 출처**: 들어온 요청에 추적 번호가 있으면 그것을 씁니다. 여러 서비스의 기록이 같은 번호로 이어집니다([「분산 추적」](#/read/cpp-service-server/obs-tracing))
+- **수준의 뜻**: `error`는 사람이 봐야 하는 것, `warn`은 스스로 넘어갔지만 이상한 것, `info`는 요청마다 한 줄쯤의 평소 기록으로 정합니다. 모든 것이 `error`이면 아무것도 `error`가 아닙니다
+- **양이 곧 값이다**: 요청마다 열 줄씩 찍으면 초당 수만 줄입니다. 요청 하나를 마칠 때 한 줄로 모아 적고, 자세한 줄은 일부 요청에만 찍습니다
+- **찍는 일이 서버를 세우지 않게**: 기록을 받는 쪽이 느려지면 찍는 함수에서 요청이 멈춥니다. 줄에 넣고 다른 스레드가 쓰게 하고, 줄이 차면 버리고 버린 수를 셉니다([「백프레셔」](#/read/cpp-service-server/aio-backpressure))
+- **비밀과 개인 정보**: 요청을 통째로 찍지 않습니다. 찍으면 가려지는 타입이 여기서 일합니다([「비밀 관리」](#/read/cpp-service-server/auth-secrets))
+- **세는 것은 지표로**: 기록의 줄 수를 세어 그래프를 그리는 것보다 처음부터 숫자로 내놓는 편이 쌉니다([「지표」](#/read/cpp-service-server/obs-metrics))
+- **장부는 따로**: 누가 무엇을 샀는지처럼 잃으면 안 되는 사실은 기록이 아니라 데이터베이스에 씁니다. 기록은 버려질 수 있습니다([「게임 로그」](#/read/cpp-game-server/pers-logs))
+
+<Note>
+기록 코드는 나쁜 입력으로 시험합니다. 줄바꿈, 따옴표, 역슬래시, 제어 문자가 든 값을 넣고, 나온 줄이 하나이며 JSON으로 다시 읽히는지를 봅니다. 그리고 비밀이 든 설정과 요청을 찍어 본 뒤 그 값이 출력에 없는지를 확인합니다. 운영에서는 수준마다 찍은 줄의 수를 숫자로 내놓습니다. `error`의 수가 튀면 그것이 가장 빠른 알림입니다.
+</Note>
+
+## 정리
+
+- 기록은 프로그램이 검색하는 데이터다. 한 사건을 한 줄에, 이름과 값의 묶음으로 적는다
+- 사용자가 넣은 값은 값의 자리에 이스케이프해서 넣는다. 줄글에 이어 붙이면 가짜 줄을 끼워 넣을 수 있다
+- 요청 번호를 모든 줄에 붙이고, 비밀은 적지 않는다. 찍는 일이 요청을 멈추지 않게 한다
+
+## 참고 문서
+
+- [OWASP: Logging Cheat Sheet(적을 사건, 줄에 들어갈 것, 적지 않을 것, 끼워 넣기)](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)
+- [The Twelve-Factor App: Logs(사건의 흐름, 표준 출력)](https://12factor.net/logs)

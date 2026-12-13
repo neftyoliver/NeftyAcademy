@@ -1,0 +1,157 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'MVCC: 덮어쓰지 않고 판 덧붙이기, 시작한 때의 판을 보는 읽기, 먼저 커밋한 쪽이 이기는 쓰기';
+export const terms = [];
+
+잠금으로 격리를 얻으면 읽는 쪽과 쓰는 쪽이 서로를 기다립니다. 긴 보고서 질의 하나가 도는 동안 아무도 그 표를 고치지 못합니다. MVCC는 값을 고칠 때 덮어쓰지 않고 새 판을 덧붙입니다. 읽는 쪽은 자기가 시작한 때에 있던 판을 봅니다. 그래서 읽기와 쓰기가 서로를 기다리지 않습니다.
+
+```cpp
+// MVCC: 값을 고칠 때 덮어쓰지 않고 새 판을 덧붙인다. 읽는 쪽은 자기가 시작한
+// 때의 판을 본다. 읽기와 쓰기가 서로를 기다리지 않는다.
+#include <map>
+#include <optional>
+#include <print>
+#include <string>
+#include <vector>
+
+using Ts = int;                                  // 커밋이 일어난 차례
+constexpr Ts kForever = 1'000'000;
+
+struct Version { int value; Ts begin, end; };    // begin 이상 end 미만에 보인다
+
+struct Store {
+    std::map<std::string, std::vector<Version>> chains;  // 뒤가 새것
+    Ts now = 1;                                  // 마지막으로 커밋된 때
+
+    struct Txn {
+        Store& store;
+        Ts snapshot;                             // 시작할 때의 now
+        std::map<std::string, int> writes;       // 커밋 전에는 혼자만 본다
+
+        std::optional<int> read(const std::string& key) const {
+            if (auto it = writes.find(key); it != writes.end()) return it->second;
+            for (const Version& v : store.chains[key])
+                if (v.begin <= snapshot && snapshot < v.end) return v.value;
+            return {};
+        }
+        void write(const std::string& key, int value) { writes[key] = value; }
+
+        bool commit() {
+            for (const auto& [key, value] : writes) {    // 먼저 커밋한 이가 이긴다
+                const auto& chain = store.chains[key];
+                if (!chain.empty() && chain.back().begin > snapshot) return false;
+            }
+            Ts ts = ++store.now;
+            for (const auto& [key, value] : writes) {
+                auto& chain = store.chains[key];
+                if (!chain.empty()) chain.back().end = ts;   // 옛 판의 끝을 적는다
+                chain.push_back({value, ts, kForever});
+            }
+            return true;
+        }
+    };
+    Txn begin() { return Txn{*this, now, {}}; }
+
+    // 가장 오래된 스냅숏보다 먼저 끝난 판은 아무도 볼 수 없다
+    std::size_t vacuum(Ts oldest_snapshot) {
+        std::size_t removed = 0;
+        for (auto& [key, chain] : chains)
+            removed += std::erase_if(chain, [&](const Version& v) {
+                return v.end <= oldest_snapshot;
+            });
+        return removed;
+    }
+    void print(const std::string& key) {
+        std::print("  {}의 판들:", key);
+        for (const Version& v : chains[key]) {
+            if (v.end == kForever) std::print(" [{} | {}부터]", v.value, v.begin);
+            else std::print(" [{} | {}부터 {} 전까지]", v.value, v.begin, v.end);
+        }
+        std::println("");
+    }
+};
+
+int main() {
+    Store store;
+    store.chains["A"] = {{100, 1, kForever}};
+
+    auto t1 = store.begin();                     // 스냅숏 1
+    auto t2 = store.begin();                     // 스냅숏 1
+    t2.write("A", 50);
+    std::println("T2가 50을 쓰고 커밋하기 전: T1이 읽은 A = {}", *t1.read("A"));
+    std::println("T2 커밋: {}", t2.commit() ? "됨" : "실패");
+    std::println("T2 커밋 뒤에도 T1이 읽은 A = {}", *t1.read("A"));
+    auto t3 = store.begin();                     // 스냅숏 2
+    std::println("새로 시작한 T3이 읽은 A = {}", *t3.read("A"));
+    store.print("A");
+
+    t1.write("A", *t1.read("A") - 30);           // 옛 값 100을 보고 70을 쓰려 한다
+    std::println("T1이 70을 쓰고 커밋: {}",
+                 t1.commit() ? "됨" : "실패(먼저 고친 이가 있음)");
+
+    auto t4 = store.begin();
+    t4.write("A", *t4.read("A") - 30);
+    std::println("T4가 다시 읽어 20을 쓰고 커밋: {}", t4.commit() ? "됨" : "실패");
+    store.print("A");
+
+    std::println("T3(스냅숏 2)이 아직 도는 동안 치우기: {}개 지움",
+                 store.vacuum(2));
+    std::println("T3이 끝난 뒤 치우기: {}개 지움", store.vacuum(store.now));
+    store.print("A");
+}
+```
+
+```text
+T2가 50을 쓰고 커밋하기 전: T1이 읽은 A = 100
+T2 커밋: 됨
+T2 커밋 뒤에도 T1이 읽은 A = 100
+새로 시작한 T3이 읽은 A = 50
+  A의 판들: [100 | 1부터 2 전까지] [50 | 2부터]
+T1이 70을 쓰고 커밋: 실패(먼저 고친 이가 있음)
+T4가 다시 읽어 20을 쓰고 커밋: 됨
+  A의 판들: [100 | 1부터 2 전까지] [50 | 2부터 3 전까지] [20 | 3부터]
+T3(스냅숏 2)이 아직 도는 동안 치우기: 1개 지움
+T3이 끝난 뒤 치우기: 1개 지움
+  A의 판들: [20 | 3부터]
+```
+
+- **판마다 보이는 때가 있다**: 판은 값과 함께, 보이기 시작한 때와 끝난 때를 가집니다. 고치면 옛 판의 끝을 적고 새 판을 덧붙입니다
+- **읽는 쪽은 시작한 때의 판을 본다**: T1은 T2가 50으로 고치고 커밋한 뒤에도 100을 읽습니다. 그 뒤에 시작한 T3은 50을 읽습니다. 저마다 한 시점의 모습을 끝까지 봅니다
+- **커밋 전의 쓰기는 혼자만 본다**: 트랜잭션이 쓴 값은 커밋할 때까지 자기 안에만 있습니다
+- **먼저 커밋한 쪽이 이긴다**: T1은 옛 값 100을 보고 70을 쓰려 했습니다. 그대로 커밋되면 T2의 변경이 사라집니다. 자기가 시작한 뒤에 남이 고친 값을 쓰려는 트랜잭션은 커밋에서 실패합니다
+- **실패한 쪽은 다시 읽고 한다**: T4는 새 값 50을 읽어 20을 썼고, 커밋됐습니다
+- **옛 판은 치워야 한다**: 아무 스냅숏도 볼 수 없는 판만 지울 수 있습니다. T3이 도는 동안에는 T3이 볼 수 있는 판이 남았고, 끝난 뒤에야 지워졌습니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL이 얻는 것**: 문서는 가장 큰 이점을 이렇게 적습니다. 읽으려고 얻는 잠금과 쓰려고 얻는 잠금이 부딪치지 않아, 읽기는 쓰기를 막지 않고 쓰기는 읽기를 막지 않습니다
+- **옛 판이 남는 까닭**: PostgreSQL에서 UPDATE와 DELETE는 옛 판의 행을 바로 없애지 않습니다. 다른 트랜잭션이 아직 볼 수 있기 때문입니다. 어느 트랜잭션에게도 필요 없어진 판이 죽은 것이고, 청소가 그 자리를 되찾습니다
+- **청소가 하는 일과 못 하는 일**: 보통의 청소는 죽은 판의 자리를 다시 쓸 수 있게 표시합니다. 대개 그 자리를 운영체제에 돌려주지는 않습니다. 표를 통째로 다시 쓰는 청소는 돌려주지만 그동안 표를 잠급니다
+- **저절로 도는 청소**: 낡은 판의 수가 문턱을 넘은 표를 찾아 청소하는 일꾼이 기본으로 켜져 있습니다
+- **번호가 한 바퀴 도는 문제**: PostgreSQL의 트랜잭션 번호는 32비트입니다. 문서는 그래서 모든 표를 트랜잭션 20억 번마다 적어도 한 번은 청소해야 한다고 적습니다. 오래된 판을 "얼려" 번호와 상관없이 보이게 하는 것이 그 청소입니다
+- **쓰기가 부딪쳤을 때의 오류**: PostgreSQL의 스냅숏 수준에서 고치려는 행을 남이 먼저 고치고 커밋했으면, 뒤의 트랜잭션은 오류와 함께 되돌려집니다. 문서는 응용이 통째로 다시 시도할 준비를 해야 한다고 적습니다
+
+## 정할 것
+
+- **옛 판을 어디에 두나**: 새 판을 표에 새 행으로 넣는 길과, 표의 행은 제자리에서 고치고 옛 값을 따로 둔 곳에 적는 길이 있습니다. 앞의 것은 청소가 무겁고, 뒤의 것은 옛 판을 읽는 일이 무겁습니다
+- **인덱스가 가리키는 것**: 판마다 인덱스 항목이 생기면, 고칠 때마다 모든 인덱스에 쓰레기가 쌓입니다([「삽입과 분할」](#/read/cpp-dbms/bt-insert))
+- **보이는지를 따지는 값**: 훑는 연산자가 행마다 이 판이 내 스냅숏에 보이는지를 따집니다([「스캔, 필터, 프로젝션」](#/read/cpp-dbms/exec-scan))
+- **오래 열린 트랜잭션**: 스냅숏 하나가 오래 살아 있으면 그 뒤의 모든 옛 판을 지우지 못합니다. 가장 오래된 스냅숏의 나이를 지표로 내놓습니다
+- **부딪침을 언제 아나**: 예제는 커밋할 때 압니다. 쓸 때 그 행을 잠그면 일찍 알고, 헛되이 한 일이 줄어듭니다([「2단계 잠금」](#/read/cpp-dbms/txn-2pl))
+- **스냅숏을 언제 뜨나**: 그것이 격리 수준을 가릅니다([「격리 수준 구현」](#/read/cpp-dbms/txn-isolation))
+
+<Note>
+MVCC는 스냅숏마다의 모습을 시험합니다. 값을 여러 번 고치면서 그 사이사이에 트랜잭션을 시작해 두고, 끝에 가서 저마다 읽은 값이 자기가 시작한 때의 값인지를 봅니다. 청소는 살아 있는 스냅숏을 둔 채 돌려, 그 스냅숏이 읽는 값이 청소 전과 같은지를 봅니다. 볼 수 있는 판을 지우는 것이 가장 나쁜 버그입니다. 틀린 값이 아니라 없는 값이 나오기 때문입니다.
+</Note>
+
+## 정리
+
+- MVCC는 고칠 때 새 판을 덧붙이고, 읽는 쪽은 자기가 시작한 때의 판을 본다. 읽기와 쓰기가 서로를 기다리지 않는다
+- 같은 값을 쓰려는 둘은 먼저 커밋한 쪽이 이긴다. 진 쪽은 되돌려져 다시 한다
+- 옛 판은 어느 스냅숏도 볼 수 없게 된 뒤에 치운다. 오래 열린 트랜잭션이 청소를 막는다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Introduction to MVCC(가장 큰 이점)](https://www.postgresql.org/docs/current/mvcc-intro.html)
+- [PostgreSQL 문서: Routine Vacuuming(죽은 판, 청소, 번호가 한 바퀴 도는 문제)](https://www.postgresql.org/docs/current/routine-vacuuming.html)
+- [PostgreSQL 문서: Transaction Isolation(쓰기가 부딪쳤을 때)](https://www.postgresql.org/docs/current/transaction-iso.html)

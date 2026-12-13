@@ -1,0 +1,183 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '기존 컴파일러 코드 읽기: 단계마다 찍어 보기, 패스에 한도를 걸어 이분하기, 범인의 앞뒤 견주기';
+export const terms = [];
+
+실제 컴파일러의 소스는 수백만 줄입니다. 처음부터 읽을 수 없습니다. 읽는 손잡이는 둘입니다. 하나는 작은 입력을 넣고 단계마다 무엇이 나오는지를 찍어 보는 것입니다. 다른 하나는 눈에 띄는 일이 어느 단계에서 일어났는지를 좁히는 것입니다. 예제는 뒤의 것을 보입니다. 패스가 도는 횟수에 한도를 걸고, 답을 틀리게 만든 패스를 이분해 찾습니다.
+
+```cpp
+// 기존 컴파일러 코드 읽기: 큰 컴파일러를 읽는 손잡이는 "단계마다 무엇이 나오는지
+// 찍기"와 "어느 단계가 이 일을 했는지 좁히기"다. 여기서는 패스가 도는 횟수에
+// 한도를 걸어, 답을 틀리게 만든 패스를 이분해 찾는다.
+#include <cctype>
+#include <functional>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Instr { std::string op, dst; std::vector<std::string> args; };
+using Code = std::vector<Instr>;
+
+bool number(const std::string& s) {
+    return std::isdigit(static_cast<unsigned char>(s[0])) != 0;
+}
+long run(const Code& code, long x) {             // 기준: 그대로 돌린 답
+    std::map<std::string, long> env{{"x", x}};
+    auto value = [&](const std::string& s) {
+        return number(s) ? std::stol(s) : env[s];
+    };
+    for (const Instr& in : code) {
+        long a = value(in.args[0]);
+        long b = in.args.size() > 1 ? value(in.args[1]) : 0;
+        if (in.op == "ret") return a;
+        env[in.dst] = in.op == "add" ? a + b : in.op == "sub" ? a - b : a;
+    }
+    return 0;
+}
+std::string text(const Code& code) {
+    std::string out;
+    for (const Instr& in : code) {
+        out += "    " + (in.dst.empty() ? "" : in.dst + " = ") + in.op;
+        for (std::size_t i = 0; i < in.args.size(); ++i)
+            out += (i ? ", " : " ") + in.args[i];
+        out += "\n";
+    }
+    return out;
+}
+
+// ---- 패스들. 하나는 틀렸다 ----
+bool propagate(Code& code) {                     // x = copy y 이면 x 대신 y
+    std::map<std::string, std::string> same;
+    bool changed = false;
+    for (Instr& in : code) {
+        for (std::string& a : in.args)
+            if (same.contains(a)) a = same[a], changed = true;
+        if (in.op == "copy") same[in.dst] = in.args[0];
+    }
+    return changed;
+}
+bool regroup(Code& code) {                       // a - (b - c) 를 (a - b) - c 로
+    for (std::size_t i = 0; i + 1 < code.size(); ++i) {
+        Instr& first = code[i];
+        Instr& second = code[i + 1];
+        if (first.op != "sub" || second.op != "sub") continue;
+        if (second.args[1] != first.dst) continue;       // 뒤의 c를 더해야 맞다
+        std::string c = first.args[1];
+        first = {"sub", first.dst, {second.args[0], first.args[0]}};
+        second.args = {first.dst, c};
+        return true;
+    }
+    return false;
+}
+bool remove_dead(Code& code) {
+    std::map<std::string, int> uses;
+    for (const Instr& in : code)
+        for (const std::string& a : in.args) ++uses[a];
+    return std::erase_if(code, [&](const Instr& in) {
+        return !in.dst.empty() && uses[in.dst] == 0;
+    }) > 0;
+}
+
+struct Pass { const char* name; std::function<bool(Code&)> run; };
+const std::vector<Pass> kPipeline{
+    {"propagate", propagate}, {"regroup", regroup}, {"remove_dead", remove_dead}};
+
+// 패스를 limit번까지만 돌린다. 몇 번째가 어느 패스였는지를 names에 적는다
+Code optimize(Code code, int limit, std::vector<std::string>* names = nullptr) {
+    int executed = 0;
+    for (int round = 0; round < 3; ++round)
+        for (const Pass& pass : kPipeline) {
+            if (executed++ >= limit) return code;
+            pass.run(code);
+            if (names) names->push_back(pass.name);
+        }
+    return code;
+}
+
+int main() {
+    Code program{
+        {"copy", "a", {"x"}},       {"sub", "t", {"a", "3"}},
+        {"sub", "r", {"10", "t"}},  {"copy", "unused", {"a"}},
+        {"ret", "", {"r"}},
+    };
+    const long x = 5, expected = run(program, x);        // 10 - (5 - 3) = 8
+    std::vector<std::string> names;
+    long optimized = run(optimize(program, 1000, &names), x);
+    int total = int(names.size());
+    std::println("기준의 답 {}, 다 돌린 답 {}, 패스가 돈 횟수 {}", expected,
+                 optimized, total);
+
+    int good = 0, bad = total;                   // 맞는 끝과 틀린 끝
+    while (bad - good > 1) {
+        int middle = (good + bad) / 2;
+        bool ok = run(optimize(program, middle), x) == expected;
+        std::println("  {}번까지만: {}", middle, ok ? "맞음" : "틀림");
+        (ok ? good : bad) = middle;
+    }
+    std::println("답을 틀리게 만든 것: {}번째로 돈 {}", bad,
+                 names[std::size_t(bad - 1)]);
+    std::print("-- 그 패스가 돌기 전\n{}-- 돈 뒤\n{}",
+               text(optimize(program, good)), text(optimize(program, bad)));
+}
+```
+
+```text
+기준의 답 8, 다 돌린 답 2, 패스가 돈 횟수 9
+  4번까지만: 틀림
+  2번까지만: 틀림
+  1번까지만: 맞음
+답을 틀리게 만든 것: 2번째로 돈 regroup
+-- 그 패스가 돌기 전
+    a = copy x
+    t = sub x, 3
+    r = sub 10, t
+    unused = copy x
+    ret r
+-- 돈 뒤
+    a = copy x
+    t = sub 10, x
+    r = sub t, 3
+    unused = copy x
+    ret r
+```
+
+- **도는 횟수에 한도를 건다**: `optimize`는 패스를 정해진 횟수까지만 돌리고 멈춥니다. 한도가 0이면 아무것도 하지 않고, 충분히 크면 다 돕니다
+- **기준은 최적화하지 않은 답**: 패스를 하나도 돌리지 않은 프로그램의 답이 8입니다. 다 돌리면 2가 나옵니다. 그 사이의 어딘가가 틀렸습니다
+- **이분한다**: 아홉 번 가운데 네 번까지만, 두 번까지만, 한 번까지만 돌려 봅니다. 한 번까지는 맞고 두 번이면 틀립니다. 세 번 돌려 보고 찾았습니다
+- **몇 번째가 어느 패스였는지 적어 둔다**: 두 번째로 돈 것은 `regroup`입니다
+- **그 패스의 앞뒤를 찍는다**: 10에서 `x - 3`을 빼던 것이, 10에서 `x`를 빼고 다시 3을 빼는 것으로 바뀌었습니다. 괄호를 풀면서 부호를 바꾸지 않았습니다. 이제 읽을 것은 패스 하나의 코드입니다
+- **가정이 하나 있다**: 한 번 틀려지면 그 뒤로도 틀린 채라고 봅니다. 뒤의 패스가 우연히 답을 되돌리는 프로그램에서는 이분이 엉뚱한 곳을 가리킵니다
+
+## 실제 컴파일러에서는
+
+- **LLVM의 한도 옵션**: LLVM에는 번호가 정해진 수를 넘는 최적화 패스를 건너뛰게 하는 옵션이 있습니다. 실행 결과를 틀리게 만드는 최적화를 찾는 것이 목적이라고 문서에 적혀 있습니다. 수를 -1로 주면 모두 돌리면서, 건너뛸 수 있었던 패스마다 번호를 찍습니다. 꼭 돌아야 하는 패스는 건너뛰지 않습니다
+- **패스 안을 더 좁히기**: 같은 문서는 틀린 패스를 찾은 다음에는 변환이 일어나는 횟수를 세는 장치로 그 패스 안의 변환 하나까지 좁힐 수 있다고 적습니다. GCC에도 같은 장치가 있어서, 이름 붙은 변환이 정해진 횟수까지만 일어나게 할 수 있습니다
+- **단계마다 찍는 옵션**: GCC는 중간 표현을 여러 단계에서 파일로 찍는 옵션을 둡니다. 높은 단계의 것과 낮은 단계의 것이 따로 있고, 어느 패스가 켜져 있는지를 늘어놓는 옵션도 있습니다
+- **오류가 나온 곳 찾기**: rustc에는 오류를 낼 때 컴파일러를 멈춰 그때의 호출 스택을 보이는 옵션과, 오류마다 그것이 만들어진 소스의 자리를 찍는 옵션이 있습니다. 메시지에서 그것을 내는 코드로 곧바로 갑니다
+- **어느 변경에서 시작됐는지**: rustc에는 미리 지어 둔 여러 판을 내려받아 돌려 보며, 문제가 시작된 변경을 찾아 주는 도구가 있습니다
+
+## 정할 것
+
+- **작은 것부터 읽는다**: 이 책에서 만든 것, 언어 구현을 다룬 책의 구현, 그다음에 큰 컴파일러의 차례가 무리가 없습니다
+- **입력 하나를 끝까지 따라간다**: 몇 줄짜리 프로그램을 넣고 나무, 중간 표현, 어셈블리를 차례로 찍습니다. 이 책의 쪽마다 "실제 컴파일러에서는"에 적은 옵션들이 그 손잡이입니다([「구문 트리의 설계」](#/read/cpp-lang-impl/parse-ast), [「세 주소 코드와 기본 블록」](#/read/cpp-lang-impl/ir-design))
+- **설계를 적은 글을 먼저 읽는다**: 이 책이 인용한 문서들이 그런 글입니다. 컴파일러를 만드는 사람들이 새로 온 사람을 위해 쓴 안내서가 소스보다 먼저입니다
+- **시험을 읽는다**: 어떤 입력에 무엇이 나와야 하는지가 시험에 적혀 있습니다. 패스 하나를 알고 싶으면 그 패스의 시험 폴더부터 봅니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden))
+- **만든 것과 짝을 짓는다**: 직접 만든 부품마다 실제 소스의 어디에 해당하는지를 찾습니다. 내가 건너뛴 것이 거기서는 무엇인지가 읽을거리입니다
+- **조금 고쳐 본다**: 메시지의 말 하나를 바꾸거나 패스 하나를 꺼 보고, 깨지는 시험을 봅니다
+
+<Note>
+읽으면서 세운 짐작은 옵션으로 확인합니다. 이 최적화는 이 패스가 했을 것이라고 짐작했으면, 그 패스 앞에 한도를 걸어 정말 그런지를 봅니다. 확인하지 않은 짐작을 사실로 적어 두지 않습니다. 이 책도 그렇게 썼습니다. 돌려 본 것은 돌려 보았다고, 문서에서 읽은 것은 어느 문서인지를 적었습니다.
+</Note>
+
+## 정리
+
+- 큰 컴파일러는 작은 입력 하나가 지나는 길을 따라 읽는다. 단계마다 출력을 찍는 옵션이 손잡이다
+- 눈에 띄는 일이 어느 패스에서 일어났는지는 패스가 도는 횟수에 한도를 걸어 이분하면 찾을 수 있다
+- 직접 만든 컴파일러가 읽을 때의 지도다. 같은 문제를 거기서는 어떻게 풀었는지를 짝지어 본다
+
+## 참고 문서
+
+- [LLVM 문서: Using -opt-bisect-limit to debug optimization errors(패스에 거는 한도)](https://llvm.org/docs/OptBisect.html)
+- [GCC 문서: Developer Options(단계마다 찍기, 변환의 횟수 세기)](https://gcc.gnu.org/onlinedocs/gcc/Developer-Options.html)
+- [Rust Compiler Development Guide: Debugging the compiler(오류가 나온 곳 찾기, 변경을 이분하기)](https://rustc-dev-guide.rust-lang.org/compiler-debugging.html)

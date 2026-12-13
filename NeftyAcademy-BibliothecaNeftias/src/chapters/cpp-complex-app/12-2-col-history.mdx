@@ -1,0 +1,133 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '덧붙이기만 하는 변경 기록, 사진과 다시 돌리기, 누가 썼는지 따라가기, 새 변경으로 하는 되돌리기';
+export const terms = [];
+
+여럿이 고치는 문서에서는 지금의 내용만큼이나 어떻게 여기까지 왔는지가 쓸모 있습니다. 누가 이 문장을 바꿨는지, 지난주의 판은 어땠는지, 그때로 돌아갈 수 있는지입니다. 실행 취소 스택은 이 물음에 답하지 못합니다. 한 사람의 것이고 프로그램을 닫으면 사라지기 때문입니다. 변경 내역은 문서와 함께 저장되고 모두의 변경을 담습니다. 낱말 단위의 작은 기록으로 그 뼈대를 봅니다.
+
+```cpp
+// 변경 내역: 덧붙이기만 하는 기록, 사이사이의 사진, 누가 썼는지, 옛 판으로 되돌리기
+#include <format>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+using Words = std::vector<std::string>;
+struct Change {                      // at번째 낱말부터 erased개를 지우고 added를
+    std::string who;                 // 넣는다
+    int at, erased;
+    Words added;
+};
+std::string join(const Words& words) {
+    std::string out;
+    for (const std::string& w : words) out += (out.empty() ? "" : " ") + w;
+    return out;
+}
+
+struct History {
+    static constexpr int kEvery = 3;             // 변경 세 번마다 사진을 찍어 둔다
+    std::vector<Change> log;                     // 지우지 않는다. 덧붙이기만 한다
+    std::map<int, std::pair<Words, Words>> snapshots{{0, {}}};  // 판 -> 글, 쓴 사람
+    int replayed = 0;
+
+    static void apply(const Change& c, Words& text, Words& author) {
+        text.erase(text.begin() + c.at, text.begin() + c.at + c.erased);
+        author.erase(author.begin() + c.at, author.begin() + c.at + c.erased);
+        text.insert(text.begin() + c.at, c.added.begin(), c.added.end());
+        author.insert(author.begin() + c.at, c.added.size(), c.who);
+    }
+    std::pair<Words, Words> at(int version) {    // 가까운 사진부터 다시 돌린다
+        auto snap = std::prev(snapshots.upper_bound(version));
+        auto [text, author] = snap->second;
+        for (int v = snap->first; v < version; ++v, ++replayed)
+            apply(log[v], text, author);
+        return {text, author};
+    }
+    int add(Change c) {
+        log.push_back(std::move(c));
+        int version = int(log.size());
+        if (version % kEvery == 0) snapshots[version] = at(version);
+        return version;
+    }
+    int restore(int version, const std::string& who) {   // 되돌리기도 새 변경이다
+        Words old = at(version).first;
+        int now = int(at(int(log.size())).first.size());
+        return add({std::format("{}(판 {}로 되돌림)", who, version), 0, now, old});
+    }
+};
+
+int main() {
+    History h;
+    h.add({"가람", 0, 0, {"회의는", "월요일", "오후에", "합니다"}});
+    h.add({"나래", 1, 1, {"화요일"}});
+    h.add({"가람", 3, 0, {"3층에서"}});
+    h.add({"나래", 2, 1, {"오전", "10시에"}});
+    h.add({"다온", 0, 1, {"주간", "회의는"}});
+    for (int v = 1; v <= 5; ++v) {
+        h.replayed = 0;
+        std::string text = join(h.at(v).first);
+        std::println("판 {}: {}   (다시 돌린 변경 {}개)", v, text, h.replayed);
+    }
+
+    auto [text, author] = h.at(5);
+    std::print("판 5를 쓴 사람:");
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        bool last = i + 1 == text.size() || author[i + 1] != author[i];
+        std::print(" {}{}", text[i], last ? "[" + author[i] + "]" : "");
+    }
+    std::println("");
+
+    int v = h.restore(2, "가람");
+    std::println("판 {}: {}", v, join(h.at(v).first));
+    std::println("기록의 변경 {}개, 판 5도 그대로: {}", h.log.size(),
+                 join(h.at(5).first));
+}
+```
+
+```text
+판 1: 회의는 월요일 오후에 합니다   (다시 돌린 변경 1개)
+판 2: 회의는 화요일 오후에 합니다   (다시 돌린 변경 2개)
+판 3: 회의는 화요일 오후에 3층에서 합니다   (다시 돌린 변경 0개)
+판 4: 회의는 화요일 오전 10시에 3층에서 합니다   (다시 돌린 변경 1개)
+판 5: 주간 회의는 화요일 오전 10시에 3층에서 합니다   (다시 돌린 변경 2개)
+판 5를 쓴 사람: 주간 회의는[다온] 화요일 오전 10시에[나래] 3층에서 합니다[가람]
+판 6: 회의는 화요일 오후에 합니다
+기록의 변경 6개, 판 5도 그대로: 주간 회의는 화요일 오전 10시에 3층에서 합니다
+```
+
+- **기록은 덧붙이기만 한다**: 변경을 고치거나 빼지 않습니다. 판 번호는 기록의 길이이고, 어느 판이든 그때까지의 변경을 차례로 돌리면 나옵니다
+- **사진이 다시 돌릴 양을 줄인다**: 변경 세 번마다 그때의 글을 통째로 간직했습니다. 판 3은 사진이 있어서 다시 돌린 변경이 0개이고, 판 5는 판 3의 사진에서 두 개만 돌렸습니다. 사진을 자주 찍으면 빨리 보여 주고 자리를 더 씁니다
+- **누가 썼는지는 돌리면서 따라간다**: 낱말마다 그것을 넣은 사람을 나란히 들고 다닙니다. 판 5에서 "화요일 오전 10시에"는 나래가, "3층에서 합니다"는 가람이 쓴 것입니다. "회의는"은 처음에 가람이 썼지만 다온이 "주간 회의는"으로 바꿔 넣어서 다온의 것이 되었습니다. 변경을 어떤 단위로 적느냐가 누구의 것으로 보이느냐를 정합니다
+- **되돌리기도 새 변경이다**: 판 2로 되돌리자 판 6이 생겼습니다. 내용은 판 2와 같지만 기록에서 판 3부터 5까지가 사라지지 않았고, 판 5를 여전히 볼 수 있습니다. 되돌린 것이 잘못이었다면 다시 판 5로 되돌리면 됩니다
+
+## 실제 프로그램들
+
+- **Google Docs**: 판 기록에서 누가 언제 고쳤는지를 보고, 옛 판을 되살리거나 사본으로 떠낼 수 있습니다. 판에 이름을 붙일 수 있는데 문서는 40개, 스프레드시트는 15개까지입니다. 도움말은 판들이 가끔 합쳐질 수 있다고 적습니다. 모든 변경을 영원히 낱낱이 간직하지는 않는다는 뜻입니다
+- **Figma**: 30분마다 저절로 판을 남기고, 연결이 끊기거나 프로그램이 죽을 때에도 남깁니다. 사용자가 제목과 설명을 붙여 판을 남길 수도 있습니다. 옛 판을 되살리면 판 둘이 더해집니다. 되살리기 직전의 상태를 지키는 것 하나와 되살린 것 하나입니다. 예제의 되돌리기와 같은 생각입니다. 무료 플랜에서는 30일치의 기록만 볼 수 있습니다
+- **실행 취소와의 나눔**: 두 프로그램 모두 판 기록은 편집 중의 실행 취소와 다른 기능입니다. 실행 취소는 방금 한 일을 한 걸음씩, 판 기록은 문서 전체를 어느 때로 돌립니다([「실행 취소 스택」](#/read/cpp-complex-app/cmd-stack))
+
+## 정할 것
+
+- **무엇을 판으로 보이나**: 글자 하나가 판 하나면 목록이 쓸모없습니다. 시간으로 묶거나, 한 사람이 이어서 한 편집으로 묶거나, 사용자가 이름을 붙인 때를 판으로 보입니다. 기록 자체는 더 잘게 간직하더라도 보이는 것은 묶습니다([「명령 묶기와 합치기」](#/read/cpp-complex-app/cmd-merge))
+- **얼마나 간직하나**: 기록은 문서보다 빨리 커집니다. 오래된 변경들을 사진 하나로 합치거나, 기간을 정해 그 앞을 버립니다. 이름 붙인 판은 합칠 때에도 지킵니다
+- **사진의 값**: 문서 모델이 판 사이에 바뀌지 않은 부분을 함께 쓰는 구조이면 사진이 쌉니다. 두 판의 차이도 포인터가 같은 곳을 건너뛰며 빨리 구합니다([「불변 모델과 변경 추적」](#/read/cpp-complex-app/doc-immutable))
+- **일부만 되살리기**: 문서 전체가 아니라 지워진 문단 하나만 필요할 때가 많습니다. 옛 판을 읽기 전용으로 열어 거기서 복사해 올 수 있으면 됩니다
+- **기록에 남는 것**: 지운 내용도 기록에는 있습니다. 실수로 붙여 넣은 비밀번호는 지워도 옛 판에 남습니다. 문서를 밖으로 보낼 때 기록을 뺀 사본을 만드는 길과, 기록에서 특정 판을 없애는 길을 둡니다
+- **제안으로 고치기**: 변경을 바로 넣지 않고 표시해 두었다가 문서의 주인이 받아들이거나 물리치게 하는 방식입니다. 문서 모델이 "넣자고 한 글"과 "지우자고 한 글"을 보통 글과 나란히 담을 수 있어야 하고, 내보낼 때에는 받아들인 꼴과 물리친 꼴 가운데 하나를 골라야 합니다([「가져오기와 내보내기」](#/read/cpp-complex-app/file-convert))
+- **댓글이 붙는 자리**: 댓글은 글의 한 범위에 붙습니다. 그 범위는 앞에서 글이 늘고 줄 때 함께 움직여야 하고, 범위의 글이 다 지워졌을 때 댓글을 어떻게 할지를 정해야 합니다([「선택 모델」](#/read/cpp-complex-app/doc-selection))
+
+<Note>
+기록과 사진은 같은 것을 두 번 적은 것이어서 어긋날 수 있습니다. 시험은 기록을 처음부터 끝까지 돌린 결과가 지금의 문서와 같은지, 그리고 사진마다 그 판까지 돌린 결과와 같은지를 봅니다. 사용자의 문서를 열 때에도 가끔 이 검사를 돌려 어긋난 것을 일찍 찾습니다. 어긋났을 때 무엇을 믿을지도 정해 둡니다. 사진을 믿고 그 앞의 기록을 버리는 쪽이 보통 덜 잃습니다.
+</Note>
+
+## 정리
+
+- 변경 내역은 덧붙이기만 하는 기록이다. 어느 판이든 가까운 사진에서 시작해 변경을 다시 돌려 얻는다
+- 누가 썼는지는 변경을 돌리며 요소마다 따라가고, 옛 판으로 되돌리는 것은 그 내용을 담은 새 변경을 덧붙이는 일이다
+- 보이는 판은 묶어서 보이고, 간직할 기간과 기록에 남는 비밀을 다룰 길을 정한다
+
+## 참고 문서
+
+- [Google Docs 편집기 고객센터: Find what's changed in a file(판 기록 보기, 판에 이름 붙이기와 그 한도, 되살리기와 사본, 판이 합쳐질 수 있음)](https://support.google.com/docs/answer/190843)
+- [Figma 도움말: View a file's version history(30분마다의 체크포인트, 이름 붙인 판, 되살릴 때 더해지는 체크포인트 둘, 30일 한도)](https://help.figma.com/hc/en-us/articles/360038006754-View-a-file-s-version-history)

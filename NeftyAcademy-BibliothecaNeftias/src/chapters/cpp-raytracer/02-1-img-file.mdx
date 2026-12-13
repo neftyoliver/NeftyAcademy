@@ -1,0 +1,128 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '픽셀과 이미지 파일: 실수 배열을 바이트로 줄이기, PPM의 글 꼴과 바이트 꼴, 픽셀의 자리';
+export const terms = [];
+
+렌더러 안에서 그림은 실수의 배열입니다. 픽셀 하나가 빨강, 초록, 파랑의 실수 셋이고, 표본을 더하고 나누는 동안 그 값이 0과 1 사이에 머문다는 보장은 없습니다. 파일로 내려면 값을 0에서 255 사이의 정수로 줄이고, 어느 픽셀이 먼저 오는지를 형식에 맞춰야 합니다. 가장 쓰기 쉬운 형식인 PPM으로 두 가지 꼴을 내 봅니다.
+
+```cpp
+// 픽셀과 이미지 파일: 렌더러 안의 그림은 실수 셋의 배열이다. 파일로 내려면
+// 0..255의 정수로 줄이고, 어느 픽셀이 먼저 오는지를 형식에 맞춰야 한다.
+#include <algorithm>
+#include <cmath>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Color { double r = 0, g = 0, b = 0; };
+
+struct Image {
+    int width, height;
+    std::vector<Color> pixels;                   // 첫 줄이 맨 위, 줄 안은 왼쪽부터
+
+    Image(int w, int h) : width(w), height(h), pixels(std::size_t(w * h)) {}
+    Color& at(int x, int y) { return pixels[std::size_t(y * width + x)]; }
+};
+
+// 실수 하나를 바이트 하나로. 범위를 벗어난 값과 수가 아닌 값을 여기서 막는다
+int to_byte(double value) {
+    if (std::isnan(value)) return 0;             // 0으로 나눈 셈이 남긴 것
+    return int(std::clamp(value, 0.0, 1.0) * 255.0 + 0.5);       // 반올림
+}
+
+// PPM의 글 꼴(P3): 눈으로 읽을 수 있다
+std::string to_ppm_text(Image& image) {
+    std::string out = std::format("P3\n{} {}\n255\n", image.width, image.height);
+    for (int y = 0; y < image.height; ++y) {
+        for (int x = 0; x < image.width; ++x) {
+            Color c = image.at(x, y);
+            out += std::format("{}{:3} {:3} {:3}", x ? "  " : "", to_byte(c.r),
+                               to_byte(c.g), to_byte(c.b));
+        }
+        out += "\n";
+    }
+    return out;
+}
+// PPM의 바이트 꼴(P6): 머리 뒤에 픽셀마다 세 바이트
+std::string to_ppm_binary(Image& image) {
+    std::string out = std::format("P6\n{} {}\n255\n", image.width, image.height);
+    for (Color c : image.pixels)
+        for (double v : {c.r, c.g, c.b}) out += char(to_byte(v));
+    return out;
+}
+
+int main() {
+    Image image(4, 3);
+    for (int y = 0; y < image.height; ++y)
+        for (int x = 0; x < image.width; ++x)    // 오른쪽으로 빨강, 아래로 초록
+            image.at(x, y) = {x / 3.0, y / 2.0, 0.25};
+    image.at(1, 0) = {1.7, -0.3, 0.5};           // 범위를 벗어난 값
+    image.at(2, 0).g = std::nan("");             // 수가 아닌 값
+
+    std::string text = to_ppm_text(image), binary = to_ppm_binary(image);
+    std::print("{}", text);
+    std::size_t header = binary.size() - 3 * image.pixels.size();
+    std::println("글 꼴 {}바이트, 바이트 꼴 {}바이트 (머리 {} + 픽셀 {} x 3)",
+                 text.size(), binary.size(), header, image.pixels.size());
+    // 바이트 꼴에서 (x, y)의 자리: 머리의 길이 + 3 * (y * 폭 + x)
+    auto byte = [&](std::size_t i) {
+        return static_cast<unsigned char>(binary[i]);
+    };
+    std::size_t at = header + 3 * (2 * 4 + 3);
+    std::println("(3, 2)의 세 바이트: {} {} {}", byte(at), byte(at + 1),
+                 byte(at + 2));
+}
+```
+
+```text
+P3
+4 3
+255
+  0   0  64  255   0 128  170   0  64  255   0  64
+  0 128  64   85 128  64  170 128  64  255 128  64
+  0 255  64   85 255  64  170 255  64  255 255  64
+글 꼴 164바이트, 바이트 꼴 47바이트 (머리 11 + 픽셀 12 x 3)
+(3, 2)의 세 바이트: 255 255 64
+```
+
+- **그림은 실수의 배열**: `Image`는 폭, 높이, 그리고 `Color`의 배열입니다. 첫 줄이 맨 위이고 줄 안에서는 왼쪽부터입니다. `(x, y)`의 픽셀은 `y * width + x`번째입니다
+- **바이트로 줄이기**: `to_byte`는 값을 0과 1 사이로 자른 뒤 255를 곱하고 0.5를 더해 소수를 버립니다. 0.5를 더하지 않고 버리면 0.999가 254가 됩니다
+- **벗어난 값**: (1, 0)의 픽셀에는 1.7과 -0.3을 넣었습니다. 출력에서 255와 0으로 잘렸습니다. 자르지 않고 바이트에 넣으면 값이 한 바퀴 돌아 엉뚱한 색이 됩니다
+- **수가 아닌 값**: (2, 0)의 초록에는 NaN을 넣었습니다. NaN은 어떤 비교도 거짓이어서 자르기를 그냥 지나가고, 그것을 정수로 바꾸는 동작은 정의되어 있지 않습니다. `to_byte`는 먼저 걸러서 0으로 적습니다
+- **글 꼴과 바이트 꼴**: 같은 그림이 글로는 164바이트, 바이트로는 47바이트입니다. 바이트 꼴은 머리 11바이트 뒤에 픽셀마다 세 바이트가 이어집니다
+- **픽셀의 자리**: 바이트 꼴에서 `(x, y)`는 머리의 길이에 `3 * (y * 폭 + x)`를 더한 곳에 있습니다. (3, 2)에서 읽은 세 바이트가 글 꼴의 마지막 줄 마지막 픽셀과 같습니다
+- **글 꼴의 쓸모**: 글 꼴은 크지만 눈으로 읽고 줄 단위로 견줄 수 있습니다. 작은 그림을 시험의 기대 출력으로 두기에 맞습니다
+
+## 실제 렌더러에서는
+
+- **형식의 머리**: PPM 문서는 바이트 꼴이 `P6`으로, 글 꼴이 `P3`으로 시작한다고 정합니다. 그 뒤에 폭, 높이, 최댓값이 십진수 글자로 오고 공백으로 나뉩니다
+- **픽셀의 차례**: 같은 문서에서 줄은 위에서 아래로, 줄 안은 왼쪽에서 오른쪽으로, 픽셀 안은 빨강 초록 파랑 차례입니다
+- **표본의 크기**: 최댓값은 0보다 크고 65536보다 작아야 합니다. 256보다 작으면 표본 하나가 한 바이트이고, 아니면 높은 바이트가 먼저 오는 두 바이트입니다
+- **글 꼴의 줄 길이**: 글 꼴에서는 한 줄이 70자를 넘지 않아야 한다고 적혀 있습니다. 예제는 그림의 한 줄을 글의 한 줄로 적으므로, 폭이 넓은 그림에서는 줄을 더 나눠야 합니다
+- **값의 뜻**: 그 문서는 표본이 빛의 양에 곧게 비례하는 값이 아니라 굽은 값이라고 정합니다. 곧은 값이나 sRGB 값을 담은 파일도 흔하지만 변종으로 봅니다([「선형 색, 감마, 톤 매핑」](#/read/cpp-raytracer/img-color))
+- **입문서의 선택**: 광선 추적 입문서도 첫 그림을 글 꼴 PPM으로 내고, 줄을 위에서 아래로 적습니다
+- **더해 두는 값의 정밀도**: 물리 기반 렌더링 책의 필름은 픽셀마다 합을 배정밀도로 둡니다. 표본이 아주 많은 기준 그림에서 단정밀도가 정확도를 잃을 수 있어서라고 적습니다
+
+## 정할 것
+
+- **실수 그대로 두기**: 바이트로 줄이면 1을 넘는 밝기와 어두운 쪽의 작은 차이를 잃습니다. 기준 그림과 견주거나 잡음을 줄이려면 실수 값을 그대로 담은 파일도 함께 냅니다([「기준 그림과 견주기」](#/read/cpp-raytracer/ptt-reference))
+- **굽힘**: 빛의 양에 그대로 255를 곱하면 그림이 어둡게 보입니다. 바이트로 줄이기 전에 값을 굽히는 일은 다음 쪽에서 다룹니다([「선형 색, 감마, 톤 매핑」](#/read/cpp-raytracer/img-color))
+- **원점**: 위가 먼저인 배열과 아래가 먼저인 배열이 섞이면 그림이 뒤집힙니다. 배열, 카메라, 파일이 같은 약속을 쓰게 합니다([「바늘구멍 카메라」](#/read/cpp-raytracer/cam-pinhole))
+- **다른 형식**: PPM은 압축이 없고 여는 프로그램이 적습니다. 다른 형식은 라이브러리를 들여야 합니다. 형식마다 값이 굽은 것인지 곧은 것인지가 다릅니다
+- **쓰는 도중의 실패**: 긴 렌더의 끝에 파일을 못 쓰면 다 잃습니다. 임시 이름으로 쓴 뒤 이름을 바꾸거나, 타일이 끝날 때마다 중간 그림을 냅니다([「타일과 스레드」](#/read/cpp-raytracer/perf-threads))
+
+<Note>
+글 꼴의 출력을 기대 출력으로 두고 견줍니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden)). 바이트 꼴은 길이가 머리에 폭과 높이와 3의 곱을 더한 것인지, 몇 픽셀의 자리에서 읽은 값이 글 꼴과 같은지 봅니다. 범위를 벗어난 값과 NaN을 넣은 픽셀을 꼭 하나씩 둡니다. 가로와 세로가 다른 그림을 써야 x와 y를 바꾼 실수가 드러납니다.
+</Note>
+
+## 정리
+
+- 렌더러 안의 그림은 실수의 배열이고, 파일로 낼 때 0에서 255 사이의 정수로 줄인다
+- 줄이기 전에 범위를 벗어난 값과 NaN을 막는다. 막지 않으면 엉뚱한 색이 되거나 동작이 정의되지 않는다
+- PPM은 머리 뒤에 픽셀을 위에서 아래로, 왼쪽에서 오른쪽으로 적는다. 글 꼴은 시험에, 바이트 꼴은 큰 그림에 쓴다
+
+## 참고 문서
+
+- [Netpbm: PPM 형식(머리, 픽셀의 차례, 표본의 크기, 값의 뜻)](https://netpbm.sourceforge.net/doc/ppm.html)
+- [Ray Tracing in One Weekend(PPM으로 내는 첫 그림)](https://raytracing.github.io/books/RayTracingInOneWeekend.html)
+- [Physically Based Rendering 4판: Film and Imaging(픽셀마다 더해 두는 값)](https://pbr-book.org/4ed/Cameras_and_Film/Film_and_Imaging.html)

@@ -1,0 +1,146 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '더티 페이지 쓰기: 고친 페이지를 미뤄 쓰면 주는 쓰기, 쓰기 전에 로그가 먼저 내려가야 한다는 규칙';
+export const terms = ['bgwriter_lru_maxpages'];
+
+버퍼 풀의 페이지를 고치면 메모리의 것과 디스크의 것이 달라집니다. 그런 페이지를 더럽다고 부릅니다. 언젠가는 디스크에 써야 하는데, 언제 쓰느냐에 따라 쓰기의 양이 크게 달라집니다. 그리고 쓰기를 미루면 죽었을 때 잃는 것이 생기므로, 그것을 받쳐 줄 로그와의 차례를 지켜야 합니다.
+
+```cpp
+// 더티 페이지 쓰기: 고친 페이지를 언제 디스크에 쓰나. 그리고 쓰기 전에 지킬 규칙.
+#include <algorithm>
+#include <cstdint>
+#include <print>
+#include <random>
+#include <unordered_map>
+#include <vector>
+
+using PageId = std::uint32_t;
+using Lsn = std::uint64_t;                       // 로그 기록의 번호
+
+struct Log {
+    Lsn next = 1, flushed = 0;                   // flushed까지는 디스크에 있다
+    long flushes = 0;
+    Lsn append() { return next++; }
+    void flush_to(Lsn lsn) {
+        if (lsn <= flushed) return;
+        flushed = next - 1;                      // 내릴 때는 쌓인 것을 다 내린다
+        ++flushes;
+    }
+};
+
+struct Pool {
+    struct Frame { PageId id = 0; bool used = false, dirty = false; Lsn lsn = 0; };
+    std::vector<Frame> frames;
+    std::unordered_map<PageId, std::size_t> table;
+    std::unordered_map<PageId, Lsn> disk;        // 디스크에 있는 페이지의 LSN
+    std::size_t hand = 0;
+    long page_writes = 0, rule_broken = 0;
+    bool write_through, log_first;
+    Log& log;
+
+    Pool(std::size_t n, bool through, bool first, Log& l)
+        : frames(n), write_through(through), log_first(first), log(l) {}
+
+    void write_out(Frame& f) {
+        if (log_first) log.flush_to(f.lsn);      // 규칙: 로그가 먼저 내려간다
+        if (f.lsn > log.flushed) ++rule_broken;  // 로그에 없는 변경이 디스크로
+        disk[f.id] = f.lsn;
+        ++page_writes;
+        f.dirty = false;
+    }
+    void modify(PageId id) {
+        std::size_t at;
+        if (auto it = table.find(id); it != table.end()) {
+            at = it->second;
+        } else {
+            at = hand;
+            hand = (hand + 1) % frames.size();
+            Frame& old = frames[at];
+            if (old.used && old.dirty) write_out(old);   // 나가기 전에 쓴다
+            if (old.used) table.erase(old.id);
+            old = {id, true, false, 0};
+            table[id] = at;
+        }
+        Frame& f = frames[at];
+        f.lsn = log.append();                    // 고친 내용을 먼저 로그에 적는다
+        f.dirty = true;
+        if (write_through) write_out(f);
+    }
+    long dirty_count() const {
+        return std::ranges::count_if(frames, &Frame::dirty);
+    }
+};
+
+void run(const char* name, bool through, bool log_first) {
+    Log log;
+    Pool pool(100, through, log_first, log);
+    std::mt19937 rng(7);
+    for (int i = 0; i < 100'000; ++i) {
+        pool.modify(rng() % 100 < 80 ? rng() % 100 : rng() % 1000);
+        if (i % 100 == 99) log.flush_to(log.next - 1);   // 커밋: 로그를 내린다
+    }
+    std::println("{}", name);
+    std::println("  페이지 쓰기 {:>6}, 로그 내리기 {:>5}, 아직 안 쓴 페이지 {:>3}",
+                 pool.page_writes, log.flushes, pool.dirty_count());
+    std::println("  로그보다 먼저 나간 페이지 {}", pool.rule_broken);
+}
+
+int main() {
+    std::println("고치기 100000번, 100번마다 커밋");
+    run("고칠 때마다 페이지를 쓴다:", true, true);
+    run("내보낼 때만 쓴다, 로그 먼저:", false, true);
+    run("내보낼 때만 쓴다, 규칙 없이:", false, false);
+}
+```
+
+```text
+고치기 100000번, 100번마다 커밋
+고칠 때마다 페이지를 쓴다:
+  페이지 쓰기 100000, 로그 내리기 100000, 아직 안 쓴 페이지   0
+  로그보다 먼저 나간 페이지 0
+내보낼 때만 쓴다, 로그 먼저:
+  페이지 쓰기  47104, 로그 내리기  4474, 아직 안 쓴 페이지 100
+  로그보다 먼저 나간 페이지 0
+내보낼 때만 쓴다, 규칙 없이:
+  페이지 쓰기  47104, 로그 내리기  1000, 아직 안 쓴 페이지 100
+  로그보다 먼저 나간 페이지 9599
+```
+
+- **고칠 때마다 쓰면**: 10만 번 고치는 데 페이지를 10만 번 썼습니다. 같은 페이지를 연달아 고쳐도 매번 씁니다
+- **미루면 합쳐진다**: 틀에서 나갈 때만 쓰자 47104번으로 줄었습니다. 한 페이지를 여러 번 고친 것이 쓰기 한 번이 됩니다. 풀이 클수록 더 줄어듭니다
+- **미룬 만큼은 메모리에만 있다**: 끝났을 때 100페이지가 아직 쓰이지 않았습니다. 이때 죽으면 그 변경은 디스크의 페이지에 없습니다. 그래도 되는 것은 같은 변경이 로그에 적혀 있기 때문입니다
+- **로그가 먼저 내려간다**: 페이지를 쓰기 전에, 그 페이지를 마지막으로 고친 기록까지 로그가 디스크에 있어야 합니다. 이 규칙을 지키느라 로그를 내린 횟수가 커밋의 1000번에서 4474번으로 늘었습니다
+- **규칙이 없으면**: 로그에 아직 없는 변경이 9599번 디스크로 나갔습니다. 그 순간에 죽으면, 커밋되지 않은 변경이 디스크에 남아 있는데 그것을 되돌릴 기록이 없습니다
+- **페이지마다 번호를 적는다**: 페이지에 마지막으로 고친 로그 기록의 번호를 적어 둡니다. 쓰기 전에 그 번호와 로그가 내려간 곳을 견줍니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 규칙**: 문서는 미리 쓰기 로그의 중심 생각을 이렇게 적습니다. 데이터 파일의 변경은 그 변경을 적은 로그 기록이 영구 저장소에 내려간 뒤에만 쓸 수 있습니다
+- **커밋 때 내리는 것**: 그래서 커밋할 때마다 데이터 페이지를 내릴 필요가 없습니다. 로그만 내리면 됩니다. 죽은 뒤에는 페이지에 반영되지 못한 변경을 로그에서 다시 합니다
+- **왜 더 싼가**: 로그는 차례로 쓰이므로 여기저기 흩어진 페이지를 내리는 것보다 동기화의 값이 쌉니다. 작은 트랜잭션 여럿이 로그의 동기화 한 번으로 함께 커밋될 수도 있습니다
+- **뒤에서 쓰는 일꾼**: PostgreSQL의 배경 기록기는 깨끗한 버퍼가 모자라 보이면 더러운 버퍼 일부를 써서 깨끗하게 만듭니다. 질의를 처리하는 쪽이 직접 쓰게 되는 일을 줄입니다. 한 번에 쓰는 버퍼는 `bgwriter_lru_maxpages`로 막고 기본값은 100입니다
+- **그 대가**: 문서는 배경 기록기가 전체 입출력을 늘린다고 적습니다. 거듭 고쳐지는 페이지는 체크포인트 사이에 한 번만 쓰였을 것을 여러 번 쓰게 됩니다
+
+## 정할 것
+
+- **누가 쓰는가**: 틀을 비우는 스레드가 직접 쓰면 그 질의가 디스크를 기다립니다. 곧 비워질 틀을 뒤에서 미리 써 두면 질의는 깨끗한 틀을 바로 얻습니다
+- **쓰는 동안의 내용**: 쓰는 도중에 내용이 바뀌면 반쯤 고친 페이지가 나갑니다. 래치를 함께 잡는 쪽으로 쥐고 씁니다([「핀과 래치」](#/read/cpp-dbms/bp-pin))
+- **언젠가는 다 쓴다**: 더러운 페이지를 모두 써야 그 앞의 로그를 버릴 수 있습니다([「체크포인트」](#/read/cpp-dbms/rec-checkpoint))
+- **커밋 안 된 변경이 나가도 되는가**: 위 예제는 내보낼 때 커밋 여부를 보지 않습니다. 그러려면 되돌릴 기록이 로그에 있어야 합니다([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal), [「ARIES: 분석, 재실행, 취소」](#/read/cpp-dbms/rec-aries))
+- **쓴 것과 내려간 것**: 페이지를 운영체제에 넘긴 것과 장치에 닿은 것은 다릅니다([「페이지 파일」](#/read/cpp-dbms/stor-file))
+- **쓰기를 세어 본다**: 저장 장치의 수명이 걸린 곳에서는 쓰기의 수 자체가 설계의 기준입니다([「쓰기 횟수 세기」](#/read/sqlite/fl-writes))
+
+<Note>
+로그가 먼저라는 규칙은 시험 하나로 지키기 어렵습니다. 가짜 디스크의 쓰는 함수 안에 검사를 넣어 둡니다. 쓰려는 페이지의 번호가 로그가 내려간 곳보다 크면 그 자리에서 멈춥니다. 그러면 버퍼 풀을 쓰는 모든 시험이 이 규칙을 함께 검사합니다. 위 예제에서 어긴 횟수를 센 자리가 바로 그곳입니다.
+</Note>
+
+## 정리
+
+- 고친 페이지의 쓰기를 미루면 여러 번의 변경이 쓰기 한 번으로 합쳐진다. 미룬 동안의 변경은 로그가 지킨다
+- 페이지를 쓰기 전에 그 페이지의 마지막 변경까지 로그가 디스크에 있어야 한다. 페이지에 적은 번호로 견준다
+- 뒤에서 미리 써 두면 질의가 기다리지 않지만 전체 쓰기는 는다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Write-Ahead Logging(중심 생각과 이점)](https://www.postgresql.org/docs/current/wal-intro.html)
+- [PostgreSQL 문서: Resource Consumption(배경 기록기의 설정과 대가)](https://www.postgresql.org/docs/current/runtime-config-resource.html)

@@ -1,0 +1,156 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '바깥에서 온 값 따지기: 서버 밖을 가리키는 경로, 끼워 넣은 줄바꿈, 믿을 수 없는 길이, 깊이의 한도';
+export const terms = [];
+
+서버에 닿는 모든 바이트는 남이 고른 것입니다. 경로, 헤더, 본문의 필드 하나하나가 그렇습니다. 대부분은 정직한 클라이언트가 보낸 평범한 값이지만, 서버는 그렇지 않은 하나를 견뎌야 합니다. 원칙은 둘입니다. 값을 쓰기 전에 꼴을 확인할 것, 그리고 틀린 값은 고쳐 쓰지 말고 거절할 것입니다. 고쳐서 받아 주는 코드는 고친 결과가 다시 틀린 경우를 만납니다.
+
+```cpp
+// 바깥에서 온 값은 쓰기 전에 꼴을 확인한다. 고쳐 쓰지 않고, 틀리면 거절한다.
+#include <charconv>
+#include <optional>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// %xx를 한 번만 푼다. 꼴이 틀리거나 NUL, 역슬래시가 나오면 거절
+std::optional<std::string> percent_decode(std::string_view in) {
+    std::string out;
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        char c = in[i];
+        if (c == '%') {
+            unsigned v = 0;
+            if (i + 2 >= in.size()) return {};
+            const char* first = in.data() + i + 1;
+            auto [p, ec] = std::from_chars(first, first + 2, v, 16);
+            if (ec != std::errc{} || p != first + 2) return {};
+            c = static_cast<char>(v);
+            i += 2;
+        }
+        if (c == '\0' || c == '\\') return {};
+        out += c;
+    }
+    return out;
+}
+
+// 요청의 경로를 root 아래의 파일 경로로 바꾼다. root를 벗어나면 거절
+std::optional<std::string> safe_path(std::string_view root,
+                                     std::string_view requested) {
+    std::optional<std::string> decoded = percent_decode(requested);
+    if (!decoded || decoded->empty() || decoded->front() != '/') return {};
+    std::vector<std::string_view> kept;
+    std::string_view rest = *decoded;
+    while (!rest.empty()) {
+        rest.remove_prefix(1);
+        std::size_t end = rest.find('/');
+        std::string_view part = rest.substr(0, end);
+        rest = end == std::string_view::npos ? "" : rest.substr(end);
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            if (kept.empty()) return {};                 // root 위로 올라가려 한다
+            kept.pop_back();
+        } else {
+            kept.push_back(part);
+        }
+    }
+    std::string out(root);
+    for (std::string_view part : kept) out += "/" + std::string(part);
+    return out;
+}
+
+// 길이 헤더: 숫자만, 한도 안에서
+std::optional<std::size_t> content_length(std::string_view text,
+                                          std::size_t limit) {
+    if (text.empty()) return {};
+    if (text.find_first_not_of("0123456789") != text.npos) return {};
+    std::size_t v = 0;
+    auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+    if (ec != std::errc{} || v > limit) return {};
+    return v;
+}
+
+bool header_value_ok(std::string_view v) {       // 줄바꿈으로 헤더를 끼울 수 있다
+    return v.find_first_of("\r\n") == v.npos;
+}
+
+bool depth_ok(std::string_view json, int limit) {        // 재귀로 풀기 전에 센다
+    int depth = 0;
+    for (char c : json) {
+        if (c == '[' || c == '{') { if (++depth > limit) return false; }
+        else if (c == ']' || c == '}') --depth;
+    }
+    return true;
+}
+
+int main() {
+    for (const char* p : {"/css/a.css", "/css/../img/b.png", "/../secret.txt",
+                          "/css/%2e%2e/%2e%2e/secret.txt", "/img/a%00.png"}) {
+        auto r = safe_path("/srv/static", p);
+        std::println("경로 {} -> {}", p, r ? *r : "거절");
+    }
+    for (const char* v : {"120", "+120", "12 0", "0x10", "99999999999999999999"}) {
+        auto r = content_length(v, 1'000'000);
+        std::println("길이 \"{}\" -> {}", v, r ? std::to_string(*r) : "거절");
+    }
+    std::println("돌려보낼 주소에 줄바꿈: {}",
+                 header_value_ok("/home\r\nSet-Cookie: admin=1") ? "통과" : "거절");
+    std::string deep(100'000, '[');
+    std::println("십만 겹으로 싼 JSON: {}", depth_ok(deep, 64) ? "통과" : "거절");
+}
+```
+
+```text
+경로 /css/a.css -> /srv/static/css/a.css
+경로 /css/../img/b.png -> /srv/static/img/b.png
+경로 /../secret.txt -> 거절
+경로 /css/%2e%2e/%2e%2e/secret.txt -> 거절
+경로 /img/a%00.png -> 거절
+길이 "120" -> 120
+길이 "+120" -> 거절
+길이 "12 0" -> 거절
+길이 "0x10" -> 거절
+길이 "99999999999999999999" -> 거절
+돌려보낼 주소에 줄바꿈: 거절
+십만 겹으로 싼 JSON: 거절
+```
+
+- **경로는 풀어서 따라가 본다**: 요청의 경로를 조각으로 나눠, 점 둘은 한 칸 올라가는 것으로 실제처럼 따라갑니다. 뿌리 위로 올라가려는 순간 거절합니다. 뿌리 안에서 오르내린 경로는 정리된 꼴로 통과합니다
+- **인코딩을 먼저 푼다**: `%2e%2e`는 점 둘입니다. 풀기 전의 글에서 점 둘을 찾는 검사는 이것을 놓칩니다. 푸는 것은 한 번만 합니다
+- **NUL은 받지 않는다**: 이름 가운데의 0 바이트는 어떤 층에서는 이름의 끝으로 읽힙니다. 확인한 이름과 실제로 여는 이름이 달라집니다
+- **길이는 숫자만**: 더하기 표시, 가운데의 빈칸, 16진수, 담을 수 없이 큰 수를 모두 거절했습니다. 너그럽게 읽는 서버는 앞단의 프록시와 길이를 다르게 읽게 됩니다([「요청과 응답」](#/read/cpp-service-server/ss-request))
+- **줄바꿈은 헤더를 끼운다**: 사용자가 준 주소를 응답의 헤더에 그대로 넣으면, 줄바꿈 뒤의 글이 새 헤더가 됩니다
+- **깊이에도 한도가 있다**: 십만 겹으로 싼 본문은 크기는 100KB뿐이지만, 재귀로 푸는 코드의 스택을 다 씁니다. 풀기 전에 깊이를 셉니다
+
+## 문서가 말하는 것
+
+- **경로를 거슬러 오르는 공격**: OWASP의 설명에서 이 공격은 웹의 뿌리 폴더 밖에 있는 파일과 폴더에 닿으려는 것입니다. 파일을 가리키는 값에 한 칸 올라가는 표시를 섞거나 절대 경로를 넣습니다
+- **꼴을 바꾼 것들**: 같은 글은 점과 빗금을 퍼센트로 적은 것, 역슬래시를 쓴 것, 퍼센트 자체를 한 번 더 인코딩한 것을 듭니다. 웹 서버가 한 겹을 풀어 주기 때문에 두 번 인코딩한 것이 거르개를 지나간다고 설명합니다
+- **이름을 끊는 0 바이트**: 여러 운영체제가 0 바이트를 파일 이름의 끝으로 본다는 것, 그래서 확장자 검사를 지나갈 수 있다는 것도 같은 글에 있습니다
+- **틀린 길이의 처리**: HTTP/1.1의 문서는 길이의 값이 잘못된 요청을 되살릴 수 없는 오류로 보고, 400으로 답한 뒤 연결을 닫게 합니다
+
+## 정할 것
+
+- **가장자리에서 한 번, 타입으로 굳힌다**: 확인을 통과한 값은 다른 타입에 담습니다. 안쪽 함수가 그 타입만 받으면, 확인을 건너뛴 값이 들어갈 길이 없습니다
+- **되는 것을 적는다**: 막을 것의 목록은 늘 하나가 빠집니다. 받을 글자, 받을 값의 범위, 받을 이름을 적고 나머지를 거절합니다
+- **한도를 다 적는다**: 본문의 크기, 헤더의 수, 글자열의 길이, 배열의 길이, 깊이, 한 번에 달라는 쪽의 크기입니다. 한도가 없는 칸 하나가 서버의 메모리를 정합니다([「과부하 제어」](#/read/cpp-service-server/srel-overload))
+- **쿼리에 이어 붙이지 않는다**: 확인을 했더라도 값은 쿼리의 글에 붙이지 않고 묶어서 넘깁니다. 셸 명령을 글로 만들어 돌리지 않습니다([「SQL 주입과 매개변수 바인딩」](#/read/cpp-database/injection))
+- **이름은 서버가 짓는다**: 올린 파일을 사용자가 준 이름으로 저장하지 않습니다. 서버가 지은 이름으로 두고 원래 이름은 데이터로 따로 적습니다
+- **대신 불러 주는 기능**: 주소를 받아 서버가 그곳을 불러 주는 기능은 안쪽 망의 주소를 넣는 길이 됩니다. 부를 수 있는 곳을 목록으로 정합니다
+- **내보낼 때도 따진다**: 받을 때의 확인과 별개로, 기록이나 화면에 내보낼 때 그 자리에 맞게 이스케이프합니다([「구조화 로그」](#/read/cpp-service-server/obs-logs))
+- **게임 쪽의 같은 일**: 꾸러미의 꼴과 뜻을 따지는 차례가 같습니다([「패킷 검증」](#/read/cpp-game-server/gsec-validate))
+
+<Note>
+확인하는 함수마다 거절해야 하는 값의 표를 시험으로 둡니다. 이 예제의 입력들이 그 꼴입니다. 새 변형을 알게 될 때마다 표에 한 줄을 더합니다. 그 위에 아무 바이트나 넣는 시험을 돌립니다. 죽지 않아야 하고, 통과한 경로가 뿌리 밖을 가리키는 일이 한 번도 없어야 합니다([「단위 테스트와 퍼징」](#/read/cpp-advanced/tool-testing)).
+</Note>
+
+## 정리
+
+- 바깥에서 온 값은 쓰기 전에 꼴을 확인하고, 틀리면 고치지 않고 거절한다. 되는 것을 적고 나머지를 막는다
+- 경로는 인코딩을 한 번 푼 뒤 실제처럼 따라가서 뿌리를 벗어나는지 본다. 길이는 숫자만 받고, 헤더에 넣을 값에는 줄바꿈을 허락하지 않는다
+- 크기와 수와 깊이에 한도를 둔다. 확인을 통과한 값은 타입으로 굳혀 안쪽으로 넘긴다
+
+## 참고 문서
+
+- [OWASP: Path Traversal(정의, 꼴을 바꾼 것들, 0 바이트)](https://community.owasp.org/attacks/Path_Traversal)
+- [RFC 9112: HTTP/1.1(잘못된 길이의 처리)](https://www.rfc-editor.org/rfc/rfc9112)

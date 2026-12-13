@@ -1,0 +1,117 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '누구에게 무엇을 보낼지: 들고 남을 알리기, 깜빡이지 않게 하는 두 선, 붐빌 때의 한도와 차례';
+export const terms = ['NetCullDistanceSquared', 'bAlwaysRelevant'];
+
+삼천 명이 있는 세계에서 한 사람에게 삼천 명의 움직임을 모두 보낼 수는 없고 그럴 까닭도 없습니다. 화면에 들어오지 않는 사람의 걸음은 쓸모가 없습니다. 서버는 사람마다 "지금 이 사람에게 의미가 있는 것"의 집합을 지니고 그 안의 것만 보냅니다. 이것이 관심 영역입니다. 집합에 드는 순간과 나가는 순간에는 한 번씩 따로 알려야 합니다. 클라이언트가 그 물건을 만들고 지워야 하기 때문입니다.
+
+```cpp
+// 관심 영역: 누구에게 무엇을 보낼지. 들고 남을 알리고, 경계에서 깜빡이지 않게
+#include <algorithm>
+#include <cstdlib>
+#include <print>
+#include <set>
+#include <vector>
+
+struct Watcher {
+    int enter_at, leave_at;          // 이 안이면 보이기 시작, 이 밖이면 끝
+    std::set<int> visible;
+    int enters = 0, leaves = 0;
+
+    // 틱마다: 남들의 거리 목록을 받아 보이는 집합을 고친다
+    void update(const std::vector<int>& distance) {
+        for (int id = 0; id < int(distance.size()); ++id) {
+            bool seen = visible.contains(id);
+            if (!seen && distance[std::size_t(id)] <= enter_at) {
+                visible.insert(id), ++enters;    // "새로 나타났다"를 한 번 보낸다
+            } else if (seen && distance[std::size_t(id)] > leave_at) {
+                visible.erase(id), ++leaves;     // "사라졌다"를 한 번 보낸다
+            }
+        }
+    }
+};
+
+struct Candidate { int id, distance; bool party; };
+// 보낼 수 있는 수에 한도가 있을 때: 일행은 늘 넣고, 나머지는 가까운 차례로
+std::vector<int> choose(std::vector<Candidate> all, std::size_t limit) {
+    std::ranges::sort(all, [](const Candidate& a, const Candidate& b) {
+        if (a.party != b.party) return a.party;
+        return a.distance < b.distance;
+    });
+    std::vector<int> out;
+    for (std::size_t i = 0; i < all.size() && i < limit; ++i)
+        out.push_back(all[i].id);
+    return out;
+}
+
+int main() {
+    // 한 사람이 경계 50m 언저리에서 서성인다: 49, 51, 49, 51 ...
+    std::vector<std::vector<int>> ticks;
+    for (int t = 0; t < 20; ++t) ticks.push_back({t % 2 == 0 ? 49 : 51});
+    ticks.push_back({70});                       // 끝에는 멀리 떠난다
+    for (int margin : {0, 10}) {
+        Watcher w{50, 50 + margin, {}};
+        for (const auto& distances : ticks) w.update(distances);
+        std::println("나가는 선을 {}m 밖에 둠: 나타남 {}번, 사라짐 {}번", margin,
+                     w.enters, w.leaves);
+    }
+
+    // 광장에 300명이 모였다. 한 사람에게 보낼 수 있는 것은 60명
+    std::vector<Candidate> crowd;
+    for (int id = 0; id < 300; ++id) crowd.push_back({id, 1 + id * 37 % 50, false});
+    crowd[250] = {250, 45, true}, crowd[299] = {299, 48, true};   // 멀리 있는 일행
+    std::vector<int> chosen = choose(crowd, 60);
+    int farthest = 0, party = 0;
+    for (int id : chosen) {
+        const Candidate& c = crowd[std::size_t(id)];
+        if (c.party) ++party;
+        else farthest = std::max(farthest, c.distance);
+    }
+    std::println("300명 가운데 {}명을 고름: 일행 {}명(45m, 48m)이 들어감",
+                 chosen.size(), party);
+    std::println("  일행이 아닌 사람은 {}m 안쪽까지만", farthest);
+}
+```
+
+```text
+나가는 선을 0m 밖에 둠: 나타남 10번, 사라짐 10번
+나가는 선을 10m 밖에 둠: 나타남 1번, 사라짐 1번
+300명 가운데 60명을 고름: 일행 2명(45m, 48m)이 들어감
+  일행이 아닌 사람은 10m 안쪽까지만
+```
+
+- **선이 하나면 경계에서 깜빡인다**: 50m 선의 안팎을 오가는 사람이 20틱 동안 열 번 나타나고 열 번 사라졌습니다. 나타날 때마다 그 사람의 겉모습과 장비 전체를 보내야 하므로 가만히 보이는 것보다 훨씬 비쌉니다
+- **들어오는 선과 나가는 선을 따로 둔다**: 50m 안에 들어와야 보이기 시작하고 60m 밖으로 나가야 끝납니다. 같은 움직임에 한 번 나타나고 한 번 사라졌습니다
+- **한도가 있으면 차례가 있어야 한다**: 광장에 300명이 모였는데 한 사람에게 보낼 수 있는 것은 60명입니다. 가까운 차례로 고르면 10m 안쪽까지만 들어갑니다
+- **거리만으로는 모자란다**: 45m와 48m에 떨어져 있는 일행 둘은 거리로는 밀려나지만 먼저 넣었습니다. 내 일행, 나를 때리는 상대, 내가 겨눈 상대는 멀어도 보여야 합니다
+
+## 실제 엔진
+
+- **연결마다 따진다**: Unreal Engine의 문서는 서버가 어떤 액터를 어떤 클라이언트에 의미 있다고 볼지를 연결마다 정하고, 의미 있는 액터만 그 클라이언트에 보낸다고 적습니다
+- **거리로 자르기**: 같은 문서에서 액터는 `NetCullDistanceSquared` 안에 있을 때 의미 있는 것으로 칩니다
+- **거리와 상관없는 것**: `bAlwaysRelevant`를 세운 액터는 늘 보냅니다. 그 연결이 가진 액터, 그 연결의 캐릭터에게 소리나 피해를 일으킨 액터도 거리와 상관없이 보냅니다. 반대로 `bOnlyRelevantToOwner`를 세운 액터는 주인에게만 보냅니다
+- **보이지 않는 것은 보내지 않는다**: 숨겨져 있거나 부딪힘이 꺼진 액터는 의미 없는 것으로 칩니다
+- **줄어드는 숫자**: MMO에서 삼천 명을 모두 보내는 것과 둘레의 여든 명만 보내는 것의 차이는 서른여덟 배입니다([「장르에 따른 구조」](#/read/cpp-game-server/gs-genres))
+
+## 정할 것
+
+- **집합을 어떻게 구하나**: 틱마다 격자에서 둘레를 물어 지난 틱의 집합과 견줍니다. 차이가 곧 보낼 알림입니다. 사람이 칸을 넘을 때에만 다시 구하면 더 쌉니다([「공간 분할」](#/read/cpp-game-server/wld-spatial))
+- **보이는 것과 아는 것**: 벽 뒤의 적을 보내면 화면에는 안 그려져도 클라이언트의 메모리에는 있습니다. 벽을 뚫어 보는 속임이 그것을 읽습니다. 거리만이 아니라 가려졌는지까지 따져 보내지 않으면 막을 수 있지만 값이 듭니다([「핵과 봇 찾기」](#/read/cpp-game-server/gsec-detect))
+- **멀수록 드물게**: 관심 영역을 안과 밖 둘로만 가르지 않습니다. 가까운 것은 틱마다, 먼 것은 몇 틱에 한 번 보냅니다. 한도에 걸려 밀린 것은 기다린 만큼 차례를 올려 영영 빠지지 않게 합니다([「스냅샷과 델타」](#/read/cpp-game-server/sim-snapshot))
+- **붐빌 때 무엇을 줄이나**: 광장에서는 먼 사람의 장비와 움직임을 줄이고 이름만 보냅니다. 서버가 못 버틸 만큼 모이면 채널을 나누는 쪽으로 갑니다([「인스턴스와 채널」](#/read/cpp-game-server/wld-instances))
+- **들어올 때 보내는 것의 크기**: 나타남 알림에는 겉모습, 장비, 걸려 있는 효과가 모두 들어갑니다. 순간 이동으로 광장에 들어서면 수백 개가 한꺼번에 나갑니다. 여러 틱에 나눠 보냅니다
+- **사건의 영역**: 폭발 소리, 외치는 말처럼 한 번 일어나는 일도 같은 물음으로 받을 사람을 고릅니다. 소리는 보는 거리보다 멀리 가도 됩니다
+
+<Note>
+관심 영역의 버그는 "사람이 안 보인다"와 "떠난 사람이 서 있다"입니다. 앞의 것은 나타남 알림을 놓친 것이고 뒤의 것은 사라짐 알림을 놓친 것입니다. 시험에서는 클라이언트가 지닌 집합과 서버가 그 클라이언트에 대해 지닌 집합을 틱마다 견줍니다. 가짜 클라이언트 수백을 한 점에 모았다가 흩는 시험으로 한도와 차례를 봅니다.
+</Note>
+
+## 정리
+
+- 서버는 사람마다 의미 있는 것의 집합을 지니고 그 안의 것만 보낸다. 집합에 들고 나는 순간은 따로 알린다
+- 들어오는 선과 나가는 선을 따로 두어 경계에서 깜빡이지 않게 한다
+- 보낼 수 있는 수에 한도가 있으면 차례를 정한다. 거리만이 아니라 일행과 싸우는 상대처럼 꼭 보여야 하는 것을 먼저 넣는다
+
+## 참고 문서
+
+- [Unreal Engine: Actor Relevancy(연결마다 따지는 규칙, 거리로 자르기, 늘 보내는 것과 주인에게만 보내는 것)](https://dev.epicgames.com/documentation/en-us/unreal-engine/actor-relevancy-in-unreal-engine)

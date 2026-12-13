@@ -1,0 +1,178 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SQL 어휘 분석: 글자를 토큰으로 자르기, 키워드와 이름의 대소문자, 긴 기호 먼저, 따옴표, 오류의 자리';
+export const terms = [];
+
+SQL 문장은 글자의 줄로 들어옵니다. 그것을 바로 문법에 맞춰 보기는 어렵습니다. 공백이 몇 칸인지, 주석이 어디 끼었는지, `>=`가 한 덩어리인지를 문법 규칙마다 따져야 하기 때문입니다. 그래서 먼저 글자를 낱말로 자릅니다. 이 낱말을 토큰이라고 부르고, 자르는 일을 어휘 분석이라고 합니다.
+
+```cpp
+// SQL 어휘 분석: 글자의 줄을 토큰의 줄로 바꾼다. 토큰은 종류, 글, 자리를 가진다.
+#include <cctype>
+#include <print>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+enum class Kind { keyword, identifier, number, string, symbol, end, error };
+struct Token { Kind kind; std::string text; std::size_t pos; };
+
+const std::set<std::string> kKeywords{"SELECT", "FROM", "WHERE", "AND", "OR",
+                                      "NOT",    "NULL", "INSERT", "INTO", "VALUES"};
+
+std::string fold(std::string s, bool upper) {
+    for (char& c : s) {
+        unsigned char u = static_cast<unsigned char>(c);
+        c = char(upper ? std::toupper(u) : std::tolower(u));
+    }
+    return s;
+}
+
+std::vector<Token> lex(std::string_view sql) {
+    std::vector<Token> out;
+    std::size_t i = 0;
+    auto peek = [&](std::size_t ahead = 0) -> int {  // 끝을 넘으면 0
+        if (i + ahead >= sql.size()) return 0;
+        return static_cast<unsigned char>(sql[i + ahead]);
+    };
+    while (true) {
+        while (std::isspace(peek())) ++i;
+        if (peek() == '-' && peek(1) == '-') {   // 주석: 줄 끝까지 버린다
+            while (peek() != 0 && peek() != '\n') ++i;
+            continue;
+        }
+        std::size_t start = i;
+        auto text = [&] { return std::string(sql.substr(start, i - start)); };
+        if (peek() == 0) {
+            out.push_back({Kind::end, "", start});
+            return out;
+        }
+        if (std::isalpha(peek()) || peek() == '_') {
+            while (std::isalnum(peek()) || peek() == '_') ++i;
+            std::string upper = fold(text(), true);
+            if (kKeywords.contains(upper))       // 키워드는 대소문자를 안 가린다
+                out.push_back({Kind::keyword, upper, start});
+            else                                 // 이름은 소문자로 접는다
+                out.push_back({Kind::identifier, fold(text(), false), start});
+        } else if (std::isdigit(peek())) {
+            while (std::isdigit(peek())) ++i;
+            out.push_back({Kind::number, text(), start});
+        } else if (peek() == '\'') {
+            std::string value;
+            for (++i;; ++i) {
+                if (peek() == 0) {
+                    out.push_back({Kind::error, "닫히지 않은 글자열", start});
+                    return out;
+                }
+                if (peek() == '\'') {
+                    if (peek(1) != '\'') break;  // 닫는 따옴표
+                    ++i;                         // '' 는 따옴표 한 글자
+                }
+                value += sql[i];
+            }
+            ++i;
+            out.push_back({Kind::string, value, start});
+        } else {
+            std::string_view rest = sql.substr(i);
+            std::size_t len = 0;
+            for (std::string_view op : {"<=", ">=", "<>", "!="})     // 긴 것을 먼저
+                if (rest.starts_with(op)) len = 2;
+            constexpr std::string_view kSingles = "=<>+-*/(),.;";
+            if (len == 0 && kSingles.contains(sql[i])) len = 1;
+            if (len == 0) {
+                out.push_back({Kind::error, "모르는 글자", start});
+                return out;
+            }
+            i += len;
+            out.push_back({Kind::symbol, text(), start});
+        }
+    }
+}
+
+void show(std::string_view sql) {
+    static const char* names[] = {"키워드", "이름", "수",  "글자열",
+                                  "기호",   "끝",   "오류"};
+    for (const Token& t : lex(sql)) {
+        const char* kind = names[int(t.kind)];
+        if (t.text.empty()) std::println("  {:>3}  {}", t.pos, kind);
+        else std::println("  {:>3}  {:<6} {}", t.pos, kind, t.text);
+    }
+}
+
+int main() {
+    std::println("자리 종류   글");
+    show("SELECT Name FROM Users -- adults\n"
+         "  WHERE age>=18 AND city <> 'O''Hara';");
+    std::println("닫지 않은 따옴표:");
+    show("SELECT 'abc");
+    std::println("SQL에 없는 글자:");
+    show("SELECT a # b");
+}
+```
+
+```text
+자리 종류   글
+    0  키워드 SELECT
+    7  이름   name
+   12  키워드 FROM
+   17  이름   users
+   35  키워드 WHERE
+   41  이름   age
+   44  기호   >=
+   46  수     18
+   49  키워드 AND
+   53  이름   city
+   58  기호   <>
+   61  글자열 O'Hara
+   70  기호   ;
+   71  끝
+닫지 않은 따옴표:
+    0  키워드 SELECT
+    7  오류   닫히지 않은 글자열
+SQL에 없는 글자:
+    0  키워드 SELECT
+    7  이름   a
+    9  오류   모르는 글자
+```
+
+- **공백과 주석은 여기서 사라진다**: 다음 걸음은 그런 것이 있었는지 모릅니다. 줄 끝까지의 주석이 통째로 빠졌습니다
+- **키워드는 대소문자를 가리지 않는다**: 토큰에는 대문자로 고쳐 넣습니다. 이름은 소문자로 접습니다. `Name`과 `Users`가 `name`과 `users`가 됐습니다
+- **긴 기호를 먼저 본다**: `>=`를 `>`와 `=`로 자르지 않으려면 두 글자짜리를 먼저 맞춰 봅니다
+- **붙어 있어도 잘린다**: `age>=18`은 공백 없이도 토큰 셋입니다. 글자의 종류가 바뀌는 곳이 경계입니다
+- **따옴표 안의 따옴표**: 따옴표 둘을 이어 쓰면 따옴표 한 글자입니다. 토큰의 값은 따옴표를 벗기고 그것을 풀어 낸 `O'Hara`입니다
+- **토큰마다 자리를 가진다**: 닫히지 않은 글자열의 오류는 그것이 시작한 자리 7을 가리킵니다. 뒤의 걸음들도 이 자리로 오류를 알립니다
+- **모르는 글자에서 멈춘다**: 건너뛰고 계속하지 않습니다. 틀린 문장을 짐작으로 고쳐 돌리면 안 됩니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 대소문자**: 따옴표 없는 키워드와 이름을 소문자로 접습니다. 문서는 SQL 표준이 대문자로 접으라고 하므로 이 점이 표준과 맞지 않는다고 적습니다
+- **따옴표로 감싼 이름**: 큰따옴표로 감싸면 대소문자가 지켜지고 다른 글자도 쓸 수 있습니다. 안에 큰따옴표를 쓰려면 두 번 씁니다
+- **글자열**: 작은따옴표로 감싸고, 안의 작은따옴표는 두 번 씁니다. 줄바꿈이 낀 공백만 사이에 둔 두 글자열은 하나로 이어집니다
+- **주석**: 줄 끝까지의 `--`와, 여러 줄에 걸치는 주석이 있습니다. PostgreSQL의 여러 줄 주석은 C와 달리 겹쳐 쓸 수 있습니다
+- **만드는 방법**: PostgreSQL의 어휘 분석기는 flex라는 도구로 만듭니다. SQLite의 토크나이저는 손으로 짠 것이고, 파서가 토크나이저를 부르는 것이 아니라 토크나이저가 파서를 부릅니다
+
+## 정할 것
+
+- **부호는 자르기만 한다**: `-5`의 빼기표는 따로 된 토큰으로 냅니다. 그것이 뺄셈인지 음수인지는 앞뒤를 아는 다음 걸음이 정합니다
+- **수의 꼴**: 소수점, 지수, 정수의 범위를 넘는 수를 어디서 걸러 낼지 정합니다
+- **값이 들어올 자리**: `?` 같은 자리 표시를 토큰으로 두면, 값은 글에 끼지 않고 따로 건너옵니다. 주입을 막는 길이 여기서 시작합니다([「SQL 주입과 매개변수 바인딩」](#/read/cpp-database/injection))
+- **자리를 세는 법**: 예제는 바이트로 셉니다. 사람에게 보일 때는 줄과 칸으로 바꿉니다. 한글이 낀 줄에서는 바이트와 칸이 다릅니다
+- **글자를 묻는 함수**: `std::isalpha` 같은 함수에는 `unsigned char`로 바꿔 넘깁니다. 한글의 바이트는 그냥 `char`로는 음수입니다
+- **토큰의 글을 복사할 것인가**: 원문이 살아 있는 동안이면 토큰이 원문의 조각을 가리키기만 해도 됩니다. 예제는 단순하게 복사합니다
+- **다음 걸음**: 토큰의 줄을 나무로 엮습니다([「구문 분석과 AST」](#/read/cpp-dbms/sql-parser))
+
+<Note>
+어휘 분석의 시험은 표로 적기 좋습니다. 입력 한 줄과 기대하는 토큰의 줄을 나란히 적어 둡니다. 빈 글, 공백뿐인 글, 주석뿐인 글, 주석으로 끝나는 글, 따옴표가 글의 맨 끝에 있는 글이 경계입니다. 그다음에는 아무 바이트나 넣어 봅니다. 어떤 입력에서도 죽지 않고, 끝 토큰이나 오류 토큰으로 끝나야 합니다([「퍼징」](#/read/cpp-dbms/dtest-fuzz)).
+</Note>
+
+## 정리
+
+- 어휘 분석은 글자의 줄을 토큰의 줄로 바꾼다. 공백과 주석이 사라지고, 키워드와 이름의 대소문자가 정리된다
+- 긴 기호를 먼저 맞추고, 따옴표 안의 따옴표를 풀고, 모르는 글자에서는 멈춘다
+- 토큰마다 원문에서의 자리를 싣는다. 뒤의 모든 걸음이 그 자리로 오류를 알린다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Lexical Structure(이름, 글자열, 주석)](https://www.postgresql.org/docs/current/sql-syntax-lexical.html)
+- [PostgreSQL 문서: The Parser Stage(어휘 분석기)](https://www.postgresql.org/docs/current/parser-stage.html)
+- [SQLite: Architecture of SQLite(토크나이저)](https://www.sqlite.org/arch.html)

@@ -1,0 +1,183 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '규칙 기반 최적화: 뜻을 그대로 두고 나무의 모양 바꾸기, 거르기를 아래로 내리기, 맞대는 조건 만들기';
+export const terms = ['from_collapse_limit'];
+
+같은 결과를 내는 나무가 여럿이면 싼 것으로 바꿔야 합니다. 어떤 변환은 통계를 보지 않아도 언제나 이롭습니다. 그런 것들을 규칙으로 적어 두고 나무에 되풀이해 적용합니다. 가장 값진 규칙은 하나입니다. 행을 거르는 일을 될 수 있는 대로 일찍, 곧 나무의 아래쪽에서 합니다.
+
+```cpp
+// 규칙 기반 최적화: 뜻은 그대로 두고 나무의 모양을 바꾼다.
+// 가장 값진 규칙 하나: 거르는 일을 될 수 있는 대로 아래로 내린다.
+#include <functional>
+#include <memory>
+#include <print>
+#include <string>
+#include <vector>
+
+using Row = std::vector<int>;
+using Rows = std::vector<Row>;
+
+struct Pred {                                    // AND로 이어진 조건의 한 조각
+    std::string text;
+    unsigned tables;                             // 쓰는 표: 1 users, 2 orders
+    std::function<bool(const Row&)> test;        // 맞댄 행을 받아 판정한다
+};
+
+struct Plan {
+    enum Kind { scan, filter, join } kind;
+    std::string text;
+    std::vector<std::unique_ptr<Plan>> kids;
+    const Rows* table = nullptr;
+    unsigned tables = 0;                         // 이 아래에 있는 표들
+    std::size_t offset = 0;                      // scan: 맞댄 행에서의 첫 칸
+    std::vector<Pred> preds;                     // filter와 join의 조건
+    mutable std::size_t produced = 0;
+
+    bool pass(const Row& wide) const {
+        for (const Pred& p : preds)
+            if (!p.test(wide)) return false;
+        return true;
+    }
+    Rows run() const {                           // 행은 늘 맞댄 폭(5칸)으로 다룬다
+        Rows out;
+        if (kind == scan) {
+            for (const Row& r : *table) {
+                Row wide(5, 0);
+                for (std::size_t i = 0; i < r.size(); ++i) wide[offset + i] = r[i];
+                out.push_back(wide);
+            }
+        } else if (kind == filter) {
+            for (const Row& r : kids[0]->run())
+                if (pass(r)) out.push_back(r);
+        } else {
+            Rows right = kids[1]->run();
+            for (const Row& l : kids[0]->run())
+                for (const Row& r : right) {
+                    Row both(5);
+                    for (std::size_t i = 0; i < 5; ++i) both[i] = l[i] + r[i];
+                    if (pass(both)) out.push_back(both);
+                }
+        }
+        produced = out.size();
+        return out;
+    }
+    void print(int depth = 0) const {
+        std::string line = std::string(std::size_t(depth) * 2, ' ') + text;
+        for (std::size_t i = 0; i < preds.size(); ++i)
+            line += (i ? " AND " : " ") + preds[i].text;
+        std::println("{:<52} 행 {}", line, produced);
+        for (const auto& kid : kids) kid->print(depth + 1);
+    }
+};
+using PlanPtr = std::unique_ptr<Plan>;
+
+// 규칙: Filter 아래가 Join이면, 조건 조각마다 갈 수 있는 가장 낮은 곳으로 보낸다
+PlanPtr push_down(PlanPtr plan) {
+    for (auto& kid : plan->kids) kid = push_down(std::move(kid));
+    if (plan->kind != Plan::filter) return plan;
+    if (plan->kids[0]->kind != Plan::join) return plan;
+    PlanPtr join = std::move(plan->kids[0]);
+    for (Pred& p : plan->preds) {
+        Plan* target = join.get();               // 두 쪽을 다 쓰면 맞대는 조건
+        for (auto& side : join->kids)
+            if ((p.tables & ~side->tables) == 0) target = side.get();
+        if (target != join.get() && target->kind == Plan::scan) {
+            auto f = std::make_unique<Plan>(Plan::filter, "Filter");
+            f->tables = target->tables;          // 한쪽만 쓰면 그 표 바로 위로
+            auto& slot = join->kids[target == join->kids[0].get() ? 0 : 1];
+            f->kids.push_back(std::move(slot));
+            slot = std::move(f);
+            target = slot.get();
+        }
+        target->preds.push_back(std::move(p));
+    }
+    return join;                                 // 위에 있던 Filter는 사라진다
+}
+
+int main() {
+    Rows users{{1, 30}, {2, 15}, {3, 42}, {4, 12}, {5, 16}};
+    Rows orders{{10, 1, 500}, {11, 1, 70}, {12, 2, 900}, {13, 3, 20}, {14, 5, 60}};
+
+    auto scan = [](const char* text, const Rows& t, unsigned bit,
+                   std::size_t offset) {
+        auto p = std::make_unique<Plan>(Plan::scan, text);
+        p->table = &t;
+        p->tables = bit;
+        p->offset = offset;
+        return p;
+    };
+    auto join = std::make_unique<Plan>(Plan::join, "Join");
+    join->tables = 3;
+    join->kids.push_back(scan("Scan users", users, 1, 0));
+    join->kids.push_back(scan("Scan orders", orders, 2, 2));
+    PlanPtr plan = std::make_unique<Plan>(Plan::filter, "Filter");
+    plan->kids.push_back(std::move(join));
+    plan->preds = {
+        {"id = user_id", 3, [](const Row& r) { return r[0] == r[3]; }},
+        {"age >= 18", 1, [](const Row& r) { return r[1] >= 18; }},
+        {"total > 50", 2, [](const Row& r) { return r[4] > 50; }},
+    };
+
+    Rows before = plan->run();
+    std::println("고치기 전:");
+    plan->print();
+    plan = push_down(std::move(plan));
+    Rows after = plan->run();
+    std::println("거르기를 아래로 내린 뒤:");
+    plan->print();
+    std::println("결과가 같은가: {}", before == after ? "예" : "아니오");
+}
+```
+
+```text
+고치기 전:
+Filter id = user_id AND age >= 18 AND total > 50     행 2
+  Join                                               행 25
+    Scan users                                       행 5
+    Scan orders                                      행 5
+거르기를 아래로 내린 뒤:
+Join id = user_id                                    행 2
+  Filter age >= 18                                   행 2
+    Scan users                                       행 5
+  Filter total > 50                                  행 4
+    Scan orders                                      행 5
+결과가 같은가: 예
+```
+
+- **조건을 조각낸다**: AND로 이어진 조건은 조각마다 따로 옮길 수 있습니다. 조각마다 어느 표의 열을 쓰는지를 적어 둡니다
+- **한 표만 쓰는 조각은 그 표 위로 간다**: `age >= 18`은 `users`만 있으면 판정할 수 있으므로, 맞대기 전에 걸렀습니다. 다섯 행이 둘로 줄어서 맞대기에 들어갑니다
+- **두 표를 다 쓰는 조각은 맞대는 조건이 된다**: `id = user_id`가 `Join`에 붙었습니다. 모든 짝을 만든 뒤에 거르던 것이, 맞대면서 거르는 것으로 바뀌었습니다. 이렇게 돼야 해시로 맞대는 방법도 쓸 수 있습니다
+- **가운데 생기는 행이 준다**: 맞대기가 낸 행이 25에서 2가 됐습니다. 결과는 같습니다
+- **비용을 묻지 않는다**: 이 변환은 표가 크든 작든 손해가 없습니다. 그래서 통계 없이 규칙만으로 합니다
+
+## 실제 DBMS에서는
+
+- **SQLite의 펼치기**: FROM 안의 부질의를 여러 조건이 맞으면 바깥 질의에 합쳐 하나로 만듭니다. 그러면 바깥의 조건과 안의 표를 한 번에 놓고 볼 수 있습니다
+- **SQLite의 밀어 넣기**: 펼칠 수 없는 부질의라도 바깥 질의의 WHERE 조각을 부질의 안으로 밀어 넣을 수 있습니다. 문서는 부질의에 LIMIT이 있는 경우처럼 늘 되는 것은 아니라고 적습니다
+- **SQLite의 상수 퍼뜨리기**: `a=b AND b=5`에서 `a=5`를 끌어냅니다. 새로 생긴 조건으로 인덱스를 쓸 수 있게 됩니다
+- **PostgreSQL의 한도**: 부질의를 위 질의에 합친 뒤의 FROM 목록이 `from_collapse_limit` 이하일 때만 합칩니다. 기본값은 8입니다. 합칠수록 계획기가 볼 경우가 늘기 때문입니다
+- **조건을 붙이는 자리**: PostgreSQL의 계획기는 WHERE의 조건과 출력의 식을 알맞은 계획 노드에 붙입니다
+
+## 정할 것
+
+- **내리면 뜻이 바뀌는 곳**: 짝이 없는 행도 남기는 조인의 안쪽, 몇 개만 남기는 노드의 아래, 묶어서 센 것의 아래로는 조건을 그냥 내릴 수 없습니다. 규칙마다 써도 되는 조건을 함께 적습니다
+- **더 둘 규칙**: 상수끼리의 셈을 미리 해 두기, 늘 참인 조건 지우기, 위에서 쓰지 않는 열을 일찍 버리기가 흔합니다
+- **부르는 횟수가 뜻인 함수**: 난수처럼 부를 때마다 값이 다른 함수가 낀 조건은 옮기면 결과가 달라집니다. 옮기지 않습니다
+- **언제 멈추나**: 규칙을 더 적용할 곳이 없을 때까지 돕니다. 서로를 되돌리는 규칙 둘이 있으면 끝나지 않으므로, 규칙마다 나무가 한 방향으로만 가게 합니다
+- **비용이 필요한 결정**: 어느 인덱스를 쓸지, 어느 표부터 맞댈지는 규칙으로 정할 수 없습니다([「비용과 통계」](#/read/cpp-dbms/plan-cost), [「조인 순서」](#/read/cpp-dbms/plan-join-order))
+
+<Note>
+규칙의 시험은 위 예제의 마지막 줄입니다. 고치기 전의 나무와 고친 뒤의 나무를 같은 데이터에 돌려 결과가 같은지 봅니다. 무작위로 만든 질의와 데이터로 이것을 되풀이하면, 내리면 안 되는 곳에 조건을 내린 규칙이 드러납니다([「퍼징」](#/read/cpp-dbms/dtest-fuzz)). 빈 표, 조건을 지나는 행이 없는 경우, 값이 없는 칸이 낀 데이터를 꼭 넣습니다.
+</Note>
+
+## 정리
+
+- 규칙 기반 최적화는 뜻을 그대로 둔 채 나무의 모양을 바꾼다. 언제나 이로운 변환만 규칙으로 둔다
+- 거르기를 아래로 내리면 맞대기에 들어가는 행이 준다. 두 표를 다 쓰는 조건은 맞대는 조건이 된다
+- 내리면 뜻이 바뀌는 곳이 있다. 고치기 전후의 결과가 같은지로 규칙을 시험한다
+
+## 참고 문서
+
+- [SQLite: The SQLite Query Optimizer Overview(펼치기, 밀어 넣기, 상수 퍼뜨리기)](https://www.sqlite.org/optoverview.html)
+- [PostgreSQL 문서: Query Planning(from_collapse_limit)](https://www.postgresql.org/docs/current/runtime-config-query.html)
+- [PostgreSQL 문서: Planner/Optimizer(조건을 노드에 붙이기)](https://www.postgresql.org/docs/current/planner-optimizer.html)

@@ -1,0 +1,124 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장치 파일을 누가 여는지를 정하는 그룹: 어떤 장치가 어느 그룹인지, 프로세스에 붙는 방식.';
+export const terms = ['SupplementaryGroups', 'supgrp'];
+
+`/dev/i2c-1`을 열었더니 Permission denied가 나오는 일은 보드를 쓰면서 한 번은 겪습니다. 장치 파일을 누가 열 수 있는지는 파일에 적힌 그룹이 정하고, 라즈베리파이 OS는 장치의 종류마다 그룹을 하나씩 두었습니다. 장치마다의 이야기는 앞의 책들에서 했습니다([「권한: gpio 그룹과 udev」](#/read/libgpiod/st-permission), [「권한과 dialout 그룹」](#/read/termios/tr-permission)). 여기서는 한자리에 모아서, 어떤 장치가 어느 그룹에 묶여 있는지와 그룹이 프로세스에 어떻게 붙는지를 봅니다.
+
+## 장치와 그룹
+
+| 장치 파일 | 그룹 | 정하는 곳 |
+| --- | --- | --- |
+| `/dev/gpiochipN` | `gpio` | 라즈베리파이 OS의 규칙 |
+| `/dev/i2c-N` | `i2c` | 라즈베리파이 OS의 규칙 |
+| `/dev/spidevB.C` | `spi` | 라즈베리파이 OS의 규칙 |
+| `/dev/ttyAMA0`, `/dev/ttyUSB0` | `dialout` | systemd의 기본 규칙 |
+| `/dev/videoN` | `video` | systemd의 기본 규칙 |
+| `/dev/input/eventN` | `input` | 둘 다 |
+
+- **규칙은 udev의 것이다**: 커널이 장치 파일을 만들 때 udev가 규칙을 보고 그룹과 권한을 붙입니다([「udev 규칙」](#/read/sbc-linux/dev-udev)). 라즈베리파이 OS의 규칙 파일은 `99-com.rules`입니다
+- **권한은 0660이다**: 임자인 root와 그 그룹에 든 사용자만 읽고 쓸 수 있습니다. 나머지 사용자는 열지 못합니다
+- **PWM도 `gpio`에 묶여 있다**: 같은 규칙 파일이 `/sys/class/pwm` 아래의 파일을 `gpio` 그룹이 쓸 수 있게 고칩니다
+- **눈으로 확인한다**: `ls -l /dev/i2c-1`의 넷째 칸이 그룹입니다
+- **다른 배포판은 다를 수 있다**: `gpio`, `i2c`, `spi` 그룹은 라즈베리파이 OS가 둔 것입니다. systemd의 기본 규칙에는 이 셋에 대한 줄이 없습니다
+
+## 그룹은 프로세스에 붙어 있다
+
+그룹이 하는 일을 눈으로 보려고, 장치 파일 하나와 사용자 둘을 만들어 돌려 보았습니다. 장치 파일은 `/dev/null`과 같은 번호로 만든 것이라 쓰면 그냥 버려집니다.
+
+```sh
+#!/bin/bash
+# Who may open a device file is decided by its group. Sets up a stand-in
+# device (same numbers as /dev/null) that only group gpio may open, and two
+# users: ana is in the group, ben is not.
+groupadd gpio
+useradd --no-create-home --groups gpio ana
+useradd --no-create-home ben
+mkdir -p /run/demo && mknod /run/demo/gpiochip0 c 1 3
+chgrp gpio /run/demo/gpiochip0 && chmod 0660 /run/demo/gpiochip0
+
+ls -l /run/demo/gpiochip0 | cut -d' ' -f1-6
+try() { runuser -u $1 -- sh -c 'echo 1 > /run/demo/gpiochip0' 2>&1 |
+            sed 's/^sh: 1: //'; echo "$1: exit status ${PIPESTATUS[0]}"; }
+id -nG ana; try ana
+id -nG ben; try ben
+
+# Put ben in the group while one of his programs is already running.
+runuser -u ben -- sleep 30 &
+sleep 0.5
+usermod -aG gpio ben
+PID=$(pgrep -u ben sleep)
+echo "running program of ben: groups $(ps -o supgrp= -p $PID)"
+echo "new login of ben:       groups $(runuser -u ben -- id -nG)"
+try ben
+kill $PID
+```
+
+```text
+crw-rw---- 1 root gpio 1, 3
+ana gpio
+ana: exit status 0
+ben
+cannot create /run/demo/gpiochip0: Permission denied
+ben: exit status 2
+running program of ben: groups ben
+new login of ben:       groups ben gpio
+ben: exit status 0
+```
+
+- **그룹에 든 사용자만 연다**: `ana`는 `gpio`에 들어 있어서 썼고, `ben`은 Permission denied를 받았습니다
+- **넣어 줘도 돌고 있던 프로그램은 모른다**: `ben`을 그룹에 넣은 뒤에도, 그 전부터 돌던 `ben`의 프로그램이 가진 그룹은 `ben` 하나 그대로입니다
+- **새로 로그인하면 붙는다**: 새로 들어온 `ben`은 `gpio`를 가졌고 이번에는 열렸습니다
+- **까닭**: 그룹의 목록은 로그인할 때 프로세스에 붙고, 그 프로세스가 띄우는 자식들이 그대로 물려받습니다. `/etc/group`을 고쳐도 이미 붙어 있는 목록은 바뀌지 않습니다
+
+```sh
+id                           # 지금 이 셸이 가진 사용자와 그룹
+id -nG ben                   # 그룹 목록에 적힌 ben의 그룹. 새 로그인이 받을 것
+ps -o supgrp= -p 1234        # 돌고 있는 프로세스가 실제로 가진 그룹
+sudo usermod -aG i2c ben     # ben을 i2c 그룹에 더한다
+```
+
+- **두 가지를 가려 본다**: 그룹 목록에 적힌 것(`id -nG 이름`)과 돌고 있는 프로세스가 가진 것(`id`, `ps`)은 다를 수 있습니다. 넣었는데도 안 된다면 대개 이 차이입니다
+- **다시 들어온다**: SSH라면 접속을 끊고 다시 붙습니다. 화면이 있는 세션이라면 로그아웃했다가 들어옵니다
+- **`-a`를 빠뜨리지 않는다**: `-G`만 쓰면 적지 않은 그룹에서 모두 빠집니다
+
+## 서비스에 그룹 주기
+
+서비스는 로그인을 거치지 않으므로 유닛에 적습니다.
+
+```ini
+[Service]
+User=sensor
+SupplementaryGroups=i2c gpio
+ExecStart=/usr/local/bin/sensor-daemon
+```
+
+- **`User=`**: 서비스를 그 사용자로 돌립니다. 그 사용자가 그룹 목록에서 든 그룹은 따로 적지 않아도 붙습니다
+- **`SupplementaryGroups=`**: 이 서비스에만 그룹을 더합니다. 사용자 자체는 아무 그룹에도 넣지 않고 서비스가 쓰는 장치의 그룹만 주는 쪽이 깔끔합니다
+- **서비스만을 위한 사용자를 만든다**: `sudo useradd --system --no-create-home --shell /usr/sbin/nologin sensor`처럼 로그인할 수 없는 사용자를 하나 만들어 씁니다
+- **사용자를 미리 만들고 싶지 않으면**: `DynamicUser=yes`는 서비스가 뜰 때 사용자를 만들고 멈출 때 없앱니다([「서비스 가두기: 권한 줄이는 옵션들」](#/read/sbc-linux/sd-sandbox))
+
+## 그룹이 여는 범위
+
+- **장치 종류 전체다**: `i2c` 그룹에 들면 모든 I2C 버스의 모든 주소에 닿습니다. 센서 하나만 읽게 해 주는 그룹은 없습니다
+- **필요한 것만 준다**: 카메라를 쓰지 않는 서비스에 `video`를 줄 까닭이 없습니다. 그 서비스가 뚫렸을 때 닿는 범위가 그만큼 넓어집니다
+- **`sudo` 그룹은 다른 종류다**: 장치 하나를 여는 그룹이 아니라 root가 될 수 있게 하는 그룹입니다([「sudo 없이 장치 쓰기」](#/read/sbc-linux/usr-sudo))
+
+<Note>
+스크립트는 x86-64 리눅스 가상 머신에서 root로 돌렸고, 만든 사용자와 그룹은 끝난 뒤에 지웠습니다. 장치 파일은 진짜 GPIO 칩이 아니라 `/dev/null`과 같은 번호의 문자 장치입니다. 권한을 따지는 방식은 같습니다. 표의 그룹은 라즈베리파이 OS의 `99-com.rules`와 systemd v255의 기본 규칙에서 옮겼고, 보드에서 `ls -l`로 본 것이 아닙니다. 유닛은 돌려 보지 못했습니다.
+</Note>
+
+{/* 확인 필요: 지금의 라즈베리파이 OS 에서 ls -l /dev/gpiochip0 /dev/i2c-1 /dev/spidev0.0 /dev/video0 의 그룹과 권한, 첫 사용자가 든 그룹의 목록, User= 와 SupplementaryGroups= 를 준 서비스에서 ps -o supgrp= 가 보여 주는 것 */}
+
+## 정리
+
+- 장치 파일은 종류마다 그룹이 있고 권한은 0660입니다. 그 그룹에 든 사용자만 엽니다
+- 그룹은 로그인할 때 프로세스에 붙습니다. 그룹에 넣은 뒤에는 다시 로그인해야 통합니다
+- 서비스에는 유닛의 `User=`와 `SupplementaryGroups=`로 필요한 그룹만 줍니다
+
+## 참고 문서
+
+- [raspberrypi-sys-mods: 99-com.rules](https://github.com/RPi-Distro/raspberrypi-sys-mods/blob/master/etc.armhf/udev/rules.d/99-com.rules): gpio, i2c, spi, input, pwm에 주는 그룹과 권한
+- [systemd v255: 50-udev-default.rules.in](https://github.com/systemd/systemd/blob/v255/rules.d/50-udev-default.rules.in): dialout, video, input, audio, render
+- [credentials(7)](https://man7.org/linux/man-pages/man7/credentials.7.html): 덧붙는 그룹, fork와 execve에서 물려받는 것
+- [systemd.exec(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html): User=, SupplementaryGroups=, DynamicUser=

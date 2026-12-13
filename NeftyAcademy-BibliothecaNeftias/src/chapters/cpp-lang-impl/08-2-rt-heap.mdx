@@ -1,0 +1,152 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '힙, 문자열, 배열: 값 앞에 붙는 머리, 길이를 든 문자열, 읽고 쓸 때마다 보는 배열의 범위';
+export const terms = ['global_allocator'];
+
+크기를 컴파일할 때 알 수 없는 값은 스택의 칸에 둘 수 없습니다. 문자열과 배열이 그렇습니다. 힙에 두고 주소로 가리킵니다. 그러면 런타임이 답해야 할 물음이 생깁니다. 이 주소에 있는 것이 무엇이고 얼마나 긴가. 예제는 모든 힙 값의 앞에 머리를 붙여 그것을 적어 둡니다.
+
+```cpp
+// 힙, 문자열, 배열: 크기를 컴파일할 때 모르는 값은 힙에 둔다. 런타임은 값의 앞에
+// 머리를 붙여 길이를 적어 두고, 그 길이로 범위를 지킨다.
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <print>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+// 모든 힙 값의 앞에 놓이는 머리. 그 뒤에 내용이 이어진다
+struct Header {
+    std::uint32_t kind;                          // 1: 문자열, 2: 정수 배열
+    std::uint32_t length;                        // 글자 수나 칸 수
+};
+constexpr std::uint32_t kString = 1, kArray = 2;
+std::size_t g_live_bytes = 0;
+
+void* payload(Header* h) { return h + 1; }
+Header* allocate(std::uint32_t kind, std::uint32_t length, std::size_t bytes) {
+    std::size_t total = (sizeof(Header) + bytes + 7) / 8 * 8;    // 8의 배수로
+    auto* h = static_cast<Header*>(std::calloc(1, total));       // 0으로 채운다
+    if (!h) throw std::runtime_error("메모리가 모자람");
+    *h = {kind, length};
+    g_live_bytes += total;
+    return h;
+}
+
+// ---- 문자열: 고칠 수 없는 값. 이으면 새로 만든다 ----
+Header* rt_string(std::string_view text) {
+    Header* h = allocate(kString, std::uint32_t(text.size()), text.size() + 1);
+    std::memcpy(payload(h), text.data(), text.size());   // 끝의 0은 C 함수를 위해
+    return h;
+}
+std::string_view view(Header* s) {
+    return {static_cast<const char*>(payload(s)), s->length};
+}
+Header* rt_concat(Header* a, Header* b) {
+    Header* h = allocate(kString, a->length + b->length, a->length + b->length + 1);
+    std::memcpy(payload(h), payload(a), a->length);
+    std::memcpy(static_cast<char*>(payload(h)) + a->length, payload(b), b->length);
+    return h;
+}
+
+// ---- 배열: 길이가 머리에 있어서 읽고 쓸 때마다 범위를 볼 수 있다 ----
+Header* rt_array(std::uint32_t length) {
+    return allocate(kArray, length, length * sizeof(std::int64_t));
+}
+std::int64_t& rt_at(Header* a, std::int64_t index) {
+    // 부호 없는 수로 바꿔 한 번만 견준다: 음수는 아주 큰 수가 된다
+    if (std::uint64_t(index) >= a->length)
+        throw std::out_of_range("범위 밖: 길이 " + std::to_string(a->length) +
+                                ", 첨자 " + std::to_string(index));
+    return static_cast<std::int64_t*>(payload(a))[index];
+}
+
+void dump(const char* title, Header* h, std::size_t bytes) {
+    std::print("  {} ", title);
+    const auto* p = reinterpret_cast<const unsigned char*>(h);
+    for (std::size_t i = 0; i < bytes; ++i)
+        std::print("{}{:02x}", i % 8 ? "" : " ", p[i]);
+    std::println("");
+}
+
+int main() {
+    Header* hello = rt_string("hi, ");
+    Header* name = rt_string("컴파일러");
+    Header* both = rt_concat(hello, name);
+    std::println("이은 문자열: {} (바이트 {}개)", view(both), both->length);
+    dump("문자열", hello, 16);
+
+    Header* squares = rt_array(4);
+    for (std::int64_t i = 0; i < 4; ++i) rt_at(squares, i) = i * i;
+    dump("배열  ", squares, 32);
+    std::println("squares[3] = {}", rt_at(squares, 3));
+    for (std::int64_t bad : {4, -1}) {
+        try {
+            rt_at(squares, bad) = 0;
+        } catch (const std::out_of_range& e) {
+            std::println("오류: {}", e.what());
+        }
+    }
+    std::println("살아 있는 바이트 {} (아무것도 돌려주지 않았다)", g_live_bytes);
+    for (Header* h : {hello, name, both, squares}) std::free(h);
+
+    // 컴파일러가 a[i]를 읽는 자리에 내는 코드. 배열은 rdi, 첨자는 rsi에 있다
+    std::println("    movl 4(%rdi), %eax\n    cmpq %rax, %rsi\n    jae .Lbounds");
+    std::println("    movq 8(%rdi,%rsi,8), %rax");
+}
+```
+
+```text
+이은 문자열: hi, 컴파일러 (바이트 16개)
+  문자열  0100000004000000 68692c2000000000
+  배열    0200000004000000 0000000000000000 0100000000000000 0400000000000000
+squares[3] = 9
+오류: 범위 밖: 길이 4, 첨자 4
+오류: 범위 밖: 길이 4, 첨자 -1
+살아 있는 바이트 112 (아무것도 돌려주지 않았다)
+    movl 4(%rdi), %eax
+    cmpq %rax, %rsi
+    jae .Lbounds
+    movq 8(%rdi,%rsi,8), %rax
+```
+
+- **머리와 내용**: 머리는 8바이트이고 종류와 길이가 4바이트씩입니다. 찍힌 바이트에서 문자열은 종류 1에 길이 4, 그 뒤가 내용입니다. 배열은 종류 2에 길이 4, 그 뒤로 8바이트짜리 칸이 이어집니다
+- **문자열은 길이를 든다**: 끝을 찾으려고 내용을 훑지 않아도 되고, 내용 안에 0이 있어도 됩니다. 그래도 끝에 0을 하나 붙여 둡니다. C 함수에 그대로 넘길 수 있습니다
+- **길이는 바이트의 수다**: 이은 문자열은 글자로는 여덟이고 바이트로는 열여섯입니다
+- **잇기는 새 값을 만든다**: 문자열은 만든 뒤에 고치지 않습니다. 같은 문자열을 여러 곳에서 가리켜도 안전합니다
+- **범위는 견주기 한 번으로 본다**: 첨자를 부호 없는 수로 바꾸면 음수는 아주 큰 수가 됩니다. 길이보다 크거나 같은지만 보면 4와 -1이 함께 걸립니다
+- **컴파일러가 내는 넉 줄**: 머리에서 길이를 읽고, 첨자와 견주고, 넘으면 오류 쪽으로 가고, 아니면 칸을 읽습니다. 리눅스에서 어셈블해 불러 보면 첨자 0과 3은 값을 내고 4와 -1은 오류 쪽으로 갑니다
+- **아무도 돌려주지 않는다**: 예제는 끝에서 한꺼번에 돌려줍니다. 프로그램이 도는 동안 누가 언제 돌려줄지는 따로 다룹니다([「가비지 컬렉션」](#/read/cpp-lang-impl/rt-gc))
+
+## 실제 컴파일러에서는
+
+- **포인터, 길이, 용량**: Go의 슬라이스는 배열을 가리키는 포인터, 길이, 용량의 세 칸입니다. 자르는 것은 내용을 베끼지 않고 같은 배열을 가리키는 새 슬라이스를 만듭니다. 용량을 넘겨 늘리려면 더 큰 것을 잡아 옮겨야 합니다
+- **작은 조각이 큰 것을 붙든다**: 같은 글은 큰 배열의 작은 조각 하나가 살아 있으면 배열 전체가 메모리에 남는다고 적습니다. 필요한 부분만 새로 베끼는 것이 해결책입니다
+- **Rust의 문자열**: Rust의 `String`도 포인터, 길이, 용량의 셋입니다. 내용은 늘 힙에 있고 늘 올바른 UTF-8입니다
+- **정수 첨자를 막은 까닭**: Rust는 문자열에 정수 첨자를 쓰지 못하게 합니다. 글자마다 바이트 수가 달라서 한 번에 찾을 수 있는 것은 바이트 자리뿐이고, 돌려줄 것이 글자인지 바이트인지도 모호하다는 것이 문서가 든 까닭입니다
+- **할당기를 바꿔 끼우기**: Rust에는 프로그램 전체가 쓸 메모리 할당기를 정하는 속성이 있습니다. 프로그램 전체에서 한 번만 쓸 수 있습니다
+
+## 정할 것
+
+- **문자열의 첨자**: 바이트로 셀지 글자로 셀지, 아예 막을지 정합니다([「수, 문자열, 유니코드」](#/read/cpp-lang-impl/lex-literals))
+- **용량을 둘지**: 뒤에 붙이는 일이 잦으면 여유를 두는 편이 낫습니다. 예제의 잇기는 할 때마다 전부 베낍니다
+- **검사를 뺄 수 있는 곳**: 루프의 첨자가 늘 길이보다 작다는 것을 컴파일러가 보일 수 있으면 검사를 내지 않습니다([「루프 불변식 옮기기」](#/read/cpp-lang-impl/opt-loops))
+- **머리의 값**: 작은 값이 수백만 개이면 머리 8바이트가 내용보다 클 수 있습니다. 머리에 무엇을 꼭 넣어야 하는지 따집니다
+- **메모리를 누구에게 받을지**: 예제는 C 라이브러리의 할당 함수를 그대로 씁니다. 크기가 같은 작은 값이 많으면 직접 나눠 주는 편이 빠릅니다([「아레나와 풀」](#/read/cpp-advanced/mm-arena))
+
+<Note>
+경계가 되는 첨자를 모두 넣습니다. -1, 0, 길이에서 1을 뺀 수, 길이입니다. 빈 문자열, 빈 배열, 가운데에 0이 든 문자열, 한글이 든 문자열도 넣습니다. 런타임은 새니타이저를 켜고 컴파일해 시험합니다. 범위 검사가 틀려 있으면 그쪽에서 먼저 잡힙니다([「새니타이저」](#/read/cpp-advanced/tool-sanitizers)).
+</Note>
+
+## 정리
+
+- 힙의 값 앞에는 종류와 길이를 적은 머리를 둔다. 런타임은 주소만 받고도 그것이 무엇인지 안다
+- 문자열은 길이를 들고, 만든 뒤에는 고치지 않는다
+- 배열을 읽고 쓰는 자리마다 첨자를 길이와 견주는 코드를 낸다. 부호 없는 견주기 한 번이면 된다
+
+## 참고 문서
+
+- [The Go Blog: Go Slices: usage and internals(슬라이스의 세 칸, 자르기, 붙들린 배열)](https://go.dev/blog/slices-intro)
+- [Rust 표준 라이브러리 문서: String(문자열의 표현, 정수 첨자)](https://doc.rust-lang.org/std/string/struct.String.html)
+- [The Rust Reference: The Rust runtime(할당기를 정하는 속성)](https://doc.rust-lang.org/reference/runtime.html)

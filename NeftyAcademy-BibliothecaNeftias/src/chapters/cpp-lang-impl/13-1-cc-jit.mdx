@@ -1,0 +1,130 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'JIT으로 가기: 기계어의 바이트를 메모리에 쓰고 부르기, 쓰기와 실행 가르기, 알고 난 값으로 컴파일';
+export const terms = ['MAP_JIT'];
+
+지금까지의 컴파일러는 파일을 냈습니다. 어셈블리 글을 내면 어셈블러와 링커가 실행 파일로 만들고, 그것을 따로 돌렸습니다. 그 길을 건너뛸 수 있습니다. 기계어의 바이트를 메모리에 직접 쓰고, 그 자리를 함수처럼 부릅니다. 프로그램이 도는 중에 컴파일해서 바로 쓰는 것입니다. 예제는 곱하고 더하는 함수를 그렇게 만듭니다.
+
+```cpp
+// JIT으로 가기: 어셈블리 글을 내는 대신 기계어의 바이트를 메모리에 쓰고, 그 자리를
+// 함수처럼 부른다. 프로그램이 도는 중에 컴파일해 바로 쓰는 길이다.
+#include <cstdint>
+#include <cstring>
+#include <print>
+#include <stdexcept>
+#include <vector>
+#include <sys/mman.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
+
+// fn(a, b) = a * k + b 를 내는 "뒷단". 기계마다 바이트가 다르다
+std::vector<std::uint8_t> assemble(std::int32_t k) {
+    std::vector<std::uint8_t> code;
+    [[maybe_unused]] auto bytes = [&](std::initializer_list<std::uint8_t> b) {
+        code.insert(code.end(), b);              // 한 기계에서만 쓴다
+    };
+    auto word = [&](std::uint32_t w) {           // 32비트를 낮은 바이트부터
+        for (int i = 0; i < 4; ++i) code.push_back(std::uint8_t(w >> (8 * i)));
+    };
+#if defined(__x86_64__)
+    bytes({0x48, 0x69, 0xC7});                   // imul rax, rdi, imm32
+    word(std::uint32_t(k));
+    bytes({0x48, 0x01, 0xF0});                   // add rax, rsi
+    bytes({0xC3});                               // ret
+#elif defined(__aarch64__)
+    word(0xD2800009u | (std::uint32_t(k) & 0xFFFF) << 5);        // mov x9, #k
+    word(0x9B097C00u);                           // mul x0, x0, x9
+    word(0x8B010000u);                           // add x0, x0, x1
+    word(0xD65F03C0u);                           // ret
+#else
+#error "이 예제는 x86-64와 AArch64만 다룬다"
+#endif
+    return code;
+}
+
+using Function = std::int64_t (*)(std::int64_t, std::int64_t);
+
+// 바이트를 실행할 수 있는 메모리에 옮긴다. 쓰기와 실행을 동시에 열어 두지 않는다
+Function load(const std::vector<std::uint8_t>& code) {
+    const std::size_t size = 4096;
+#if defined(__APPLE__)
+    void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (memory == MAP_FAILED) throw std::runtime_error("mmap 실패");
+    pthread_jit_write_protect_np(0);             // 이 스레드에서: 쓰기 쪽으로
+    std::memcpy(memory, code.data(), code.size());
+    pthread_jit_write_protect_np(1);             // 실행 쪽으로
+    sys_icache_invalidate(memory, code.size());  // CPU가 든 옛 명령을 버리게 한다
+#else
+    void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) throw std::runtime_error("mmap 실패");
+    std::memcpy(memory, code.data(), code.size());
+    if (mprotect(memory, size, PROT_READ | PROT_EXEC) != 0)      // 쓰기를 닫고 연다
+        throw std::runtime_error("mprotect 실패");
+    __builtin___clear_cache(static_cast<char*>(memory),
+                            static_cast<char*>(memory) + code.size());
+#endif
+    return reinterpret_cast<Function>(memory);
+}
+
+int main() {
+    Function times3 = load(assemble(3));         // 돌면서 만든 함수 둘
+    Function times100 = load(assemble(100));
+    std::println("times3(7, 1) = {}", times3(7, 1));
+    std::println("times100(7, 1) = {}", times100(7, 1));
+
+    // 값을 알고 나서 컴파일하면 그 값이 명령 안의 상수가 된다
+    std::int64_t total = 0;
+    for (std::int64_t i = 0; i < 1000; ++i) total += times3(i, 0);
+    std::println("times3을 1000번 부른 합 = {}", total);
+}
+```
+
+```text
+times3(7, 1) = 22
+times100(7, 1) = 701
+times3을 1000번 부른 합 = 1498500
+```
+
+- **글이 아닌 바이트를 낸다**: 어셈블러가 하던 일을 직접 합니다. 명령마다 어떤 바이트가 되는지를 알아야 합니다. x86-64에서는 명령의 길이가 제각각이고, AArch64에서는 모든 명령이 4바이트입니다
+- **실행할 수 있는 메모리에 둔다**: 운영체제에서 페이지를 받아 바이트를 옮기고, 그 주소를 함수 포인터로 바꿔 부릅니다
+- **쓰기와 실행을 함께 열지 않는다**: 리눅스 쪽은 쓸 수 있는 메모리로 받아 바이트를 옮긴 다음, 쓰기를 닫고 실행을 엽니다. 맥 쪽은 표시를 붙여 받은 메모리를 스레드마다 쓰기 쪽과 실행 쪽으로 번갈아 바꿉니다
+- **명령의 캐시를 비운다**: 바이트를 쓴 뒤에는 CPU가 그 자리의 옛 내용을 명령으로 들고 있지 않게 합니다
+- **부르는 약속은 그대로다**: 만든 코드는 C++의 함수 포인터로 불립니다. 인자를 받는 레지스터와 결과를 돌려주는 레지스터를 지켜야 합니다([「명령어 집합과 호출 규약」](#/read/cpp-lang-impl/cg-target))
+- **알고 난 값이 상수가 된다**: 곱하는 수 3과 100은 함수를 만들 때 정해져 명령 안에 들어갑니다. 미리 컴파일할 때에는 알 수 없던 값을 보고 코드를 만드는 것이 이 방식의 이점입니다
+
+## 실제 컴파일러에서는
+
+- **쓰는 곳**: 언어 구현을 다룬 책은 이 방식을 프로그램이 올라올 때 그 기계의 기계어로 컴파일하는 것으로 설명합니다. 자바의 가상 기계, 닷넷의 런타임, 대부분의 자바스크립트 구현이 이렇게 합니다
+- **뜨거운 곳을 다시 컴파일한다**: 같은 책에 따르면 가장 정교한 구현은 만든 코드에 재는 장치를 넣습니다. 자주 도는 곳과 거기를 지나는 값을 보고, 그곳을 더 센 최적화로 다시 컴파일합니다
+- **애플 실리콘의 규칙**: 애플의 문서에 따르면 애플 실리콘은 모든 앱에 대해, 한 스레드가 같은 메모리에 쓰면서 동시에 거기의 명령을 실행하지 못하게 합니다. 실행할 코드를 만들어 둘 메모리는 표시를 붙여 받습니다. 지금의 문서는 미리 등록해 둔 함수 안에서만 쓰게 하는 방법을 설명합니다. 예제는 그보다 먼저 있던, 스레드의 상태를 바꾸는 함수를 씁니다
+- **캐시가 어긋난다**: 같은 문서는 애플 실리콘에서 명령의 캐시와 자료의 캐시가 서로 맞춰지지 않으므로, 새로 쓴 명령을 돌리기 전에 꼭 캐시를 무효로 하라고 적습니다
+- **리눅스의 보호 바꾸기**: 메모리의 보호를 바꾸는 시스템 호출은 페이지의 경계에 맞는 주소를 받습니다. 보호를 어기고 닿으면 프로세스가 신호를 받습니다
+- **LLVM으로 하는 길**: LLVM의 중간 표현을 그 자리에서 컴파일해 돌리는 도구가 있습니다. 바이트를 직접 내지 않고도 이 방식을 쓸 수 있습니다([「LLVM IR로 내보내기」](#/read/cpp-lang-impl/be-llvm))
+
+## 정할 것
+
+- **무엇을 언제 컴파일할지**: 모든 함수를 처음에 컴파일하면 시작이 느립니다. 인터프리터로 돌리다가 자주 불리는 함수만 컴파일하는 구성이 흔합니다. 얼마나 불리면 뜨겁다고 볼지는 재어 보고 정합니다([「벤치마크와 프로파일러」](#/read/cpp-advanced/perf-measure))
+- **아직 모르는 주소**: 뒤에 나올 블록으로 가는 분기는 거리를 모른 채 내야 합니다. 자리를 비워 두고, 그 블록의 주소가 정해지면 돌아가 채웁니다. 링커가 하던 일입니다
+- **런타임 함수 부르기**: 만든 코드가 런타임의 함수를 부르려면 그 주소를 명령에 넣습니다. 주소가 멀면 한 명령에 들어가지 않습니다
+- **만든 코드를 버리는 때**: 다시 컴파일한 함수의 옛 코드는 아무도 돌리고 있지 않을 때에만 버릴 수 있습니다
+- **디버거에 보이지 않는다**: 돌면서 만든 코드에는 이름도 줄 번호도 없습니다. 디버거와 프로파일러에 알리는 방법을 따로 마련해야 합니다([「디버그 정보」](#/read/cpp-lang-impl/tool-debuginfo))
+
+<Note>
+명령을 바이트로 바꾸는 코드는 어셈블러와 견주어 시험합니다. 같은 명령을 어셈블러에 넣어 나온 바이트와 견줍니다. 예제의 AArch64 쪽 네 명령도 그렇게 맞췄습니다. 그 위의 시험은 다른 뒷단과 같습니다. 같은 프로그램을 인터프리터로 돌린 답과 견줍니다([「차등 시험과 퍼징」](#/read/cpp-lang-impl/cct-fuzz)). 예제는 x86-64 리눅스와 AArch64 맥에서 돌려 같은 출력이 나오는 것을 확인했습니다.
+</Note>
+
+## 정리
+
+- 기계어의 바이트를 실행할 수 있는 메모리에 쓰고 함수처럼 부르면, 파일을 거치지 않고 컴파일한 코드를 돌릴 수 있다
+- 쓰기와 실행을 한 메모리에 함께 열어 두지 않는다. 방법은 운영체제마다 다르다
+- 돌면서 알게 된 값을 보고 코드를 만들 수 있다는 것이 미리 컴파일하는 방식과 다른 점이다
+
+## 참고 문서
+
+- [Crafting Interpreters: A Map of the Territory(올라올 때 컴파일하기, 뜨거운 곳을 다시 컴파일하기)](https://craftinginterpreters.com/a-map-of-the-territory.html)
+- [Apple Developer: Porting just-in-time compilers to Apple silicon(쓰기와 실행의 분리, 캐시)](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon)
+- [Linux man-pages: mprotect(2)(메모리의 보호 바꾸기)](https://man7.org/linux/man-pages/man2/mprotect.2.html)

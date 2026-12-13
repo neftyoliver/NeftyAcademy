@@ -1,0 +1,150 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '교착 탐지: 누가 누구를 기다리는지의 그래프, 고리 찾기, 하나를 골라 되돌리기, 잡는 차례로 막기';
+export const terms = ['innodb_deadlock_detect'];
+
+잠금은 기다림을 만들고, 기다림은 고리를 만들 수 있습니다. T1이 T2가 쥔 것을 기다리고 T2가 T1이 쥔 것을 기다리면 둘 다 영영 나아가지 못합니다. 잠금 관리자는 이것을 알아채야 합니다. 누가 누구를 기다리는지를 그래프로 그리고, 고리가 있으면 그 가운데 하나를 되돌려 고리를 끊습니다.
+
+```cpp
+// 교착 탐지: 누가 누구를 기다리는지를 그래프로 그리고, 고리가 있으면
+// 하나를 골라 되돌린다.
+#include <algorithm>
+#include <map>
+#include <print>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Locks {
+    std::map<std::string, int> holder;           // 키 -> 혼자 쥔 트랜잭션
+    std::map<int, std::string> waiting;          // 트랜잭션 -> 기다리는 키
+
+    bool acquire(int txn, const std::string& key) {
+        auto [it, fresh] = holder.try_emplace(key, txn);
+        if (fresh || it->second == txn) return true;
+        waiting[txn] = key;
+        return false;
+    }
+    // 기다림 그래프: T -> T가 기다리는 키를 쥔 트랜잭션
+    std::map<int, int> wait_for() const {
+        std::map<int, int> edges;
+        for (const auto& [txn, key] : waiting) edges[txn] = holder.at(key);
+        return edges;
+    }
+    // 화살표를 따라가다가 지나온 곳을 다시 만나면 고리다
+    std::vector<int> find_cycle() const {
+        std::map<int, int> edges = wait_for();
+        for (const auto& [start, unused] : edges) {
+            std::vector<int> path{start};
+            for (int at = start; edges.contains(at);) {
+                at = edges[at];
+                auto seen = std::ranges::find(path, at);
+                if (seen != path.end()) return {seen, path.end()};
+                path.push_back(at);
+            }
+        }
+        return {};
+    }
+    void abort(int txn) {                        // 가진 것을 놓고 줄에서도 나온다
+        waiting.erase(txn);
+        std::erase_if(holder, [txn](const auto& kv) { return kv.second == txn; });
+        for (auto it = waiting.begin(); it != waiting.end();) {
+            if (holder.try_emplace(it->second, it->first).second) {
+                std::println("    -> T{} 받음 ({})", it->first, it->second);
+                it = waiting.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+};
+
+void run(const char* title, const std::vector<std::pair<int, const char*>>& steps) {
+    std::println("{}", title);
+    Locks locks;
+    for (auto [txn, key] : steps) {
+        bool ok = locks.acquire(txn, key);
+        std::println("  T{}: {} 잡기 -> {}", txn, key, ok ? "받음" : "기다림");
+    }
+    std::vector<int> cycle = locks.find_cycle();
+    if (cycle.empty()) {
+        std::println("  고리 없음: 기다리는 이는 앞사람이 끝나면 풀린다");
+        return;
+    }
+    std::print("  고리:");
+    for (int txn : cycle) std::print(" T{} ->", txn);
+    std::println(" T{}", cycle.front());
+    int victim = std::ranges::max(cycle);        // 가장 늦게 시작한 것을 고른다
+    std::println("  되돌릴 것: T{}", victim);
+    locks.abort(victim);
+    std::println("  남은 고리: {}", locks.find_cycle().empty() ? "없음" : "있음");
+}
+
+int main() {
+    run("셋이 서로 엇갈려 잡을 때:",
+        {{1, "A"}, {2, "B"}, {3, "C"}, {1, "B"}, {2, "C"}, {3, "A"}});
+    run("모두 A, B, C의 차례로만 잡을 때:",
+        {{1, "A"}, {2, "A"}, {3, "A"}, {1, "B"}, {1, "C"}});
+}
+```
+
+```text
+셋이 서로 엇갈려 잡을 때:
+  T1: A 잡기 -> 받음
+  T2: B 잡기 -> 받음
+  T3: C 잡기 -> 받음
+  T1: B 잡기 -> 기다림
+  T2: C 잡기 -> 기다림
+  T3: A 잡기 -> 기다림
+  고리: T1 -> T2 -> T3 -> T1
+  되돌릴 것: T3
+    -> T2 받음 (C)
+  남은 고리: 없음
+모두 A, B, C의 차례로만 잡을 때:
+  T1: A 잡기 -> 받음
+  T2: A 잡기 -> 기다림
+  T3: A 잡기 -> 기다림
+  T1: B 잡기 -> 받음
+  T1: C 잡기 -> 받음
+  고리 없음: 기다리는 이는 앞사람이 끝나면 풀린다
+```
+
+- **기다림을 화살표로 그린다**: 기다리는 트랜잭션에서, 그것이 바라는 것을 쥔 트랜잭션으로 화살표를 긋습니다
+- **고리가 교착이다**: 셋이 저마다 하나씩 쥐고 다음 사람의 것을 기다리자 T1에서 T2, T3을 거쳐 T1로 돌아오는 고리가 생겼습니다. 안에 있는 누구도 스스로 풀 수 없습니다
+- **하나를 되돌린다**: 가장 늦게 시작한 T3을 골랐습니다. T3이 쥔 것을 놓자 그것을 기다리던 T2가 받았고, 고리가 사라졌습니다
+- **되돌려진 쪽은 처음부터 다시 한다**: 잘못한 것이 없어도 그렇습니다. 다시 하는 것은 응용의 몫입니다
+- **잡는 차례가 같으면 고리가 없다**: 모두가 A, B, C의 차례로만 잡으면 기다림은 생겨도 고리는 생기지 않습니다. 기다리는 이는 앞사람이 끝나면 풀립니다
+- **기다림과 교착은 다르다**: 줄을 서 있는 것은 정상입니다. 고리만이 문제입니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL**: 교착을 저절로 찾아내, 얽힌 트랜잭션 가운데 하나를 중단시키고 나머지를 끝까지 가게 합니다. 문서는 어느 것이 중단될지는 미리 알기 어렵고 그것에 기대면 안 된다고 적습니다
+- **PostgreSQL이 권하는 예방**: 여러 대상을 잠글 때 늘 같은 차례로 잡습니다. 그리고 한 대상을 처음 잡을 때, 그 트랜잭션에서 필요할 가장 센 방식으로 잡습니다. 미리 확인할 수 없으면 교착으로 중단된 트랜잭션을 다시 시도합니다
+- **교착이 아니면 끝없이 기다린다**: 고리가 없는 기다림은 상대가 놓을 때까지 이어집니다. 문서는 사용자의 입력을 기다리며 트랜잭션을 열어 두지 말라고 덧붙입니다
+- **InnoDB가 고르는 것**: 탐지는 기본으로 켜져 있고, 작은 트랜잭션을 골라 되돌리려 합니다. 크기는 넣고 고치고 지운 행의 수로 잽니다
+- **탐지에도 한도가 있다**: InnoDB는 기다림의 목록이 트랜잭션 200개를 넘으면 그것을 교착으로 치고, 살피던 트랜잭션을 되돌립니다
+- **탐지를 끄는 경우**: 문서는 같은 잠금을 기다리는 스레드가 아주 많으면 탐지가 느려질 수 있다고 적습니다. 그럴 때는 `innodb_deadlock_detect`로 끄고, 기다리는 시간의 한도에 맡길 수 있습니다
+
+## 정할 것
+
+- **언제 찾나**: 누가 기다리기 시작할 때마다 찾으면 빨리 풀리지만 매번 그래프를 봅니다. 얼마쯤 기다린 뒤에만 찾으면 대부분의 짧은 기다림에서는 일을 하지 않습니다
+- **누구를 되돌리나**: 가장 늦게 시작한 것, 일을 가장 적게 한 것, 잠금을 가장 적게 쥔 것이 후보입니다. 같은 트랜잭션이 거듭 골라져 영영 끝나지 못하는 일은 막습니다
+- **시간으로만 푸는 길**: 그래프 없이 오래 기다린 것을 되돌리기만 해도 교착은 풀립니다. 단순하지만, 교착이 아닌 긴 기다림도 끊깁니다
+- **함께 잡는 잠금이 있으면**: 한 값을 여럿이 쥘 수 있으므로 화살표가 여러 갈래가 됩니다. 위 예제는 혼자 잡기만 다뤄 한 갈래입니다
+- **응용이 다시 하는 틀**: 되돌려진 트랜잭션을 처음부터 다시 돌리는 코드가 응용에 있어야 합니다([「교착 상태」](#/read/cpp-database/tx-deadlock), [「재시도」](#/read/cpp-database/tx-retry))
+- **뮤텍스의 같은 문제**: 프로그램 안의 뮤텍스에서도 같은 고리가 생기고, 차례를 정하는 같은 처방을 씁니다([「교착 상태와 잠금 순서」](#/read/cpp-advanced/sync-deadlock))
+
+<Note>
+교착의 시험은 고리의 꼴을 여러 가지로 만들어 봅니다. 둘이 맞물린 것, 셋이 돌아가는 것, 고리 바깥에서 고리 안의 하나를 기다리는 트랜잭션이 붙은 것, 서로 떨어진 고리 둘입니다. 되돌린 뒤에 고리가 없는지, 그리고 고리와 상관없던 트랜잭션은 되돌려지지 않았는지를 봅니다. 고리가 없는데 있다고 하는 쪽의 버그도 따로 봅니다.
+</Note>
+
+## 정리
+
+- 교착은 기다림의 그래프에 생긴 고리다. 안에 있는 누구도 스스로 풀 수 없으므로 하나를 되돌려 끊는다
+- 모두가 같은 차례로 잡으면 고리가 생기지 않는다. 그것을 보장할 수 없으면 탐지와 다시 하기가 필요하다
+- 되돌려진 트랜잭션을 다시 돌리는 것은 응용의 몫이다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Explicit Locking(교착의 탐지와 예방)](https://www.postgresql.org/docs/current/explicit-locking.html)
+- [MySQL 문서: Deadlock Detection(고르는 기준, 한도, 끄는 경우)](https://dev.mysql.com/doc/refman/8.4/en/innodb-deadlock-detection.html)

@@ -1,0 +1,194 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '연결 수천 개를 스레드 하나로: epoll의 준비 알림과 수평·가장자리, IOCP와 io_uring의 완료 알림';
+export const terms = ['EPOLLET', 'GetQueuedCompletionStatus', 'io_uring_enter'];
+
+막지 않는 소켓 천 개가 있을 때, 틱마다 천 개를 모두 읽어 보는 것은 낭비입니다. 대부분은 온 것이 없기 때문입니다. 운영체제에 소켓들을 걸어 두고 일이 생긴 것만 알려 달라고 하는 장치가 있습니다. 운영체제마다 이름과 방식이 다릅니다. 리눅스의 epoll은 "이제 읽을 수 있다"를 알려 주고, 윈도우의 IOCP와 리눅스의 io_uring은 "다 읽었다"를 알려 줍니다. 아래 두 예제는 리눅스에서만 돕니다.
+
+```cpp nocheck
+// epoll: 연결 천 개를 걸어 두고 일이 생긴 것만 받는다. 수평 알림과 가장자리 알림
+#include <fcntl.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <print>
+#include <vector>
+
+struct Pair { int near, far; };                  // near는 서버 쪽, far는 상대 쪽
+Pair connect_pair() {
+    int fds[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    return {fds[0], fds[1]};
+}
+void watch(int ep, int fd, unsigned events, unsigned id) {
+    epoll_event ev{};
+    ev.events = events;
+    ev.data.u32 = id;                            // 깨어날 때 그대로 돌려받는 값
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+}
+int ready(int ep) {                              // 기다리지 않고, 지금 일이 있는 수
+    epoll_event events[64];
+    return epoll_wait(ep, events, 64, 0);
+}
+int drain(int fd) {                              // EAGAIN이 나올 때까지 읽는다
+    char buf[256];
+    int total = 0;
+    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) total += int(n);
+    return total;
+}
+
+int main() {
+    int ep = epoll_create1(0);
+    std::vector<Pair> players;
+    for (int i = 0; i < 1000; ++i) {
+        players.push_back(connect_pair());
+        watch(ep, players.back().near, EPOLLIN, unsigned(i));
+    }
+    std::println("1000개를 걸어 둠, 아무도 보내지 않음: 깨어난 것 {}", ready(ep));
+    for (int who : {7, 300, 999}) write(players[who].far, "MOVE", 4);
+    epoll_event events[64];
+    int n = epoll_wait(ep, events, 64, 0);
+    std::print("세 사람이 보냄: 깨어난 것 {} ->", n);
+    for (int i = 0; i < n; ++i) {
+        unsigned who = events[i].data.u32;
+        std::print(" {}번 {}바이트", who, drain(players[who].near));
+    }
+    std::println("");
+
+    for (bool edge : {false, true}) {
+        int ep2 = epoll_create1(0);
+        Pair p = connect_pair();
+        watch(ep2, p.near, edge ? EPOLLIN | EPOLLET : EPOLLIN, 0);
+        std::println("{}", edge ? "가장자리 알림(EPOLLET):" : "수평 알림:");
+        write(p.far, "0123456789", 10);
+        std::println("  10바이트가 옴: 깨어난 것 {}", ready(ep2));
+        char four[4];
+        read(p.near, four, 4);
+        std::println("  4바이트만 읽고 다시 물음: 깨어난 것 {}", ready(ep2));
+        write(p.far, "ab", 2);
+        std::println("  2바이트가 더 옴: 깨어난 것 {}", ready(ep2));
+        int rest = drain(p.near);
+        std::println("  끝까지 읽음: {}바이트, 다시 물음: 깨어난 것 {}", rest,
+                     ready(ep2));
+        close(p.near), close(p.far), close(ep2);
+    }
+    for (Pair& p : players) close(p.near), close(p.far);
+    close(ep);
+}
+```
+
+```text nocheck
+1000개를 걸어 둠, 아무도 보내지 않음: 깨어난 것 0
+세 사람이 보냄: 깨어난 것 3 -> 7번 4바이트 300번 4바이트 999번 4바이트
+수평 알림:
+  10바이트가 옴: 깨어난 것 1
+  4바이트만 읽고 다시 물음: 깨어난 것 1
+  2바이트가 더 옴: 깨어난 것 1
+  끝까지 읽음: 8바이트, 다시 물음: 깨어난 것 0
+가장자리 알림(EPOLLET):
+  10바이트가 옴: 깨어난 것 1
+  4바이트만 읽고 다시 물음: 깨어난 것 0
+  2바이트가 더 옴: 깨어난 것 1
+  끝까지 읽음: 8바이트, 다시 물음: 깨어난 것 0
+```
+
+- **일이 있는 것만 돌려받는다**: 천 개를 걸어 두었고 세 사람만 보냈습니다. `epoll_wait`은 그 셋만 돌려주었습니다. 걸어 둔 수가 아니라 일이 생긴 수만큼만 일합니다
+- **걸 때 준 값을 돌려받는다**: 걸 때 넣은 번호가 깨어날 때 그대로 돌아옵니다. 보통은 연결 객체의 포인터를 넣어 둡니다
+- **수평 알림**: 읽을 것이 남아 있는 동안은 물을 때마다 알려 줍니다. 4바이트만 읽고 다시 물어도 깨어난 것이 1입니다. 다 읽지 않아도 잊히지 않습니다
+- **가장자리 알림**: 상태가 바뀔 때에만 알려 줍니다. 6바이트가 남아 있는데도 다시 묻자 0이 나왔습니다. 새로 2바이트가 와서야 다시 깨어났습니다. 이 방식에서는 `EAGAIN`이 나올 때까지 읽어야 하고, 그러지 않으면 남은 데이터를 두고 영영 잠들 수 있습니다
+
+## 끝났다고 알려 주는 방식
+
+```cpp nocheck
+// io_uring: 읽을 자리를 먼저 맡겨 두고, 다 읽었다는 알림을 받는다
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <print>
+#include <string_view>
+
+int main() {
+    io_uring_params p{};
+    int ring = int(syscall(SYS_io_uring_setup, 4, &p));
+    auto map = [&](std::size_t size, off_t where) {   // 커널과 함께 쓰는 메모리
+        void* at = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, ring,
+                        where);
+        return static_cast<char*>(at);
+    };
+    // 맡길 일을 적는 고리(SQ)와 끝난 일이 쌓이는 고리(CQ)
+    char* sq = map(p.sq_off.array + p.sq_entries * sizeof(unsigned),
+                   IORING_OFF_SQ_RING);
+    char* cq = map(p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe),
+                   IORING_OFF_CQ_RING);
+    auto* jobs = reinterpret_cast<io_uring_sqe*>(
+        map(p.sq_entries * sizeof(io_uring_sqe), IORING_OFF_SQES));
+    auto word = [](char* base, unsigned off) {
+        return reinterpret_cast<unsigned*>(base + off);
+    };
+    auto done = [&] { return *word(cq, p.cq_off.tail) - *word(cq, p.cq_off.head); };
+
+    int fds[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+    char buf[16] = {};
+    jobs[0] = {};                                // 일 하나: fds[0]에서 buf로 받기
+    jobs[0].opcode = IORING_OP_RECV;
+    jobs[0].fd = fds[0];
+    jobs[0].addr = reinterpret_cast<unsigned long long>(buf);
+    jobs[0].len = sizeof buf;
+    jobs[0].user_data = 42;                      // 끝났을 때 어느 일인지 알아볼 표
+    word(sq, p.sq_off.array)[0] = 0;
+    *word(sq, p.sq_off.tail) += 1;
+    syscall(SYS_io_uring_enter, ring, 1, 0, 0, nullptr, 0);
+    std::println("받기를 맡김. 아직 온 것이 없다: 끝난 일 {}", done());
+
+    write(fds[1], "MOVE", 4);
+    syscall(SYS_io_uring_enter, ring, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0);
+    auto* results = reinterpret_cast<io_uring_cqe*>(cq + p.cq_off.cqes);
+    const io_uring_cqe& r = results[*word(cq, p.cq_off.head) & (p.cq_entries - 1)];
+    std::println("상대가 보냄: 끝난 일 {} -> 표 {}, 결과 {}바이트, 버퍼에는 {}",
+                 done(), r.user_data, r.res,
+                 std::string_view(buf, std::size_t(r.res)));
+}
+```
+
+```text nocheck
+받기를 맡김. 아직 온 것이 없다: 끝난 일 0
+상대가 보냄: 끝난 일 1 -> 표 42, 결과 4바이트, 버퍼에는 MOVE
+```
+
+- **자리를 먼저 맡긴다**: epoll에서는 알림을 받은 뒤에 프로그램이 읽습니다. 여기서는 읽을 버퍼를 먼저 커널에 맡깁니다. 아직 온 것이 없으므로 끝난 일은 0입니다
+- **끝난 뒤에 결과만 받는다**: 상대가 보내자 끝난 일이 하나 생겼습니다. 결과에는 맡길 때 붙인 표 42와 읽은 바이트 수가 있고, 데이터는 이미 버퍼에 들어 있습니다
+- **고리 둘**: 맡길 일을 적는 고리와 끝난 일이 쌓이는 고리를 커널과 프로그램이 같은 메모리로 봅니다. io_uring(7)은 일 여럿을 적어 두고 `io_uring_enter` 한 번으로 맡길 수 있어 시스템 호출이 준다고 적습니다
+- **실제로는 liburing으로 쓴다**: 이 예제는 고리를 손으로 다뤘습니다. 여러 스레드에서 쓰려면 고리의 머리와 꼬리를 원자적으로 다뤄야 하고, 그 일을 라이브러리가 대신 합니다
+- **윈도우의 IOCP도 같은 모양이다**: 겹친 입출력으로 읽기를 먼저 걸고, 끝나면 완료 꾸러미가 포트의 줄에 들어옵니다. 일꾼 스레드들이 `GetQueuedCompletionStatus`로 그것을 꺼냅니다. 문서는 동시에 도는 스레드의 수를 포트가 조절하며, 그 값은 대개 CPU의 수가 알맞다고 적습니다
+
+## 정할 것
+
+- **준비인가 완료인가**: 준비 알림에서는 버퍼를 읽는 순간에만 잡으면 됩니다. 완료 알림에서는 맡긴 버퍼가 끝날 때까지 살아 있어야 하므로 연결 천 개면 버퍼도 천 개가 잡혀 있습니다. 대신 읽는 시스템 호출이 따로 없습니다
+- **수평인가 가장자리인가**: epoll(7)은 가장자리 알림을 쓸 때 막지 않는 소켓으로 `EAGAIN`까지 읽으라고 적습니다. 그리고 바쁜 연결 하나를 끝까지 읽느라 다른 연결이 굶지 않도록 준비된 것들을 돌아가며 다루라고 권합니다. 수평 알림은 단순하고 깨어나는 횟수가 많습니다
+- **쓰기 알림은 필요할 때만**: 수평 알림에서 쓸 수 있다는 알림을 늘 걸어 두면 버퍼에 자리가 있는 내내 깨어납니다. 보내기 큐에 쌓인 것이 있을 때에만 겁니다([「논블로킹 I/O」](#/read/cpp-game-server/sock-nonblocking))
+- **스레드 여럿**: 루프 하나가 코어 하나를 다 쓰면 루프를 늘립니다. 연결을 루프에 나눠 붙이고, 한 연결의 일은 한 루프에서만 하게 하면 잠금이 줄어듭니다([「단일 스레드 루프」](#/read/cpp-game-server/gconc-single))
+- **운영체제마다 다른 것을 감싼다**: macOS와 BSD에는 같은 자리에 kqueue가 있습니다. 서버를 한 운영체제에서만 돌리더라도 개발하는 기계는 다를 수 있습니다. 이 차이를 감싼 라이브러리를 쓰는 것이 보통입니다([「Asio」](#/read/cpp-game-server/sock-asio))
+- **UDP 서버라면**: 소켓이 하나뿐이라 걸어 둘 것이 적습니다. 그때는 받은 꾸러미를 연결로 나누는 일이 프로그램의 몫입니다([「믿을 수 있는 UDP」](#/read/cpp-game-server/proto-reliable))
+
+<Note>
+가장자리 알림의 버그는 "가끔 한 연결이 멈춘다"로 나타납니다. 데이터가 남았는데 알림이 다시 오지 않는 경우입니다. 의심될 때에는 같은 코드를 수평 알림으로 바꿔 돌려 봅니다. 그러면 멈춤이 사라지고 깨어나는 횟수만 늘어납니다. 시험에서는 이 예제처럼 일부만 읽은 다음의 동작을 따로 확인합니다.
+</Note>
+
+## 정리
+
+- epoll은 걸어 둔 소켓 가운데 읽거나 쓸 수 있게 된 것만 알려 준다. 수평 알림은 남아 있는 동안 계속, 가장자리 알림은 바뀔 때에만 알려 준다
+- IOCP와 io_uring은 읽기와 쓰기를 먼저 맡겨 두고 끝났다는 알림을 받는다. 맡긴 버퍼는 끝날 때까지 살아 있어야 한다
+- 가장자리 알림에서는 더 읽을 것이 없을 때까지 읽는다. 운영체제마다 다른 장치는 라이브러리로 감싸 쓴다
+
+## 참고 문서
+
+- [epoll(7)(세 가지 호출, 수평과 가장자리 알림, EAGAIN까지 읽기, 굶지 않게 하기)](https://man7.org/linux/man-pages/man7/epoll.7.html)
+- [io_uring(7)(고리 둘, 맡기는 일과 끝난 일의 칸들, 시스템 호출이 주는 까닭)](https://man7.org/linux/man-pages/man7/io_uring.7.html)
+- [Microsoft Learn: I/O Completion Ports(완료 꾸러미와 스레드, 동시에 도는 수)](https://learn.microsoft.com/en-us/windows/win32/fileio/i-o-completion-ports)
+- [FreeBSD: kqueue(2)(BSD 계열의 사건 알림)](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2)

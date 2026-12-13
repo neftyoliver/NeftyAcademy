@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '변환과 인스턴스: 광선을 도형의 자리로 옮기기, 그대로 남는 거리, 법선의 변환, 한 벌의 도형';
+export const terms = [];
+
+도형을 옮기고 늘리고 돌려서 놓으려면 변환이 필요합니다. 늘린 공의 식을 새로 풀 필요는 없습니다. 광선을 도형의 자리로 거꾸로 옮겨 원래 도형과의 교차를 풀고, 답을 다시 세상의 자리로 옮깁니다. 같은 도형에 변환만 달리 주면 자료를 늘리지 않고 여러 번 놓을 수 있습니다.
+
+```cpp
+// 변환과 인스턴스: 도형을 옮기고 늘리고 돌려서 놓는다. 도형을 바꾸는 대신
+// 광선을 도형의 자리로 거꾸로 옮겨 교차를 풀고, 답을 다시 세상의 자리로 옮긴다.
+#include <cmath>
+#include <optional>
+#include <print>
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+
+// 세 축과 옮김으로 된 변환. 점 p를 x*p.x + y*p.y + z*p.z + move로 보낸다
+struct Affine {
+    Vec3 x{1, 0, 0}, y{0, 1, 0}, z{0, 0, 1}, move;
+    Vec3 vector(Vec3 v) const { return x * v.x + y * v.y + z * v.z; }
+    Vec3 point(Vec3 p) const { return vector(p) + move; }
+    Affine inverse() const {
+        double det = dot(x, cross(y, z));
+        Vec3 a = cross(y, z) * (1 / det), b = cross(z, x) * (1 / det),
+             c = cross(x, y) * (1 / det);        // 역행렬의 세 줄
+        Affine inv{{a.x, b.x, c.x}, {a.y, b.y, c.y}, {a.z, b.z, c.z}, {}};
+        inv.move = inv.vector(move) * -1;
+        return inv;
+    }
+    // 법선은 역행렬의 전치로 옮긴다. this가 역변환일 때 부른다
+    Vec3 normal_from_inverse(Vec3 n) const {
+        return normalize({dot(x, n), dot(y, n), dot(z, n)});
+    }
+};
+
+struct Hit { double t; Vec3 point, normal; };
+// 원점에 놓인 반지름 1의 공. 방향의 길이가 1이 아니어도 된다
+std::optional<double> unit_sphere(Vec3 o, Vec3 d) {
+    double a = dot(d, d), b = dot(o, d), c = dot(o, o) - 1;
+    double disc = b * b - a * c;
+    if (disc < 0) return std::nullopt;
+    double t = (-b - std::sqrt(disc)) / a;
+    if (t <= 0) return std::nullopt;
+    return t;
+}
+
+struct Instance {
+    Affine to_world, to_object;
+    explicit Instance(Affine m) : to_world(m), to_object(m.inverse()) {}
+    std::optional<Hit> intersect(Vec3 origin, Vec3 direction) const {
+        Vec3 o = to_object.point(origin);
+        Vec3 d = to_object.vector(direction);    // 길이를 다시 맞추지 않는다
+        auto t = unit_sphere(o, d);
+        if (!t) return std::nullopt;
+        Vec3 local = o + d * *t;                 // 공 위의 점이자 그 자리의 법선
+        return Hit{*t, to_world.point(local),
+                   to_object.normal_from_inverse(local)};
+    }
+};
+
+int main() {
+    Affine stretch;                              // x로 3배, y로 절반, 뒤로 6
+    stretch.x = {3, 0, 0}, stretch.y = {0, 0.5, 0}, stretch.move = {0, 0, -6};
+    Instance egg(stretch);
+
+    Vec3 origin{1.5, 0.25, 0}, direction{0, 0, -1};
+    Hit h = *egg.intersect(origin, direction);
+    Vec3 direct = origin + direction * h.t;
+    std::println("t {:.3f}", h.t);
+    std::println("도형의 자리에서 옮겨 온 점 ({:.3f}, {:.3f}, {:.3f})", h.point.x,
+                 h.point.y, h.point.z);
+    std::println("세상의 광선에 t를 넣은 점  ({:.3f}, {:.3f}, {:.3f})", direct.x,
+                 direct.y, direct.z);
+
+    // 법선이 맞는지: 표면에 붙은 방향 둘과 수직이어야 한다
+    Vec3 local = egg.to_object.point(h.point);
+    Vec3 side = normalize(cross(local, {0, 1, 0})), up = cross(side, local);
+    Vec3 wrong = normalize(egg.to_world.vector(local));
+    Vec3 t1 = egg.to_world.vector(side), t2 = egg.to_world.vector(up);
+    std::println("역행렬의 전치로 옮긴 법선 ({:.3f}, {:.3f}, {:.3f}), 접선과의 "
+                 "내적 {:.3f} {:.3f}", h.normal.x, h.normal.y, h.normal.z,
+                 std::abs(dot(h.normal, t1)), std::abs(dot(h.normal, t2)));
+    std::println("방향처럼 옮긴 법선        ({:.3f}, {:.3f}, {:.3f}), 접선과의 "
+                 "내적 {:.3f} {:.3f}", wrong.x, wrong.y, wrong.z,
+                 std::abs(dot(wrong, t1)), std::abs(dot(wrong, t2)));
+
+    // 같은 도형을 다른 변환으로 한 번 더 놓는다. 도형의 자료는 늘지 않는다
+    Affine turned;                               // 90도 돌리고 한 축을 2배로
+    turned.x = {0, 0, -2}, turned.z = {1, 0, 0}, turned.move = {4, 0, -6};
+    Instance second(turned);
+    Hit h2 = *second.intersect({4, 0, 0}, direction);
+    std::println("둘째 인스턴스: t {:.3f}, 법선 ({:.3f}, {:.3f}, {:.3f})", h2.t,
+                 h2.normal.x + 0.0, h2.normal.y + 0.0, h2.normal.z + 0.0);
+    std::println("인스턴스 하나의 크기 {}바이트", sizeof(Instance));
+}
+```
+
+```text
+t 5.293
+도형의 자리에서 옮겨 온 점 (1.500, 0.250, -5.293)
+세상의 광선에 t를 넣은 점  (1.500, 0.250, -5.293)
+역행렬의 전치로 옮긴 법선 (0.135, 0.809, 0.572), 접선과의 내적 0.000 0.000
+방향처럼 옮긴 법선        (0.894, 0.149, 0.422), 접선과의 내적 1.947 0.882
+둘째 인스턴스: t 4.000, 법선 (0.000, 0.000, 1.000)
+인스턴스 하나의 크기 192바이트
+```
+
+- **도형 대신 광선을 옮긴다**: `Instance::intersect`는 광선의 시작점과 방향을 역변환으로 옮긴 뒤 반지름 1의 공과 풉니다. 세상에서는 x로 3배, y로 절반 늘린 달걀꼴입니다
+- **점과 방향**: 점에는 옮김이 더해지고 방향에는 더해지지 않습니다. `point`와 `vector`의 차이가 그것입니다
+- **거리가 그대로 남는다**: 옮긴 방향의 길이를 다시 1로 맞추지 않습니다. 그러면 도형의 자리에서 구한 `t`가 세상에서의 `t`와 같습니다. 출력의 두 점이 같습니다. 그래서 교차 함수는 길이가 1이 아닌 방향을 받을 수 있어야 합니다
+- **법선**: 법선을 방향처럼 옮기면 틀립니다. 역행렬의 전치로 옮깁니다. 그렇게 옮긴 법선은 표면에 붙은 두 방향과의 내적이 0이고, 방향처럼 옮긴 것은 0이 아닙니다
+- **틀려도 안 보이는 경우**: 돌리기와 옮기기와 고른 늘림뿐이면 두 방법이 같은 방향을 냅니다. 틀린 코드가 그런 장면에서는 드러나지 않습니다
+- **역변환을 함께 둔다**: 인스턴스는 변환과 역변환을 둘 다 가집니다. 광선마다 역행렬을 구하지 않습니다
+- **한 벌의 도형**: 둘째 인스턴스는 같은 공을 다른 변환으로 놓은 것입니다. 인스턴스 하나는 192바이트이고 도형의 자료는 늘지 않습니다
+
+## 실제 렌더러에서는
+
+- **점, 벡터, 법선**: 물리 기반 렌더링 책은 점에 넷째 성분 1을, 벡터에 0을 붙여 행렬을 곱합니다. 그래서 옮김이 벡터에는 듣지 않습니다. 법선은 역행렬의 전치로 옮기고, 옮긴 접선과 수직으로 남게 하려는 것이라고 설명합니다
+- **역행렬을 저장하는 까닭**: 그 책은 전치 행렬을 따로 만들지 않고 저장해 둔 역행렬을 다른 차례로 읽습니다. 변환이 역행렬을 함께 저장하는 까닭 가운데 하나로 이것을 듭니다
+- **광선의 변환**: 그 책은 광선을 옮긴 뒤 시작점을 오차 범위의 끝으로 밀고, 거리의 위 끝을 그만큼 줄입니다
+- **거리 넘기기**: 그 책의 변환된 기본 도형은 광선을 역변환으로 옮길 때 거리의 위 끝을 함께 넘기고, 돌아온 거리를 그대로 씁니다
+- **경계 상자**: 상자는 여덟 꼭짓점을 모두 옮긴 뒤 그것을 감싸는 상자를 새로 잡습니다
+- **손이 바뀌는 변환**: 위쪽 3×3 부분의 행렬식이 음수이면 좌표계의 손이 바뀝니다. 법선이 바깥을 향하게 하려면 뒤집어야 할 수 있습니다
+- **인스턴스의 효과**: 그 책의 식물 장면에는 23,241그루가 있고 모델은 31가지입니다. 삼각형이 31억 개인데 저장된 것은 2400만 개쯤입니다. 메모리는 4GB 남짓이고, 인스턴스 없이는 516GB로 어림합니다
+- **움직이는 변환의 크기**: 그 책에서 움직임을 담는 변환은 696바이트, 보통의 변환은 128바이트입니다. 움직이는 도형에만 쓰라고 적습니다
+
+## 정할 것
+
+- **미리 옮겨 둘지**: 한 번만 놓는 메시는 정점을 세상의 자리로 미리 옮겨 두면 광선마다 변환하지 않아도 됩니다. 여러 번 놓는 것만 인스턴스로 둡니다
+- **두 층의 구조**: 인스턴스마다 도형의 자리에서 지은 가속 구조를 두고, 그 위에 인스턴스들을 묶는 구조를 하나 더 둡니다([「BVH 짓기」](#/read/cpp-raytracer/acc-bvh)). GPU의 광선 추적도 같은 두 층입니다([「가속 구조」](#/read/cpp-vulkan/rt-accel))
+- **거울상**: 음수로 늘리는 변환을 받을지, 받으면 법선과 정점의 차례를 어떻게 할지 정합니다
+- **변환의 겹침**: 부모의 변환과 자식의 변환을 곱해 하나로 만들어 둡니다([「변환과 계층」](#/read/cpp-game-engine/math-transform))
+- **오차**: 변환을 거칠 때마다 반올림 오차가 더해집니다([「부동소수 오차와 자기 교차」](#/read/cpp-raytracer/geo-precision))
+- **움직이는 도형**: 시각에 따라 변환이 바뀌게 할 수 있습니다([「움직임 흐림」](#/read/cpp-raytracer/fx-motion))
+
+<Note>
+변환과 역변환을 차례로 거친 점이 제자리로 돌아오는지 봅니다. 도형의 자리에서 옮겨 온 점과, 세상의 광선에 거리를 넣은 점이 같은지 봅니다. 법선은 반드시 고르지 않게 늘린 변환으로 시험합니다. 표면에 붙은 방향 둘과의 내적이 0이어야 합니다. 음수로 늘린 변환과, 한 축을 0에 가깝게 눌러 역행렬이 불안정한 변환도 넣어 봅니다.
+</Note>
+
+## 정리
+
+- 도형을 바꾸지 않고 광선을 역변환으로 옮겨 교차를 푼다. 방향의 길이를 그대로 두면 거리가 세상에서도 같다
+- 점에는 옮김이 더해지고 방향에는 더해지지 않는다. 법선은 역행렬의 전치로 옮긴다
+- 인스턴스는 도형 한 벌에 변환만 달리 준 것이다. 자료를 늘리지 않고 여러 번 놓는다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Applying Transformations(점, 벡터, 법선, 광선, 상자의 변환)](https://pbr-book.org/4ed/Geometry_and_Transformations/Applying_Transformations.html)
+- [Physically Based Rendering 4판: Primitive Interface and Geometric Primitives(인스턴스, 식물 장면의 수치)](https://pbr-book.org/4ed/Primitives_and_Intersection_Acceleration/Primitive_Interface_and_Geometric_Primitives.html)

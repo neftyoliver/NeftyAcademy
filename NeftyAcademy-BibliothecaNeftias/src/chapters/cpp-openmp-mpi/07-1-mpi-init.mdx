@@ -1,0 +1,100 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '초기화와 랭크: MPI_Init과 MPI_Finalize, 커뮤니케이터의 랭크와 크기, 나머지가 있는 나눔';
+export const terms = [];
+
+`mpirun -n 4`는 같은 프로그램을 프로세스 넷으로 띄웁니다. 넷은 같은 코드를 처음부터 돌고, 저마다 MPI를 초기화한 뒤 자기 번호를 묻습니다. 번호를 랭크라 하고, 0부터 프로세스 수보다 하나 작은 수까지입니다. 프로그램은 랭크를 보고 자기 몫을 고릅니다. 모든 MPI 프로그램의 뼈대가 이 꼴입니다.
+
+```cpp mpi=4
+// 초기화와 랭크: 같은 프로그램이 프로세스 여럿으로 뜨고, 저마다 MPI를 초기화해
+// 자기 번호(랭크)와 전체 수를 안다. 번호를 보고 자기 몫을 고른다.
+// 실행: mpirun -n 4 ./a.out
+#include <mpi.h>
+#include <print>
+#include <vector>
+
+int main(int argc, char** argv) {
+    int ready = 0;
+    MPI_Initialized(&ready);                  // 초기화 전에도 부를 수 있다
+    bool before = ready;
+    MPI_Init(&argc, &argv);
+    MPI_Initialized(&ready);
+
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // 반복 10개를 프로세스에 나눈다. 앞의 프로세스가 나머지를 하나씩 더 갖는다
+    const int n = 10;
+    int base = n / size, extra = n % size;
+    int begin = rank * base + (rank < extra ? rank : extra);
+    int count = base + (rank < extra ? 1 : 0);
+    int mine[3] = {rank, begin, count};
+
+    // 각자의 몫을 0번에 모아 한 곳에서 출력한다
+    std::vector<int> all(3 * size);
+    MPI_Gather(mine, 3, MPI_INT, all.data(), 3, MPI_INT, 0, MPI_COMM_WORLD);
+    if (rank == 0) {
+        int major = 0, minor = 0;
+        MPI_Get_version(&major, &minor);
+        std::println("초기화 전 {}, 뒤 {}", before ? "됨" : "안 됨",
+                     ready ? "됨" : "안 됨");
+        std::println("프로세스 {}개, 이 구현이 따르는 MPI {}.{}", size, major,
+                     minor);
+        for (int r = 0; r < size; ++r)
+            std::println("  랭크 {}: 반복 {}부터 {}개", all[3 * r],
+                         all[3 * r + 1], all[3 * r + 2]);
+    }
+    MPI_Finalize();                           // 이 뒤로는 MPI를 부르지 않는다
+    int done = 0;
+    MPI_Finalized(&done);                     // 끝난 뒤에도 부를 수 있다
+    if (rank == 0) std::println("끝났나: {}", done ? "예" : "아니오");
+}
+```
+
+```text
+초기화 전 안 됨, 뒤 됨
+프로세스 4개, 이 구현이 따르는 MPI 3.1
+  랭크 0: 반복 0부터 3개
+  랭크 1: 반복 3부터 3개
+  랭크 2: 반복 6부터 2개
+  랭크 3: 반복 8부터 2개
+끝났나: 예
+```
+
+- **처음과 끝**: `MPI_Init`이 MPI를 시작하고 `MPI_Finalize`가 끝냅니다. 그 사이에서만 통신합니다. `MPI_Initialized`와 `MPI_Finalized`는 그 밖에서도 부를 수 있는 함수입니다
+- **커뮤니케이터**: `MPI_COMM_WORLD`는 함께 뜬 모든 프로세스의 묶음입니다. 랭크와 크기는 이 묶음 안에서의 번호와 수입니다. 묶음을 나눠 새 커뮤니케이터를 만들면 그 안에서 번호를 다시 받습니다([「커뮤니케이터 나누기」](#/read/cpp-openmp-mpi/mpi-comm))
+- **나머지가 있는 나눔**: 반복 열 개를 넷으로 나누면 둘이 남습니다. 앞의 두 랭크가 하나씩 더 맡아 3, 3, 2, 2개입니다. 시작 위치도 랭크만으로 계산합니다. 누구에게 묻지 않아도 저마다 자기 몫을 압니다
+- **모아서 출력하기**: 랭크마다 계산한 몫을 `MPI_Gather`로 0번에 모아 출력했습니다. 넷이 함께 출력하면 줄이 섞입니다([「broadcast, scatter, gather」](#/read/cpp-openmp-mpi/mpi-bcast))
+- **따르는 판**: Open MPI 5.0은 MPI 3.1을 따른다고 알려 줍니다. 다른 구현이나 다른 판이면 이 줄이 다릅니다
+- **끝난 뒤**: `MPI_Finalize` 뒤에도 프로그램은 이어집니다. 다만 MPI 함수는 거의 부를 수 없습니다
+
+## 문서가 말하는 것
+
+- **한 번만 초기화**: MPI 명세는 프로그램에 초기화 함수를 부르는 곳이 정확히 하나 있어야 하고, 다시 부르면 잘못이라고 적습니다. 초기화 전에는 `MPI_COMM_WORLD`가 쓸 수 있는 커뮤니케이터가 아닙니다
+- **인자**: `MPI_Init`은 `main`의 `argc`와 `argv`를 받거나 널을 받습니다
+- **스레드와 함께**: `MPI_Init_thread`는 바라는 스레드 지원 수준을 받고, 실제로 주는 수준을 돌려줍니다([「MPI와 OpenMP 함께 쓰기」](#/read/cpp-openmp-mpi/hybrid))
+- **끝내기 전에**: `MPI_Finalize`를 부르기 전에 각 프로세스는 자기가 시작한 통신을 끝내야 합니다. 논블로킹 송신이라면 기다리거나 시험하고, 받을 메시지가 있으면 받습니다
+- **끝낸 뒤**: 그 뒤로는 늘 쓸 수 있다고 정한 몇몇 함수 말고는 MPI를 부를 수 없습니다. 모든 프로세스가 `MPI_Finalize`에서 돌아올 필요는 없지만, 실패가 없다면 랭크 0은 돌아와야 합니다
+
+## 정할 것
+
+- **몫을 나누는 법**: 랭크만으로 몫을 계산하는 식을 한 곳에 둡니다. 모든 프로세스가 같은 식을 써야 경계가 어긋나지 않습니다([「영역 분할」](#/read/cpp-openmp-mpi/mpi-decomp))
+- **출력과 파일**: 사람에게 보이는 출력은 랭크 0에서만 합니다. 랭크마다 쓰는 기록은 이름에 랭크를 넣어 따로 씁니다
+- **오류가 나면**: 한 프로세스가 혼자 끝나 버리면 다른 프로세스가 영영 기다릴 수 있습니다. 회복할 수 없는 오류는 `MPI_Abort`로 모두를 끝냅니다([「교착 상태」](#/read/cpp-openmp-mpi/hdbg-deadlock))
+- **프로세스 수에 기대지 않게**: 코드가 넷일 때만 맞으면 안 됩니다. 1, 2, 3, 4로 돌려 봅니다
+
+<Note>
+`mpirun -n 3`과 `-n 1`로 돌려 봅니다. 랭크마다의 몫이 바뀌어도 시작 위치와 개수를 더하면 늘 0부터 10까지를 빈틈없이 덮어야 합니다. 코어보다 많이 띄우려면 `--oversubscribe`를 붙입니다. `MPI_Finalize` 한 줄을 지우고 돌리면, Open MPI 5.0의 `mpirun`이 정상적으로 끝내지 않은 프로세스가 있다는 긴 메시지를 냅니다.
+</Note>
+
+## 정리
+
+- 같은 프로그램이 프로세스 여럿으로 뜨고, 저마다 MPI를 초기화해 랭크와 크기를 안다
+- 랭크만으로 자기 몫을 계산하면 서로 묻지 않아도 된다
+- 시작한 통신을 모두 끝낸 뒤에 `MPI_Finalize`를 부른다
+
+## 참고 문서
+
+- [MPI 5.0 명세: Starting MPI Processes(초기화, MPI_Init_thread)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node269.htm)
+- [MPI 5.0 명세: Finalizing MPI(끝내기 전에, 끝낸 뒤)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node270.htm)

@@ -1,0 +1,136 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '설정을 읽는 한 자리: 겹쳐 쌓는 차례, 타입과 범위의 확인, 틀리면 뜨지 않기, 값이 온 곳 알리기';
+export const terms = [];
+
+같은 실행 파일이 개발자의 책상에서도, 시험 환경에서도, 운영에서도 돕니다. 달라지는 것은 설정입니다. 어느 포트로 받고, 어느 데이터베이스에 붙고, 연결을 몇 개 쓰는지입니다. 설정은 코드보다 가볍게 다뤄지지만 서버를 쓰러뜨리는 힘은 코드와 같습니다. 숫자 하나의 오타가 운영을 멈춥니다. 그래서 설정을 읽는 코드는 한곳에 두고, 뜨기 전에 따질 수 있는 것은 모두 따집니다.
+
+```cpp
+// 설정을 읽는 한 자리: 기본값 < 파일 < 환경 변수 < 명령줄. 틀리면 뜨기 전에 알린다.
+#include <charconv>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Config {
+    int port = 8080, pool_size = 4;
+    std::string log_level = "info";
+};
+
+using Layer = std::map<std::string, std::string>;
+
+struct Loader {
+    Config config;
+    std::map<std::string, std::string> source{   // 값이 어디서 왔는지
+        {"port", "기본값"}, {"pool_size", "기본값"}, {"log_level", "기본값"}};
+    std::vector<std::string> errors;
+
+    void fail(const std::string& what, const char* from) {
+        errors.push_back(std::format("{} ({})", what, from));
+    }
+    void number(const char* key, const std::string& text, int lo, int hi, int& out,
+                const char* from) {
+        int v = 0;
+        const char* end = text.data() + text.size();
+        auto [p, ec] = std::from_chars(text.data(), end, v);
+        if (ec != std::errc{} || p != end)
+            fail(std::format("{}: 수가 아님 \"{}\"", key, text), from);
+        else if (v < lo || v > hi)
+            fail(std::format("{}: {}~{}이어야 함, {}", key, lo, hi, v), from);
+        else { out = v; source[key] = from; }
+    }
+    void apply(const Layer& layer, const char* from) {
+        for (const auto& [key, value] : layer) {
+            if (key == "port") number("port", value, 1, 65535, config.port, from);
+            else if (key == "pool_size")
+                number("pool_size", value, 1, 64, config.pool_size, from);
+            else if (key == "log_level") {
+                if (value == "debug" || value == "info" || value == "warn") {
+                    config.log_level = value;
+                    source[key] = from;
+                } else {
+                    fail(std::format("log_level: 모르는 값 \"{}\"", value), from);
+                }
+            } else {
+                fail(key + ": 모르는 이름", from);
+            }
+        }
+    }
+};
+
+void start(const char* title, const Layer& file, const Layer& env,
+           const Layer& flags) {
+    Loader loader;
+    loader.apply(file, "파일");
+    loader.apply(env, "환경 변수");
+    loader.apply(flags, "명령줄");
+    std::println("{}:", title);
+    if (!loader.errors.empty()) {
+        for (const std::string& e : loader.errors) std::println("  오류: {}", e);
+        std::println("  -> 뜨지 않고 끝냄");
+        return;
+    }
+    const Config& c = loader.config;
+    std::println("  port = {} ({})", c.port, loader.source["port"]);
+    std::println("  pool_size = {} ({})", c.pool_size, loader.source["pool_size"]);
+    std::println("  log_level = {} ({})", c.log_level, loader.source["log_level"]);
+}
+
+int main() {
+    Layer file{{"port", "8000"}, {"pool_size", "10"}};
+    start("틀린 설정으로", {{"port", "8000"}, {"pol_size", "10"}},
+          {{"pool_size", "many"}, {"port", "70000"}}, {});
+    start("고친 설정으로", file, {{"port", "9000"}}, {{"log_level", "debug"}});
+}
+```
+
+```text
+틀린 설정으로:
+  오류: pol_size: 모르는 이름 (파일)
+  오류: pool_size: 수가 아님 "many" (환경 변수)
+  오류: port: 1~65535이어야 함, 70000 (환경 변수)
+  -> 뜨지 않고 끝냄
+고친 설정으로:
+  port = 9000 (환경 변수)
+  pool_size = 10 (파일)
+  log_level = debug (명령줄)
+```
+
+- **겹쳐 쌓는다**: 기본값 위에 파일을, 그 위에 환경 변수를, 그 위에 명령줄을 얹습니다. 뒤에 얹은 것이 이깁니다. 파일의 포트 8000을 환경 변수의 9000이 덮었습니다
+- **읽는 자리는 하나다**: 값은 모두 `Config` 구조체 하나에 모입니다. 코드 곳곳에서 환경 변수를 직접 읽으면, 어떤 설정이 있는지 아는 사람이 없게 됩니다
+- **타입과 범위를 본다**: "many"는 수가 아니고 70000은 포트의 범위 밖입니다. 글자열인 채로 들고 다니다가 쓰는 자리에서 바꾸면 이 오류가 첫 요청 때에야 납니다
+- **모르는 이름은 오류다**: 파일의 `pol_size`는 오타입니다. 조용히 넘어가면 서버는 기본값 4로 뜨고, 10으로 올렸다고 믿는 사람만 남습니다
+- **틀린 것을 한 번에 다 알린다**: 오류 셋을 모아서 보여 줍니다. 하나 고치고 다시 띄우기를 세 번 하지 않게 합니다
+- **틀리면 뜨지 않는다**: 반쯤 맞는 설정으로 도는 서버보다 뜨지 않는 서버가 낫습니다. 배포가 거기서 멈추고 옛 판이 그대로 받습니다
+- **값이 온 곳을 알린다**: 포트가 왜 9000인지 묻는 사람에게 환경 변수에서 왔다고 답합니다
+
+## 문서가 말하는 것
+
+- **설정이란**: 열두 가지 원칙의 글은 배포마다 달라질 수 있는 모든 것을 설정이라고 부릅니다. 뒤에 붙는 서비스의 주소, 바깥 서비스의 자격 증명, 배포마다의 값이 그것입니다
+- **코드와 가른다**: 같은 글은 설정을 코드에서 엄격히 떼어 놓으라고 하고, 확인하는 물음을 하나 줍니다. 지금 당장 코드를 공개해도 자격 증명이 새지 않는가입니다
+- **환경 변수를 권하는 까닭**: 코드를 고치지 않고 배포마다 바꿀 수 있고, 저장소에 실수로 들어갈 일이 적고, 언어와 운영체제를 가리지 않는다는 것입니다
+- **환경에 이름을 붙여 묶지 않는다**: 개발, 시험, 운영으로 설정을 묶는 방식은 배포가 늘 때마다 이름이 늘어 감당이 안 된다고 적습니다. 값 하나하나를 배포마다 따로 정합니다
+
+## 정할 것
+
+- **비밀은 다른 길로**: 암호와 열쇠는 같은 구조체에 담더라도 읽어 오는 길과 찍히는 방식이 다릅니다. 환경 변수가 비밀에는 마지막 수단이라는 권고도 있습니다([「비밀 관리」](#/read/cpp-service-server/auth-secrets))
+- **기본값을 두지 않을 것**: 운영에서 반드시 정해야 하는 값에는 기본값을 주지 않습니다. 데이터베이스의 주소에 기본값이 있으면, 설정을 빠뜨린 서버가 엉뚱한 곳에 붙어서 뜹니다
+- **뜬 뒤에 바꾸는 값**: 한도나 기능 스위치처럼 서버를 내리지 않고 바꾸고 싶은 값은 따로 가릅니다. 바뀐 값도 같은 확인을 거치고, 틀리면 옛 값을 그대로 씁니다([「라이브 운영 도구」](#/read/cpp-game-server/gops-tools))
+- **설정의 변경도 배포다**: 설정을 바꾸는 일은 코드를 내는 일만큼 장애를 냅니다. 같은 검토를 거치고 일부 서버에 먼저 적용합니다([「무중단 배포」](#/read/cpp-service-server/sdep-rollout))
+- **뜰 때 한 번 찍는다**: 다 읽은 설정을 값이 온 곳과 함께 기록에 남깁니다. 비밀은 가려진 채로 찍힙니다([「구조화 로그」](#/read/cpp-service-server/obs-logs))
+- **설정이 아닌 것**: 배포마다 달라지지 않는 값은 설정이 아니라 코드의 상수입니다. 설정이 많을수록 시험하지 않은 조합이 늡니다
+
+<Note>
+설정을 읽는 함수는 글자열의 묶음을 받아 구조체나 오류의 목록을 돌려주게 짭니다. 그러면 파일도 환경 변수도 없이 시험할 수 있습니다. 시험에는 틀린 값마다 한 줄씩을 둡니다. 범위의 끝, 빈 값, 모르는 이름, 수가 아닌 글입니다. 배포 과정에는 새 설정으로 "읽기만 하고 끝내기"를 한 번 돌리는 걸음을 넣습니다. 서버를 띄우기 전에 오류가 드러납니다.
+</Note>
+
+## 정리
+
+- 설정은 한 자리에서 읽어 구조체 하나에 모은다. 기본값, 파일, 환경 변수, 명령줄의 차례로 덮어쓴다
+- 타입과 범위를 확인하고 모르는 이름은 오류로 본다. 틀린 것을 모두 알리고 뜨지 않는다
+- 비밀은 다른 길로 읽고, 설정의 변경은 코드의 배포처럼 다룬다
+
+## 참고 문서
+
+- [The Twelve-Factor App: Config(설정이란, 코드와 가르기, 환경 변수)](https://12factor.net/config)

@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '광선 묶음과 SIMD: 성분별 배열로 놓은 광선 여덟, 갈래 없는 셈과 마스크, 묶음의 결';
+export const terms = [];
+
+코어 하나 안에서도 나란히 할 수 있는 일이 있습니다. CPU에는 수 여러 개에 같은 셈을 한 명령으로 하는 명령들이 있습니다. 광선 여덟을 한 묶음으로 두고 같은 상자와의 교차를 여덟 번 나란히 셈하면 됩니다. 자료를 놓는 차례와 갈래 없는 셈이 그 조건입니다. 다만 이 방법은 묶음의 광선들이 비슷한 길을 갈 때만 이롭습니다.
+
+```cpp
+// 광선 묶음과 SIMD: 광선 여덟을 한 묶음으로 두고 같은 셈을 여덟 번 나란히 한다.
+// 자료를 성분별 배열로 놓으면 컴파일러가 한 명령으로 여러 광선을 처리할 수 있다.
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+
+const int kWide = 8;
+// 광선 하나씩 놓는 꼴과, 성분마다 여덟씩 모아 놓는 꼴
+struct RayOne { float ox, oy, oz, dx, dy, dz; };
+struct RayPack {
+    float ox[kWide], oy[kWide], oz[kWide], dx[kWide], dy[kWide], dz[kWide];
+};
+struct Box { float lo[3], hi[3]; };
+
+// 묶음의 광선마다 상자를 지나는지를 비트로 돌려준다. 갈래가 없는 셈만 쓴다
+std::uint32_t hit_mask(const RayPack& r, const Box& b) {
+    float t0[kWide], t1[kWide];
+    for (int i = 0; i < kWide; ++i) t0[i] = 0, t1[i] = 1e30f;
+    const float* origin[3] = {r.ox, r.oy, r.oz};
+    const float* direction[3] = {r.dx, r.dy, r.dz};
+    for (int a = 0; a < 3; ++a)
+        for (int i = 0; i < kWide; ++i) {        // 이 안쪽 반복문이 나란히 돈다
+            float inv = 1 / direction[a][i];
+            float near = (b.lo[a] - origin[a][i]) * inv;
+            float far = (b.hi[a] - origin[a][i]) * inv;
+            float lo = near < far ? near : far, hi = near < far ? far : near;
+            t0[i] = lo > t0[i] ? lo : t0[i];
+            t1[i] = hi < t1[i] ? hi : t1[i];
+        }
+    std::uint32_t mask = 0;
+    for (int i = 0; i < kWide; ++i) mask |= std::uint32_t(t0[i] <= t1[i]) << i;
+    return mask;
+}
+
+int bits(std::uint32_t m) {
+    int n = 0;
+    for (; m; m &= m - 1) ++n;
+    return n;
+}
+
+// 묶음 many개를 상자 512개에 시험해, 묶음이 얼마나 "함께" 움직이는지 센다
+void survey(const char* name, bool coherent, Rng& rng) {
+    long visits = 0, active = 0, mixed = 0;
+    for (int p = 0; p < 400; ++p) {
+        RayPack pack;
+        float cx = float(rng.uniform()) * 2 - 1, cy = float(rng.uniform()) * 2 - 1;
+        for (int i = 0; i < kWide; ++i) {
+            float x = cx, y = cy;
+            if (coherent) {                      // 이웃한 픽셀 여덟(4 x 2)
+                x += float(i % 4) / 256, y += float(i / 4) / 256;
+            } else {                             // 서로 상관없는 방향 여덟
+                x = float(rng.uniform()) * 2 - 1;
+                y = float(rng.uniform()) * 2 - 1;
+            }
+            pack.ox[i] = pack.oy[i] = 0, pack.oz[i] = 0;
+            pack.dx[i] = x, pack.dy[i] = y, pack.dz[i] = -1;
+        }
+        for (int k = 0; k < 512; ++k) {          // 8 x 8 x 8로 늘어선 작은 상자
+            float bx = float(k % 8) * 1.5f - 5.5f;
+            float by = float(k / 8 % 8) * 1.5f - 5.5f;
+            float bz = -4 - float(k / 64) * 1.5f;
+            Box box{{bx, by, bz}, {bx + 0.5f, by + 0.5f, bz + 0.5f}};
+            std::uint32_t mask = hit_mask(pack, box);
+            if (!mask) continue;                 // 아무도 안 지나면 건너뛴다
+            ++visits, active += bits(mask), mixed += mask != 0xff;
+        }
+    }
+    std::println("  {}: 들른 상자마다 실제로 지나는 광선 {:.2f}개, "
+                 "갈린 경우 {:.0f}%", name, double(active) / double(visits),
+                 100.0 * double(mixed) / double(visits));
+}
+
+int main() {
+    std::println("광선 하나 {}바이트, 여덟 묶음 {}바이트", sizeof(RayOne),
+                 sizeof(RayPack));
+    RayPack pack{};
+    for (int i = 0; i < kWide; ++i)
+        pack.dx[i] = float(i) / 8 - 0.4375f, pack.dy[i] = 0.01f, pack.dz[i] = -1;
+    Box box{{-0.5f, -0.5f, -3}, {0.5f, 0.5f, -2}};
+    std::uint32_t mask = hit_mask(pack, box);
+    std::print("부채꼴로 쏜 여덟 광선이 상자를 지나는가:");
+    for (int i = 0; i < kWide; ++i) std::print(" {}", (mask >> i) & 1);
+    std::println("");
+
+    Rng rng(33);
+    std::println("묶음 400개를 상자 512개에");
+    survey("이웃한 픽셀", true, rng);
+    survey("제각각인 방향", false, rng);
+}
+```
+
+```text
+광선 하나 24바이트, 여덟 묶음 192바이트
+부채꼴로 쏜 여덟 광선이 상자를 지나는가: 0 0 1 1 1 1 0 0
+묶음 400개를 상자 512개에
+  이웃한 픽셀: 들른 상자마다 실제로 지나는 광선 6.90개, 갈린 경우 27%
+  제각각인 방향: 들른 상자마다 실제로 지나는 광선 1.01개, 갈린 경우 100%
+```
+
+- **놓는 차례**: `RayOne`은 광선 하나의 여섯 수를 붙여 놓습니다. `RayPack`은 성분마다 여덟 광선의 값을 모아 놓습니다. 크기는 같고 차례만 다릅니다
+- **나란히 도는 반복문**: `hit_mask`의 안쪽 반복문은 여덟 광선에 똑같은 셈을 합니다. 같은 성분의 값이 메모리에 붙어 있어서 컴파일러가 이 반복문을 수 여럿을 한 번에 다루는 명령으로 바꿀 수 있습니다
+- **갈래 없는 셈**: 작은 쪽과 큰 쪽을 `if`로 가르지 않고 고르는 식으로 적었습니다. 광선마다 결과가 달라도 모두 같은 명령의 열을 지나갑니다
+- **비트 마스크**: 결과는 광선마다 한 비트입니다. 부채꼴로 쏜 여덟 광선 가운데 가운데 넷만 상자를 지납니다
+- **이웃한 픽셀의 묶음**: 묶음이 들른 상자마다 실제로 지나는 광선이 평균 6.90개입니다. 여덟 가운데 대부분이 함께 움직입니다
+- **제각각인 방향의 묶음**: 1.01개입니다. 여덟을 묶었어도 상자마다 일하는 광선은 하나뿐이고 나머지는 끌려다닙니다. 면에서 되튄 광선들이 이런 광선입니다
+- **이 예제가 보이지 않는 것**: 시간은 재지 않았습니다. 컴파일러가 실제로 그런 명령을 냈는지도 출력으로는 알 수 없습니다. 어셈블리를 보고 시간을 재야 합니다
+
+## 실제 렌더러에서는
+
+- **묶음 추적**: 물리 기반 렌더링 책은 이것을 결이 맞는 광선들을 묶어 함께 따라가는 방법으로 소개합니다. 묶음의 광선 가운데 하나라도 마디의 상자를 지나면 그 마디에 들릅니다
+- **듣는 곳과 안 듣는 곳**: 그 책은 이 방법이 눈에서 쏜 광선처럼 결이 맞는 광선에는 잘 듣고, 간접광을 셈하느라 사방으로 흩어진 광선에는 훨씬 덜 듣는다고 적습니다
+- **레인의 수**: 요즘 CPU는 대개 32비트 실수 8개에서 16개를 한 번에 다룹니다
+- **광선 하나, 상자 여럿**: 거꾸로 광선은 하나씩 따라가되, 한 걸음에 상자 여럿을 한꺼번에 시험하는 방법이 있습니다. 광선들의 결이 맞지 않아도 됩니다([「순회와 메모리 배치」](#/read/cpp-raytracer/acc-traverse))
+- **그 책의 선택**: 그 책의 렌더러는 화면을 나눠 여러 코어를 쓰는 데서 그치고 이런 명령은 쓰지 않습니다
+- **라이브러리**: 그 책은 묶음 추적과 광선 하나씩의 빠른 순회를 모두 갖춘 공개 라이브러리로 엠브리를 듭니다. 엠브리는 인텔이 만든 광선 추적 라이브러리이고 아파치 2.0 허가로 공개되어 있습니다
+- **다른 언어**: 이런 명령에 맞는 코드를 내도록 만든 언어인 ISPC를 쓰는 렌더러가 있다고 그 책은 적습니다
+
+## 정할 것
+
+- **묶음인가 넓은 나무인가**: 경로 추적에서는 되튄 광선이 대부분이라, 광선 하나에 상자 여럿을 시험하는 쪽이 더 고르게 듣습니다
+- **맡길 곳**: 컴파일러의 자동 변환에 맡길지, 명령을 직접 적을지, 라이브러리를 쓸지 정합니다([「SIMD」](#/read/cpp-advanced/perf-simd))
+- **수의 크기**: 한 명령에 `float`은 `double`의 두 배가 들어갑니다. 오차가 먼저 드러납니다([「부동소수 오차와 자기 교차」](#/read/cpp-raytracer/geo-precision))
+- **결을 맞추기**: 비슷한 광선끼리 모아 묶으면 제각각인 광선도 함께 움직이게 할 수 있습니다([「파면 방식」](#/read/cpp-raytracer/gpu-wavefront))
+
+<Note>
+묶음으로 얻은 마스크의 비트마다, 그 광선을 혼자 시험한 결과와 같은지 견줍니다. 방향의 한 성분이 0인 광선과 상자의 면 위를 지나는 광선을 묶음에 섞습니다. 이 예제는 처음에 다른 컴파일 옵션에서 다른 수를 냈습니다. 곱셈과 덧셈이 한 명령으로 합쳐지면서 광선의 방향이 끝자리에서 달라졌기 때문입니다. 정확히 나타낼 수 있는 수로 바꾸니 같아졌습니다.
+</Note>
+
+## 정리
+
+- 광선 여덟을 성분별 배열로 놓고 갈래 없는 셈으로 적으면 한 명령이 여러 광선을 처리할 수 있다
+- 결과는 광선마다 한 비트인 마스크로 받는다
+- 묶음은 광선들이 비슷한 길을 갈 때만 이롭다. 되튄 광선에는 광선 하나에 상자 여럿을 시험하는 쪽이 낫다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Design Alternatives(묶음 추적, 레인의 수, 라이브러리)](https://pbr-book.org/4ed/Retrospective_and_the_Future/Design_Alternatives.html)
+- [Embree(인텔의 광선 추적 라이브러리)](https://www.embree.org/)

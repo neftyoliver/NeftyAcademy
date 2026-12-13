@@ -1,0 +1,133 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '속임을 구조로 막기: 결과가 아니라 한 일만 받기, 규칙의 숫자는 서버에만, 모르는 것은 보내지 않기';
+export const terms = [];
+
+게임의 속임수 대부분은 클라이언트를 고쳐서 합니다. 클라이언트는 플레이어의 컴퓨터에서 도는 프로그램이고, 그 메모리와 꾸러미는 플레이어의 손에 있습니다. 클라이언트를 못 고치게 지키는 것에는 끝이 없습니다. 서버가 할 수 있는 일은 두 가지입니다. 고친 클라이언트가 말해도 통하지 않게 하는 것, 그리고 고친 클라이언트가 들여다봐도 쓸 것이 없게 하는 것입니다. 앞에서는 이동으로 이 원칙을 보았고, 여기서는 싸움과 정보로 봅니다.
+
+```cpp
+// 클라이언트가 무엇을 말할 수 있게 하고, 무엇을 알게 하는가
+#include <format>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Player {
+    int id, team;
+    double x, hp = 100;
+    int ammo = 3, next_shot_tick = 0;
+    bool behind_wall = false;
+};
+struct World {
+    std::vector<Player> players{{1, 0, 0}, {2, 1, 30}, {3, 1, 60, 100, 3, 0, true}};
+    int tick = 100;
+    Player& at(int id) { return players[std::size_t(id - 1)]; }
+};
+
+// 설계 1: 클라이언트가 결과를 말한다. "3번을 맞혔고 피해는 이만큼"
+std::string trusting(World& w, int target, double damage) {
+    w.at(target).hp -= damage;
+    return std::format("{}번의 체력 {}", target, w.at(target).hp);
+}
+// 설계 2: 클라이언트는 한 일만 말한다. "이 방향으로 쐈다". 나머지는 서버가 안다
+std::string judging(World& w, int shooter, int direction) {
+    Player& me = w.at(shooter);
+    if (w.tick < me.next_shot_tick) return "거절: 아직 쏠 수 없는 때";
+    if (me.ammo == 0) return "거절: 총알이 없음";
+    --me.ammo, me.next_shot_tick = w.tick + 10;  // 총알과 쏘는 간격은 서버의 것
+    for (Player& p : w.players) {                // 누가 맞았는지도 서버가 찾는다
+        bool ahead = direction > 0 ? p.x > me.x : p.x < me.x;
+        if (p.id == shooter || !ahead || p.behind_wall) continue;
+        p.hp -= 25;                              // 피해량은 무기 표에서 온다
+        return std::format("{}번이 맞음, 체력 {}", p.id, p.hp);
+    }
+    return "빗나감";
+}
+// 무엇을 보낼 것인가: 벽 뒤의 적은 스냅샷에 넣지 않는다
+std::vector<int> visible_to(const World& w, int viewer, bool filter) {
+    std::vector<int> out;
+    for (const Player& p : w.players)
+        if (p.id != viewer && !(filter && p.behind_wall)) out.push_back(p.id);
+    return out;
+}
+
+int main() {
+    World a;
+    std::println("결과를 믿는 서버에 '3번에게 피해 9999': {}",
+                 trusting(a, 3, 9999));
+
+    World b;
+    std::println("한 일만 받는 서버에 쏘기를 다섯 번, 간격 없이:");
+    for (int i = 0; i < 5; ++i) {
+        std::println("  틱 {}: {}", b.tick, judging(b, 1, +1));
+        b.tick += i == 0 ? 1 : 10;               // 두 번째는 1틱 만에 또 보냈다
+    }
+    std::println("  벽 뒤의 3번의 체력: {}", b.at(3).hp);
+
+    auto list = [](const std::vector<int>& ids) {
+        std::string s;
+        for (int id : ids) s += (s.empty() ? "" : ", ") + std::to_string(id) + "번";
+        return s;
+    };
+    std::println("1번에게 보내는 적, 모두 보냄:    {}",
+                 list(visible_to(b, 1, false)));
+    std::println("1번에게 보내는 적, 가린 것은 뺌: {}",
+                 list(visible_to(b, 1, true)));
+}
+```
+
+```text
+결과를 믿는 서버에 '3번에게 피해 9999': 3번의 체력 -9899
+한 일만 받는 서버에 쏘기를 다섯 번, 간격 없이:
+  틱 100: 2번이 맞음, 체력 75
+  틱 101: 거절: 아직 쏠 수 없는 때
+  틱 111: 2번이 맞음, 체력 50
+  틱 121: 2번이 맞음, 체력 25
+  틱 131: 거절: 총알이 없음
+  벽 뒤의 3번의 체력: 100
+1번에게 보내는 적, 모두 보냄:    2번, 3번
+1번에게 보내는 적, 가린 것은 뺌: 2번
+```
+
+- **결과를 받는 서버는 무엇이든 받는다**: "3번을 맞혔고 피해는 9999"라는 메시지를 그대로 적용하자 벽 뒤에 있던 3번의 체력이 -9899가 됐습니다. 맞았는지도, 얼마나 아픈지도 클라이언트가 정했습니다
+- **한 일만 받는 서버에는 속일 칸이 없다**: 메시지는 "이 방향으로 쐈다"뿐입니다. 피해량을 적을 칸이 없으므로 부풀릴 수 없습니다. 피해 25는 서버의 무기 표에서 나옵니다
+- **때와 수도 서버가 센다**: 쏘는 간격을 무시하고 1틱 만에 또 보낸 것은 거절됐습니다. 총알 셋을 다 쓴 뒤의 것도 거절됐습니다. 클라이언트의 화면에 총알이 몇 개로 보이든 상관없습니다
+- **누가 맞았는지도 서버가 찾는다**: 서버가 자기 세계에서 총알의 길을 따라가 2번을 찾았습니다. 벽 뒤의 3번은 다섯 번을 쏘는 동안 체력이 100 그대로입니다
+- **보내지 않은 것은 볼 수 없다**: 모두를 보내면 1번의 클라이언트는 벽 뒤 3번의 위치를 메모리에 가지고 있습니다. 화면에 그리지 않을 뿐입니다. 가린 것을 빼고 보내면 클라이언트를 어떻게 고쳐도 3번이 어디 있는지 알 수 없습니다
+
+## 무엇을 누가 정하나
+
+| 것 | 클라이언트가 말하는 것 | 서버가 정하는 것 |
+| --- | --- | --- |
+| 이동 | 누른 방향 | 속도, 부딪힘, 위치 |
+| 사격 | 쏜 때와 겨눈 방향 | 쏠 수 있는지, 맞았는지, 피해 |
+| 아이템 | 쓰겠다는 것의 번호 | 가졌는지, 효과, 남은 수 |
+| 구매 | 사겠다는 상품 | 값, 가진 돈, 결과 |
+| 주사위 | 없음 | 난수 전부 |
+
+- **난수는 서버만 굴린다**: 치명타, 떨어지는 아이템, 뽑기의 결과를 클라이언트가 굴리면 원하는 값이 나올 때까지 굴립니다
+- **실제 엔진의 틀**: Unreal Engine의 문서는 권위 있는 상태가 서버에 하나 있고 클라이언트는 그것을 어림해 보여 준다고 적습니다. 어떤 액터를 어떤 연결에 보낼지를 서버가 연결마다 따지는 장치도 같은 엔진에 있습니다([「관심 영역」](#/read/cpp-game-server/wld-aoi))
+- **예측은 권위가 아니다**: 클라이언트가 먼저 움직이고 먼저 총소리를 내더라도 그것은 화면의 일입니다. 결과는 서버의 답이 정합니다([「클라이언트 예측과 서버 보정」](#/read/cpp-game-server/sim-prediction))
+
+## 정할 것
+
+- **어디까지 가릴 것인가**: 가려진 적을 전혀 보내지 않으면 모퉁이를 도는 순간 적이 갑자기 나타납니다. 곧 보이게 될 것은 조금 일찍 보냅니다. 발소리처럼 벽 너머로 들려야 하는 것은 정확한 위치 대신 어림한 방향만 보냅니다
+- **가리는 값**: 사람마다 무엇이 보이는지를 틱마다 따지는 것은 비쌉니다. 방이나 구역 단위로 미리 셈해 둔 표로 거칠게 가르고, 중요한 것만 정밀하게 따집니다([「공간 분할」](#/read/cpp-game-server/wld-spatial))
+- **지연 보상과의 타협**: 쏜 사람이 본 때로 되감는 것은 클라이언트가 말한 때를 얼마쯤 믿는 일입니다. 믿는 폭에 한도를 둡니다([「지연 보상」](#/read/cpp-game-server/sim-lag))
+- **서버가 없는 구조**: 한 참가자의 컴퓨터가 판정하는 구조에서는 이 원칙이 서지 않습니다. 그 구조를 고르는 것은 속임을 받아들이거나 다른 수단으로 막겠다는 결정입니다([「전용 서버, P2P, 릴레이」](#/read/cpp-game-server/gs-topology))
+- **구조가 못 막는 것**: 조준을 대신해 주는 프로그램은 규칙 안의 입력을 보냅니다. 사람보다 잘 보낼 뿐입니다. 이것은 구조로 막지 못하고 행동을 보고 찾습니다([「핵과 봇 찾기」](#/read/cpp-game-server/gsec-detect))
+
+<Note>
+메시지를 새로 만들 때마다 물음 하나를 던집니다. 이 칸에 클라이언트가 아무 값이나 넣으면 무슨 일이 생기는가. 답이 "이득을 본다"이면 그 칸은 서버가 정해야 하는 것입니다. 시험에서는 메시지의 모든 칸에 범위의 끝과 범위 밖의 값을 넣는 가짜 클라이언트를 돌립니다. 정보 쪽은 가짜 클라이언트가 받은 것을 모두 적게 해서, 그 사람의 자리에서 알면 안 되는 것이 섞여 있는지를 봅니다.
+</Note>
+
+## 정리
+
+- 클라이언트는 결과를 말하지 않고 한 일만 말한다. 맞았는지, 얼마인지, 할 수 있는 때인지는 서버가 자기 상태로 정한다
+- 메시지에 결과를 적을 칸이 없으면 부풀릴 수 없다. 규칙의 숫자와 난수는 서버에만 둔다
+- 클라이언트가 알면 안 되는 것은 보내지 않는다. 보낸 것은 화면에 그리지 않아도 읽힌다
+
+## 참고 문서
+
+- [Unreal Engine: Networking Overview(권위 있는 상태는 서버에 하나)](https://dev.epicgames.com/documentation/en-us/unreal-engine/networking-overview-for-unreal-engine)
+- [Unreal Engine: Actor Relevancy(연결마다 보낼 것을 따지기)](https://dev.epicgames.com/documentation/en-us/unreal-engine/actor-relevancy-in-unreal-engine)

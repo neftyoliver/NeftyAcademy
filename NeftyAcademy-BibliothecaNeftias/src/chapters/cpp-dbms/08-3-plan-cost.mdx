@@ -1,0 +1,138 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '비용과 통계: 조건을 지나는 행의 수를 통계로 어림하기, 히스토그램, 독립 가정이 틀릴 때, 인덱스의 경계';
+export const terms = ['default_statistics_target', 'random_page_cost'];
+
+인덱스로 찾을지 표를 다 훑을지는 조건을 지나는 행이 얼마나 되느냐에 달렸습니다. 몇 행이면 인덱스가 낫고, 표의 절반이면 다 훑는 쪽이 낫습니다. 그런데 그 수는 돌려 보기 전에는 모릅니다. 그래서 표마다 미리 모아 둔 통계로 어림합니다. 어림이 어떻게 만들어지고 어디서 틀리는지를 봅니다.
+
+```cpp
+// 비용과 통계: 조건을 지나는 행이 몇이나 될지를, 표를 읽지 않고 통계로 어림한다.
+#include <algorithm>
+#include <print>
+#include <random>
+#include <set>
+#include <vector>
+
+struct ColumnStats {                             // 열 하나에 대해 미리 모아 둔 것
+    double rows = 0, distinct = 0;
+    std::vector<int> bounds;                     // 같은 수의 행이 드는 구간의 경계
+
+    explicit ColumnStats(std::vector<int> values, std::size_t buckets = 10) {
+        rows = double(values.size());
+        distinct = double(std::set<int>(values.begin(), values.end()).size());
+        std::ranges::sort(values);
+        for (std::size_t i = 0; i <= buckets; ++i)
+            bounds.push_back(values[std::min(i * values.size() / buckets,
+                                             values.size() - 1)]);
+    }
+    double equals() const { return 1.0 / distinct; }     // 값들이 고르다고 본다
+    double less_than(int v) const {              // 구간 안에서는 고르다고 본다
+        std::size_t buckets = bounds.size() - 1;
+        for (std::size_t i = 0; i < buckets; ++i) {
+            if (v > bounds[i + 1]) continue;
+            double width = std::max(1, bounds[i + 1] - bounds[i]);
+            double inside = std::clamp((v - bounds[i]) / width, 0.0, 1.0);
+            return (double(i) + inside) / double(buckets);
+        }
+        return 1.0;
+    }
+};
+
+int main() {
+    constexpr int kRows = 100'000;
+    std::mt19937 rng(7);
+    std::vector<int> age, city, zip;
+    for (int i = 0; i < kRows; ++i) {
+        int a = 20 + int(rng() % 30) + int(rng() % 30);  // 가운데가 두터운 분포
+        int c = int(rng() % 100);
+        age.push_back(a);
+        city.push_back(c);
+        zip.push_back(c * 10 + int(rng() % 10)); // 우편번호가 도시를 정한다
+    }
+    ColumnStats s_age(age), s_city(city), s_zip(zip);
+
+    auto count = [&](auto pred) {
+        long n = 0;
+        for (int i = 0; i < kRows; ++i) n += pred(i);
+        return n;
+    };
+    auto show = [&](const char* what, double selectivity, long actual) {
+        std::println("  {:<28} 어림 {:>7.0f}행, 실제 {:>6}행", what,
+                     selectivity * kRows, actual);
+    };
+    std::println("행 {}개. 조건을 지나는 행의 수:", kRows);
+    show("city = 7", s_city.equals(), count([&](int i) { return city[i] == 7; }));
+    show("age < 30", s_age.less_than(30),
+         count([&](int i) { return age[i] < 30; }));
+    show("age < 50", s_age.less_than(50),
+         count([&](int i) { return age[i] < 50; }));
+    show("city = 7 AND age < 30", s_city.equals() * s_age.less_than(30),
+         count([&](int i) { return city[i] == 7 && age[i] < 30; }));
+    show("city = 7 AND zip = 73", s_city.equals() * s_zip.equals(),
+         count([&](int i) { return city[i] == 7 && zip[i] == 73; }));
+
+    // 표는 1000페이지. 다 훑기는 차례로 1000번, 인덱스는 행마다 흩어진 읽기 한 번
+    constexpr double kPages = 1000, kSeq = 1.0, kRandom = 4.0, kHeight = 3;
+    std::println("골라지는 비율에 따른 비용 (차례 읽기 1, 흩어진 읽기 4):");
+    for (double sel : {0.0001, 0.001, 0.01, 0.1}) {
+        double scan = kPages * kSeq;
+        double index = (kHeight + sel * kRows) * kRandom;
+        std::println("  {:>6.2f}%: 다 훑기 {:>6.0f}, 인덱스 {:>6.0f} -> {}",
+                     sel * 100, scan, index, index < scan ? "인덱스" : "다 훑기");
+    }
+}
+```
+
+```text
+행 100000개. 조건을 지나는 행의 수:
+  city = 7                     어림    1000행, 실제   1003행
+  age < 30                     어림    8333행, 실제   6106행
+  age < 50                     어림   53333행, 실제  51559행
+  city = 7 AND age < 30        어림      83행, 실제     59행
+  city = 7 AND zip = 73        어림       1행, 실제     77행
+골라지는 비율에 따른 비용 (차례 읽기 1, 흩어진 읽기 4):
+    0.01%: 다 훑기   1000, 인덱스     52 -> 인덱스
+    0.10%: 다 훑기   1000, 인덱스    412 -> 인덱스
+    1.00%: 다 훑기   1000, 인덱스   4012 -> 다 훑기
+   10.00%: 다 훑기   1000, 인덱스  40012 -> 다 훑기
+```
+
+- **같다는 조건은 값의 가짓수로 어림한다**: 도시가 100가지이므로 한 도시는 100분의 1이라고 봅니다. 값이 고르게 퍼져 있어서 1000행이라는 어림이 맞았습니다
+- **범위는 히스토그램으로 어림한다**: 같은 수의 행이 들도록 구간 열 개의 경계를 적어 두고, 구간 안에서는 고르다고 봅니다. 분포의 가운데에서는 잘 맞고, 끝자락인 30 아래에서는 8333과 6106으로 벌어졌습니다
+- **AND는 곱한다**: 두 조건이 서로 상관없다고 보고 비율을 곱합니다. 도시와 나이는 실제로 상관이 없어서 83과 59로 크게 틀리지 않았습니다
+- **상관이 있으면 크게 틀린다**: 우편번호가 도시를 정하는 데이터에서 두 조건을 곱하자 1행이라고 어림했고, 실제는 77행입니다
+- **어림이 방법을 고른다**: 0.1%가 골라지면 인덱스가 싸고, 1%만 돼도 다 훑는 쪽이 쌉니다. 인덱스는 행마다 흩어진 읽기를 하기 때문에 경계가 생각보다 낮습니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL이 표마다 적어 두는 것**: 행의 수와 디스크 블록의 수입니다. 고칠 때마다 바뀌는 값이 아니라, 통계를 모으는 명령이 돌 때 갱신됩니다. 문서는 늘 근삿값이라고 적습니다
+- **열마다 적어 두는 것**: 가장 흔한 값들의 목록과 히스토그램의 경계입니다. 저마다의 항목 수는 `default_statistics_target`으로 막고 기본값은 100입니다
+- **독립 가정과 그 보완**: 계획기는 서로 다른 열의 조건이 독립이라고 봅니다. 문서는 열들이 얽혀 있으면 어림이 틀리고 계획이 나빠진다고 적고, 열의 묶음에 대한 통계를 따로 만들게 해 줍니다. 한 열이 다른 열을 정하는 관계, 여러 열의 조합이 몇 가지인지, 가장 흔한 조합의 목록입니다
+- **비용의 단위**: 차례로 읽는 페이지 하나의 값을 1.0으로 두고 나머지를 그에 견줘 정합니다. 단위는 임의이고 서로의 비율만 뜻이 있습니다
+- **흩어진 읽기의 값**: `random_page_cost`의 기본값은 4.0입니다. 문서는 실제의 흩어진 접근은 그보다 훨씬 비싸지만, 대부분은 캐시에 있다고 보고 낮게 잡은 것이라고 적습니다
+- **SQLite**: 통계를 모으는 명령이 인덱스가 얼마나 잘 골라내는지를 표에 적어 둡니다. 없으면 계획기는 짐작합니다([「ANALYZE」](#/read/sqlite/qp-analyze))
+
+## 정할 것
+
+- **흔한 값은 따로 적는다**: 한 값이 표의 절반인 열에서 그 값을 가짓수로 어림하면 크게 틀립니다. 가장 흔한 값 몇 개의 비율을 따로 적어 둡니다
+- **언제 다시 모으나**: 표가 많이 바뀌면 통계가 낡습니다. 바뀐 행의 수를 세다가 문턱을 넘으면 다시 모읍니다. 큰 표는 일부만 뽑아 모읍니다
+- **통계가 없을 때**: 정해 둔 기본 비율을 씁니다. 틀리더라도 늘 같은 계획이 나오는 쪽이 디버깅하기 쉽습니다
+- **어림과 실제를 나란히 보인다**: 계획을 돌린 뒤 노드마다 어림한 행의 수와 실제를 함께 찍으면, 어느 어림이 틀려 계획이 나빠졌는지 보입니다([「실행 계획 읽기」](#/read/cpp-database/dbperf-plan))
+- **비용에 넣을 것**: 페이지를 읽는 값에 행을 처리하는 값을 더합니다. 메모리에 다 들어가는 표에서는 뒤의 것이 대부분입니다
+- **통계가 사는 곳**: 통계도 카탈로그의 한 부분입니다([「테이블과 열의 정보」](#/read/cpp-dbms/cat-schema))
+
+<Note>
+어림은 맞는지가 아니라 얼마나 틀리는지를 시험합니다. 분포를 아는 데이터를 만들어 조건마다 어림과 실제의 비를 재고, 그 비가 정해 둔 범위 안인지 봅니다. 위 예제의 표가 그 꼴입니다. 고른 분포, 한 값에 몰린 분포, 서로 얽힌 두 열을 꼭 넣습니다. 그리고 어림이 열 배 틀렸을 때 고른 계획이 얼마나 나빠지는지를 따로 봅니다.
+</Note>
+
+## 정리
+
+- 계획기는 조건을 지나는 행의 수를 통계로 어림한다. 같다는 조건은 값의 가짓수로, 범위는 히스토그램으로 본다
+- 조건 여럿은 독립이라 보고 곱한다. 열들이 얽혀 있으면 이 어림이 수십 배 틀린다
+- 어림이 인덱스와 다 훑기 사이를 가른다. 흩어진 읽기가 비싸서, 인덱스가 이기는 범위는 생각보다 좁다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Statistics Used by the Planner(표와 열의 통계, 열 묶음의 통계)](https://www.postgresql.org/docs/current/planner-stats.html)
+- [PostgreSQL 문서: Query Planning(비용 상수)](https://www.postgresql.org/docs/current/runtime-config-query.html)
+- [SQLite: The SQLite Query Optimizer Overview(통계가 없을 때)](https://www.sqlite.org/optoverview.html)

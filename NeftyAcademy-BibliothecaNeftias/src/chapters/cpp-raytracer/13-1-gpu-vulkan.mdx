@@ -1,0 +1,177 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '벌칸 레이 트레이싱으로: 두 층의 가속 구조, 교차 뒤에 부르는 함수의 표, 광선이 들고 다니는 값';
+export const terms = [];
+
+GPU의 광선 추적은 지금까지 만든 것을 정해진 칸에 나눠 담습니다. 도형은 두 층의 가속 구조에 들어가고, 나무를 짓고 도는 일은 드라이버가 맡습니다. 우리가 적는 것은 광선을 만드는 함수, 맞았을 때의 함수, 놓쳤을 때의 함수입니다. 그 얼개를 CPU에서 흉내 내 보면 이 책의 코드가 어느 칸으로 가는지 보입니다.
+
+```cpp
+// 벌칸 레이 트레이싱으로: GPU의 광선 추적은 일을 정해진 칸에 나눠 담는다. 도형은
+// 두 층의 가속 구조에, 교차 뒤에 할 일은 표에 든 작은 함수들에 둔다. 그 얼개를
+// CPU에서 흉내 낸다.
+#include <algorithm>
+#include <cmath>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+
+// 아래층: 도형의 묶음. 자기 자리의 좌표로 적는다
+struct Sphere { Vec3 center; double radius; };
+using Blas = std::vector<Sphere>;
+// 위층: 아래층 하나를 어디에 놓을지와, 맞았을 때 부를 함수의 번호
+struct Instance { int blas; Vec3 offset; int hit_group; };
+
+struct Payload { double color = 0; int depth = 0; };     // 광선이 들고 다니는 값
+struct Hit { double t; Vec3 point, normal, local; };     // local: 도형의 자리의 점
+
+struct Scene;
+using HitShader = void (*)(const Scene&, Vec3 direction, const Hit&, Payload&);
+using MissShader = void (*)(Vec3 direction, Payload&);
+
+struct Scene {
+    std::vector<Blas> blas;
+    std::vector<Instance> tlas;
+    std::vector<HitShader> hit_groups;           // 셰이더 표
+    MissShader miss;
+    int max_depth = 2;
+
+    // 가속 구조를 돌고, 결과에 따라 표에서 함수를 골라 부른다
+    void trace(Vec3 origin, Vec3 direction, Payload& payload) const {
+        Hit best{1e30, {}, {}, {}};
+        int group = -1;
+        for (const Instance& inst : tlas) {
+            Vec3 o = origin - inst.offset;       // 광선을 도형의 자리로 옮긴다
+            for (const Sphere& s : blas[std::size_t(inst.blas)]) {
+                Vec3 oc = o - s.center;
+                double b = dot(oc, direction);
+                double disc = b * b - dot(oc, oc) + s.radius * s.radius;
+                if (disc < 0) continue;
+                double t = -b - std::sqrt(disc);
+                if (t < 1e-6 || t >= best.t) continue;
+                Vec3 local = o + direction * t;
+                best = {t, origin + direction * t,
+                        (local - s.center) * (1 / s.radius), local};
+                group = inst.hit_group;
+            }
+        }
+        if (group < 0) miss(direction, payload);
+        else hit_groups[std::size_t(group)](*this, direction, best, payload);
+    }
+};
+
+const Vec3 kSun = normalize({0.5, 0.8, 0.6});
+void miss_sky(Vec3 direction, Payload& p) { p.color = 0.25 + 0.2 * direction.y; }
+void hit_plain(const Scene&, Vec3, const Hit& h, Payload& p) {
+    p.color = 0.15 + 0.8 * std::max(0.0, dot(h.normal, kSun));
+}
+void hit_stripes(const Scene&, Vec3, const Hit& h, Payload& p) {
+    bool dark = int(std::floor(h.local.y * 4 + 8)) % 2;  // 도형의 자리에서 본 무늬
+    double lit = 0.15 + 0.8 * std::max(0.0, dot(h.normal, kSun));
+    p.color = (dark ? 0.3 : 1.0) * lit;
+}
+void hit_mirror(const Scene& scene, Vec3 direction, const Hit& h, Payload& p) {
+    if (p.depth >= scene.max_depth) return void(p.color = 0);    // 더 쏘지 못한다
+    Payload next{0, p.depth + 1};
+    Vec3 bounced = direction - h.normal * (2 * dot(direction, h.normal));
+    scene.trace(h.point, bounced, next);         // 맞은 뒤의 함수가 광선을 또 쏜다
+    p.color = 0.9 * next.color;
+}
+
+int main() {
+    Scene scene;
+    scene.blas = {{{{0, 0, 0}, 1}},              // 0번: 공 하나
+                  {{{-0.5, 0, 0}, 0.4}, {{0.5, 0, 0}, 0.4}, {{0, 0.7, 0}, 0.4}}};
+    scene.tlas = {{0, {-2.3, 0.2, -6}, 1}, {0, {0, 0.2, -6}, 2},
+                  {0, {2.3, 0.2, -6}, 0}, {1, {0, -1.5, -4.5}, 0},
+                  {1, {-2.6, -1.5, -5}, 1}};
+    scene.hit_groups = {hit_plain, hit_stripes, hit_mirror};
+    scene.miss = miss_sky;
+    std::println("아래층 {}개, 위층의 인스턴스 {}개, 표의 함수 {}개 + 놓침 1개",
+                 scene.blas.size(), scene.tlas.size(), scene.hit_groups.size());
+
+    // 광선을 만드는 함수: 픽셀마다 한 번 돈다
+    for (int j = 0; j < 18; ++j) {
+        std::string row;
+        for (int i = 0; i < 64; ++i) {
+            Vec3 d = normalize({((i + 0.5) / 64 - 0.5) * 1.3,
+                                (0.5 - (j + 0.5) / 18) * 0.75 - 0.08, -1});
+            Payload payload;
+            scene.trace({0, 0, 0}, d, payload);
+            row += ".:-=+*#%@"[std::clamp(int(payload.color * 9), 0, 8)];
+        }
+        std::println("{}", row);
+    }
+}
+```
+
+```text
+아래층 2개, 위층의 인스턴스 5개, 표의 함수 3개 + 놓침 1개
+----------------------------------------------------------------
+----------------------------------------------------------------
+------------------------------====--------------*##%%@@---------
+------*##%%%@@@@@@%--------==========--------=++**###%%%@@------
+----.::::-----------:------==========------::-==++**###%%%%%----
+----==+***#####%%%###---:--------------:---:::--==++***####%----
+----..::::::::::::::::--::::::::::::::::--::::::--==+++*****----
+----::--===+++++++++=---:.:::::+*:::::::---:::::::---===++++----
+-----...............-----::...-::-...::-----::::::::::----------
+---+%@@@%......:::---------:..#%%@..:---------:::::::::::-------
+--::------:------------:::::-+##%@@%:::::-----------------------
+::-=+****+:::::::::::::::::::=+*####::::::::::::::::::::::::::::
+---......:---:::::::::::::::::--=++=::::::::::::::::::::::::::::
+@@@@%*::*%%@@@%:::::::::*%%@@%::::-*#%@@::::::::::::::::::::::::
+#%##:::=*#####:::::::::+*#%@@@#:::=*#%%@@%::::::::::::::::::::::
+:::.:::..::::.:::::::::=+*####*::::=+*####::::::::::::::::::::::
+::::::::::::::::::::::::-==++=::::::-==++:::::::::::::::::::::::
+::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+```
+
+- **두 층**: 아래층인 `Blas`는 도형의 묶음을 자기 자리의 좌표로 담습니다. 위층인 `tlas`는 아래층 하나를 어디에 놓을지를 적은 목록입니다. 공 하나짜리 아래층을 세 번, 공 셋짜리를 두 번 놓았습니다. 도형의 자료는 두 벌이고 놓인 것은 다섯입니다
+- **광선을 옮긴다**: `trace`는 놓인 것마다 광선을 그 자리로 옮겨 아래층의 도형과 교차를 풉니다([「변환과 인스턴스」](#/read/cpp-raytracer/geo-instance))
+- **맞은 뒤의 함수**: 놓인 것마다 번호 `hit_group`을 들고 있습니다. 가장 가까운 교차를 찾은 뒤 표에서 그 번호의 함수를 부릅니다. 같은 공이 번호에 따라 민무늬도, 줄무늬도, 거울도 됩니다
+- **놓쳤을 때의 함수**: 아무것도 만나지 못하면 `miss`를 부릅니다. 여기서는 하늘의 밝기를 돌려줍니다
+- **들고 다니는 값**: 함수들은 `Payload`에 결과를 적어 돌려줍니다. 광선을 쏜 쪽과 맞은 쪽이 주고받는 것은 이것뿐입니다
+- **맞은 함수가 또 쏜다**: 거울의 함수는 `trace`를 다시 부릅니다. 깊이의 한도를 넘으면 쏘지 않습니다
+- **광선을 만드는 함수**: `main`의 반복문 안쪽이 픽셀마다 한 번 도는 함수의 자리입니다
+- **흉내의 한계**: 이 예제는 얼개만 흉내 냅니다. 실제로는 함수들이 셰이더이고, 가속 구조를 도는 일은 GPU가 합니다
+
+## 실제 렌더러에서는
+
+- **확장들**: 크로노스의 글에 따르면 벌칸의 광선 추적은 확장 여럿으로 되어 있습니다. 가속 구조를 짓고 다루는 확장이 공통의 바탕이고, 그 위에 광선 추적 파이프라인의 확장과 레이 쿼리의 확장이 있습니다
+- **두 층의 뜻**: 아래층은 삼각형이나 상자를 담고, 위층은 아래층을 가리키는 항목들을 담습니다. 항목마다 변환과 셰이딩에 쓸 자료가 붙습니다([「가속 구조」](#/read/cpp-vulkan/rt-accel))
+- **짓는 일**: 필요한 크기를 먼저 묻고, 버퍼는 프로그램이 마련합니다. 움직인 도형에 맞춰 고쳐 짓는 방법과, 지은 뒤에 크기를 줄여 옮기는 방법이 있습니다. 속의 생김새는 구현이 정하며 프로그램에는 보이지 않습니다
+- **셰이더의 종류**: 광선을 쏘는 것, 상자로 감싼 도형과의 교차를 직접 푸는 것, 후보 교차를 받아들일지 정하는 것, 가장 가까운 교차에서 도는 것, 놓쳤을 때 도는 것, 따로 불러 쓰는 것이 있습니다([「레이 트레이싱 파이프라인」](#/read/cpp-vulkan/rt-pipeline))
+- **셰이더 표**: 항목마다 셰이더 묶음의 손잡이와, 놓인 것마다 다른 자료를 담습니다. 순회가 이 표에서 맞았을 때나 놓쳤을 때의 셰이더를 찾습니다
+- **다른 길**: 레이 쿼리는 어느 셰이더에서든 광선을 쏘고, 후보 교차를 그 자리에서 직접 살펴 결과를 정합니다. 표와 여러 종류의 셰이더가 필요 없습니다([「레이 쿼리」](#/read/cpp-vulkan/rt-query))
+- **다시 쏘는 깊이**: 맞은 셰이더가 광선을 또 쏠 수 있는 깊이는 1까지만 보장됩니다
+
+## 정할 것
+
+- **재귀인가 반복문인가**: 다시 쏘는 깊이가 1만 보장되므로, 경로 추적은 광선을 만드는 셰이더 안의 반복문으로 적습니다. 맞은 셰이더는 다음 방향과 몫을 값에 담아 돌려주기만 합니다([「경로 추적」](#/read/cpp-raytracer/lt-path))
+- **파이프라인인가 레이 쿼리인가**: 재질이 많고 제각각이면 표가 있는 쪽이, 그림자처럼 가림만 물으면 레이 쿼리가 간단합니다
+- **구를 어떻게 넣을지**: 삼각형으로 쪼개 넣거나, 상자로 감싸고 교차를 직접 푸는 셰이더를 적습니다([「구와 평면」](#/read/cpp-raytracer/geo-sphere))
+- **난수**: 셰이더 안에서 픽셀과 표본의 번호로 씨앗을 만듭니다([「난수와 저불일치 수열」](#/read/cpp-raytracer/smp-sequence))
+- **CPU 판과 견주기**: 같은 장면을 CPU 판으로도 그려 평균이 맞는지 봅니다([「기준 그림과 견주기」](#/read/cpp-raytracer/ptt-reference))
+
+<Note>
+아무것도 없는 장면에서 시작합니다. 놓쳤을 때의 함수만으로 하늘이 나와야 합니다. 그다음에 놓인 것 하나와 맞았을 때의 함수 하나를 더합니다. 같은 아래층을 두 번 놓고 번호를 다르게 주어, 표에서 고른 함수가 제대로 불리는지 봅니다. 거울 둘을 마주 세워 깊이의 한도에서 멈추는지 확인합니다.
+</Note>
+
+## 정리
+
+- GPU의 광선 추적은 도형을 두 층의 가속 구조에 담는다. 아래층은 도형이고 위층은 놓인 자리다
+- 교차 뒤에 할 일은 표에 든 함수들에 둔다. 놓인 것마다 든 번호로 함수를 고른다
+- 광선을 쏜 쪽과 맞은 쪽은 광선이 들고 다니는 값으로만 주고받는다
+
+## 참고 문서
+
+- [Khronos Blog: Ray Tracing in Vulkan(확장, 두 층의 가속 구조, 셰이더의 종류, 셰이더 표)](https://www.khronos.org/blog/ray-tracing-in-vulkan)

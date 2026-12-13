@@ -1,0 +1,126 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '봇으로 한계 찾기: 수보다 모이는 곳, 부러질 때까지 늘리기, 느려져도 같은 속도로 밀어 넣기';
+export const terms = [];
+
+여는 날의 접속자를 미리 겪어 볼 수는 없습니다. 그래서 플레이어를 흉내 내는 프로그램, 봇을 만들어 서버에 붙입니다. 부하 시험의 물음은 "몇 명까지 되는가" 하나가 아닙니다. 어디가 먼저 부러지는가, 부러질 때 서버가 어떤 모습인가, 부하가 줄면 스스로 돌아오는가를 함께 묻습니다. 그리고 답은 봇이 몇 명인지보다 봇이 무엇을 하는지에 달려 있습니다.
+
+```cpp
+// 부하 시험: 봇을 늘려 가며 틱의 일감이 예산을 넘는 곳을 찾는다.
+// 같은 수라도 어디에 서 있느냐에 따라 일감이 다르다.
+#include <cstddef>
+#include <print>
+#include <random>
+#include <vector>
+
+constexpr int kGrid = 64;                        // 64x64칸의 세계
+constexpr long kBudget = 200'000;                // 한 틱에 할 수 있는 일감
+
+enum class Crowd { spread, usual, festival };
+
+// 봇 n명이 선 칸. usual은 열에 셋이, festival은 모두가 마을(4x4칸)에 있다
+std::vector<int> place(int n, Crowd crowd, std::mt19937& rng) {
+    std::vector<int> cells;
+    for (int i = 0; i < n; ++i) {
+        bool in_town = crowd == Crowd::festival ||
+                       (crowd == Crowd::usual && i % 10 < 3);
+        int x = in_town ? 30 + int(rng() % 4) : int(rng() % kGrid);
+        int y = in_town ? 30 + int(rng() % 4) : int(rng() % kGrid);
+        cells.push_back(y * kGrid + x);
+    }
+    return cells;
+}
+
+// 틱 하나의 일감: 한 명마다 10, 그리고 서로 보이는(이웃 칸의) 쌍마다 1
+long tick_work(const std::vector<int>& cells) {
+    std::vector<long> count(kGrid * kGrid, 0);
+    for (int c : cells) ++count[std::size_t(c)];
+    long work = 10 * long(cells.size());
+    for (int y = 0; y < kGrid; ++y)
+        for (int x = 0; x < kGrid; ++x) {
+            long here = count[std::size_t(y * kGrid + x)];
+            if (here == 0) continue;
+            long near = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int nx = x + dx, ny = y + dy;
+                    if (nx < 0 || ny < 0 || nx >= kGrid || ny >= kGrid) continue;
+                    near += count[std::size_t(ny * kGrid + nx)];
+                }
+            work += here * (near - 1);           // 자기 자신은 뺀다
+        }
+    return work;
+}
+
+int main() {
+    struct Case { const char* name; Crowd crowd; };
+    const Case cases[] = {{"고르게 퍼뜨림", Crowd::spread},
+                          {"열에 셋은 마을", Crowd::usual},
+                          {"모두 마을(행사 날)", Crowd::festival}};
+
+    std::println("봇을 100명씩 늘릴 때, 일감이 예산 {} 안에 드는 수:", kBudget);
+    for (const Case& c : cases) {
+        std::mt19937 rng(12);
+        int n = 100;
+        while (tick_work(place(n + 100, c.crowd, rng)) <= kBudget) n += 100;
+        std::println("  {}: {}명까지", c.name, n);
+    }
+    std::println("2000명일 때의 일감:");
+    for (const Case& c : cases) {
+        std::mt19937 rng(12);
+        long work = tick_work(place(2000, c.crowd, rng));
+        const char* note = work > kBudget ? " (예산 넘음)" : "";
+        std::println("  {}: {}{}", c.name, work, note);
+    }
+}
+```
+
+```text
+봇을 100명씩 늘릴 때, 일감이 예산 200000 안에 드는 수:
+  고르게 퍼뜨림: 7600명까지
+  열에 셋은 마을: 2200명까지
+  모두 마을(행사 날): 700명까지
+2000명일 때의 일감:
+  고르게 퍼뜨림: 28486
+  열에 셋은 마을: 172562
+  모두 마을(행사 날): 1584602 (예산 넘음)
+```
+
+- **일감의 꼴**: 한 틱의 일감을 한 명마다 드는 것과 서로 보이는 쌍마다 드는 것으로 셌습니다. 앞의 것은 사람 수에 비례하고, 뒤의 것은 한곳에 모인 수의 제곱에 비례합니다
+- **고르게 퍼뜨린 시험은 낙관한다**: 봇을 세계에 고르게 흩으면 7600명까지 예산 안입니다. 실제 플레이어는 이렇게 서 있지 않습니다
+- **평소의 모습**: 열에 셋이 마을에 있다고 하면 2200명입니다. 같은 서버, 같은 코드입니다
+- **행사 날**: 모두가 마을에 모이면 700명에서 예산을 넘습니다. 2000명일 때의 일감은 고르게 퍼뜨렸을 때의 쉰 배가 넘습니다
+- **늘려 가며 찾는다**: 목표한 수를 한 번에 넣으면 버텼는지 아닌지만 압니다. 100명씩 늘리면 어디서 넘는지를 알고, 그 앞에서 숫자들이 어떻게 변하는지를 봅니다
+
+## 문서가 말하는 것
+
+- **부러질 때까지**: Google의 SRE 책은 부품마다 부러질 때까지 부하를 걸어 보라고 합니다. 잘 만든 부품은 한계를 넘어도 성공하는 처리량이 크게 떨어지지 않고, 넘는 몫에 오류나 낮춘 결과를 돌려줍니다
+- **돌아오는지도 본다**: 같은 책은 천천히 느는 부하와 갑자기 느는 부하를 둘 다 시험하고, 부하를 줄였을 때 사람 손 없이 낮춘 모드에서 나오는지를 보라고 적습니다
+- **클라이언트의 버릇**: 큰 클라이언트가 장애 동안 일을 쌓아 두었다가 한꺼번에 보내는지, 다시 시도할 때 무작위로 간격을 늘리는지도 시험할 것으로 듭니다
+- **닫힌 모형과 열린 모형**: 부하 도구 k6의 문서는 앞의 것이 끝나야 다음을 시작하는 방식을 닫힌 모형이라 부릅니다. 대상이 느려지면 넣는 속도도 따라 줄어듭니다. 열린 모형은 앞의 것이 끝났든 아니든 정해진 속도로 새로 시작합니다. k6에서는 `constant-arrival-rate`와 `ramping-arrival-rate`가 이 모형입니다
+
+## 정할 것
+
+- **봇이 하는 일**: 이동, 전투, 채팅, 거래의 비율을 실제 플레이어의 기록에서 뽑습니다. 가만히 서 있는 봇은 연결의 수만 시험합니다([「게임 로그」](#/read/cpp-game-server/pers-logs))
+- **진짜 문으로 들어온다**: 봇은 서버 안에서 함수를 부르지 않고 소켓으로 붙어 진짜 프로토콜로 말합니다. 그래야 직렬화, 암호화, 커널의 비용이 함께 걸립니다([「epoll, IOCP, io_uring」](#/read/cpp-game-server/sock-multiplex))
+- **봇은 기다리지 않는다**: 진짜 플레이어는 서버가 느려졌다고 덜 누르지 않습니다. 답을 받아야 다음 입력을 보내는 봇은 서버가 느려질 때 스스로 부하를 줄여, 가장 궁금한 순간을 가립니다
+- **몰리는 장면**: 서버가 열린 직후의 로그인, 점검이 끝난 뒤의 재접속, 행사가 시작되는 순간을 따로 시험합니다([「로그인, 매치메이킹, 로비」](#/read/cpp-game-server/svc-login), [「재접속」](#/read/cpp-game-server/sess-reconnect))
+- **데이터의 크기**: 빈 DB는 빠릅니다. 계정과 아이템이 실제만큼 들어 있는 DB로 시험합니다([「인덱스」](#/read/cpp-database/db-index))
+- **무엇을 재나**: 틱 시간의 분포, 줄의 길이, DB의 응답 시간, 봇이 본 지연을 함께 적습니다([「모니터링」](#/read/cpp-game-server/gops-monitor))
+- **넘었을 때의 모습**: 입장을 줄 세우는 것, 채널을 새로 여는 것이 실제로 작동하는지를 한계 너머에서 봅니다([「인스턴스와 채널」](#/read/cpp-game-server/wld-instances), [「장애 대응」](#/read/cpp-game-server/gops-incident))
+- **되풀이한다**: 큰 판마다 한 번이 아니라 작은 시험을 자주 돌려 지난 결과와 견줍니다. 한계가 조금씩 내려가는 것은 한 번의 시험으로는 보이지 않습니다([「지속적 통합」](#/read/cpp-advanced/tool-ci))
+
+<Note>
+결과가 좋게 나왔을 때 먼저 의심할 것이 셋 있습니다. 봇이 실제로 일을 시켰는가는 서버 쪽에서 센 처리 수로 확인합니다. 부하를 만드는 기계가 먼저 지치지 않았는가는 봇 쪽의 CPU로 확인합니다. 봇이 한곳에 모여 본 적이 있는가는 시나리오를 다시 읽어 확인합니다. 부하 시험은 자기 서버의 시험 환경에만 하고, 호스팅 쪽에 알려야 하는지를 미리 알아봅니다.
+</Note>
+
+## 정리
+
+- 서버의 한계는 사람 수 하나로 정해지지 않는다. 같은 수라도 한곳에 모이면 일감이 제곱으로 는다
+- 부러질 때까지 늘려서 어디가 먼저 부러지는지, 그때 어떤 모습인지, 부하가 줄면 돌아오는지를 본다
+- 봇은 진짜 프로토콜로 붙고, 서버가 느려져도 같은 속도로 보낸다. 몰리는 장면은 따로 시험한다
+
+## 참고 문서
+
+- [Google SRE Book: Addressing Cascading Failures(부러질 때까지의 시험, 되돌아오는지, 클라이언트의 버릇)](https://sre.google/sre-book/addressing-cascading-failures/)
+- [Grafana k6: Open and closed models(닫힌 모형과 열린 모형)](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/)

@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '핀과 래치: 쓰는 동안 틀을 붙잡는 수, 벗어나면 놓는 가드, 내용을 지키는 읽기·쓰기 자물쇠';
+export const terms = [];
+
+버퍼 풀이 내준 틀을 쓰고 있는 동안 그 틀이 비워져 다른 페이지가 들어오면 안 됩니다. 그래서 쓰는 쪽은 틀을 붙잡고, 다 쓰면 놓습니다. 이것을 핀이라고 합니다. 핀은 틀이 그 페이지를 계속 담고 있게만 합니다. 여러 스레드가 그 내용을 함께 읽고 쓰는 것을 막아 주지는 않습니다. 그것은 래치라는 따로 있는 자물쇠의 일입니다.
+
+```cpp
+// 핀과 래치: 쓰는 동안은 내보내지 못하게 붙잡고(핀), 내용은 자물쇠로 지킨다(래치).
+#include <array>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <print>
+#include <shared_mutex>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+using PageId = std::uint32_t;
+
+class BufferPool {
+public:
+    struct Frame {
+        PageId id = 0;
+        bool used = false;
+        int pins = 0;                            // 지금 쓰고 있는 이의 수
+        std::shared_mutex latch;                 // 내용을 읽고 쓸 때 잡는다
+        std::array<long, 8> data{};
+    };
+    class Guard {                                // 벗어나면 저절로 놓는다
+        BufferPool* pool_;
+        Frame* frame_;
+    public:
+        Guard(BufferPool* pool, Frame* frame) : pool_(pool), frame_(frame) {}
+        Guard(Guard&& o) noexcept
+            : pool_(o.pool_), frame_(std::exchange(o.frame_, nullptr)) {}
+        Guard& operator=(Guard&&) = delete;
+        ~Guard() { if (frame_) pool_->unpin(*frame_); }
+        Frame* operator->() { return frame_; }
+    };
+
+    explicit BufferPool(std::size_t frames) : frames_(frames) {}
+
+    std::optional<Guard> fetch(PageId id) {
+        std::lock_guard lock(mu_);
+        if (auto it = table_.find(id); it != table_.end()) {
+            Frame& f = frames_[it->second];
+            ++f.pins;
+            return Guard(this, &f);
+        }
+        for (std::size_t i = 0; i < frames_.size(); ++i) {
+            Frame& f = frames_[i];
+            if (f.pins > 0) continue;            // 붙잡힌 틀은 건너뛴다
+            if (f.used) {
+                table_.erase(f.id);
+                last_evicted = f.id;
+            }
+            f.id = id;
+            f.used = true;
+            f.pins = 1;
+            f.data.fill(0);
+            table_[id] = i;
+            return Guard(this, &f);
+        }
+        return {};                               // 모든 틀이 붙잡혀 있다
+    }
+    int pins(PageId id) {
+        std::lock_guard lock(mu_);
+        auto it = table_.find(id);
+        return it == table_.end() ? -1 : frames_[it->second].pins;
+    }
+    PageId last_evicted = 0;
+
+private:
+    void unpin(Frame& f) {
+        std::lock_guard lock(mu_);
+        --f.pins;
+    }
+    std::vector<Frame> frames_;
+    std::unordered_map<PageId, std::size_t> table_;
+    std::mutex mu_;                              // 테이블과 핀 수를 지킨다
+};
+
+int main() {
+    BufferPool pool(3);
+    {
+        auto p1 = pool.fetch(1), p3 = pool.fetch(3);
+        {
+            auto p2 = pool.fetch(2);
+            std::println("틀 3개에 1, 2, 3을 붙잡은 채 4를 달라고 하면: {}",
+                         pool.fetch(4) ? "받음" : "못 받음");
+        }                                        // p2를 놓는다
+        auto p4 = pool.fetch(4);
+        std::println("2를 놓은 뒤에는: {} ({}번이 나감)",
+                     p4 ? "받음" : "못 받음", pool.last_evicted);
+        std::println("붙잡은 수: 1번 {}, 3번 {}, 4번 {}", pool.pins(1),
+                     pool.pins(3), pool.pins(4));
+    }
+    std::println("모두 벗어난 뒤: 1번 {}, 3번 {}, 4번 {}", pool.pins(1),
+                 pool.pins(3), pool.pins(4));
+
+    std::vector<std::jthread> workers;
+    for (int t = 0; t < 4; ++t)
+        workers.emplace_back([&pool] {
+            for (int i = 0; i < 10'000; ++i) {
+                auto page = pool.fetch(7);       // 핀: 그동안 나가지 않는다
+                std::unique_lock latch((*page)->latch);  // 래치: 혼자 고친다
+                ++(*page)->data[0];
+            }
+        });
+    workers.clear();                             // 모두 끝나기를 기다린다
+    auto page = pool.fetch(7);
+    std::shared_lock latch((*page)->latch);      // 읽기만 하면 함께 잡는다
+    std::println("스레드 넷이 7번 페이지의 수를 만 번씩 올림: {}",
+                 (*page)->data[0]);
+}
+```
+
+```text
+틀 3개에 1, 2, 3을 붙잡은 채 4를 달라고 하면: 못 받음
+2를 놓은 뒤에는: 받음 (2번이 나감)
+붙잡은 수: 1번 1, 3번 1, 4번 1
+모두 벗어난 뒤: 1번 0, 3번 0, 4번 0
+스레드 넷이 7번 페이지의 수를 만 번씩 올림: 40000
+```
+
+- **붙잡힌 틀은 비우지 않는다**: 틀 셋이 모두 붙잡힌 동안에는 넷째 페이지를 받지 못했습니다. 틀린 페이지를 주는 것보다 못 준다고 하는 편이 낫습니다
+- **놓아야 자리가 난다**: 2번을 놓자 그 틀이 비워지고 4번이 들어왔습니다. 1번과 3번은 그대로입니다
+- **놓는 일은 객체가 한다**: `Guard`가 범위를 벗어날 때 붙잡은 수를 내립니다. 예외가 나거나 일찍 돌아가도 놓입니다. 손으로 놓게 하면 언젠가 한 곳에서 잊고, 그 틀은 다시는 비워지지 않습니다
+- **핀은 수다**: 같은 페이지를 여럿이 붙잡을 수 있으므로 참과 거짓이 아니라 세는 수입니다. 0이 되어야 비울 수 있습니다
+- **래치는 내용을 지킨다**: 스레드 넷이 같은 페이지의 수를 만 번씩 올려 정확히 40000이 됐습니다. 고칠 때는 혼자 잡고, 읽기만 할 때는 함께 잡습니다
+- **풀의 잠금은 짧게**: 표와 핀 수를 지키는 뮤텍스는 찾고 세는 동안만 쥡니다. 래치를 기다리는 동안에는 쥐지 않습니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 핀**: 버퍼로 무엇을 하든 먼저 붙잡아야 합니다. 붙잡히지 않은 버퍼는 언제든 다른 페이지에 다시 쓰일 수 있기 때문입니다. 핀은 오래 쥘 수 있지만 트랜잭션의 경계를 넘지는 않습니다
+- **PostgreSQL의 내용 잠금**: 공유와 배타가 있고 그 사이의 것이 하나 더 있습니다. 짧게 쥐어야 하는 잠금이고, 잠그기 전에 반드시 버퍼를 붙잡고 있어야 합니다
+- **무엇에 무엇이 필요한가**: 훑으려면 핀과 공유 이상의 잠금이 필요하고, 행을 바꾸려면 배타 잠금이 필요합니다
+- **찾기와 붙잡기 사이**: 버퍼를 찾는 표의 잠금을 놓기 전에 찾은 버퍼를 붙잡습니다. 찾고 나서 붙잡기 전에 그 버퍼가 다른 페이지로 바뀌는 틈을 없앱니다
+
+## 정할 것
+
+- **붙잡은 채 기다리지 않는다**: 핀을 쥔 채 네트워크나 사용자의 입력을 기다리면 풀이 마릅니다. 필요한 것을 복사해 두고 놓습니다
+- **모두 붙잡혔을 때**: 기다리게 할지 오류를 낼지 정합니다. 풀의 틀 수는 동시에 붙잡힐 수 있는 최대 수보다 넉넉해야 합니다
+- **래치의 차례**: 페이지 여럿의 래치를 잡을 때 차례가 엇갈리면 서로 기다리며 멈춥니다([「교착 상태와 잠금 순서」](#/read/cpp-advanced/sync-deadlock)). B+트리는 위에서 아래로 잡습니다([「동시 접근: 래치 크래빙」](#/read/cpp-dbms/bt-latch))
+- **래치는 트랜잭션의 잠금이 아니다**: 래치는 자료 구조가 깨지지 않게 잠깐 잡는 것이고, 트랜잭션의 잠금은 행을 커밋할 때까지 지킵니다([「2단계 잠금」](#/read/cpp-dbms/txn-2pl))
+- **핀 수를 세는 값**: 예제는 뮤텍스 안에서 셉니다. 원자적 정수로 세면 잠금 없이 붙잡을 수 있지만, 비우는 쪽과의 경쟁을 따로 풀어야 합니다([「std::atomic」](#/read/cpp-advanced/atm-atomic))
+- **읽기·쓰기 자물쇠의 값**: 읽는 쪽만 있어도 자물쇠의 수를 고치는 일은 생깁니다([「shared_mutex」](#/read/cpp-advanced/sync-shared))
+
+<Note>
+핀이 새는 것은 질의 하나가 끝날 때마다 검사합니다. 그 질의가 붙잡은 수가 0으로 돌아왔는지를 디버그 빌드에서 확인하고, 아니면 어디서 붙잡았는지를 찍습니다. 래치는 스레드 새니타이저 아래에서 시험합니다([「새니타이저」](#/read/cpp-advanced/tool-sanitizers)). 틀의 수를 아주 작게 잡고 스레드를 많이 돌리면 붙잡기와 비우기가 자주 부딪쳐 버그가 빨리 드러납니다.
+</Note>
+
+## 정리
+
+- 핀은 쓰는 동안 틀이 비워지지 않게 하는 수다. 범위를 벗어나면 놓는 객체에 맡겨 새지 않게 한다
+- 래치는 틀의 내용을 지키는 짧은 자물쇠다. 읽는 쪽은 함께, 고치는 쪽은 혼자 잡는다
+- 핀과 래치와 트랜잭션의 잠금은 서로 다른 것을 지킨다. 섞어 쓰지 않는다
+
+## 참고 문서
+
+- [PostgreSQL 소스: src/backend/storage/buffer/README(핀과 내용 잠금의 규칙)](https://github.com/postgres/postgres/blob/master/src/backend/storage/buffer/README)

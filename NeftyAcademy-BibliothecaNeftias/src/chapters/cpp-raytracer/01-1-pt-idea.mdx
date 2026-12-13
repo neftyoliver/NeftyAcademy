@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '래스터화와 광선 추적: 도형마다 픽셀 묻기와 픽셀마다 도형 묻기, 같은 그림, 광선이 더 묻는 것';
+export const terms = [];
+
+삼차원 장면을 그림으로 만드는 길은 둘입니다. 래스터화는 도형을 하나씩 화면에 눕히고 그 도형이 어느 픽셀을 덮는지를 찾습니다. 광선 추적은 픽셀마다 눈에서 광선을 쏘고 그 광선이 어느 도형을 가장 먼저 만나는지를 찾습니다. 묻는 차례가 반대입니다. 예제는 삼각형 둘을 두 방식으로 그려 견줍니다.
+
+```cpp
+// 래스터화와 광선 추적: 같은 장면을 두 가지 차례로 그린다. 래스터화는 "도형마다
+// 어느 픽셀을 덮는가"를 묻고, 광선 추적은 "픽셀마다 어느 도형이 보이는가"를 묻는다.
+#include <array>
+#include <cmath>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Vec { double x, y, z; };
+Vec operator-(Vec a, Vec b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+Vec cross(Vec a, Vec b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+double dot(Vec a, Vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+struct Triangle { std::array<Vec, 3> v; char name; };
+constexpr int kWidth = 46, kHeight = 15;
+constexpr double kTan = 0.5, kAspect = 1.55;      // 시야의 절반 각, 가로세로 비
+
+// 픽셀의 가운데가 화면에서 놓이는 자리(-1..1). 눈은 원점에서 -z를 본다
+double screen_x(int i) { return ((i + 0.5) / kWidth * 2 - 1) * kAspect * kTan; }
+double screen_y(int j) { return (1 - (j + 0.5) / kHeight * 2) * kTan; }
+
+// ---- 래스터화: 도형을 화면에 눕히고, 그 도형이 덮는 픽셀을 찾는다 ----
+using Image = std::vector<std::string>;
+Image rasterize(const std::vector<Triangle>& scene, long& tests) {
+    Image image(kHeight, std::string(kWidth, '.'));
+    std::vector<double> depth(kWidth * kHeight, 1e30);
+    for (const Triangle& t : scene) {
+        double px[3], py[3];
+        for (int k = 0; k < 3; ++k) {            // 원근 나누기: 멀수록 작아진다
+            px[k] = t.v[k].x / -t.v[k].z;
+            py[k] = t.v[k].y / -t.v[k].z;
+        }
+        auto edge = [&](int a, int b, double x, double y) {
+            return (px[b] - px[a]) * (y - py[a]) - (py[b] - py[a]) * (x - px[a]);
+        };
+        double area = edge(0, 1, px[2], py[2]);
+        for (int j = 0; j < kHeight; ++j)
+            for (int i = 0; i < kWidth; ++i) {
+                ++tests;
+                double x = screen_x(i), y = screen_y(j);
+                double w0 = edge(1, 2, x, y) / area, w1 = edge(2, 0, x, y) / area;
+                double w2 = 1 - w0 - w1;
+                if (w0 < 0 || w1 < 0 || w2 < 0) continue;        // 삼각형 밖
+                // 화면에서 곧게 바뀌는 것은 깊이가 아닌 깊이의 역수다
+                double z = 1 / (w0 / -t.v[0].z + w1 / -t.v[1].z + w2 / -t.v[2].z);
+                if (z >= depth[j * kWidth + i]) continue;        // 가려졌다
+                depth[j * kWidth + i] = z;
+                image[j][i] = t.name;
+            }
+    }
+    return image;
+}
+
+// ---- 광선 추적: 픽셀마다 광선을 쏘고, 가장 먼저 만나는 도형을 찾는다 ----
+Image trace(const std::vector<Triangle>& scene, long& tests) {
+    Image image(kHeight, std::string(kWidth, '.'));
+    for (int j = 0; j < kHeight; ++j)
+        for (int i = 0; i < kWidth; ++i) {
+            Vec dir{screen_x(i), screen_y(j), -1};
+            double nearest = 1e30;
+            for (const Triangle& t : scene) {
+                ++tests;
+                Vec e1 = t.v[1] - t.v[0], e2 = t.v[2] - t.v[0];
+                Vec p = cross(dir, e2);
+                double det = dot(e1, p);
+                Vec s = Vec{0, 0, 0} - t.v[0];   // 눈(원점)에서 첫 꼭짓점까지
+                double u = dot(s, p) / det;
+                Vec q = cross(s, e1);
+                double v = dot(dir, q) / det, distance = dot(e2, q) / det;
+                if (u < 0 || v < 0 || u + v > 1 || distance <= 0) continue;
+                if (distance >= nearest) continue;
+                nearest = distance;
+                image[j][i] = t.name;
+            }
+        }
+    return image;
+}
+
+int main() {
+    std::vector<Triangle> scene{
+        {{{{-1.1, -0.7, -3.2}, {1.3, -0.5, -3.4}, {0.1, 0.9, -2.9}}}, 'A'},
+        {{{{-0.3, -0.9, -2.2}, {1.5, 0.3, -4.6}, {-1.4, 0.6, -4.1}}}, 'B'},
+    };
+    long raster_tests = 0, ray_tests = 0;
+    Image raster = rasterize(scene, raster_tests), rays = trace(scene, ray_tests);
+    int different = 0;
+    for (int j = 0; j < kHeight; ++j) {
+        std::println("{}", rays[j]);
+        for (int i = 0; i < kWidth; ++i) different += raster[j][i] != rays[j][i];
+    }
+    std::println("두 그림에서 다른 픽셀 {}개", different);
+    std::println("래스터화: 도형 {}개 x 픽셀 {}개 = 시험 {}번", scene.size(),
+                 kWidth * kHeight, raster_tests);
+    std::println("광선 추적: 픽셀 {}개 x 도형 {}개 = 시험 {}번", kWidth * kHeight,
+                 scene.size(), ray_tests);
+}
+```
+
+```text
+..............................................
+..............................................
+..............................................
+.......................AA.....................
+......................AAAAA...................
+.............BBB....AAAAAAAA..................
+..............BBBBBAAAAAAAAAAABB..............
+..............BBBAAAAAAAAAAAAAA...............
+...............BAAAAAAAAAAAAAAAAA.............
+...............ABBBBBBBBBBBAAAAAAA............
+.............AAAABBBBBBBB.....................
+.................BBBBBB.......................
+..................BBB.........................
+..............................................
+..............................................
+두 그림에서 다른 픽셀 0개
+래스터화: 도형 2개 x 픽셀 690개 = 시험 1380번
+광선 추적: 픽셀 690개 x 도형 2개 = 시험 1380번
+```
+
+- **같은 그림이 나온다**: 690개의 픽셀 가운데 다른 것이 없습니다. 무엇이 보이는지만 정한다면 두 방식은 같은 문제를 풉니다
+- **가려진 것을 가리는 법이 다르다**: 래스터화는 픽셀마다 지금까지 가장 가까웠던 깊이를 적어 두고, 더 먼 것은 버립니다. 광선 추적은 광선마다 가장 가까웠던 거리를 들고 다닙니다. 두 삼각형이 서로를 꿰뚫는 곳도 픽셀마다 맞게 갈렸습니다
+- **시험한 횟수는 같다**: 도형 둘에 픽셀 690이면 어느 쪽이든 1380번입니다. 줄이는 방법이 다릅니다. 래스터화는 도형이 덮을 수 있는 네모 안의 픽셀만 봅니다. 광선 추적은 도형을 나무로 묶어 만날 리 없는 것을 건너뜁니다
+- **화면에서 곧게 바뀌는 것은 깊이의 역수다**: 래스터화 쪽은 꼭짓점의 깊이를 그대로 섞지 않고 역수를 섞습니다. 광선 쪽은 거리가 식에서 바로 나옵니다
+- **광선은 어디서든 쏠 수 있다**: 래스터화의 물음은 눈에서 본 것에만 답합니다. 광선 추적의 같은 함수는 표면의 한 점에서 광원 쪽으로도, 거울에 비치는 쪽으로도 쏠 수 있습니다. 그림자, 반사, 벽에서 되비친 빛이 모두 같은 물음입니다. 이 책이 광선을 따라가는 까닭입니다
+
+## 실제 렌더러에서는
+
+- **광선 추적기가 흉내 내는 것**: 물리 기반 렌더링을 다룬 책은 일곱 가지를 듭니다. 카메라, 광선과 물체의 교차, 광원, 가려졌는지, 표면에서 빛이 흩어지는 방식, 다른 표면을 거쳐 오는 빛, 광선이 공간을 지나며 겪는 변화입니다
+- **가장 단순한 교차 찾기**: 같은 책에 따르면 가장 단순한 방법은 모든 물체를 시험해 0보다 큰 가장 작은 거리를 고르는 것입니다. 가속 구조가 이것을 빠르게 합니다
+- **그림자 광선**: 표면의 점에서 광원 쪽으로 광선을 쏘아, 광원에 닿기 전에 무엇인가에 막히면 그 광원의 빛은 없는 것으로 칩니다
+- **자신을 다시 부르는 광선 추적**: 1980년의 논문이 광선 추적을 재귀로 만들었고, 그것으로 거울과 유리에 비치고 꺾이는 빛을 다룰 수 있게 되었습니다
+- **좌표의 약속**: 입문서로 널리 읽히는 책은 카메라를 원점에 두고, y가 위, x가 오른쪽, 보는 쪽을 -z로 잡습니다. 예제도 그렇게 했습니다
+
+## 정할 것
+
+- **무엇을 만들지**: 눈에 보이는 것만 정하는 데에서 시작해 빛이 여러 번 튀는 것까지 갑니다. 그 사이에 무엇을 넣고 뺄지를 먼저 정합니다([「만들 것의 범위」](#/read/cpp-raytracer/pt-scope))
+- **두 방식을 섞는 길**: 처음 보이는 것은 래스터화로 그리고 그림자와 반사에만 광선을 쏘는 구성이 있습니다. GPU에서 흔히 쓰는 방식입니다([「레이 쿼리」](#/read/cpp-vulkan/rt-query))
+- **래스터화가 하는 일**: 정점에서 픽셀까지의 단계는 따로 다룬 쪽이 있습니다([「GPU 파이프라인」](#/read/cpp-vulkan/vk-gpu-pipeline))
+- **좌표계**: 어느 쪽이 위이고 어느 쪽을 보는지, 오른손인지 왼손인지를 정해 책 전체에서 지킵니다([「좌표계의 약속」](#/read/cpp-game-engine/math-conventions))
+
+<Note>
+두 방식으로 그린 그림을 견주는 것이 그대로 시험입니다. 한쪽이 틀리면 그림이 갈립니다. 다만 도형의 가장자리에 걸친 픽셀에서는 둘이 다른 답을 낼 수 있습니다. 같은 물음을 다른 식으로 셈하기 때문입니다. 그런 픽셀이 몇 개인지 세어 두고, 수가 갑자기 늘면 살펴봅니다.
+</Note>
+
+## 정리
+
+- 래스터화는 도형마다 덮는 픽셀을 찾고, 광선 추적은 픽셀마다 보이는 도형을 찾는다
+- 무엇이 보이는지만 정할 때 두 방식은 같은 그림을 낸다
+- 광선은 눈이 아닌 곳에서도 쏠 수 있다. 그림자와 반사와 되비친 빛이 같은 물음으로 풀린다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Photorealistic Rendering and the Ray-Tracing Algorithm(광선 추적기가 흉내 내는 것, 교차, 그림자 광선)](https://pbr-book.org/4ed/Introduction/Photorealistic_Rendering_and_the_Ray-Tracing_Algorithm)
+- [Ray Tracing in One Weekend(좌표의 약속)](https://raytracing.github.io/books/RayTracingInOneWeekend.html)

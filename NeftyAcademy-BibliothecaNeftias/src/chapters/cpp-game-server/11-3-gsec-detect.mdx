@@ -1,0 +1,119 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '규칙 안의 속임 찾기: 서버가 본 행동의 숫자, 너무 고르거나 빠르거나 잘 맞는 것, 틀리게 잡는 값';
+export const terms = ['RequestPlayerGameBan'];
+
+서버가 판정하는 구조도 막지 못하는 속임이 있습니다. 조준을 대신해 주는 프로그램은 서버가 받아 주는 입력만 보냅니다. 사람보다 빠르고 정확하게 보낼 뿐입니다. 밤새 같은 자리에서 재료를 캐는 봇도 규칙을 하나도 어기지 않습니다. 이런 것은 막을 수 없고 찾아야 합니다. 서버가 가진 재료는 그 계정이 한 일의 기록입니다. 사람은 들쭉날쭉하고, 느리고, 자주 틀립니다. 그렇지 않은 기록이 의심의 출발점입니다.
+
+```cpp
+// 서버가 본 행동의 숫자로 사람답지 않은 것을 찾는다: 빠름, 고름, 잘 맞음
+#include <algorithm>
+#include <cmath>
+#include <print>
+#include <random>
+#include <string>
+#include <vector>
+
+struct Stats { double mean, deviation; };
+Stats summarize(const std::vector<double>& v) {
+    double sum = 0, squares = 0;
+    for (double x : v) sum += x;
+    double mean = sum / double(v.size());
+    for (double x : v) squares += (x - mean) * (x - mean);
+    return {mean, std::sqrt(squares / double(v.size()))};
+}
+struct Player {
+    std::string name;
+    std::vector<double> gaps_ms;     // 행동과 행동 사이의 시간
+    std::vector<double> reaction_ms; // 적이 보인 때부터 쏠 때까지
+    int shots = 0, hits = 0;
+};
+Player make(const std::string& name, unsigned seed, double gap, double gap_spread,
+            double reaction, double reaction_spread, int accuracy_percent) {
+    std::mt19937 rng(seed);
+    auto spread = [&](double width) {            // -width에서 +width 사이
+        return (double(rng() % 2001) / 1000 - 1) * width;
+    };
+    Player p{name, {}, {}};
+    for (int i = 0; i < 400; ++i) {
+        p.gaps_ms.push_back(gap + spread(gap_spread));
+        p.reaction_ms.push_back(reaction + spread(reaction_spread));
+        ++p.shots;
+        p.hits += int(rng() % 100) < accuracy_percent;
+    }
+    return p;
+}
+
+int main() {
+    std::vector<Player> players = {
+        make("가람", 1, 900, 600, 320, 120, 31),
+        make("나래", 2, 700, 500, 280, 100, 38),
+        make("다온", 3, 1100, 700, 350, 140, 27),
+        make("라온", 4, 800, 500, 300, 110, 34),
+        make("채집 봇", 5, 500, 2, 300, 100, 30),   // 늘 0.5초마다 같은 일을 한다
+        make("조준 보조", 6, 850, 550, 95, 15, 81), // 사람보다 빨리, 훨씬 잘 맞힌다
+    };
+    std::vector<double> accuracy;
+    for (const Player& p : players) accuracy.push_back(100.0 * p.hits / p.shots);
+    std::ranges::sort(accuracy);
+    double typical = accuracy[accuracy.size() / 2];  // 몇 명이 튀어도 덜 흔들린다
+
+    std::println("{:<12}{:>9}{:>9}{:>8}  의심", "", "간격 편차", "반응", "명중");
+    for (const Player& p : players) {
+        Stats gaps = summarize(p.gaps_ms), reaction = summarize(p.reaction_ms);
+        double hit = 100.0 * p.hits / p.shots;
+        std::string flags;
+        if (gaps.deviation < gaps.mean * 0.05) flags += " 너무 고름";
+        if (reaction.mean < 150) flags += " 너무 빠름";
+        if (hit > typical * 2) flags += " 너무 잘 맞음";
+        std::println("{:<12}{:>7.0f}ms{:>7.0f}ms{:>7.0f}% {}", p.name,
+                     gaps.deviation, reaction.mean, hit,
+                     flags.empty() ? " -" : flags);
+    }
+}
+```
+
+```text
+            간격 편차     반응    명중  의심
+가람            344ms    322ms     30%  -
+나래            285ms    279ms     36%  -
+다온            389ms    354ms     24%  -
+라온            291ms    300ms     33%  -
+채집 봇           1ms    296ms     31%  너무 고름
+조준 보조       338ms     95ms     79%  너무 빠름 너무 잘 맞음
+```
+
+- **너무 고른 것**: 사람이 같은 일을 되풀이할 때 그 간격은 수백 밀리초씩 흔들립니다. 네 사람의 편차는 285ms에서 389ms입니다. 봇은 1ms입니다. 평균은 사람과 다르지 않지만 흔들림이 없습니다
+- **너무 빠른 것**: 적이 보인 때부터 쏘기까지 네 사람은 평균 279ms에서 354ms가 걸렸습니다. 조준을 돕는 프로그램을 쓴 계정은 95ms입니다. 사람의 눈과 손이 낼 수 있는 속도에는 바닥이 있습니다
+- **너무 잘 맞는 것**: 명중률이 다른 사람들의 가운데 값의 두 배를 넘었습니다. 견주는 기준으로 평균이 아니라 가운데 값을 쓴 것은, 속이는 계정이 섞여 있어도 기준이 끌려가지 않게 하려는 것입니다
+- **숫자 하나로는 판단하지 않는다**: 봇은 반응과 명중이 평범하고, 조준을 돕는 계정은 간격이 평범합니다. 속임마다 드러나는 숫자가 다릅니다. 그리고 숫자 하나가 튄 사람은 그저 아주 잘하는 사람일 수 있습니다
+
+## 실제 서비스
+
+- **찾는 것은 게임이 하고 막는 것은 플랫폼이 돕는다**: Steam의 문서는 개발자가 스스로 속임을 찾아 신고 API로 알리게 합니다. `RequestPlayerGameBan`으로 계정이 그 게임을 하지 못하게 기간을 정해 막을 수 있습니다
+- **막힌 계정은 표를 낼 때 걸린다**: 막힌 계정이 서버에 들어오려 하면, 서버가 세션 표를 확인할 때 돌아오는 답에 막혔다는 것이 실려 옵니다. 문서는 그 답을 받으면 서버가 그 플레이어를 내보내야 한다고 적습니다([「인증」](#/read/cpp-game-server/sess-auth))
+- **따라가는 벌**: 같은 문서에 따르면 막힘은 계정의 공개 프로필에 보이고, 가족 공유로 빌려 한 것이면 게임의 주인에게도 적용됩니다
+- **서버가 있는 게임의 것**: 막는 일은 게임 서버가 집행하므로 여럿이 하는 게임에서만 뜻이 있다고 적습니다
+
+## 정할 것
+
+- **틀리게 잡는 값**: 정직한 사람을 막는 것은 속이는 사람을 놓치는 것보다 나쁩니다. 문턱을 정할 때 "이 문턱에서 정직한 사람이 몇 명 걸리는가"를 지난 기록으로 먼저 셉니다. 백만 명이 하는 게임에서 만에 하나는 백 명입니다
+- **자동으로 어디까지 하나**: 숫자가 튄 계정을 바로 막지 않고 사람이 볼 줄에 올립니다. 확실한 것만 자동으로 막습니다. 그 사이에는 순위에서 빼거나 같은 의심을 받는 계정끼리 묶는 가벼운 조치가 있습니다([「라이브 운영 도구」](#/read/cpp-game-server/gops-tools))
+- **바로 막지 않는다**: 걸리자마자 막으면 무엇에 걸렸는지를 알려 주는 셈입니다. 모아 두었다가 한꺼번에 막으면 어느 행동이 들켰는지 가리기 어렵습니다
+- **무엇을 적어 두나**: 판정에 쓴 입력과 결과를 얼마 동안 남깁니다. 신고가 들어온 판을 서버에서 다시 돌려 볼 수 있으면 사람이 눈으로 확인할 수 있습니다([「락스텝과 롤백」](#/read/cpp-game-server/sim-lockstep), [「게임 로그」](#/read/cpp-game-server/pers-logs))
+- **경제 쪽의 신호**: 봇과 작업장은 전투보다 재화에서 드러납니다. 버는 속도, 한 방향으로만 가는 거래, 여러 계정이 한 계정으로 모으는 흐름을 장부에서 봅니다
+- **플레이어의 신고**: 신고는 가장 싼 감지기이고 가장 시끄럽습니다. 진 사람은 이긴 사람을 신고합니다. 신고를 판정으로 쓰지 않고 사람이 볼 차례를 정하는 데 씁니다
+
+<Note>
+찾는 규칙은 지난 기록에 돌려 보고 넣습니다. 이미 확인된 속임 계정을 얼마나 잡는지와, 오래 해 온 정직한 계정을 얼마나 잡는지를 함께 봅니다. 규칙을 넣은 뒤에도 처음에는 막지 않고 표시만 하게 두어 실제로 누가 걸리는지를 봅니다. 가장 잘하는 플레이어들이 걸린다면 그 문턱은 실력을 재고 있는 것입니다.
+</Note>
+
+## 정리
+
+- 규칙 안의 입력만 보내는 속임은 구조로 막지 못한다. 서버가 본 행동의 기록에서 사람답지 않은 것을 찾는다
+- 사람은 들쭉날쭉하고 느리고 틀린다. 간격의 흔들림, 반응 시간, 명중률을 다른 사람들과 견준다
+- 숫자 하나로 막지 않는다. 틀리게 잡는 수를 먼저 세고, 의심은 사람이 볼 줄에 올리며, 막는 것은 모아서 한다
+
+## 참고 문서
+
+- [Steamworks: Anti-cheat and Game Bans(게임이 찾고 신고하기, 기간을 정한 막기, 표를 확인할 때 돌아오는 답)](https://partner.steamgames.com/doc/features/anticheat/vac_integration)

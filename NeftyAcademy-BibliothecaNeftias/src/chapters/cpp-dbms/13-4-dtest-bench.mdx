@@ -1,0 +1,133 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'DBMS 벤치마크: 데이터가 메모리를 넘는 순간의 절벽, 평균과 가운데 값의 다른 그림, 데우기';
+export const terms = [];
+
+"초당 몇 건"이라는 수는 그것만으로는 아무것도 말해 주지 않습니다. 같은 엔진과 같은 질의라도 데이터의 크기, 메모리의 크기, 접근이 얼마나 치우쳤는지에 따라 열 배씩 달라집니다. 벤치마크는 수를 얻는 일이 아니라, 무엇을 고정하고 무엇을 바꿨는지를 밝히는 일입니다. 데이터의 크기만 바꿔 가며 그것을 봅니다.
+
+```cpp
+// 벤치마크: 같은 엔진, 같은 질의인데 데이터의 크기만 바꿔도 결과가 딴판이 된다.
+// 시간 대신 흉내 낸 값(메모리에 있으면 1, 디스크에서 읽으면 100)으로 잰다.
+#include <algorithm>
+#include <print>
+#include <random>
+#include <unordered_map>
+#include <vector>
+
+struct Pool {                                    // 시곗바늘 방식의 작은 버퍼 풀
+    struct Slot { int page = -1; bool ref = false; };
+    std::vector<Slot> slots;
+    std::unordered_map<int, std::size_t> where;
+    std::size_t hand = 0;
+    explicit Pool(std::size_t frames) : slots(frames) {}
+
+    int access(int page) {                       // 든 값을 돌려준다
+        if (auto it = where.find(page); it != where.end()) {
+            slots[it->second].ref = true;
+            return 1;
+        }
+        while (slots[hand].ref) {
+            slots[hand].ref = false;
+            hand = (hand + 1) % slots.size();
+        }
+        if (slots[hand].page >= 0) where.erase(slots[hand].page);
+        slots[hand] = {page, false};
+        where[page] = hand;
+        hand = (hand + 1) % slots.size();
+        return 100;
+    }
+};
+
+struct Stats { double mean; int p50, p99; double hit; };
+
+Stats measure(std::vector<int> costs) {
+    std::ranges::sort(costs);
+    double sum = 0, hits = 0;
+    for (int c : costs) {
+        sum += c;
+        hits += c == 1;
+    }
+    double n = double(costs.size());
+    return {sum / n, costs[costs.size() / 2], costs[costs.size() * 99 / 100],
+            100 * hits / n};
+}
+
+int main() {
+    constexpr std::size_t kFrames = 1000;
+    constexpr int kWarmup = 20'000, kMeasured = 200'000;
+    std::println("버퍼 풀 {}칸. 조회 한 번의 값: 메모리 1, 디스크 100", kFrames);
+    std::println("  {:>10} {:>6} {:>6} {:>6} {:>5} {:>8}", "데이터", "적중", "평균",
+                 "가운데", "99%", "처리량");
+    for (int scale : {1, 2, 4, 8}) {
+        int pages = scale * 500;                 // 눈금 하나가 500페이지
+        Pool pool(kFrames);
+        std::mt19937 rng(7);
+        auto next_page = [&] {                   // 접근의 80%가 20%의 페이지로
+            bool hot = rng() % 100 < 80;
+            unsigned range = unsigned(hot ? pages / 5 : pages);
+            return int(rng() % range);
+        };
+        std::vector<int> cold, warm;
+        for (int i = 0; i < kWarmup; ++i)
+            cold.push_back(pool.access(next_page()));
+        for (int i = 0; i < kMeasured; ++i)
+            warm.push_back(pool.access(next_page()));
+        Stats s = measure(warm);
+        std::println("  {:>4}페이지 {:>5.1f}% {:>6.2f} {:>6} {:>5} {:>8.0f}", pages,
+                     s.hit, s.mean, s.p50, s.p99, 1'000'000 / s.mean);
+        if (scale == 1)
+            std::println("    (데우기 전의 처음 {}번만 재면 평균 {:.2f})", kWarmup,
+                         measure(cold).mean);
+    }
+}
+```
+
+```text
+버퍼 풀 1000칸. 조회 한 번의 값: 메모리 1, 디스크 100
+      데이터   적중   평균 가운데   99%   처리량
+   500페이지 100.0%   1.00      1     1  1000000
+    (데우기 전의 처음 20000번만 재면 평균 3.48)
+  1000페이지 100.0%   1.00      1     1   996056
+  2000페이지  89.9%  10.98      1   100    91073
+  4000페이지  77.9%  22.91      1   100    43644
+```
+
+- **데이터가 메모리에 들어가면**: 1000페이지까지는 모든 조회가 메모리에서 끝나고 처리량이 100만입니다
+- **넘는 순간 절벽이 온다**: 데이터를 두 배로 하자 처리량이 9만으로 떨어졌습니다. 열 번에 한 번만 디스크에 가도, 그 한 번이 백 배 비싸기 때문입니다
+- **가운데 값은 아무 일도 없다고 한다**: 네 줄 모두 가운데 값은 1입니다. 평균은 11과 23으로 뛰었고, 99%의 자리는 100입니다. 어느 수를 보느냐에 따라 그림이 다릅니다
+- **데우기 전의 수는 다른 것을 잰 것이다**: 풀이 비어 있는 처음 2만 번만 재면 평균이 3.48입니다. 데워진 뒤의 1.00과 섞으면 어느 쪽도 아닌 수가 나옵니다
+- **씨앗을 고정한다**: 난수의 씨앗이 같으므로 몇 번을 돌려도 같은 표가 나옵니다. 고친 뒤에 달라졌다면 고친 것 때문입니다
+- **시간이 아니라 일의 양을 쟀다**: 이 표의 수는 흉내 낸 값입니다. 실제 시간은 기계마다 흔들리지만, 디스크에 몇 번 갔는지는 흔들리지 않습니다
+
+## 실제 DBMS에서는
+
+- **pgbench가 하는 일**: 같은 SQL 명령들의 줄을 되풀이해 돌리고, 여러 세션에서 함께 돌릴 수도 있으며, 초당 트랜잭션의 평균을 냅니다
+- **기본 시험**: 문서는 기본 대본이 TPC-B를 느슨하게 본뜬 것이고 TPC-B 그 자체는 아니라고 적습니다. 트랜잭션 하나가 읽기와 고치기와 넣기를 섞은 다섯 명령입니다
+- **데이터의 크기**: 눈금 1에서 계좌의 표가 10만 행이고, 눈금을 올리면 그 배수로 늡니다
+- **눈금과 클라이언트의 수**: 문서는 눈금을 클라이언트의 수 이상으로 두라고 권합니다. 그러지 않으면 몇 안 되는 행을 서로 고치려는 다툼만 재게 됩니다
+- **짧은 결과를 믿지 않는다**: 몇 초 돌린 결과는 믿지 말고, 적어도 몇 분을 돌리고 여러 번 돌려 같은 수가 나오는지 보라고 적습니다
+- **시간이 지나면 달라진다**: 처음 채운 뒤로 얼마나 지났는지에 따라 결과가 달라집니다. 죽은 행이 쌓이고, 저절로 도는 청소가 끼어들기 때문입니다
+- **재는 쪽이 병목일 수 있다**: 클라이언트가 많으면 재는 프로그램이 먼저 막힙니다. 다른 기계에서 돌리라고 권합니다
+
+## 정할 것
+
+- **무엇을 고정했는지를 수와 함께 적는다**: 데이터의 크기를 메모리에 견준 비, 읽기와 쓰기의 비, 접근의 치우침, 클라이언트의 수입니다. 이것 없이 적힌 처리량은 견줄 수 없습니다
+- **지속성의 설정을 밝힌다**: 커밋할 때 동기화를 하지 않는 설정에서 잰 수는 다른 약속을 잰 것입니다([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal))
+- **꼬리를 본다**: 평균과 함께 99%의 자리를 냅니다. 가끔 디스크에 가는 조회, 체크포인트에 걸린 커밋이 거기에 있습니다([「체크포인트」](#/read/cpp-dbms/rec-checkpoint))
+- **요청을 보내는 방식**: 답을 받아야 다음을 보내는 방식은 서버가 느려지면 덜 보내게 되어 꼬리를 감춥니다([「부하 시험」](#/read/cpp-service-server/sperf-load))
+- **고칠 때마다 지켜볼 수**: 시간은 흔들리므로, 고칠 때마다 저절로 견주는 것은 읽은 페이지의 수 같은 일의 양으로 합니다([「재기」](#/read/sqlite/tn-measure))
+- **작은 조각을 잴 때**: 연산자 하나나 노드 안의 탐색을 재는 것은 다른 도구의 일입니다([「벤치마크와 프로파일러」](#/read/cpp-advanced/perf-measure))
+
+<Note>
+벤치마크의 틀은 답을 아는 것으로 시험합니다. 위 예제에서 데이터가 풀보다 작으면 적중이 100%여야 하고, 풀을 두 배로 하면 절벽이 그만큼 뒤로 밀려야 합니다. 그렇게 나오지 않으면 틀이 재는 것이 생각과 다른 것입니다. 그리고 같은 설정으로 두 번 돌려 수가 얼마나 흔들리는지를 먼저 봅니다. 그 흔들림보다 작은 차이는 차이가 아닙니다.
+</Note>
+
+## 정리
+
+- 처리량 하나로는 말해 주는 것이 없다. 데이터가 메모리에 들어가는지에 따라 같은 엔진의 수가 열 배씩 달라진다
+- 평균, 가운데 값, 꼬리는 서로 다른 그림을 그린다. 데우기 전의 수는 따로 다룬다
+- 무엇을 고정했는지를 수와 함께 적는다. 고칠 때마다 견주는 것은 시간이 아니라 일의 양으로 한다
+
+## 참고 문서
+
+- [PostgreSQL 문서: pgbench(하는 일, 기본 시험, 눈금, 좋은 습관)](https://www.postgresql.org/docs/current/pgbench.html)

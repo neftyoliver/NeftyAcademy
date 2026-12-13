@@ -1,0 +1,125 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '고정 간격의 틱: 걸음의 길이를 고정하는 까닭, 밀린 시간 쌓아 갚기, 시계에서 밀리지 않는 루프';
+export const terms = [];
+
+서버의 한가운데에는 루프 하나가 있습니다. 입력을 모으고, 세계를 한 걸음 나아가게 하고, 결과를 보냅니다. 이 루프에서 정할 것은 둘입니다. 한 걸음의 길이를 무엇으로 할 것인가, 그리고 다음 걸음을 언제 뗄 것인가. 지난번 걸음 뒤로 흐른 시간만큼 나아가게 하는 것이 자연스러워 보이지만, 그렇게 하면 같은 입력에서 다른 결과가 나옵니다.
+
+```cpp
+// 고정 간격의 틱: 프레임의 박자가 달라도 같은 결과가 나오고, 시계에서 밀리지 않는다
+#include <algorithm>
+#include <print>
+#include <vector>
+
+struct Ball { double y = 10, v = 0; };           // 10m에서 떨어져 바닥에서 튀는 공
+void step(Ball& b, double dt) {
+    b.v -= 9.8 * dt;
+    b.y += b.v * dt;
+    if (b.y < 0) b.y = -b.y, b.v = -b.v * 0.8;
+}
+// 프레임 길이(마이크로초)의 줄. 둘 다 합이 2초다
+std::vector<int> frames(bool bumpy) {
+    std::vector<int> out;
+    for (int total = 0, i = 0; total < 2'000'000; ++i) {
+        int us = !bumpy ? 16'000 : i % 10 == 9 ? 70'000 : 10'000;
+        us = std::min(us, 2'000'000 - total);
+        out.push_back(us), total += us;
+    }
+    return out;
+}
+double variable(const std::vector<int>& f) {     // 프레임 길이만큼 한 걸음
+    Ball b;
+    for (int us : f) step(b, us / 1e6);
+    return b.y;
+}
+struct Fixed { double y; int ticks, most; };
+Fixed fixed(const std::vector<int>& f, int tick_us) {
+    Ball b;
+    int owed = 0, ticks = 0, most = 0;           // owed: 아직 계산하지 않은 시간
+    for (int us : f) {
+        owed += us;
+        int here = 0;
+        for (; owed >= tick_us; owed -= tick_us, ++here) step(b, tick_us / 1e6);
+        ticks += here, most = std::max(most, here);
+    }
+    return {b.y, ticks, most};
+}
+
+// 서버의 루프를 가짜 시계로 돌린다. 틱의 일은 3ms, 500번째 틱만 90ms가 걸린다
+struct Loop { int ticks = 0; long clock_ms = 0, late_ms = 0; };
+Loop run(bool absolute, int max_catch_up) {
+    Loop loop;
+    long next = 20;                              // 다음 틱이 시작돼야 하는 때
+    while (loop.clock_ms < 20'000) {
+        loop.clock_ms += loop.ticks == 500 ? 90 : 3;
+        ++loop.ticks;
+        if (!absolute) { loop.clock_ms += 20; continue; }   // "20ms 잔다"
+        long behind = loop.clock_ms - next;
+        loop.late_ms = std::max(loop.late_ms, behind);
+        if (behind > 20L * max_catch_up) next = loop.clock_ms;  // 너무 밀리면 포기
+        else if (behind < 0) loop.clock_ms = next;              // 그때까지 잔다
+        next += 20;
+    }
+    return loop;
+}
+
+int main() {
+    std::println("프레임 길이만큼 계산: 고른 박자 y={:.4f}, 들쭉날쭉 y={:.4f}",
+                 variable(frames(false)), variable(frames(true)));
+    Fixed a = fixed(frames(false), 20'000), b = fixed(frames(true), 20'000);
+    std::println("20ms 틱으로 계산:    고른 박자 y={:.4f}, 들쭉날쭉 y={:.4f}", a.y,
+                 b.y);
+    std::println("  틱은 둘 다 {}번, 한 프레임에 많게는 {}번과 {}번", a.ticks,
+                 a.most, b.most);
+
+    Loop naive = run(false, 0), steady = run(true, 5);
+    std::println("일하고 20ms 자는 루프: 20초 동안 {}틱", naive.ticks);
+    std::println("다음 때를 정해 두는 루프: 20초 동안 {}틱, 가장 늦은 시작 {}ms",
+                 steady.ticks, steady.late_ms);
+}
+```
+
+```text
+프레임 길이만큼 계산: 고른 박자 y=4.8074, 들쭉날쭉 y=5.1128
+20ms 틱으로 계산:    고른 박자 y=4.7713, 들쭉날쭉 y=4.7713
+  틱은 둘 다 100번, 한 프레임에 많게는 1번과 4번
+일하고 20ms 자는 루프: 20초 동안 866틱
+다음 때를 정해 두는 루프: 20초 동안 1000틱, 가장 늦은 시작 70ms
+```
+
+- **걸음의 길이가 달라지면 결과가 달라진다**: 같은 2초를 고른 박자로 나눈 것과 들쭉날쭉하게 나눈 것이 공의 높이를 4.81m와 5.11m로 다르게 냈습니다. 걸음이 길면 계산의 오차가 다르게 쌓이기 때문입니다. 서버와 클라이언트가, 또는 같은 서버의 오늘과 내일이 다른 답을 냅니다
+- **걸음을 고정하면 같아진다**: 20ms 걸음으로만 계산하자 두 경우 모두 4.7713m입니다. 프레임의 길이는 걸음의 수만 정하고 걸음의 길이는 건드리지 않습니다
+- **밀린 시간은 쌓았다가 갚는다**: 70ms짜리 프레임에서는 걸음을 한꺼번에 여럿 뗍니다. 20ms에 못 미쳐 남은 시간은 버리지 않고 다음으로 넘깁니다. 그래서 틱의 수가 양쪽 모두 정확히 100입니다
+- **일하고 자는 루프는 느려진다**: 틱의 일에 3ms가 걸리는데 그 뒤에 20ms를 자면 한 바퀴가 23ms입니다. 20초 동안 1000틱이어야 할 것이 866틱만 돌았습니다. 세계의 시간이 13% 느리게 흐른 것입니다
+- **다음 때를 정해 두면 밀리지 않는다**: 다음 틱이 시작될 시각을 20ms씩 더해 가고 그때까지만 잡니다. 90ms가 걸린 틱 뒤에는 자지 않고 이어 돌아 따라잡았고, 20초에 정확히 1000틱입니다
+
+## 문서가 말하는 것
+
+- **걸음이 변할 때 생기는 일**: Glenn Fiedler의 글은 걸음이 크거나 고르지 않으면 용수철이 터지고 빠른 물체가 벽을 뚫는다고 적습니다. 모든 길이의 걸음을 견디는 계산은 없습니다
+- **쌓아 두는 방식**: 같은 글은 흐른 시간을 통에 더하고, 계산이 그것을 고정된 걸음만큼씩 꺼내 쓰게 합니다. 남은 것은 다음으로 넘어갑니다. 예제의 `owed`가 그 통입니다
+- **따라잡다가 더 밀리는 소용돌이**: 걸음 하나를 계산하는 데 그 걸음의 길이보다 오래 걸리면, 따라잡으려고 걸음을 더 떼고 그래서 더 밀립니다. 글은 한 번에 갚는 시간에 한도를 두어 그럴 때에는 게임이 느려지게 하라고 권합니다. 예제의 `max_catch_up`이 그 한도입니다
+- **틱은 게임이 정한 값이다**: Valve의 개발자 위키는 Source 엔진의 게임들이 정해진 틱으로 돌고, 틱을 바꾸면 게임이 설계한 대로 돌지 않을 수 있어 권하지 않는다고 적습니다
+
+## 정할 것
+
+- **틱 안의 차례**: 받은 입력을 읽고, 세계를 나아가게 하고, 보낼 것을 만들어 보냅니다. 입력을 틱 도중에 읽으면 같은 틱 안에서 사람마다 다른 세계를 보게 됩니다([「틱과 권위」](#/read/cpp-game-server/gs-authority))
+- **넘쳤을 때**: 틱의 일이 간격을 넘으면 쉬지 않고 따라잡습니다. 계속 넘치면 틱을 건너뛰거나 세계를 느리게 돌립니다. 어느 쪽이든 넘친 횟수를 세어 밖에 알립니다([「모니터링」](#/read/cpp-game-server/gops-monitor))
+- **보내는 박자는 따로**: 60번 계산하고 20번 보낼 수 있습니다. 보내는 일은 계산하는 틱 몇 번에 한 번씩 합니다([「스냅샷과 델타」](#/read/cpp-game-server/sim-snapshot))
+- **시간은 틱 번호로 센다**: 세계 안의 시간을 실수의 초로 더해 가면 오래 켜 둔 서버에서 정밀도가 떨어집니다. 틱의 번호를 정수로 세고 필요할 때 초로 바꿉니다
+- **자는 것의 정밀도**: 운영체제는 말한 시각보다 조금 늦게 깨웁니다. 다음 때를 지금이 아니라 앞의 예정에서 더해 가면 그 늦음이 쌓이지 않습니다
+- **스레드를 어떻게 나누나**: 틱과 소켓을 한 스레드에 둘 수도 있고 나눌 수도 있습니다([「단일 스레드 루프」](#/read/cpp-game-server/gconc-single))
+
+<Note>
+틱 루프는 시계를 밖에서 넣어 시험합니다. 이 예제의 `run`은 진짜 시계를 쓰지 않으므로 20초짜리 시험이 바로 끝나고, 500번째 틱이 느려지는 경우를 매번 똑같이 만들 수 있습니다. 운영 중에는 틱마다 걸린 시간을 구간별로 세어 둡니다. 평균은 멀쩡한데 가끔 한 틱이 길어지는 것이 플레이어가 느끼는 끊김이고, 그것은 가장 길었던 틱의 숫자에서만 보입니다.
+</Note>
+
+## 정리
+
+- 세계는 고정된 길이의 걸음으로만 나아가게 한다. 걸음의 길이가 변하면 같은 입력에서 다른 결과가 나온다
+- 흐른 시간은 쌓아 두었다가 걸음만큼씩 갚는다. 갚는 양에는 한도를 두어 따라잡다가 더 밀리지 않게 한다
+- 루프는 다음 틱이 시작될 시각을 정해 두고 그때까지만 쉰다. 일하고 정해진 시간을 자는 루프는 느려진다
+
+## 참고 문서
+
+- [Gaffer On Games: Fix Your Timestep!(걸음이 변할 때의 문제, 쌓아 두는 방식, 소용돌이와 한도)](https://gafferongames.com/post/fix_your_timestep/)
+- [Valve Developer Community: Source Multiplayer Networking(정해진 틱으로 도는 서버)](https://developer.valvesoftware.com/wiki/Source_Multiplayer_Networking)

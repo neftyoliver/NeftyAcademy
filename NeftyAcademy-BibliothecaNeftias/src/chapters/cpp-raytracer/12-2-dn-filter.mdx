@@ -1,0 +1,160 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '보조 버퍼와 필터: 이웃 픽셀과 섞어 잡음 줄이기, 법선과 바탕색을 길잡이로, 바탕색을 떼고 흐리기';
+export const terms = [];
+
+표본을 네 배로 늘려야 잡음이 절반이 됩니다. 어느 지점부터는 더 쏘는 것보다 이웃 픽셀의 값을 빌려 오는 쪽이 쌉니다. 그냥 섞으면 가장자리와 무늬가 뭉개집니다. 렌더러는 그림 말고도 아는 것이 있습니다. 픽셀마다 보이는 면의 법선과 바탕색은 잡음 없이 얻을 수 있습니다. 이것을 길잡이로 삼아 섞어도 되는 이웃만 섞습니다.
+
+```cpp
+// 보조 버퍼와 필터: 잡음이 낀 그림을 이웃 픽셀과 섞어 고르게 한다. 그냥 섞으면
+// 가장자리와 무늬가 뭉개진다. 잡음 없이 얻을 수 있는 법선과 바탕색을 길잡이로 쓴다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+
+const int kWidth = 48, kHeight = 12;
+using Buffer = std::vector<double>;
+std::size_t at(int x, int y) { return std::size_t(y * kWidth + x); }
+
+// 장면: 왼쪽은 민무늬 벽, 오른쪽은 바둑무늬 바닥. 가운데에서 법선이 바뀐다
+double albedo(int x, int y) {
+    return x < 24 ? 0.7 : ((x / 3 + y / 3) % 2 ? 0.8 : 0.3);
+}
+double normal(int x) { return x < 24 ? 0 : 1; }          // 벽이면 0, 바닥이면 1
+double light(int x, int y) {                     // 면이 받는 빛. 매끄럽게 변한다
+    return x < 24 ? 0.4 + 0.02 * x : 1.0 - 0.02 * (x - 24) + 0.01 * y;
+}
+
+// mode 0: 거리만 본다. 1: 법선이 다르면 섞지 않는다. 2: 거기에 바탕색까지 본다
+Buffer blur(const Buffer& in, int mode) {
+    Buffer out(in.size());
+    for (int y = 0; y < kHeight; ++y)
+        for (int x = 0; x < kWidth; ++x) {
+            double sum = 0, weights = 0;
+            for (int dy = -3; dy <= 3; ++dy)
+                for (int dx = -3; dx <= 3; ++dx) {
+                    int nx = x + dx, ny = y + dy;
+                    if (nx < 0 || nx >= kWidth || ny < 0 || ny >= kHeight) continue;
+                    double w = std::exp(-(dx * dx + dy * dy) / 8.0);
+                    if (mode >= 1 && normal(nx) != normal(x)) w = 0;
+                    if (mode >= 2) {
+                        double d = albedo(nx, ny) - albedo(x, y);
+                        w *= std::exp(-d * d / 0.005);
+                    }
+                    sum += w * in[at(nx, ny)], weights += w;
+                }
+            out[at(x, y)] = sum / weights;
+        }
+    return out;
+}
+
+double rmse(const Buffer& a, const Buffer& b) {
+    double sum = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) sum += (a[i] - b[i]) * (a[i] - b[i]);
+    return std::sqrt(sum / double(a.size()));
+}
+void show(const char* name, const Buffer& image, const Buffer& truth) {
+    std::string row;
+    for (int x = 0; x < kWidth; ++x)
+        row += ".:-=+*#%@"[std::clamp(int(image[at(x, 4)] * 9), 0, 8)];
+    std::println("{}  {}  {:.4f}", row, name, rmse(image, truth));
+}
+
+int main() {
+    Rng rng(43);
+    Buffer truth(std::size_t(kWidth * kHeight)), noisy = truth, lit = truth;
+    for (int y = 0; y < kHeight; ++y)
+        for (int x = 0; x < kWidth; ++x) {
+            truth[at(x, y)] = albedo(x, y) * light(x, y);
+            // 표본 몇 개로 어림한 받는 빛: 답의 둘레에서 흔들린다
+            double estimate = light(x, y) * (0.4 + 1.2 * rng.uniform());
+            noisy[at(x, y)] = albedo(x, y) * estimate;
+            lit[at(x, y)] = estimate;            // 바탕색을 곱하기 전의 값
+        }
+    std::println("(가운데 줄의 밝기)  (이름)  (그림 전체가 답에서 벗어난 정도)");
+    show("답", truth, truth);
+    show("잡음 낀 그림", noisy, truth);
+    show("그냥 흐리기", blur(noisy, 0), truth);
+    show("법선을 보고", blur(noisy, 1), truth);
+    show("법선과 바탕색을 보고", blur(noisy, 2), truth);
+
+    // 바탕색을 떼고 받는 빛만 흐린 뒤 바탕색을 다시 곱한다
+    Buffer split = blur(lit, 1);
+    for (int y = 0; y < kHeight; ++y)
+        for (int x = 0; x < kWidth; ++x) split[at(x, y)] *= albedo(x, y);
+    show("바탕색을 떼고 흐리기", split, truth);
+}
+```
+
+```text
+(가운데 줄의 밝기)  (이름)  (그림 전체가 답에서 벗어난 정도)
+----========++++++++****%%%---###---***:::+++:::  답  0.0000
+:+==+++=-===+=+***%%##--%*+:-=@*----+%%-=:**+:::  잡음 낀 그림  0.1646
+--=========++++++++++++++++++++++++++++++=====--  그냥 흐리기  0.1446
+--=========+++++++++++++*++++++++++++++++=====--  법선을 보고  0.1445
+--=========+++++++++++++###---###---###--:**+:::  법선과 바탕색을 보고  0.0441
+--=========+++++++++++++###---###---#**---*++:::  바탕색을 떼고 흐리기  0.0317
+```
+
+- **장면**: 왼쪽 절반은 민무늬 벽이고 오른쪽 절반은 바둑무늬 바닥입니다. 면이 받는 빛은 매끄럽게 변합니다. 잡음은 받는 빛의 어림에만 있고, 그림은 거기에 바탕색을 곱한 것입니다
+- **그냥 흐리기**: `blur`의 0번 방식은 둘레 49칸을 거리에 따라 섞습니다. 잡음은 줄지만 바둑무늬가 사라집니다. 답에서 벗어난 정도가 0.1646에서 0.1446으로, 거의 나아지지 않습니다
+- **법선을 보고**: 법선이 다른 이웃은 섞지 않습니다. 벽과 바닥이 서로 번지지 않습니다. 무늬는 여전히 뭉개져서 0.1445입니다
+- **바탕색도 보고**: 바탕색이 다른 이웃의 무게를 크게 줄입니다. 무늬가 살아나고 0.0441이 됩니다
+- **바탕색을 떼고**: 잡음이 있는 것은 받는 빛이고, 받는 빛은 무늬와 상관없이 매끄럽습니다. 바탕색을 곱하기 전의 값을 흐린 뒤 바탕색을 다시 곱합니다. 무늬의 경계를 넘어 섞을 수 있어서 쓸 이웃이 많아지고, 0.0317로 가장 낫습니다
+- **길잡이에는 잡음이 없다**: 법선과 바탕색은 눈에서 쏜 광선이 처음 닿은 자리에서 바로 읽습니다. 되튐의 운에 달려 있지 않습니다
+- **남는 치우침**: 흐리기는 답을 바꿉니다. 그림자의 경계처럼 받는 빛이 실제로 뚝 바뀌는 곳은 길잡이에 드러나지 않아서 뭉개집니다
+
+## 실제 렌더러에서는
+
+- **필름이 내는 보조 버퍼**: 물리 기반 렌더링 책에는 그림과 함께 픽셀마다 처음 보이는 면의 위치, 법선, 바탕색, 텍스처 좌표, 분산을 내는 필름이 있습니다. 잡음 줄이기에 쓸모가 있다고 적습니다
+- **가장자리를 지키는 필터**: 위키백과에 따르면 양방향 필터는 픽셀을 이웃의 무게 평균으로 바꾸되, 거리에 따른 무게에 값의 차이에 따른 무게를 곱합니다. 1998년의 논문에서 나왔습니다. 예제는 값의 차이를 잡음 낀 그림이 아니라 길잡이에서 잽니다
+- **그 필터의 흠**: 같은 글은 매끄러운 기울기가 계단처럼 되는 것과 없던 가장자리가 생기는 것을 이 필터의 흠으로 듭니다
+- **배워서 만든 필터**: 인텔의 오픈 이미지 디노이즈는 광선 추적으로 그린 그림을 위한 잡음 줄이기 필터를 모은 공개 라이브러리이고, 필터의 핵심은 딥러닝입니다. 잡음 낀 그림과 함께 바탕색과 법선 버퍼를 받아 잔 무늬를 더 지킵니다. 픽셀마다 표본 하나인 그림부터 거의 다 된 그림까지를 다루도록 학습했다고 적습니다
+- **움직이는 그림**: 물리 기반 렌더링 책은 화면에 바로 보여 주는 렌더러에서는 잡음 줄이기가 대개 화면에 내는 과정에 들어 있다고 적고, 앞 장면의 자료를 다시 쓰는 기법들을 듭니다
+- **치우친 방법의 자리**: 그 책은 치우친 어림도 쓸모가 있을 수 있다고 적습니다. 잡음 줄이기가 그런 것입니다([「몬테카를로 적분」](#/read/cpp-raytracer/lt-montecarlo))
+
+## 정할 것
+
+- **무엇을 내보낼지**: 그림, 바탕색, 법선, 깊이, 분산을 내보냅니다. 실수 값을 그대로 담는 형식이어야 합니다([「픽셀과 이미지 파일」](#/read/cpp-raytracer/img-file))
+- **거울과 유리**: 거울에 비친 것은 처음 닿은 자리의 법선과 바탕색으로 설명되지 않습니다. 거울을 지나 처음 만난 거친 면의 것을 적을지 정합니다([「거울과 유리」](#/read/cpp-raytracer/mat-specular))
+- **차례**: 잡음 줄이기는 빛의 양 그대로에서 하고, 눌러 넣기와 굽힘은 그 뒤에 합니다([「선형 색, 감마, 톤 매핑」](#/read/cpp-raytracer/img-color))
+- **세기**: 분산이 큰 픽셀일수록 넓게 섞습니다([「분산과 수렴」](#/read/cpp-raytracer/dn-variance))
+- **기준 그림에는 쓰지 않기**: 다른 그림을 견줄 기준으로 삼을 그림은 필터 없이 표본만으로 만듭니다([「기준 그림과 견주기」](#/read/cpp-raytracer/ptt-reference))
+
+<Note>
+표본을 아주 많이 쓴 그림을 답으로 두고, 필터를 거친 그림이 거기서 벗어난 정도를 잽니다. 잡음이 없는 그림을 넣으면 거의 그대로 나와야 합니다. 무늬가 있는 곳, 면이 꺾이는 곳, 그림자의 경계를 따로 떼어 재면 어디서 뭉개지는지 보입니다. 그림 전체의 평균 밝기가 필터 앞뒤로 같은지도 봅니다.
+</Note>
+
+## 정리
+
+- 이웃 픽셀과 섞으면 잡음이 줄지만 가장자리와 무늬가 뭉개진다
+- 잡음 없이 얻는 법선과 바탕색을 길잡이로 삼아, 같은 면의 같은 무늬인 이웃만 섞는다
+- 바탕색을 떼어 받는 빛만 흐리고 다시 곱하면 무늬를 지키면서 더 많은 이웃을 쓸 수 있다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Film and Imaging(필름이 내는 보조 버퍼)](https://pbr-book.org/4ed/Cameras_and_Film/Film_and_Imaging.html)
+- [위키백과(영어): Bilateral filter(가장자리를 지키는 필터와 그 흠)](https://en.wikipedia.org/wiki/Bilateral_filter)
+- [Intel Open Image Denoise(배워서 만든 필터, 보조 버퍼)](https://www.openimagedenoise.org/)
+- [Physically Based Rendering 4판: Design Alternatives(움직이는 그림의 잡음 줄이기)](https://pbr-book.org/4ed/Retrospective_and_the_Future/Design_Alternatives.html)

@@ -1,0 +1,117 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '만들 것의 범위: 가장 작은 데이터베이스에 모자란 것을 세어 부품의 목록 얻기, 만드는 것과 줄이는 것';
+export const terms = [];
+
+데이터베이스를 직접 만든다면 어디까지 만들지를 먼저 정해야 합니다. 가장 작은 것부터 봅니다. 파일 끝에 한 줄씩 덧붙이고, 찾을 때는 처음부터 읽는 것입니다. 스무 줄이면 되고 실제로 값을 저장하고 찾습니다. 여기에 무엇이 모자란지를 세어 보면 그것이 이 책이 만들 부품의 목록이 됩니다.
+
+```cpp
+// 가장 작은 데이터베이스: 파일 끝에 "키,값" 한 줄을 덧붙이고, 찾을 때는 다 읽는다.
+// 되기는 한다. 무엇이 모자란지를 숫자로 본다.
+#include <optional>
+#include <print>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+struct LogDb {
+    std::string file;                            // 디스크의 파일이라고 치자
+    long lines_read = 0;
+
+    void set(int key, std::string_view value) {
+        file += std::to_string(key) + "," + std::string(value) + "\n";
+    }
+    // 처음부터 끝까지 읽어 마지막으로 나온 값을 돌려준다
+    std::optional<std::string> get(int key) {
+        std::optional<std::string> found;
+        std::string prefix = std::to_string(key) + ",";
+        std::size_t pos = 0;
+        while (pos < file.size()) {
+            std::size_t end = file.find('\n', pos);
+            if (end == std::string::npos) break;     // 쓰다 만 줄은 버린다
+            ++lines_read;
+            std::string_view line(file.data() + pos, end - pos);
+            if (line.starts_with(prefix)) found = line.substr(prefix.size());
+            pos = end + 1;
+        }
+        return found;
+    }
+};
+
+int main() {
+    LogDb db;
+    for (int k = 1; k <= 10'000; ++k) db.set(k, "v1");
+    for (int k = 1; k <= 10'000; k += 2) db.set(k, "v2");    // 절반을 고친다
+
+    std::println("키 10000개, 고친 것 5000개 -> 파일 {}바이트", db.file.size());
+    std::string v = *db.get(7);
+    std::println("키 7의 값: {}, 그것을 찾느라 읽은 줄 {}", v, db.lines_read);
+
+    // 메모리에 "키 -> 파일에서의 자리"를 두면 한 줄만 읽는다
+    std::unordered_map<int, std::size_t> index;
+    long rebuild = 0;
+    for (std::size_t pos = 0; pos < db.file.size();) {
+        std::size_t end = db.file.find('\n', pos);
+        index[std::stoi(db.file.substr(pos))] = pos;
+        ++rebuild;
+        pos = end + 1;
+    }
+    std::size_t at = index[7];
+    std::size_t comma = db.file.find(',', at), end = db.file.find('\n', at);
+    std::println("인덱스로 찾은 키 7의 값: {}, 읽은 줄 1",
+                 db.file.substr(comma + 1, end - comma - 1));
+    std::println("그 인덱스를 다시 만드는 데 읽은 줄 {}", rebuild);
+
+    db.file += "10001,v";                        // 줄을 다 쓰기 전에 전원이 나갔다
+    std::println("쓰다 만 키 10001: {}", db.get(10001) ? "보임" : "안 보임");
+    std::println("살아 있는 값은 10000개인데 파일의 줄은 {}개", rebuild);
+}
+```
+
+```text
+키 10000개, 고친 것 5000개 -> 파일 118339바이트
+키 7의 값: v2, 그것을 찾느라 읽은 줄 15000
+인덱스로 찾은 키 7의 값: v2, 읽은 줄 1
+그 인덱스를 다시 만드는 데 읽은 줄 15000
+쓰다 만 키 10001: 안 보임
+살아 있는 값은 10000개인데 파일의 줄은 15000개
+```
+
+- **찾으려면 다 읽는다**: 키 하나를 찾느라 15000줄을 읽었습니다. 데이터가 늘면 그만큼 느려집니다. 인덱스가 필요합니다
+- **메모리의 인덱스는 반쪽이다**: 키에서 자리로 가는 표를 메모리에 두면 한 줄만 읽습니다. 그러나 프로그램이 뜰 때마다 15000줄을 읽어 다시 만들어야 하고, 키가 메모리보다 많으면 둘 수 없습니다. 디스크에 사는 인덱스가 필요합니다
+- **옛 값이 쌓인다**: 살아 있는 값은 10000개인데 줄은 15000개입니다. 고칠 때마다 파일이 자랍니다. 제자리에서 고치거나, 옛것을 치우는 일이 필요합니다
+- **쓰다 만 줄**: 줄을 다 쓰기 전에 전원이 나간 경우는 그 줄을 버려서 넘겼습니다. 값 둘을 함께 고쳐야 할 때는 이렇게 넘길 수 없습니다. 하나만 된 채로 남으면 안 됩니다
+- **쓰는 이가 하나다**: 둘이 함께 쓰면 줄이 섞입니다. 차례를 세우는 장치가 없습니다
+- **물을 수 있는 것이 하나다**: 키로 값을 찾는 것뿐입니다. 값이 어떤 범위에 드는 것을 모두 달라거나, 둘을 맞대어 달라고 할 수 없습니다
+
+## 실제 DBMS에서는
+
+- **SQLite의 부품**: 구조를 적은 문서는 SQLite를 인터페이스, 토크나이저, 파서, 코드 생성기, 바이트코드 엔진, B-트리, 페이지 캐시, 운영체제 인터페이스로 나눕니다. 위의 모자란 것 하나하나에 부품이 하나씩 맞습니다
+- **표와 인덱스는 B-트리다**: 표와 인덱스가 저마다 따로인 B-트리로, 디스크의 파일 하나에 들어 있습니다
+- **페이지 캐시의 몫**: 고정된 크기의 페이지를 읽고 쓰고 캐시합니다. 기본 크기는 4096바이트입니다. 되돌리기, 원자적 커밋, 파일 잠금도 이 부품이 맡습니다
+- **운영체제는 뒤에 둔다**: 파일을 다루는 일은 VFS라는 추상 객체 뒤에 있고, 유닉스와 윈도우의 구현이 따로 있습니다
+- **토크나이저와 파서**: 토크나이저는 손으로 짰고, 파서는 Lemon이라는 생성기로 만듭니다
+
+## 정할 것
+
+- **만드는 것**: 파일 하나에 저장하고 한 프로세스에서 도는, 행 단위 저장의 DBMS입니다. 고정 크기 페이지, 버퍼 풀, B+트리, SQL의 작은 부분, 잠금에 의한 트랜잭션, 로그에 의한 복구를 만듭니다
+- **줄이는 것**: 타입은 정수와 글자열 정도로 두고, 최적화는 규칙 몇 개와 간단한 비용 셈까지만 합니다. 뷰, 트리거, 권한은 만들지 않습니다
+- **방향만 보는 것**: 열 단위 저장과 여러 대에 걸친 DBMS는 마지막 장에서 무엇이 달라지는지만 봅니다([「열 지향 저장」](#/read/cpp-dbms/bey-columnar), [「분산과 복제」](#/read/cpp-dbms/bey-distributed))
+- **쪽마다의 예제**: 이 책의 예제는 쪽마다 혼자 컴파일됩니다. 부품의 요점만 담은 작은 꼴이고, 실제로 이어 붙일 때 맞춰야 할 것은 쪽마다 "정할 것"에 적습니다
+- **덧붙이기는 버릴 것이 아니다**: 끝에 덧붙이기만 하는 것은 디스크가 가장 잘하는 일입니다. 로그가 그렇게 쓰이고([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal)), 그것을 저장의 중심에 둔 설계도 있습니다([「LSM 트리」](#/read/cpp-dbms/idx-lsm))
+- **먼저 써 본다**: DBMS를 쓰는 쪽의 경험이 있어야 무엇을 만드는지 압니다([「서버 없는 파일 하나」](#/read/sqlite/wy-file), [「트랜잭션과 격리 수준」](#/read/cpp-database/db-transactions))
+- **읽을 코드**: 만든 뒤에는 실제 DBMS의 같은 부품을 읽습니다([「기존 DBMS 코드 읽기」](#/read/cpp-dbms/bey-reading))
+
+<Note>
+만드는 내내 쓸 시험이 둘 있습니다. 하나는 넣은 것을 다시 읽어 같은지 보는 것입니다. 다른 하나는 아무 데서나 프로그램을 죽이고 다시 띄워, 커밋했다고 답한 것은 모두 있고 커밋하지 않은 것은 하나도 없는지 보는 것입니다. 둘째 시험이 DBMS를 파일에 쓰는 다른 프로그램과 가릅니다([「장애 주입」](#/read/cpp-dbms/dtest-fault)).
+</Note>
+
+## 정리
+
+- 덧붙이고 다 읽는 스무 줄짜리도 데이터베이스다. 거기에 모자란 것이 인덱스, 공간의 재사용, 원자성, 동시성, 질의 언어다
+- 이 책은 파일 하나, 프로세스 하나에서 도는 행 저장 DBMS를 만든다. 타입과 최적화는 줄이고, 분산은 방향만 본다
+- 넣은 것이 그대로 읽히는지, 죽였다 띄워도 커밋한 것만 남는지를 처음부터 끝까지 시험한다
+
+## 참고 문서
+
+- [SQLite: Architecture of SQLite(부품의 나뉨과 저마다의 몫)](https://www.sqlite.org/arch.html)

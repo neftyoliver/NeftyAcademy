@@ -1,0 +1,129 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '가까운 것을 빨리 찾기: 모두와 견주는 값, 보는 거리만 한 칸의 격자, 한곳에 몰렸을 때';
+export const terms = [];
+
+서버가 틱마다 되풀이해 묻는 물음이 있습니다. 이 사람 둘레에 누가 있는가. 보낼 대상을 고를 때에도, 맞았는지를 가릴 때에도, 몬스터가 쫓아갈 상대를 찾을 때에도 같은 물음입니다. 모든 사람을 모든 사람과 견주면 답은 나오지만 사람 수의 제곱만큼 일합니다. 세계를 칸으로 나눠 가까운 칸만 보면 일이 사람 수에 가깝게 줄어듭니다. 오천 명으로 세어 봅니다.
+
+```cpp
+// "내 둘레 50m 안에 누가 있나"를 오천 명에게 묻는다: 모두와 견주기, 격자로 좁히기
+#include <algorithm>
+#include <cstdint>
+#include <print>
+#include <random>
+#include <unordered_map>
+#include <vector>
+
+constexpr int kCount = 5'000;
+constexpr int kWorld = 2000, kRadius = 50;       // 2km 사방의 지도, 보는 거리 50m
+struct Vec { int x, y; };                        // 미터 단위의 자리
+bool near(Vec a, Vec b) {
+    int dx = a.x - b.x, dy = a.y - b.y;
+    return dx * dx + dy * dy <= kRadius * kRadius;
+}
+std::vector<Vec> scatter(bool crowded) {         // crowded: 셋에 하나는 마을에
+    std::mt19937 rng(3);
+    auto pick = [&](int span) { return int(rng() % unsigned(span)); };
+    std::vector<Vec> out;
+    for (int i = 0; i < kCount; ++i) {
+        bool town = crowded && i % 3 == 0;
+        if (town) out.push_back({900 + pick(200), 900 + pick(200)});
+        else out.push_back({pick(kWorld), pick(kWorld)});
+    }
+    return out;
+}
+
+struct Tally { long compared = 0, pairs = 0; std::size_t fullest = 0; };
+
+Tally brute(const std::vector<Vec>& p) {
+    Tally t;
+    for (std::size_t a = 0; a < p.size(); ++a)
+        for (std::size_t b = a + 1; b < p.size(); ++b, ++t.compared)
+            t.pairs += near(p[a], p[b]);
+    return t;
+}
+// 격자: 칸의 크기를 보는 거리와 같게 잡으면 내 칸과 둘레의 여덟 칸만 보면 된다
+Tally grid(const std::vector<Vec>& p) {
+    auto key = [](int cx, int cy) { return cx * 1000 + cy; };
+    std::unordered_map<int, std::vector<std::size_t>> cells;
+    for (std::size_t i = 0; i < p.size(); ++i)
+        cells[key(p[i].x / kRadius, p[i].y / kRadius)].push_back(i);
+    Tally t;
+    for (auto& [k, members] : cells)
+        t.fullest = std::max(t.fullest, members.size());
+    for (std::size_t a = 0; a < p.size(); ++a) {
+        int cx = p[a].x / kRadius, cy = p[a].y / kRadius;
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy) {
+                auto it = cells.find(key(cx + dx, cy + dy));
+                if (it == cells.end()) continue;
+                for (std::size_t b : it->second) {
+                    if (b <= a) continue;        // 한 쌍은 한 번만 센다
+                    ++t.compared;
+                    t.pairs += near(p[a], p[b]);
+                }
+            }
+    }
+    return t;
+}
+
+int main() {
+    for (bool crowded : {false, true}) {
+        std::vector<Vec> p = scatter(crowded);
+        Tally b = brute(p), g = grid(p);
+        std::println("{}", crowded ? "셋에 하나가 마을에 모였을 때:"
+                                   : "고르게 흩어졌을 때:");
+        std::println("  모두와 견줌: {:>8}번 견줘 가까운 쌍 {}개", b.compared,
+                     b.pairs);
+        std::println("  격자:        {:>8}번 견줘 가까운 쌍 {}개", g.compared,
+                     g.pairs);
+        std::println("  가장 붐비는 칸에 {}명", g.fullest);
+    }
+}
+```
+
+```text
+고르게 흩어졌을 때:
+  모두와 견줌: 12497500번 견줘 가까운 쌍 23873개
+  격자:           67387번 견줘 가까운 쌍 23873개
+  가장 붐비는 칸에 10명
+셋에 하나가 마을에 모였을 때:
+  모두와 견줌: 12497500번 견줘 가까운 쌍 242506개
+  격자:          610177번 견줘 가까운 쌍 242506개
+  가장 붐비는 칸에 122명
+```
+
+- **모두와 견주면 1250만 번**: 오천 명이면 쌍이 1250만 개입니다. 만 명이면 그 네 배입니다. 틱마다 이 일을 할 수는 없습니다
+- **격자는 6만 7천 번**: 칸의 한 변을 보는 거리와 같은 50m로 잡았습니다. 50m 안에 있는 사람은 내 칸이나 맞닿은 여덟 칸에만 있을 수 있으므로 아홉 칸만 봅니다. 찾은 쌍은 23873개로 똑같습니다
+- **몰리면 격자가 느려진다**: 셋에 하나가 200m 사방의 마을에 모이자 견준 횟수가 61만 번으로 아홉 배가 됐습니다. 가장 붐비는 칸에 122명이 들어 있고, 그 칸 안에서는 다시 모두와 견주게 됩니다. 실제로 가까운 쌍도 열 배로 늘었으므로 일 자체가 는 것이기도 합니다
+- **칸의 크기가 물음의 크기다**: 칸이 보는 거리보다 작으면 더 많은 칸을 봐야 하고, 크면 칸마다 사람이 많아집니다. 가장 자주 묻는 거리에 맞춥니다
+
+## 문서가 말하는 것
+
+- **같은 크기의 칸**: Robert Nystrom의 책은 공간을 같은 크기의 칸으로 나누고 칸마다 그 안의 유닛 목록을 두는 방식을 설명합니다. 공격 거리가 칸보다 작다는 전제에서 같은 칸과 이웃 칸만 견줍니다. 한 쌍을 두 번 세지 않으려고 여덟 이웃 가운데 넷만 봅니다
+- **움직일 때의 일**: 유닛이 칸의 경계를 넘으면 옛 칸의 목록에서 빼고 새 칸의 목록에 넣습니다. 대부분의 틱에는 칸이 바뀌지 않으므로 이 일은 쌉니다
+- **평평한 것과 층이 있는 것**: 같은 책은 격자가 단순하고 고치기 빠르지만 물건이 몰리면 균형을 잃는다고 적습니다. 쿼드트리처럼 붐비는 곳만 더 잘게 나누는 구조는 빈 땅과 몰린 곳을 잘 다루고 그만큼 복잡합니다
+- **물건을 어디에 두나**: 물건을 칸에만 두면 두 모음을 맞출 일이 없고, 따로 목록을 함께 두면 자리에 상관없이 모두를 도는 일이 빠릅니다. 서버는 대개 둘 다 둡니다
+
+## 정할 것
+
+- **격자인가 나무인가**: 사람이 고르게 퍼지는 넓은 지도는 격자로 충분합니다. 마을과 빈 들판이 섞인 세계는 붐비는 곳에서 격자가 느려집니다. 그때에는 나무로 바꾸기 전에 붐비는 곳에 다른 규칙을 주는 것부터 봅니다([「관심 영역」](#/read/cpp-game-server/wld-aoi))
+- **물음의 종류마다 따로**: 보는 거리 50m와 때리는 거리 2m는 물음의 크기가 다릅니다. 격자를 둘 두거나, 큰 물음은 격자로 좁히고 작은 물음은 그 결과에서 고릅니다
+- **움직이지 않는 것**: 벽과 지형은 바뀌지 않으므로 미리 지어 둔 다른 구조에 넣습니다. 움직이는 것만 틱마다 고칩니다
+- **칸을 어떻게 지니나**: 지도가 작으면 칸의 배열을 통째로 잡습니다. 지도가 크고 대부분 비어 있으면 이 예제처럼 사람이 있는 칸만 표에 둡니다
+- **스레드와 칸**: 서로 떨어진 칸들은 서로에게 영향을 주지 않으므로 나눠서 계산할 수 있습니다. 칸은 동시성의 단위이기도 합니다([「잡 시스템」](#/read/cpp-game-server/gconc-jobs))
+- **서버를 나누는 선**: 세계를 서버 여럿이 나눠 맡을 때에도 같은 칸이 경계가 됩니다([「심리스 월드」](#/read/cpp-game-server/wld-seamless))
+
+<Note>
+공간 구조의 시험은 이 예제의 꼴 그대로입니다. 느리지만 틀릴 수 없는 모두와 견주기를 곁에 두고, 무작위로 흩은 자리에서 두 답이 같은지를 봅니다. 경계에 정확히 걸친 자리, 지도의 가장자리, 음수 좌표를 일부러 넣습니다. 운영 중에는 가장 붐비는 칸의 사람 수를 재어 둡니다. 그 숫자가 틱의 길이를 가장 먼저 알려 줍니다.
+</Note>
+
+## 정리
+
+- 모두를 모두와 견주면 사람 수의 제곱만큼 일한다. 세계를 칸으로 나누면 가까운 칸만 보면 된다
+- 칸의 크기는 가장 자주 묻는 거리에 맞춘다. 그러면 내 칸과 맞닿은 칸만 보면 된다
+- 한곳에 몰리면 격자의 이점이 사라진다. 가장 붐비는 칸의 사람 수가 그 신호다
+
+## 참고 문서
+
+- [Game Programming Patterns: Spatial Partition(같은 크기의 칸, 이웃 칸만 견주기, 격자와 나무의 저울질)](https://gameprogrammingpatterns.com/spatial-partition.html)

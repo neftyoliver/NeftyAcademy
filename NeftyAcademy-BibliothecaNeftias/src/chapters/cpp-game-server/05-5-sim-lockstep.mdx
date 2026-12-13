@@ -1,0 +1,131 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '입력만 주고받아 같은 세계를 만들기: 모두의 입력을 기다리는 락스텝, 짐작하고 되감는 롤백, 어긋남 찾기';
+export const terms = [];
+
+상태를 보내지 않는 길이 있습니다. 모든 컴퓨터가 같은 처음 상태에서 같은 입력을 같은 차례로 넣으면 같은 세계가 나옵니다. 그러니 입력만 주고받으면 됩니다. 유닛이 천 개든 만 개든 보내는 양은 사람 수에만 달려 있습니다. 문제는 프레임을 계산하려면 그 프레임의 모든 입력이 있어야 한다는 것입니다. 기다리거나, 짐작하고 나아갔다가 틀리면 되돌아오거나 둘 가운데 하나입니다.
+
+```cpp
+// 입력만 주고받는 두 방식: 모두의 입력을 기다리기, 짐작하고 틀리면 되감기
+#include <map>
+#include <print>
+#include <vector>
+
+constexpr int kFrames = 60, kLag = 3;            // 상대의 입력은 3프레임 늦다
+struct State {
+    int ax = 0, bx = 20, score = 0;
+    bool operator==(const State&) const = default;
+};
+// 결정적인 한 걸음: 같은 상태와 같은 입력이면 어디서든 같은 결과
+State step(State s, int a, int b) {
+    s.ax += a, s.bx += b;
+    if (s.ax == s.bx) ++s.score;                 // 둘이 만나면 점수
+    return s;
+}
+unsigned checksum(const State& s) {
+    return unsigned(s.ax) * 31u * 31u + unsigned(s.bx) * 31u + unsigned(s.score);
+}
+int input_a(int f) { return f / 7 % 2 == 0 ? 1 : 0; }   // 나의 입력
+int input_b(int f) { return f / 5 % 2 == 0 ? -1 : 1; }  // 상대의 입력
+
+struct Outcome { State last; int rollbacks = 0, resimulated = 0; };
+
+// 기다리는 방식: 프레임 f의 입력을 f + kLag에 실행한다. 내 입력도 그만큼 늦다
+Outcome delayed() {
+    Outcome o;
+    for (int f = 0; f < kFrames; ++f) o.last = step(o.last, input_a(f), input_b(f));
+    return o;
+}
+// 되감는 방식: 내 입력은 바로 실행하고 상대의 입력은 마지막에 본 것으로 짐작한다
+Outcome rollback() {
+    Outcome o;
+    std::vector<State> saved{State{}};           // saved[f]: 프레임 f를 시작할 때
+    std::map<int, int> guessed;                  // 프레임 -> 짐작한 상대 입력
+    int last_seen = 0;
+    for (int f = 0; f < kFrames + kLag; ++f) {
+        int g = f - kLag;                        // 지금 닿은 것은 g의 진짜 입력
+        if (g >= 0) {
+            last_seen = input_b(g);
+            if (guessed[g] != last_seen) {       // 짐작이 틀렸다: g로 돌아가 다시
+                ++o.rollbacks;
+                saved.resize(std::size_t(g) + 1);
+                for (int r = g; r < f && r < kFrames; ++r, ++o.resimulated) {
+                    int b = r == g ? last_seen : (guessed[r] = last_seen);
+                    saved.push_back(step(saved.back(), input_a(r), b));
+                }
+            }
+        }
+        if (f >= kFrames) continue;
+        guessed[f] = last_seen;
+        saved.push_back(step(saved.back(), input_a(f), guessed[f]));
+    }
+    o.last = saved.back();
+    return o;
+}
+
+int main() {
+    Outcome d = delayed(), r = rollback();
+    std::println("기다리는 방식: 내 입력이 {}프레임 뒤에 화면에 나옴", kLag);
+    std::println("되감는 방식:   바로 나옴, 되감기 {}번, 다시 계산 {}프레임",
+                 r.rollbacks, r.resimulated);
+    std::println("마지막 상태가 같은가: {} (점수 {} / {})",
+                 d.last == r.last ? "예" : "아니오", d.last.score, r.last.score);
+
+    // 어긋남 찾기: 한쪽 기계에서 프레임 41의 계산이 1만큼 달랐다고 하자
+    State mine, theirs;
+    for (int f = 0; f < kFrames; ++f) {
+        mine = step(mine, input_a(f), input_b(f));
+        theirs = step(theirs, input_a(f), input_b(f));
+        if (f == 41) theirs.bx += 1;
+        if (checksum(mine) != checksum(theirs)) {
+            std::println("프레임 {}에서 두 기계의 체크섬이 갈라짐: {} / {}", f,
+                         checksum(mine), checksum(theirs));
+            break;
+        }
+    }
+}
+```
+
+```text
+기다리는 방식: 내 입력이 3프레임 뒤에 화면에 나옴
+되감는 방식:   바로 나옴, 되감기 12번, 다시 계산 36프레임
+마지막 상태가 같은가: 예 (점수 1 / 1)
+프레임 41에서 두 기계의 체크섬이 갈라짐: 20740 / 20771
+```
+
+- **기다리면 내 입력도 늦는다**: 상대의 입력이 3프레임 늦게 닿으므로 프레임 하나를 3프레임 뒤에 계산합니다. 내가 누른 것도 그만큼 뒤에 화면에 나옵니다. 모두의 지연이 가장 느린 사람의 지연이 됩니다
+- **짐작하면 바로 나온다**: 상대의 입력을 "마지막에 본 것과 같을 것"이라고 짐작하고 프레임을 바로 계산합니다. 사람의 입력은 프레임마다 바뀌지 않으므로 대개 맞습니다
+- **틀렸으면 되감는다**: 진짜 입력이 와서 짐작과 다르면 그 프레임을 시작하던 상태로 돌아가 지금까지를 다시 계산합니다. 60프레임에 되감기가 12번, 다시 계산한 것이 36프레임입니다. 상대가 입력을 바꾼 12번마다 3프레임씩입니다
+- **끝은 같다**: 두 방식의 마지막 상태가 같습니다. 되감는 방식은 도중에 틀린 세계를 잠깐 보여 줄 뿐, 모든 입력이 닿고 나면 같은 계산을 한 것입니다
+- **어긋나면 체크섬이 갈라진다**: 한쪽 기계의 계산이 프레임 41에서 1만큼 달랐다고 하자 그 프레임부터 체크섬이 다릅니다. 이 방식에서는 한 번 어긋나면 저절로 돌아오지 않습니다. 고쳐 줄 서버의 상태가 없기 때문입니다
+
+## 문서가 말하는 것
+
+- **보내는 양**: Glenn Fiedler의 글은 이 방식의 회선 사용이 물건의 수가 아니라 입력의 크기에 비례한다고 적습니다. 그 글의 예에서 입력은 6비트입니다
+- **한 비트도 다르지 않게**: 같은 글은 같은 처음 상태와 입력에서 비트 단위로 같은 결과가 나와야 한다고 적습니다. 예에서는 물리 엔진이 제약을 푸는 차례를 무작위로 섞는 것이 이를 깼고, 난수의 씨앗을 프레임 번호로 주어 고쳤습니다. 컴파일러, 운영체제, CPU, 디버그와 릴리스 빌드가 다르면 실수 연산의 차이로 다시 깨질 수 있다고 경고합니다
+- **잃은 입력이 세계를 세운다**: 프레임 n의 입력 없이는 프레임 n을 계산할 수 없습니다. TCP로 보내면 잃은 꾸러미 하나가 왕복 시간의 두 배쯤 판을 세웁니다. 글은 UDP 꾸러미마다 아직 확인받지 못한 입력을 모두 겹쳐 싣는 방법을 씁니다. 입력은 작아서 겹쳐 실어도 쌉니다
+- **되감는 쪽이 갖춰야 할 것**: GGPO는 게임이 결정적이어야 하고, 상태를 저장하고 불러올 수 있어야 하며, 그리지 않고 한 프레임을 계산할 수 있어야 한다고 적습니다. 되감기의 값은 다시 계산하는 프레임의 수이므로 프레임 하나의 계산이 가벼워야 합니다
+
+## 정할 것
+
+- **결정성을 지킬 수 있는가**: 정수나 고정 소수점으로 계산하면 기종이 달라도 같습니다. 실수를 쓰면 같은 빌드끼리만 맞추거나 연산의 차례를 엄격히 묶어야 합니다. 순서가 정해지지 않은 컨테이너를 도는 것, 포인터 값으로 정렬하는 것, 초기화하지 않은 메모리도 같은 문제를 냅니다
+- **기다림인가 되감기인가**: 전략 게임처럼 몇 프레임의 입력 지연이 괜찮으면 기다립니다. 격투 게임처럼 한 프레임이 승부를 가르면 되감습니다. 둘을 섞어 조금 늦추고 나머지를 되감기도 합니다([「장르에 따른 구조」](#/read/cpp-game-server/gs-genres))
+- **느린 사람**: 기다리는 방식에서는 한 사람의 회선이 모두를 세웁니다. 얼마까지 기다리고 언제 내보낼지를 정합니다([「하트비트」](#/read/cpp-game-server/sess-heartbeat))
+- **어긋남을 찾고 나서**: 프레임마다 체크섬을 주고받아 어긋난 프레임을 찾습니다. 찾은 뒤에는 판을 끝내거나, 한쪽의 상태를 통째로 보내 맞춥니다
+- **숨길 정보가 없다**: 모든 컴퓨터가 세계 전체를 계산하므로 안개 뒤의 유닛도 메모리에 있습니다. 지도 전체를 보여 주는 속임을 이 구조로는 막지 못합니다([「서버 권위」](#/read/cpp-game-server/gsec-authority))
+- **서버의 몫**: 서버 없이 서로 주고받을 수도 있고, 서버가 입력을 모아 차례를 정해 나눠 줄 수도 있습니다. 뒤쪽은 입력의 기록이 서버에 남아 다시 보기와 검증에 쓰입니다([「전용 서버, P2P, 릴레이」](#/read/cpp-game-server/gs-topology))
+
+<Note>
+결정성은 시험으로만 지켜집니다. 입력을 기록한 판을 다시 돌려 프레임마다의 체크섬이 기록과 같은지 보는 시험을 빌드마다 돌립니다. 지원하는 기종과 컴파일러마다 같은 기록을 돌려 견줍니다. 어긋남이 나오면 체크섬을 세계의 부분마다 따로 내어 어느 부분이 먼저 갈라졌는지를 좁혀 갑니다. 되감기는 일부러 매 프레임 되감아 다시 계산하게 하는 시험으로, 저장과 불러오기에서 빠뜨린 상태를 찾습니다.
+</Note>
+
+## 정리
+
+- 모든 컴퓨터가 같은 입력을 같은 차례로 계산하면 상태를 보내지 않아도 된다. 계산은 한 비트도 다르지 않아야 한다
+- 모두의 입력을 기다리면 가장 느린 사람만큼 늦고, 짐작하고 나아가면 틀렸을 때 되감아 다시 계산한다
+- 한 번 어긋나면 저절로 돌아오지 않는다. 프레임마다의 체크섬으로 찾고, 기록한 입력을 다시 돌리는 시험으로 미리 막는다
+
+## 참고 문서
+
+- [Gaffer On Games: Deterministic Lockstep(입력만 보내기, 비트 단위의 결정성, 잃은 입력과 겹쳐 싣기)](https://gafferongames.com/post/deterministic_lockstep/)
+- [GGPO(짐작하고 되감는 방식, 게임이 갖춰야 할 것)](https://www.ggpo.net/)

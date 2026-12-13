@@ -1,0 +1,162 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '스캔, 필터, 프로젝션: 다 훑기와 인덱스로 읽기, 인덱스가 못 거른 조건, 넓은 범위의 인덱스';
+export const terms = [];
+
+나무의 잎은 표에서 행을 꺼냅니다. 꺼내는 길은 둘입니다. 처음부터 끝까지 훑거나, 인덱스에서 행의 자리를 얻어 그 행만 꺼냅니다. 그 위에서 `Filter`가 조건에 맞지 않는 행을 버리고, `Project`가 필요한 열을 고르고 식을 셈합니다. 같은 질의를 두 길로 돌려, 표에서 꺼낸 행의 수를 견줍니다.
+
+```cpp
+// 표를 읽는 두 길: 처음부터 끝까지 훑기, 인덱스로 자리를 얻어 그 행만 읽기.
+// 인덱스가 못 거른 조건은 그 위의 Filter가 마저 거른다.
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <print>
+#include <random>
+#include <vector>
+
+using Row = std::vector<int>;                    // (id, age, city)
+using Pred = std::function<bool(const Row&)>;
+
+struct Operator {
+    virtual ~Operator() = default;
+    virtual std::optional<Row> next() = 0;
+};
+using Op = std::unique_ptr<Operator>;
+
+struct Table {
+    std::vector<Row> rows;
+    std::multimap<int, std::size_t> by_age;      // age -> 행의 자리
+    mutable long fetched = 0;                    // 표에서 꺼낸 행의 수
+    const Row& fetch(std::size_t at) const { ++fetched; return rows[at]; }
+};
+
+struct SeqScan : Operator {
+    const Table& table;
+    std::size_t at = 0;
+    explicit SeqScan(const Table& t) : table(t) {}
+    std::optional<Row> next() override {
+        if (at == table.rows.size()) return {};
+        return table.fetch(at++);
+    }
+};
+
+struct IndexScan : Operator {                    // lo 이상 hi 이하인 age
+    const Table& table;
+    std::multimap<int, std::size_t>::const_iterator it, end;
+    IndexScan(const Table& t, int lo, int hi)
+        : table(t), it(t.by_age.lower_bound(lo)), end(t.by_age.upper_bound(hi)) {}
+    std::optional<Row> next() override {
+        if (it == end) return {};
+        return table.fetch((it++)->second);      // 인덱스가 준 자리의 행만
+    }
+};
+
+struct Filter : Operator {
+    Op child;
+    Pred keep;
+    Filter(Op c, Pred k) : child(std::move(c)), keep(std::move(k)) {}
+    std::optional<Row> next() override {
+        while (auto row = child->next())
+            if (keep(*row)) return row;
+        return {};
+    }
+};
+
+struct Project : Operator {                      // 열을 고르고 식을 셈한다
+    Op child;
+    std::function<Row(const Row&)> compute;
+    Project(Op c, std::function<Row(const Row&)> f)
+        : child(std::move(c)), compute(std::move(f)) {}
+    std::optional<Row> next() override {
+        auto row = child->next();
+        if (!row) return {};
+        return compute(*row);
+    }
+};
+
+void run(const char* what, const Table& table, Op source, Pred rest) {
+    table.fetched = 0;
+    Op plan = std::make_unique<Filter>(std::move(source), std::move(rest));
+    plan = std::make_unique<Project>(
+        std::move(plan), [](const Row& r) { return Row{r[0], r[1] * 12}; });
+    long rows = 0, sum = 0;
+    while (auto row = plan->next()) {
+        ++rows;
+        sum += (*row)[0] + (*row)[1];
+    }
+    std::println("  {:<34} 꺼낸 행 {:>6}, 결과 {:>5}행 (검산 {})", what,
+                 table.fetched, rows, sum);
+}
+
+int main() {
+    Table t;
+    std::mt19937 rng(7);
+    for (int id = 0; id < 100'000; ++id) {
+        t.rows.push_back({id, 20 + int(rng() % 60), int(rng() % 100)});
+        t.by_age.emplace(t.rows.back()[1], t.rows.size() - 1);
+    }
+    auto city7 = [](const Row& r) { return r[2] == 7; };
+
+    std::println("WHERE age = 33 AND city = 7");
+    run("다 훑고 둘 다 거르기", t, std::make_unique<SeqScan>(t),
+        [](const Row& r) { return r[1] == 33 && r[2] == 7; });
+    run("인덱스로 age, 남은 city는 Filter", t,
+        std::make_unique<IndexScan>(t, 33, 33), city7);
+
+    std::println("WHERE age BETWEEN 30 AND 59 AND city = 7");
+    run("다 훑고 둘 다 거르기", t, std::make_unique<SeqScan>(t),
+        [](const Row& r) { return r[1] >= 30 && r[1] <= 59 && r[2] == 7; });
+    run("인덱스로 age, 남은 city는 Filter", t,
+        std::make_unique<IndexScan>(t, 30, 59), city7);
+}
+```
+
+```text
+WHERE age = 33 AND city = 7
+  다 훑고 둘 다 거르기               꺼낸 행 100000, 결과    16행 (검산 791067)
+  인덱스로 age, 남은 city는 Filter   꺼낸 행   1681, 결과    16행 (검산 791067)
+WHERE age BETWEEN 30 AND 59 AND city = 7
+  다 훑고 둘 다 거르기               꺼낸 행 100000, 결과   480행 (검산 25140620)
+  인덱스로 age, 남은 city는 Filter   꺼낸 행  49815, 결과   480행 (검산 25140620)
+```
+
+- **다 훑기는 조건을 가리지 않는다**: 어떤 조건이든 10만 행을 모두 꺼냅니다. 조건은 꺼낸 뒤에 봅니다
+- **인덱스는 자리를 주고, 그 행만 꺼낸다**: 나이가 33인 행의 자리 1681개를 인덱스에서 얻어 그것만 꺼냈습니다
+- **인덱스가 못 거른 조건은 위에서 거른다**: 인덱스는 나이만 압니다. 도시의 조건은 꺼낸 행마다 `Filter`가 봅니다. 1681행 가운데 16행이 남았습니다
+- **넓은 범위에서는 인덱스가 진다**: 나이의 절반을 고르는 조건에서는 인덱스로도 49815행을 꺼냅니다. 훑기의 절반이지만, 하나하나가 표의 여기저기를 찾아가는 읽기입니다. 앞 장의 셈으로는 다 훑는 쪽이 훨씬 쌉니다
+- **Project는 식을 셈한다**: 열을 고르기만 하는 것이 아니라 `age * 12` 같은 식의 값을 새 열로 만듭니다
+- **어느 길이든 결과는 같다**: 검산한 값이 같습니다. 계획기는 값이 싼 쪽을 고를 뿐입니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 세 가지 읽기**: 표를 차례로 다 읽는 것, 인덱스의 차례로 행을 하나씩 가져오는 것, 그리고 그 사이의 것이 있습니다. 사이의 것은 인덱스에서 맞는 행의 자리를 먼저 다 모으고, 자리를 표에서의 차례로 정렬한 뒤, 그 차례로 페이지를 읽습니다. 페이지마다 많아야 한 번 읽습니다
+- **언제 무엇을 쓰나**: 문서는 인덱스의 차례로 가져오는 것이 행 하나를 찾거나 정렬 차례가 맞을 때 알맞고, 행마다의 값은 비싸다고 적습니다. 맞는 행이 많으면 자리를 모아 읽는 쪽이 쌉니다
+- **조건이 적히는 두 자리**: 실행 계획에서 인덱스가 맡은 조건과 꺼낸 뒤에 보는 조건이 따로 찍힙니다. 뒤의 것은 어림한 행의 수는 줄이지만 비용은 줄이지 않습니다. 같은 행을 어차피 방문하기 때문입니다
+- **걸러진 수를 보여 준다**: 실제로 돌려 보는 실행 계획은 꺼낸 뒤 조건에 걸려 버려진 행의 수를 함께 찍습니다. 그 수가 크면 인덱스가 조건을 제대로 못 받고 있는 것입니다
+- **계획기가 만드는 길**: PostgreSQL의 계획기는 차례로 읽는 길을 늘 만들고, 조건이 인덱스의 키와 맞으면 인덱스로 읽는 길도 만들어 견줍니다
+
+## 정할 것
+
+- **자리를 모아서 읽는다**: 인덱스에서 얻은 자리를 페이지 번호로 정렬해 읽으면, 가운데 넓이의 범위에서 흩어진 읽기가 차례 읽기에 가까워집니다
+- **표를 아예 읽지 않는다**: 질의가 쓰는 열이 인덱스의 키에 다 있으면 표를 꺼낼 필요가 없습니다([「인덱스 설계」](#/read/cpp-database/dbperf-index))
+- **조건을 어디서 볼지는 계획기가 가른다**: 어느 조각을 인덱스에 주고 어느 조각을 `Filter`에 남길지는 실행기가 정하지 않습니다([「규칙 기반 최적화」](#/read/cpp-dbms/plan-rules), [「비용과 통계」](#/read/cpp-dbms/plan-cost))
+- **식을 셈하는 값**: 예제의 식은 컴파일된 함수입니다. 실제로는 식의 나무를 행마다 걸어 내려가며 셈하므로 훨씬 느립니다. 이것을 줄이는 것이 실행기 성능의 큰 몫입니다([「벡터화 실행」](#/read/cpp-dbms/exec-vectorized))
+- **보이는 행만 낸다**: 표에 있는 행이 모두 이 트랜잭션에 보이는 것은 아닙니다. 훑는 연산자가 그것을 가립니다([「MVCC」](#/read/cpp-dbms/txn-mvcc))
+- **B+트리 쪽의 일**: 인덱스로 읽는 연산자는 잎을 따라 옆으로 가는 반복자를 감싼 것입니다([「범위 스캔」](#/read/cpp-dbms/bt-scan))
+
+<Note>
+읽는 길이 둘이면 서로가 서로의 시험입니다. 무작위로 만든 조건을 두 길로 돌려 결과가 같은지를 봅니다. 위 예제의 검산이 그것입니다. 범위의 끝이 인덱스에 있는 값일 때와 없는 값일 때, 범위에 든 행이 없을 때, 같은 키의 행이 아주 많을 때를 넣습니다. 그리고 꺼낸 행의 수를 함께 확인합니다. 결과는 맞는데 인덱스가 표를 다 꺼내고 있는 버그가 있습니다.
+</Note>
+
+## 정리
+
+- 표를 읽는 길은 다 훑기와 인덱스로 자리를 얻어 읽기다. 인덱스가 못 거른 조건은 꺼낸 뒤에 거른다
+- 인덱스는 꺼내는 행을 줄이지만 행마다의 값이 비싸다. 고르는 범위가 넓으면 다 훑는 쪽이 싸다
+- 어느 길이든 결과는 같다. 그래서 한 길을 다른 길로 시험할 수 있다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Using EXPLAIN(읽는 세 길, 인덱스 조건과 거르는 조건)](https://www.postgresql.org/docs/current/using-explain.html)
+- [PostgreSQL 문서: Planner/Optimizer(계획기가 만드는 읽는 길)](https://www.postgresql.org/docs/current/planner-optimizer.html)

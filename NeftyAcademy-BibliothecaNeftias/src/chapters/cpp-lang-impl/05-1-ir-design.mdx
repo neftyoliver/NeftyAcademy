@@ -1,0 +1,203 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '세 주소 코드와 기본 블록: 명령 하나에 연산 하나, 분기로 끝나는 블록, while을 블록 셋으로';
+export const terms = [];
+
+나무는 읽은 글의 꼴을 닮았고 기계어는 명령의 줄입니다. 그 사이에 두는 것이 중간 표현입니다. 이 책의 중간 표현은 명령 하나가 연산 하나를 하고 결과에 이름을 붙이는 꼴입니다. 명령은 기본 블록으로 묶입니다. 예제는 루프가 든 함수를 이 꼴로 펴고, 찍고, 그대로 돌려 봅니다.
+
+```cpp
+// 세 주소 코드와 기본 블록: 나무를 "명령 하나에 연산 하나"인 줄로 편다.
+// 줄은 기본 블록으로 나뉘고, 블록은 꼭 하나의 분기 명령으로 끝난다.
+#include <cctype>
+#include <map>
+#include <memory>
+#include <print>
+#include <string>
+#include <vector>
+
+// ---- 중간 표현 ----
+struct Instr {
+    std::string op, dst;                         // dst가 비면 값을 내지 않는 명령
+    std::vector<std::string> args;               // 이름이거나 정수
+};
+struct Block { std::string name; std::vector<Instr> code; };
+struct Function {
+    std::string name;
+    std::vector<std::string> params;
+    std::vector<Block> blocks;
+};
+
+void print(const Function& f) {
+    std::print("fn {}(", f.name);
+    for (std::size_t i = 0; i < f.params.size(); ++i)
+        std::print("{}{}", i ? ", " : "", f.params[i]);
+    std::println(") {{");
+    for (const Block& b : f.blocks) {
+        std::println("{}:", b.name);
+        for (const Instr& in : b.code) {
+            std::print("  {}{}", in.dst.empty() ? "" : in.dst + " = ", in.op);
+            for (std::size_t i = 0; i < in.args.size(); ++i)
+                std::print("{}{}", i ? ", " : " ", in.args[i]);
+            std::println("");
+        }
+    }
+    std::println("}}");
+}
+
+// ---- 구문 트리(필요한 만큼만) ----
+struct Node {
+    std::string kind, text;                      // num var bin let set while ret
+    std::vector<std::shared_ptr<Node>> kids;
+};
+using Ptr = std::shared_ptr<Node>;
+Ptr N(std::string kind, std::string text, std::vector<Ptr> kids = {}) {
+    return std::make_shared<Node>(std::move(kind), std::move(text),
+                                  std::move(kids));
+}
+
+// ---- 나무 -> 중간 표현 ----
+struct Builder {
+    Function f;
+    std::size_t current = 0;                     // 지금 명령을 넣고 있는 블록
+    int temps = 0, labels = 0;
+
+    std::size_t block(const std::string& base) {
+        f.blocks.push_back({base + std::to_string(labels++), {}});
+        return f.blocks.size() - 1;
+    }
+    void emit(std::string op, std::string dst, std::vector<std::string> args) {
+        f.blocks[current].code.push_back({std::move(op), std::move(dst),
+                                          std::move(args)});
+    }
+    std::string expr(const Ptr& n) {             // 값이 담긴 이름을 돌려준다
+        if (n->kind == "num" || n->kind == "var") return n->text;
+        std::string left = expr(n->kids[0]), right = expr(n->kids[1]);
+        std::string t = "t" + std::to_string(temps++);
+        emit(n->text, t, {left, right});
+        return t;
+    }
+    void stmt(const Ptr& n) {
+        if (n->kind == "let" || n->kind == "set") {
+            emit("copy", n->text, {expr(n->kids[0])});
+        } else if (n->kind == "ret") {
+            emit("ret", "", {expr(n->kids[0])});
+        } else if (n->kind == "while") {         // 블록 셋: 조건, 몸통, 나가는 곳
+            std::size_t head = block("head"), body = block("body");
+            std::size_t done = block("done");
+            emit("jmp", "", {f.blocks[head].name});
+            current = head;                      // 조건은 돌 때마다 다시 셈한다
+            emit("br", "", {expr(n->kids[0]), f.blocks[body].name,
+                            f.blocks[done].name});
+            current = body;
+            for (std::size_t i = 1; i < n->kids.size(); ++i) stmt(n->kids[i]);
+            emit("jmp", "", {f.blocks[head].name});
+            current = done;
+        }
+    }
+};
+
+// ---- 중간 표현을 그대로 돌려 본다 ----
+long run(const Function& f, std::vector<long> args) {
+    std::map<std::string, long> env;
+    for (std::size_t i = 0; i < f.params.size(); ++i) env[f.params[i]] = args[i];
+    auto value = [&](const std::string& s) {
+        bool number = std::isdigit(static_cast<unsigned char>(s[0])) != 0;
+        return number ? std::stol(s) : env[s];
+    };
+    for (std::size_t b = 0;;) {
+        std::string next;
+        for (const Instr& in : f.blocks[b].code) {
+            long x = value(in.args[0]);
+            if (in.op == "ret") return x;
+            if (in.op == "jmp") next = in.args[0];
+            else if (in.op == "br") next = in.args[x ? 1 : 2];
+            else if (in.op == "copy") env[in.dst] = x;
+            else if (in.op == "add") env[in.dst] = x + value(in.args[1]);
+            else if (in.op == "lt") env[in.dst] = x < value(in.args[1]);
+        }
+        for (b = 0; f.blocks[b].name != next;) ++b;
+    }
+}
+
+int main() {
+    auto num = [](const char* s) { return N("num", s); };
+    auto var = [](const char* s) { return N("var", s); };
+    // fn sum(n) { let s = 0; let i = 0;
+    //             while i < n { s = s + i; i = i + 1; } return s; }
+    std::vector<Ptr> body{
+        N("let", "s", {num("0")}),
+        N("let", "i", {num("0")}),
+        N("while", "", {N("bin", "lt", {var("i"), var("n")}),
+                        N("set", "s", {N("bin", "add", {var("s"), var("i")})}),
+                        N("set", "i", {N("bin", "add", {var("i"), num("1")})})}),
+        N("ret", "", {var("s")}),
+    };
+    Builder b;
+    b.f.name = "sum";
+    b.f.params = {"n"};
+    b.current = b.block("entry");
+    for (const Ptr& s : body) b.stmt(s);
+    print(b.f);
+    std::println("sum(100) = {}, sum(0) = {}", run(b.f, {100}), run(b.f, {0}));
+}
+```
+
+```text
+fn sum(n) {
+entry0:
+  s = copy 0
+  i = copy 0
+  jmp head1
+head1:
+  t0 = lt i, n
+  br t0, body2, done3
+body2:
+  t1 = add s, i
+  s = copy t1
+  t2 = add i, 1
+  i = copy t2
+  jmp head1
+done3:
+  ret s
+}
+sum(100) = 4950, sum(0) = 0
+```
+
+- **명령 하나에 연산 하나**: `s + i`는 `t1 = add s, i`가 됩니다. 겹친 식은 임시 이름을 거쳐 여러 줄로 펴집니다. 명령의 인자는 이름이거나 수이고, 식이 오지 않습니다
+- **기본 블록**: 처음부터 끝까지 차례로 실행되는 명령의 줄입니다. 가운데로 뛰어들 수 없고 가운데에서 빠져나갈 수 없습니다
+- **블록은 분기 하나로 끝난다**: 조건 없이 가는 `jmp`, 값에 따라 갈리는 `br`, 함수를 끝내는 `ret` 가운데 하나입니다
+- **while은 블록 셋이다**: 조건을 셈하는 블록, 몸통, 나가는 곳입니다. 조건은 돌 때마다 다시 셈해야 하므로 몸통의 끝에서 돌아올 수 있는 블록으로 따로 둡니다
+- **찍을 수 있다**: 글의 꼴이 있으면 패스가 무엇을 했는지 앞뒤를 찍어 견줄 수 있습니다. 중간 표현을 다루는 일의 대부분은 이것을 읽는 일입니다
+- **돌릴 수 있다**: 마흔 줄이 안 되는 인터프리터로 답을 봅니다. 0에서 99까지 더해 4950이 나옵니다
+- **변수는 아직 여러 번 대입된다**: `s`와 `i`가 그렇습니다. 이것을 고치는 일은 따로 다룹니다([「SSA 만들기」](#/read/cpp-lang-impl/ir-ssa))
+
+## 실제 컴파일러에서는
+
+- **같은 표현의 세 꼴**: LLVM의 중간 표현은 메모리 안의 자료, 디스크의 비트코드, 사람이 읽는 글의 세 꼴이 있고 셋은 같은 것입니다
+- **함수는 블록의 목록**: LLVM에서 함수의 정의는 기본 블록의 목록이고 그것이 제어 흐름 그래프를 이룹니다. 블록마다 분기나 반환 같은 종결 명령으로 끝납니다. 첫 블록은 함수에 들어올 때 실행되는 블록이고, 다른 블록에서 그리로 갈 수 없습니다
+- **겹친 식이 없는 표현**: rustc의 중간 표현 하나는 제어 흐름 그래프를 바탕으로 하고, 겹친 식이 없으며, 모든 타입이 드러나 있습니다. 블록은 문장들과 종결자 하나로 됩니다. 문장은 다음에 갈 곳이 하나이고 종결자는 여럿일 수 있습니다
+- **자리에 번호 붙이기**: 같은 표현에서 인자, 변수, 임시 값은 같은 번호 매김을 씁니다. 0번이 반환값의 자리입니다
+- **찍어 보는 옵션**: rustc는 이 표현을 글로 내는 옵션을 둡니다
+
+## 정할 것
+
+- **인자를 무엇으로 들지**: 예제는 글로 듭니다. 읽기 쉽지만 견줄 때마다 글자를 봅니다. 번호로 들면 빠르고, 찍을 때 이름을 다시 붙여야 합니다
+- **타입을 적을지**: 정수뿐이면 적지 않아도 됩니다. 타입이 늘면 명령마다 타입을 적어 두어야 뒷단이 크기를 압니다([「타입 검사」](#/read/cpp-lang-impl/sem-types))
+- **if의 꼴**: 조건이 있는 블록에서 두 갈래로 갈리고, 갈래마다 블록이 있고, 다시 만나는 블록이 있습니다
+- **견주기와 분기를 붙일지**: 예제는 견준 값을 이름에 담고 `br`이 그 이름을 봅니다. 기계에서는 견주기와 분기가 한 쌍으로 붙어 있습니다([「명령 고르기」](#/read/cpp-lang-impl/cg-select))
+- **함수 부르기**: 인자를 이름으로 넘기는 명령 하나로 둡니다. 부르는 약속은 뒷단의 일입니다([「명령어 집합과 호출 규약」](#/read/cpp-lang-impl/cg-target))
+
+<Note>
+중간 표현을 돌리는 인터프리터의 답을 나무를 걷는 인터프리터의 답과 견줍니다([「만들 언어와 범위」](#/read/cpp-lang-impl/cc-language)). 두 답이 다르면 나무에서 중간 표현으로 옮기는 곳이 틀린 것입니다. 한 번도 돌지 않는 루프처럼 경계가 되는 입력을 넣습니다. 예제는 `sum(0)`으로 그것을 봅니다. 찍은 글도 기대한 글과 견줍니다([「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden)).
+</Note>
+
+## 정리
+
+- 중간 표현의 명령은 연산 하나를 하고 결과에 이름을 붙인다. 인자는 이름이거나 수다
+- 명령은 기본 블록으로 묶이고, 블록은 꼭 분기 하나로 끝난다
+- 중간 표현은 글로 찍을 수 있어야 하고, 그대로 돌려 답을 볼 수 있으면 더 좋다
+
+## 참고 문서
+
+- [LLVM Language Reference Manual(세 꼴, 함수와 기본 블록)](https://llvm.org/docs/LangRef.html)
+- [Rust Compiler Development Guide: The MIR(겹친 식이 없는 표현, 블록과 종결자)](https://rustc-dev-guide.rust-lang.org/mir/index.html)

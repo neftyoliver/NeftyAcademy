@@ -1,0 +1,115 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '인터커넥트: 지연과 대역폭의 모델, 작은 메시지 모으기, 노드 안의 공유 메모리, TCP와 InfiniBand';
+export const terms = [];
+
+같은 노드의 프로세스는 메모리를 거쳐 주고받고, 다른 노드의 프로세스는 망을 거쳐 주고받습니다. 망이 클러스터의 속도를 정할 때가 많습니다. 메시지 하나에 걸리는 시간은 대략 크기와 상관없는 지연에, 크기를 대역폭으로 나눈 값을 더한 것입니다. 작은 메시지는 지연이 거의 전부이고, 큰 메시지는 대역폭이 정합니다. 아래 예제는 시간을 재지 않고, 가정한 두 망의 값으로 이 모델을 계산합니다.
+
+```cpp mpi=2
+// 인터커넥트: 메시지 하나의 시간은 대략 "고정된 지연 + 크기 / 대역폭"이다.
+// 작은 메시지는 지연이, 큰 메시지는 대역폭이 시간을 정한다.
+// 시간은 기계마다 달라 재지 않는다. 가정한 값으로 계산한 모델과
+// 주고받기의 정확성만 본다.
+// 실행: mpirun -n 2 ./a.out
+#include <mpi.h>
+#include <print>
+#include <vector>
+
+// 모델: 지연 alpha(마이크로초), 대역폭 beta(바이트/마이크로초)
+double model_us(double bytes, double alpha, double beta) {
+    return alpha + bytes / beta;
+}
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    // 핑퐁: 0이 보내면 1이 그대로 돌려준다. 크기마다 내용이 그대로인지 본다
+    bool intact = true;
+    for (int bytes = 8; bytes <= (1 << 22); bytes *= 8) {
+        std::vector<unsigned char> message(bytes), echo(bytes);
+        for (int i = 0; i < bytes; ++i) message[i] = (unsigned char)(i * 31 + 7);
+        for (int round = 0; round < 3; ++round) {
+            if (rank == 0) {
+                MPI_Send(message.data(), bytes, MPI_BYTE, 1, 0, MPI_COMM_WORLD);
+                MPI_Recv(echo.data(), bytes, MPI_BYTE, 1, 0, MPI_COMM_WORLD,
+                         MPI_STATUS_IGNORE);
+                intact = intact && echo == message;
+            } else if (rank == 1) {
+                MPI_Recv(echo.data(), bytes, MPI_BYTE, 0, 0, MPI_COMM_WORLD,
+                         MPI_STATUS_IGNORE);
+                MPI_Send(echo.data(), bytes, MPI_BYTE, 0, 0, MPI_COMM_WORLD);
+            }
+        }
+    }
+
+    if (rank == 0) {
+        std::println("핑퐁 8바이트부터 2MiB까지, 내용이 그대로인가: {}",
+                     intact ? "예" : "아니오");
+        // 가정한 두 망: 지연 1µs·12.5GB/s 와 지연 50µs·1.25GB/s
+        std::println("{:>10}  {:>14}  {:>14}", "크기", "빠른 망(µs)",
+                     "느린 망(µs)");
+        for (double bytes : {8.0, 1024.0, 65536.0, 1048576.0, 16777216.0}) {
+            std::println("{:>10}  {:>14.1f}  {:>14.1f}", bytes,
+                         model_us(bytes, 1.0, 12500.0),
+                         model_us(bytes, 50.0, 1250.0));
+        }
+        // 작은 메시지 1000개와 그것을 모은 큰 메시지 하나
+        double many = 1000 * model_us(64, 50.0, 1250.0);
+        double one = model_us(64 * 1000, 50.0, 1250.0);
+        std::println("느린 망에서 64바이트 1000번 {:.0f}µs, 모아서 한 번 {:.1f}µs",
+                     many, one);
+    }
+    MPI_Finalize();
+}
+```
+
+```text
+핑퐁 8바이트부터 2MiB까지, 내용이 그대로인가: 예
+      크기     빠른 망(µs)     느린 망(µs)
+         8             1.0            50.0
+      1024             1.1            50.8
+     65536             6.2           102.4
+   1048576            84.9           888.9
+  16777216          1343.2         13471.8
+느린 망에서 64바이트 1000번 50051µs, 모아서 한 번 101.2µs
+```
+
+- **핑퐁**: 0번이 보내고 1번이 그대로 돌려줍니다. 8바이트부터 2MiB까지 여덟 배씩 키우며 내용이 그대로인지 확인했습니다. 실제 망을 잴 때도 이 꼴로 왕복 시간을 잽니다
+- **가정한 망**: 빠른 망은 지연 1마이크로초에 초당 12.5GB, 느린 망은 지연 50마이크로초에 초당 1.25GB로 정했습니다. 잰 값이 아닙니다
+- **지연이 정하는 곳**: 8바이트와 1KiB는 두 망 모두 지연과 거의 같습니다. 대역폭이 열 배여도 차이가 나지 않습니다
+- **대역폭이 정하는 곳**: 1MiB부터는 시간이 크기에 비례하고, 두 망의 차이가 대역폭의 차이인 열 배에 가깝습니다
+- **모으기**: 느린 망에서 64바이트를 천 번 보내면 지연이 천 번 붙어 50밀리초입니다. 모아서 한 번 보내면 0.1밀리초입니다. 같은 데이터인데 오백 배 차이입니다
+- **이 기계에서는**: 두 프로세스가 한 기계에 있어 망을 쓰지 않고 공유 메모리로 주고받았습니다
+
+## 문서가 말하는 것
+
+- **노드 안**: Open MPI의 설명서는 `sm` BTL이 같은 노드의 프로세스 사이에서 데이터를 옮긴다고 적습니다. 보내는 쪽이 공유 메모리에 복사하고 받는 쪽이 꺼내는 두 번 복사가 늘 되고, 한 번 복사하는 방법도 있지만 macOS에서는 두 번 복사를 씁니다
+- **TCP**: 더 빠른 망이 없으면 `tcp` BTL을 저절로 씁니다. 기본으로 연결이 살아 있는 모든 IP 인터페이스를 쓰고, `btl_tcp_if_include`나 `btl_tcp_if_exclude` 가운데 하나로 좁힙니다. InfiniBand 같은 빠른 망이 있으면 스스로 물러납니다
+- **연결의 때**: TCP 연결은 `MPI_Init`이 아니라 처음 보낼 때 열리고 닫히지 않습니다
+- **InfiniBand와 RoCE**: Open MPI 5.0은 UCX를 거쳐 지원합니다. 예전의 `openib` BTL은 5.0에 없습니다. 그런 장치가 있으면 UCX가 기본으로 골라지고, `--mca pml ucx`로 강제할 수 있습니다
+- **고르기**: 보통은 Open MPI가 쓸 수 있는 것 가운데 가장 나은 것을 저절로 고릅니다. `--mca btl self,sm,tcp`처럼 직접 정할 수도 있습니다
+
+## 정할 것
+
+- **메시지를 모을지**: 작은 메시지가 많으면 모아서 보냅니다. 경계 칸을 하나씩 보내지 말고 한 줄을 한 번에 보냅니다([「고스트 셀 교환」](#/read/cpp-openmp-mpi/mpi-ghost))
+- **겹치기**: 큰 메시지는 논블로킹으로 보내고 그동안 계산합니다([「논블로킹 통신」](#/read/cpp-openmp-mpi/mpi-nonblocking))
+- **노드 안과 밖**: 노드 안의 통신은 망보다 쌉니다. 자주 주고받는 프로세스를 같은 노드에 둡니다([「커뮤니케이터 나누기」](#/read/cpp-openmp-mpi/mpi-comm))
+- **어느 망을 쓰는지**: 고속 망이 있는데 TCP로 돌면 수십 배 느릴 수 있습니다. 첫 작업에서 어느 전송을 골랐는지 확인합니다
+
+<Note>
+노드 둘을 잡아 핑퐁의 왕복 시간을 크기마다 재고, 반으로 나눈 값을 크기에 대해 그려 봅니다. 작은 쪽에서 평평한 높이가 지연이고, 큰 쪽의 기울기의 역수가 대역폭입니다. 같은 노드의 두 프로세스로도 재어 견줍니다. 이 책은 그런 측정을 하지 않았으므로 숫자는 모두 가정한 값입니다.
+</Note>
+
+## 정리
+
+- 메시지의 시간은 대략 고정된 지연에 크기를 대역폭으로 나눈 값을 더한 것이다
+- 작은 메시지가 많으면 지연이 쌓이므로 모아서 보낸다
+- Open MPI는 노드 안에서 공유 메모리를, 노드 사이에서 가장 나은 망을 저절로 고른다
+
+## 참고 문서
+
+- [Open MPI 5.0: Shared Memory(sm BTL, 복사의 방법)](https://docs.open-mpi.org/en/v5.0.x/tuning-apps/networking/shared-memory.html)
+- [Open MPI 5.0: TCP(쓰는 때, 인터페이스 고르기, 연결의 때)](https://docs.open-mpi.org/en/v5.0.x/tuning-apps/networking/tcp.html)
+- [Open MPI 5.0: InfiniBand / RoCE support(UCX)](https://docs.open-mpi.org/en/v5.0.x/tuning-apps/networking/ib-and-roce.html)

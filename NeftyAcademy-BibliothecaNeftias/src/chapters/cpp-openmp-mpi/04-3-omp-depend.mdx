@@ -1,0 +1,116 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '태스크 의존: in과 out으로 차례 걸기, 읽는 태스크끼리는 자유, 칸마다 이어진 사슬, mutexinoutset';
+export const terms = [];
+
+`taskwait`는 만든 자식을 모두 기다립니다. 어떤 태스크는 다른 하나만 끝나면 시작해도 되는데, 모두를 기다리면 그만큼 놉니다. `depend` 절은 태스크가 어느 데이터를 읽고 쓰는지를 적어, 필요한 차례만 겁니다. 같은 데이터를 쓰는 태스크 뒤에 읽는 태스크가 오고, 읽는 태스크들 뒤에 다시 쓰는 태스크가 옵니다. 차례가 걸리지 않은 태스크끼리는 아무 차례로나 돕니다.
+
+```cpp flags=-fopenmp
+// 태스크 의존: 같은 변수를 쓰고 읽는 태스크 사이에 차례를 걸어 둔다.
+// 차례가 없는 태스크끼리는 아무 차례로나 돈다.
+#include <omp.h>
+#include <print>
+#include <vector>
+
+int main() {
+    omp_set_dynamic(0);
+    int x = 0, y = 0, clock = 0;
+    int when[4] = {};                      // A B C D가 돈 차례
+    auto stamp = [&](int who) {
+        int now;
+#pragma omp atomic capture
+        now = clock++;
+        when[who] = now;
+    };
+    std::vector<long> prefix(12, 0);
+    int inside = 0, most_inside = 0;
+
+#pragma omp parallel num_threads(4)
+#pragma omp single
+    {
+#pragma omp task depend(out : x) shared(x)          // A: x를 쓴다
+        { x = 5; stamp(0); }
+#pragma omp task depend(in : x) shared(x)           // B: x를 읽는다
+        { stamp(1); }
+#pragma omp task depend(in : x) shared(x)           // C: x를 읽는다
+        { stamp(2); }
+#pragma omp task depend(inout : x) shared(x)        // D: B와 C 뒤에 x를 고친다
+        { x *= 2; stamp(3); }
+
+        // 앞 칸이 끝나야 다음 칸을 계산한다: 사슬
+        // depend에는 배열이나 포인터의 칸을 적는다. 벡터는 data()로 꺼낸다
+        long* p = prefix.data();
+        for (int i = 1; i < 12; ++i) {
+#pragma omp task depend(in : p[i - 1]) depend(out : p[i])
+            p[i] = p[i - 1] + i;
+        }
+
+        // mutexinoutset: 차례는 없지만 둘이 겹쳐 돌지는 않는다
+        for (int k = 0; k < 6; ++k) {
+#pragma omp task depend(mutexinoutset : y) shared(y, inside, most_inside)
+            {
+                int now;
+#pragma omp atomic capture
+                now = ++inside;
+#pragma omp critical(most)
+                if (now > most_inside) most_inside = now;
+                y += k;
+#pragma omp atomic
+                --inside;
+            }
+        }
+    }
+    std::println("x = {}", x);
+    std::println("A가 B와 C보다 먼저: {}",
+                 when[0] < when[1] && when[0] < when[2] ? "예" : "아니오");
+    std::println("D가 B와 C보다 나중: {}",
+                 when[3] > when[1] && when[3] > when[2] ? "예" : "아니오");
+    std::println("사슬의 끝 prefix[11] = {}", prefix[11]);
+    std::println("y = {}, 한꺼번에 안에 있던 가장 많은 수 = {}", y, most_inside);
+}
+```
+
+```text
+x = 10
+A가 B와 C보다 먼저: 예
+D가 B와 C보다 나중: 예
+사슬의 끝 prefix[11] = 66
+y = 15, 한꺼번에 안에 있던 가장 많은 수 = 1
+```
+
+- **쓰고 읽기**: A가 `out`으로 x를 쓰고, B와 C가 `in`으로 읽습니다. B와 C는 A가 끝난 뒤에 돕니다. 둘 다 읽기만 하므로 B와 C 사이에는 차례가 없습니다
+- **다시 쓰기**: D는 `inout`으로 x를 고칩니다. 앞서 x를 읽은 B와 C가 끝난 뒤에 돕니다. x는 5를 두 배 한 10입니다
+- **차례를 확인하는 법**: 태스크마다 `atomic capture`로 번호표를 받아 적었습니다. B와 C 가운데 누가 먼저인지는 출력하지 않습니다. 걸어 둔 차례만 확인합니다
+- **사슬**: 칸 i의 태스크는 칸 i-1을 읽고 칸 i를 씁니다. 모든 태스크를 한꺼번에 만들어도 차례대로 돌아 끝 칸이 66입니다. 벡터의 칸은 `data()`로 꺼낸 포인터로 적습니다
+- **mutexinoutset**: 여섯 태스크가 같은 y를 고치지만 차례는 상관없습니다. 이 의존은 차례를 걸지 않고 둘이 겹쳐 돌지만 않게 합니다. 안에 동시에 있었던 수가 1을 넘지 않았습니다
+- **기다리는 곳**: 모든 태스크는 `single`과 `parallel`의 끝에서 끝납니다. `taskwait`는 하나도 쓰지 않았습니다
+
+## 문서가 말하는 것
+
+- **형제끼리만**: 명세는 `depend`가 같은 부모가 만든 형제 태스크 사이에서만 차례를 만든다고 적습니다
+- **in**: 같은 곳을 앞서 쓰는 형제 태스크를 기다립니다
+- **out과 inout**: 같은 곳을 앞서 읽거나 쓰는 형제 태스크를 기다립니다
+- **mutexinoutset**: 같은 곳에 이 의존을 건 형제 태스크끼리는 차례 대신 서로 겹치지 않게 됩니다
+- **inoutset**: 이 의존을 건 형제 태스크끼리는 서로 기다리지 않고, 앞의 읽기와 쓰기만 기다립니다
+- **적을 수 있는 것**: 배열의 구간을 적을 수 있고, `iterator`로 여러 칸을 한 번에 적을 수 있습니다. `depobj`로 만든 의존 객체를 쓸 수도 있습니다
+
+## 정할 것
+
+- **무엇을 적을지**: 의존은 주소로 비교됩니다. 같은 데이터를 다른 이름이나 다른 칸으로 적으면 차례가 걸리지 않습니다. 큰 배열은 블록의 첫 칸처럼 대표 하나를 정해 늘 그것으로 적습니다
+- **얼마나 잘게**: 칸마다 태스크를 만들면 의존을 따지는 값이 큽니다. 블록 단위로 묶습니다
+- **형제가 아니면**: 다른 부모가 만든 태스크 사이에는 의존이 걸리지 않습니다. 의존을 걸 태스크는 한 곳에서 만듭니다
+- **표 꼴의 계산**: 행렬을 블록으로 나눠 왼쪽과 위의 블록에 기대는 계산은 이 방법이 잘 맞습니다. 프로세스 여럿으로 넓히면 이웃과 경계를 주고받는 일이 됩니다([「고스트 셀 교환」](#/read/cpp-openmp-mpi/mpi-ghost))
+
+<Note>
+D의 `depend(inout : x)`를 지우고 돌려 봅니다. x가 5일 수도 10일 수도 있고, "D가 B와 C보다 나중"이 아니오로 나올 수 있습니다. 사슬의 `depend`를 지우면 끝 칸이 66보다 작게 나오는 때가 생깁니다. 경쟁이라서 늘 틀리지는 않으므로 여러 번 돌려 봅니다.
+</Note>
+
+## 정리
+
+- `depend`는 태스크가 읽고 쓰는 데이터를 적어 필요한 차례만 건다
+- 읽는 태스크끼리는 차례가 없고, 쓰는 태스크는 앞의 읽기와 쓰기를 모두 기다린다
+- 의존은 같은 부모가 만든 형제 태스크 사이에서만 걸린다
+
+## 참고 문서
+
+- [OpenMP 5.1 명세: depend Clause(형제끼리, 의존의 종류, 적을 수 있는 것)](https://www.openmp.org/spec-html/5.1/openmpsu109.html)

@@ -1,0 +1,119 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '느린 곳 찾기: CPU를 쓴 시간과 기다린 시간, 크기에 따라 바뀌는 뜨거운 곳, 재고 나서 고치기';
+export const terms = [];
+
+서버가 느릴 때 어디가 느린지는 짐작으로 맞히기 어렵습니다. 느려 보이는 코드는 대개 무죄이고, 범인은 아무도 의심하지 않던 한 줄입니다. 그래서 고치기 전에 잽니다. 잴 때는 물음이 둘이라는 것을 먼저 압니다. CPU를 어디서 쓰는가와 시간이 어디서 가는가입니다. 서버는 기다리는 일이 많아서 둘의 답이 다릅니다. 요청 하나를 네 단계로 갈라 두 가지를 따로 세어 봅니다.
+
+```cpp
+// 요청 하나의 시간을 단계로 가른다. CPU를 쓴 시간과 기다린 시간은 따로 센다.
+// 일의 양은 시계가 아니라 수로 세어, 언제 돌려도 같은 표가 나오게 했다.
+#include <array>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Cost { long cpu = 0, wait = 0; };
+enum Stage { kParse, kAuth, kQuery, kRender, kStages };
+const char* kNames[] = {"요청 읽기", "표 확인", "DB 쿼리", "응답 만들기"};
+
+// 응답 만들기: 항목을 하나씩 이어 붙인다. slow는 붙일 때마다 전체를 새로 복사한다
+long render(const std::vector<std::string>& rows, bool slow) {
+    std::string out;
+    long copied = 0;
+    for (const std::string& row : rows) {
+        if (slow) {
+            out = out + row + ",";               // 지금까지의 것을 다시 복사한다
+            copied += static_cast<long>(out.size());
+        } else {
+            out += row;                          // 끝에 붙이기만 한다
+            out += ',';
+            copied += static_cast<long>(row.size()) + 1;
+        }
+    }
+    return copied;
+}
+
+std::array<Cost, kStages> handle(int rows, bool slow_render) {
+    std::array<Cost, kStages> cost{};
+    cost[kParse].cpu = 200;
+    cost[kAuth].cpu = 300;
+    cost[kQuery].cpu = 100 + rows;               // 보내고 받는 데 드는 CPU는 적다
+    cost[kQuery].wait = 5000 + 2 * rows;         // 대부분은 답을 기다리는 시간이다
+    std::vector<std::string> data(static_cast<std::size_t>(rows), "0123456789");
+    cost[kRender].cpu = render(data, slow_render);
+    return cost;
+}
+
+void report(const char* title, const std::array<Cost, kStages>& cost) {
+    long cpu = 0, wall = 0;
+    for (const Cost& c : cost) { cpu += c.cpu; wall += c.cpu + c.wait; }
+    std::println("{}:", title);
+    for (int s = 0; s < kStages; ++s) {
+        const Cost& c = cost[static_cast<std::size_t>(s)];
+        std::println("  {}: CPU의 {:>2}%, 걸린 시간의 {:>2}%", kNames[s],
+                     c.cpu * 100 / cpu, (c.cpu + c.wait) * 100 / wall);
+    }
+}
+
+int main() {
+    report("행이 10개일 때", handle(10, true));
+    report("행이 1000개일 때", handle(1000, true));
+    report("행이 1000개, 이어 붙이기를 고친 뒤", handle(1000, false));
+}
+```
+
+```text
+행이 10개일 때:
+  요청 읽기: CPU의 16%, 걸린 시간의  3%
+  표 확인: CPU의 24%, 걸린 시간의  4%
+  DB 쿼리: CPU의  9%, 걸린 시간의 82%
+  응답 만들기: CPU의 49%, 걸린 시간의  9%
+행이 1000개일 때:
+  요청 읽기: CPU의  0%, 걸린 시간의  0%
+  표 확인: CPU의  0%, 걸린 시간의  0%
+  DB 쿼리: CPU의  0%, 걸린 시간의  0%
+  응답 만들기: CPU의 99%, 걸린 시간의 99%
+행이 1000개, 이어 붙이기를 고친 뒤:
+  요청 읽기: CPU의  1%, 걸린 시간의  1%
+  표 확인: CPU의  2%, 걸린 시간의  1%
+  DB 쿼리: CPU의  8%, 걸린 시간의 41%
+  응답 만들기: CPU의 87%, 걸린 시간의 56%
+```
+
+- **두 물음의 답이 다르다**: 행이 10개일 때 CPU의 절반은 응답을 만드는 데 쓰입니다. 그런데 걸린 시간의 82%는 데이터베이스의 답을 기다린 것입니다. CPU만 재는 도구에서 쿼리는 9%로 보입니다
+- **크기가 바뀌면 범인이 바뀐다**: 행이 1000개가 되자 응답 만들기가 CPU와 걸린 시간의 99%를 차지합니다. 붙일 때마다 지금까지의 글을 통째로 복사해서, 일의 양이 행 수의 제곱으로 늘었습니다
+- **작은 입력으로 재면 보이지 않는다**: 같은 코드가 행 10개에서는 걸린 시간의 9%였습니다. 시험 데이터가 작으면 이런 곳은 운영에서 처음 드러납니다
+- **고친 뒤에 다시 잰다**: 끝에 붙이기만 하도록 고치자 응답 만들기가 56%로 내려가고 쿼리의 41%가 드러났습니다. 다음에 볼 곳이 바뀌었습니다
+- **수로 센 까닭**: 이 예제는 시계 대신 복사한 바이트를 셌습니다. 언제 돌려도 같은 표가 나오므로 고치기 전과 뒤를 견주기 쉽습니다
+
+## 문서가 말하는 것
+
+- **불꽃 그림을 읽는 법**: Brendan Gregg의 설명에서 불꽃 그림은 표본으로 뜬 스택을 모아 그린 것입니다. 가로는 시간의 흐름이 아니라 스택들을 글자 차례로 늘어놓은 것이고, 세로는 스택의 깊이입니다. 네모가 넓을수록 표본에 자주 나타난 것이고, 맨 위의 가장자리가 그때 CPU에서 돌던 함수입니다
+- **CPU 프로파일러가 못 보는 것**: 같은 사람의 다른 글은 CPU 프로파일러가 CPU에서 돌고 있는 스레드만 표본으로 뜨므로, 막혀 있는 스레드는 잡히지 않는다고 적습니다. 입출력, 잠금, 타이머를 기다리는 시간을 재는 분석을 따로 둡니다
+- **그 분석의 값**: 스케줄러의 사건은 초당 수백만 번일 수 있어서 하나하나를 밖으로 내보내면 값이 큽니다. 일이 없어 쉬는 스레드가 결과를 뒤덮으므로 요청을 처리하던 스택만 걸러야 한다고도 적습니다
+
+## 정할 것
+
+- **재는 대상**: 운영과 같은 옵션으로 지은 것을, 운영과 닮은 부하 아래에서 잽니다. 최적화를 끈 빌드에서 뜨거운 곳은 최적화를 켜면 사라지기도 합니다([「부하 시험」](#/read/cpp-service-server/sperf-load))
+- **넓은 데서 좁은 데로**: 어느 서비스의 어느 호출이 느린지는 추적으로 먼저 좁히고, 그 안을 프로파일러로 봅니다([「분산 추적」](#/read/cpp-service-server/obs-tracing))
+- **느린 요청을 따로 본다**: 전체를 뭉친 그림에는 평균의 모습이 나옵니다. 백에 하나인 느린 요청의 까닭은 거기에 묻힙니다. 느린 요청만 골라 단계별 시간을 남깁니다([「지연과 처리량」](#/read/cpp-service-server/ss-latency))
+- **단계별 시간을 늘 남긴다**: 이 예제처럼 요청의 단계마다 쓴 시간과 기다린 시간을 세어 두면, 프로파일러를 붙이지 않고도 어느 단계인지는 압니다([「지표」](#/read/cpp-service-server/obs-metrics))
+- **기호를 남긴다**: 스택을 따라가려면 실행 파일에 그럴 수 있는 정보가 있어야 합니다. 나가는 빌드의 기호를 따로 보관합니다([「컨테이너」](#/read/cpp-service-server/sdep-container))
+- **흔한 범인들**: 숨은 복사, 잦은 할당, 잠금의 다툼, 한 건씩 보내는 쿼리입니다([「복사 줄이기」](#/read/cpp-advanced/perf-copies), [「메모리 할당자」](#/read/cpp-service-server/sperf-alloc), [「N+1 문제」](#/read/cpp-database/dbperf-nplus1))
+- **도구 쓰는 법**: 벤치마크의 틀과 프로파일러를 돌리는 법은 다른 책에 있습니다([「벤치마크와 프로파일러」](#/read/cpp-advanced/perf-measure))
+
+<Note>
+성능을 고친 변경에는 숫자를 붙입니다. 고치기 전의 값, 고친 뒤의 값, 잰 조건입니다. 숫자가 없는 최적화는 코드를 어렵게 만들었을 뿐일 수 있습니다. 그리고 입력의 크기를 열 배, 백 배로 바꿔 한 번씩 잽니다. 크기에 따라 가파르게 느는 단계가 있으면, 지금은 작아도 언젠가 범인이 됩니다.
+</Note>
+
+## 정리
+
+- 서버에서는 CPU를 쓴 시간과 걸린 시간이 다르다. 기다리는 시간은 CPU만 재는 도구에 보이지 않는다
+- 뜨거운 곳은 입력의 크기에 따라 바뀐다. 운영과 닮은 크기와 부하로 재야 한다
+- 고치기 전에 재고, 고친 뒤에 다시 잰다. 한 곳을 고치면 다음에 볼 곳이 드러난다
+
+## 참고 문서
+
+- [Brendan Gregg: Flame Graphs(불꽃 그림을 읽는 법)](https://www.brendangregg.com/flamegraphs.html)
+- [Brendan Gregg: Off-CPU Analysis(기다리는 시간을 재는 분석)](https://www.brendangregg.com/offcpuanalysis.html)

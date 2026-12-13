@@ -1,0 +1,140 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장애가 번지지 않게: 줄을 가르기, 한도와 바로 거절, 끄는 스위치, 먼저 멈추고 원인은 나중';
+export const terms = [];
+
+장애는 납니다. DB가 느려지고, 새 판에 버그가 있고, 회선이 끊깁니다. 서버를 짜는 쪽이 정할 수 있는 것은 장애가 났을 때 그것이 어디까지 번지느냐입니다. 상점이 안 되는 것과 게임 전체가 멈추는 것은 같은 원인에서 나올 수 있고, 둘을 가르는 것은 미리 해 둔 설계입니다. 그리고 장애가 난 뒤에 사람들이 어떤 차례로 움직이느냐가 그다음입니다.
+
+```cpp
+// 장애가 번지지 않게 하기: DB가 100틱 동안 느려질 때,
+// 줄 하나로 다 받는 서버와 줄을 가르고 한도와 스위치를 둔 서버.
+#include <array>
+#include <cstddef>
+#include <deque>
+#include <print>
+
+enum Kind { kPlay, kShop, kRank };
+struct Req { Kind kind; int born; };
+struct Tally { int on_time = 0, late = 0, refused = 0, stale = 0; };
+struct Result { std::array<Tally, 3> tally; int last_bad = 0; };
+
+constexpr int kDeadline = 20;                    // 이보다 늦은 답은 쓸모가 없다
+int db_capacity(int tick) { return tick >= 100 && tick < 200 ? 5 : 60; }
+
+Result run(bool guarded) {
+    Result r;
+    std::deque<Req> line;                        // guarded면 DB를 쓰는 일만 선다
+    bool rank_off = false;
+    int full_ticks = 0, calm_ticks = 0;
+    auto finish = [&](const Req& q, int tick) {
+        bool ok = tick - q.born <= kDeadline;
+        ++(ok ? r.tally[q.kind].on_time : r.tally[q.kind].late);
+        if (!ok) r.last_bad = tick;
+    };
+    for (int tick = 0; tick < 600; ++tick) {
+        bool overflow = false;
+        for (int i = 0; i < 80; ++i) {           // 진행 40, 상점 20, 랭킹 20
+            Req q{i % 2 == 0 ? kPlay : i % 4 == 1 ? kShop : kRank, tick};
+            if (!guarded) { line.push_back(q); continue; }
+            if (q.kind == kPlay) { finish(q, tick); continue; }  // DB와 무관
+            if (q.kind == kRank && rank_off) {   // 스위치: 지난 값으로 답한다
+                ++r.tally[kRank].stale;
+                r.last_bad = tick;
+            } else if (line.size() >= 50) {      // 한도: 줄이 차면 바로 거절한다
+                ++r.tally[q.kind].refused;
+                r.last_bad = tick;
+                overflow = true;
+            } else {
+                line.push_back(q);
+            }
+        }
+        int db_left = db_capacity(tick);
+        while (!line.empty()) {
+            Req q = line.front();
+            if (q.kind != kPlay) {
+                if (db_left == 0) break;         // DB를 기다리며 줄 전체가 멈춘다
+                --db_left;
+            }
+            line.pop_front();
+            finish(q, tick);
+        }
+        if (guarded) {                           // 5틱 내리 넘치면 랭킹을 끈다
+            full_ticks = overflow ? full_ticks + 1 : 0;
+            calm_ticks = line.empty() ? calm_ticks + 1 : 0;
+            if (full_ticks >= 5) rank_off = true;
+            if (calm_ticks >= 10) rank_off = false;
+        }
+    }
+    return r;
+}
+
+void report(const char* title, const Result& r) {
+    const char* names[] = {"게임 진행", "상점", "랭킹"};
+    std::println("{}:", title);
+    for (std::size_t k = 0; k < 3; ++k) {
+        const Tally& t = r.tally[k];
+        std::println("  {}: 제때 {}, 늦음 {}, 바로 거절 {}, 지난 값 {}", names[k],
+                     t.on_time, t.late, t.refused, t.stale);
+    }
+    std::println("  DB가 돌아온 뒤 {}틱 만에 정상", r.last_bad + 1 - 200);
+}
+
+int main() {
+    report("줄 하나로 다 받는 서버", run(false));
+    report("줄을 가르고 한도와 스위치를 둔 서버", run(true));
+}
+```
+
+```text
+줄 하나로 다 받는 서버:
+  게임 진행: 제때 15579, 늦음 8421, 바로 거절 0, 지난 값 0
+  상점: 제때 7788, 늦음 4212, 바로 거절 0, 지난 값 0
+  랭킹: 제때 7787, 늦음 4213, 바로 거절 0, 지난 값 0
+  DB가 돌아온 뒤 135틱 만에 정상
+줄을 가르고 한도와 스위치를 둔 서버:
+  게임 진행: 제때 24000, 늦음 0, 바로 거절 0, 지난 값 0
+  상점: 제때 10495, 늦음 0, 바로 거절 1505, 지난 값 0
+  랭킹: 제때 9835, 늦음 0, 바로 거절 85, 지난 값 2080
+  DB가 돌아온 뒤 10틱 만에 정상
+```
+
+- **줄이 하나면 다 같이 멈춘다**: DB가 100틱 동안 느려졌습니다. 줄 하나로 받는 서버에서는 DB를 기다리는 요청이 줄의 앞을 막아, DB와 상관없는 게임 진행 24000건 가운데 8421건이 늦었습니다
+- **밀린 것이 복구를 늦춘다**: DB는 100틱 만에 돌아왔지만 서버는 그 뒤로도 135틱 동안 늦은 답을 보냈습니다. 쌓인 줄을 다 비워야 하기 때문입니다. 그 답의 대부분은 이미 포기한 클라이언트에게 갑니다
+- **줄을 가른다**: 고친 서버에서 게임 진행은 DB의 줄에 서지 않습니다. 24000건이 모두 제때 처리됐습니다
+- **한도를 두고 바로 거절한다**: DB의 줄은 50까지만 받습니다. 넘는 상점 요청 1505건은 바로 거절됐습니다. 기다리다 늦은 것은 0건입니다. 스무 틱을 기다려 실패하는 것보다 바로 "잠시 뒤에"를 받는 편이 낫습니다
+- **덜 중요한 것을 끈다**: 줄이 5틱 내리 넘치자 랭킹을 껐고, 2080건에 지난 값으로 답했습니다. DB의 남은 힘이 상점으로 갑니다
+- **복구가 빠르다**: 밀린 것이 50뿐이라 DB가 돌아오자 바로 비워졌습니다. 10틱은 스위치가 다시 켜지기를 기다린 시간입니다
+
+## 문서가 말하는 것
+
+- **먼저 멈춘다**: Google의 SRE 책이 드는 차례는 피를 멈추고, 서비스를 되살리고, 원인을 찾을 증거를 남기는 것입니다. 원인을 찾는 일은 맨 앞이 아닙니다
+- **역할을 가른다**: 같은 책에서 지휘는 전체의 상태를 쥐고 일을 나누고, 작업 쪽만이 시스템을 고치고, 알리는 쪽이 정해진 간격으로 상황을 전합니다. 지휘를 넘길 때는 넘겨받는 사람이 받았다고 말할 때까지 자리를 뜨지 않습니다
+- **언제 장애라고 부르나**: 다른 팀이 있어야 고칠 수 있거나, 고객에게 보이거나, 한 시간을 집중해도 풀리지 않으면 장애로 선언하라고 적습니다. 셋 가운데 하나면 됩니다
+- **번지는 장애의 급한 조치**: 같은 책은 부하를 덜어 내는 것, 낮춘 모드로 들어가는 것, 뒤에서 도는 일괄 작업을 멈추는 것을 듭니다. 낮춘 모드는 드물게만 켜져야 하고, 켜지면 알림이 가야 하며, 평소에 써 보아야 그날 작동한다고 덧붙입니다
+- **다시 시도가 키운다**: 층마다 세 번씩 다시 시도하면 세 층에서 예순네 번이 된다는 셈이 그 책에 있습니다([「서버 사이의 통신」](#/read/cpp-game-server/scl-interserver))
+- **사후 검토**: 영향, 한 조치, 원인, 다시 일어나지 않게 할 일을 글로 남깁니다. 사람을 탓하지 않고 시스템과 절차를 고친다는 것이 원칙입니다
+
+## 정할 것
+
+- **되돌리기가 먼저**: 새 판을 낸 직후의 장애라면 원인을 찾기 전에 되돌립니다. 되돌릴 수 있게 내보내는 것이 그 전제입니다([「무중단 패치」](#/read/cpp-game-server/scl-patch))
+- **끌 수 있는 것의 목록**: 랭킹, 채팅, 상점, 매치메이킹처럼 끌 수 있는 기능을 미리 정하고, 끄는 길은 서버를 다시 내보내지 않고 닿게 합니다([「라이브 운영 도구」](#/read/cpp-game-server/gops-tools))
+- **돌아올 때의 홍수**: 서버가 돌아오면 끊겼던 모두가 한꺼번에 붙습니다. 입장을 줄 세우고, 클라이언트는 무작위로 간격을 늘려 다시 시도합니다([「재접속」](#/read/cpp-game-server/sess-reconnect), [「로그인, 매치메이킹, 로비」](#/read/cpp-game-server/svc-login))
+- **플레이어에게 알린다**: 무엇이 안 되는지와 다음 소식이 언제인지를 알립니다. 원인을 다 알 때까지 기다리지 않습니다
+- **데이터가 상했을 때**: 전체를 어제로 되감으면 정직한 사람의 하루도 지워집니다. 기록을 근거로 상한 것만 고칩니다([「게임 로그」](#/read/cpp-game-server/pers-logs), [「트랜잭션과 아이템 복사 막기」](#/read/cpp-game-server/pers-dupe))
+- **알아채는 길**: 장애를 플레이어의 신고로 알았다면 그것도 고칠 것입니다([「모니터링」](#/read/cpp-game-server/gops-monitor))
+
+<Note>
+이 장의 장치는 시험 환경에서 일부러 고장을 내어 확인합니다. DB를 느리게 하고, 서버 하나를 죽이고, 그때 줄이 한도에서 멈추는지, 스위치가 듣는지, 알림이 울리는지를 봅니다. 서버가 죽었을 때 무엇이 남는지도 여기서 봅니다([「충돌 보고」](#/read/cpp-game-engine/ship-crash)). 사람의 절차도 연습합니다. 누가 지휘하는지, 어디에 모이는지, 되돌리는 명령이 무엇인지를 장애가 없는 날에 한 번 해 봅니다.
+</Note>
+
+## 정리
+
+- 장애가 어디까지 번지는지는 설계가 정한다. 느려질 수 있는 것에 기대는 일과 아닌 일의 줄을 가른다
+- 줄에는 한도를 두고 넘으면 바로 거절한다. 쌓아 두면 늦은 답만 늘고 복구가 늦어진다
+- 장애가 나면 먼저 멈추게 하고 원인은 나중에 찾는다. 끌 수 있는 기능과 되돌리는 길을 미리 마련한다
+
+## 참고 문서
+
+- [Google SRE Book: Managing Incidents(역할, 넘겨주기, 장애를 선언하는 기준, 차례)](https://sre.google/sre-book/managing-incidents/)
+- [Google SRE Book: Addressing Cascading Failures(부하 덜기, 낮춘 모드, 다시 시도, 급한 조치)](https://sre.google/sre-book/addressing-cascading-failures/)
+- [Google SRE Book: Postmortem Culture(사후 검토에 담는 것, 탓하지 않기)](https://sre.google/sre-book/postmortem-culture/)

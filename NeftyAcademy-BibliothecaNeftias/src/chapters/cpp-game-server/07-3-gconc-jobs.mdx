@@ -1,0 +1,127 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '틱 안의 일을 코어에 나누기: 지난 틱에서 읽고 새 틱에 쓰기, 남을 고치는 일은 모았다가 차례대로';
+export const terms = [];
+
+세계를 스레드 하나가 맡되, 틱 안의 큰 덩어리만 잠깐 여러 스레드에 나눠 주는 방법이 있습니다. 물건 2만 개의 이동을 넷으로 갈라 네 코어가 계산하고, 다 끝나면 다시 한 스레드로 돌아옵니다. 잠금 없이 이렇게 하려면 조건이 있습니다. 나눠 받은 조각들이 서로의 결과를 읽지 않아야 합니다. 그 조건을 만드는 방법이 읽는 곳과 쓰는 곳을 가르는 것입니다.
+
+```cpp tsan
+// 틱의 일을 스레드 여럿에 나눈다: 읽는 것과 쓰는 것을 가르면 차례가 상관없어진다
+#include <algorithm>
+#include <print>
+#include <thread>
+#include <vector>
+
+constexpr std::size_t kCount = 20'000;
+using Values = std::vector<long>;
+
+// [0, n)을 스레드 수만큼의 이어진 구간으로 나눠 돌린다. 끝날 때까지 기다린다
+template <typename Body>
+void parallel_for(std::size_t n, unsigned threads, Body body) {
+    std::vector<std::jthread> pool;
+    std::size_t chunk = (n + threads - 1) / threads;
+    for (unsigned t = 0; t < threads; ++t)
+        pool.emplace_back([=] {
+            std::size_t end = std::min(n, (t + 1) * chunk);
+            for (std::size_t i = t * chunk; i < end; ++i) body(t, i);
+        });
+}
+Values start() {
+    Values v(kCount);
+    for (std::size_t i = 0; i < kCount; ++i) v[i] = long(i * 7919 % 1000);
+    return v;
+}
+long checksum(const Values& v) {
+    long sum = 0;
+    for (long x : v) sum = (sum * 31 + x) % 1'000'000'007;
+    return sum;
+}
+// 규칙: 물건마다 양옆 이웃과 자기의 평균으로 다가간다
+long blend(const Values& v, std::size_t i) {
+    return (v[(i + kCount - 1) % kCount] + v[i] + v[(i + 1) % kCount]) / 3;
+}
+
+long in_place() {                                // 한 벌에서 읽고 바로 쓴다
+    Values v = start();
+    for (int tick = 0; tick < 50; ++tick)
+        for (std::size_t i = 0; i < kCount; ++i) v[i] = blend(v, i);
+    return checksum(v);
+}
+long two_buffers(unsigned threads) {             // 지난 틱에서 읽고 새 틱에 쓴다
+    Values now = start(), next(kCount);
+    for (int tick = 0; tick < 50; ++tick) {
+        parallel_for(kCount, threads,
+                     [&](unsigned, std::size_t i) { next[i] = blend(now, i); });
+        now.swap(next);
+    }
+    return checksum(now);
+}
+// 남을 고치는 일: 스레드마다 따로 모았다가 정해진 차례로 한 스레드가 적용한다
+long with_hits(unsigned threads) {
+    Values now = start(), hp(kCount, 100);
+    struct Hit { std::size_t target; long damage; };
+    std::vector<std::vector<Hit>> found(threads);
+    parallel_for(kCount, threads, [&](unsigned t, std::size_t i) {
+        if (now[i] % 3 == 0) found[t].push_back({(i + 1) % kCount, now[i] % 7});
+    });
+    for (auto& hits : found)                     // 구간의 차례가 곧 번호의 차례다
+        for (const Hit& h : hits)
+            hp[h.target] = std::max(0L, hp[h.target] - h.damage);
+    return checksum(hp);
+}
+
+int main() {
+    std::println("한 벌에서 읽고 바로 씀:        {}", in_place());
+    std::println("두 벌로 가름, 스레드 1개:      {}", two_buffers(1));
+    std::println("두 벌로 가름, 스레드 4개:      {}", two_buffers(4));
+    long one = with_hits(1), four = with_hits(4);
+    std::println("남을 고치는 일, 스레드 1개와 4개: {} / {}", one, four);
+}
+```
+
+```text
+한 벌에서 읽고 바로 씀:        904209643
+두 벌로 가름, 스레드 1개:      684897749
+두 벌로 가름, 스레드 4개:      684897749
+남을 고치는 일, 스레드 1개와 4개: 85005472 / 85005472
+```
+
+- **한 벌에서 읽고 쓰면 차례가 결과에 든다**: 물건마다 이웃의 값을 읽어 제 값을 고칩니다. 한 벌에서 하면 앞의 물건은 이미 고쳐진 값이고 뒤의 물건은 아직 옛 값입니다. 도는 차례가 답을 정합니다. 이것을 스레드에 나누면 차례가 그때그때 달라지고, 한 스레드가 쓰는 값을 다른 스레드가 읽게 됩니다
+- **두 벌로 가르면 차례가 상관없다**: 지난 틱의 값에서만 읽고 새 틱의 자기 칸에만 씁니다. 읽는 쪽은 아무도 고치지 않고, 쓰는 칸은 저마다 다릅니다. 스레드 1개와 4개의 답이 같습니다. 한 벌에서 한 것과는 답이 다른데, 이쪽이 "모두가 같은 순간의 세계를 보고 움직인다"는 뜻에 맞습니다
+- **남을 고치는 일은 모았다가 적용한다**: 옆 물건의 체력을 깎는 일은 자기 칸에만 쓰는 일이 아닙니다. 스레드마다 제 목록에 "누구를 얼마"만 적어 두고, 나눠 돌리기가 끝난 뒤 한 스레드가 차례대로 적용합니다
+- **모으는 차례를 정해 둔다**: 구간을 번호 차례로 나눴으므로 목록을 구간 차례로 이으면 번호 차례가 됩니다. 스레드가 몇 개든 같은 답입니다. 먼저 끝난 스레드의 것부터 적용하면 답이 실행할 때마다 달라집니다
+
+## 틱을 단계로 나누기
+
+| 단계 | 하는 일 | 스레드 |
+| --- | --- | --- |
+| 입력 | 줄에 쌓인 메시지를 세계에 반영 | 하나 |
+| 계산 | 물건마다 지난 상태를 읽어 다음 상태와 하려는 일을 냄 | 여럿 |
+| 적용 | 모은 일을 정해진 차례로 세계에 반영 | 하나 |
+| 보내기 | 사람마다 보낼 스냅샷을 만들고 줄여서 잠금 | 여럿 |
+
+- **보내기가 가장 잘 나뉜다**: 사람마다의 스냅샷은 세계를 읽기만 하고 그 사람의 버퍼에만 씁니다. 큰 서버에서 틱의 시간을 가장 많이 쓰는 곳이기도 합니다([「스냅샷과 델타」](#/read/cpp-game-server/sim-snapshot), [「관심 영역」](#/read/cpp-game-server/wld-aoi))
+- **계산은 칸으로 나눈다**: 서로 떨어진 구역은 서로를 읽지 않으므로 구역마다 일감 하나로 만들 수 있습니다([「공간 분할」](#/read/cpp-game-server/wld-spatial))
+
+## 정할 것
+
+- **스레드를 틱마다 만들지 않는다**: 이 예제는 나눌 때마다 스레드를 새로 띄웁니다. 실제로는 미리 띄워 둔 일꾼들에게 일감을 줍니다([「스레드 풀 만들기」](#/read/cpp-advanced/asy-pool), [「작업 큐와 워커 스레드」](#/read/cpp-game-engine/job-queue))
+- **나눌 만큼 큰가**: 일감을 나누고 모으는 데에도 시간이 듭니다. 물건이 수백 개인 판에서는 한 스레드가 더 빠릅니다. 재 보고 정합니다([「부하 시험」](#/read/cpp-game-server/gops-load))
+- **두 벌의 값**: 상태를 두 벌 지니면 메모리가 두 배입니다. 바뀌는 칸만 두 벌로 두거나, 다음 상태를 따로 모았다가 끝에 옮깁니다
+- **같은 줄에 쓰는 이웃**: 스레드마다의 목록이나 세는 변수가 메모리에서 붙어 있으면 서로의 캐시를 밀어내 느려집니다([「거짓 공유」](#/read/cpp-advanced/atm-false-sharing))
+- **결정성**: 답이 스레드 수와 상관없게 만들어 두면 락스텝 같은 구조에서도 쓸 수 있고, 버그를 다시 만들기도 쉽습니다([「락스텝과 롤백」](#/read/cpp-game-server/sim-lockstep))
+- **다른 길과 섞기**: 판이 작고 많으면 판마다 스레드 하나로 나누는 쪽이 더 단순합니다. 이 방법은 판 하나가 코어 하나로 모자랄 때의 것입니다([「단일 스레드 루프」](#/read/cpp-game-server/gconc-single))
+
+<Note>
+나눠 돌리는 코드는 스레드 1개로 돌린 답과 견주어 시험합니다. 이 예제의 마지막 두 줄이 그 시험입니다. 스레드 수를 바꿔도 체크섬이 같아야 합니다. 스레드 새니타이저를 켠 빌드로도 돌립니다. 답이 우연히 같게 나오더라도, 한 스레드가 쓰는 칸을 다른 스레드가 읽고 있으면 새니타이저가 알려 줍니다.
+</Note>
+
+## 정리
+
+- 틱 안의 큰 일은 조각들이 서로의 결과를 읽지 않을 때에만 잠금 없이 나눌 수 있다
+- 지난 틱에서 읽고 새 틱의 자기 칸에만 쓰면 도는 차례와 스레드 수가 답에 들지 않는다
+- 남의 것을 고치는 일은 스레드마다 모아 두었다가 정해진 차례로 한 스레드가 적용한다
+
+## 참고 문서
+
+- [cppreference: std::jthread(끝날 때 저절로 기다리는 스레드)](https://en.cppreference.com/w/cpp/thread/jthread)

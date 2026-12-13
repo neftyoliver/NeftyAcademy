@@ -1,0 +1,168 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'PostgreSQL 프로토콜 흉내: 시작 메시지 읽기, 인증과 준비의 답, 열의 설명과 행과 완료를 바이트로 짓기';
+export const terms = [];
+
+프로토콜을 새로 지으면 그것을 말하는 클라이언트도 새로 만들어야 합니다. 명령줄 도구, 언어마다의 드라이버, 관리 화면이 모두 그렇습니다. 이미 널리 쓰이는 프로토콜을 서버가 말하면 그것들을 그대로 얻습니다. PostgreSQL의 프로토콜은 문서가 자세해서 흉내 내기에 좋습니다. 접속을 받고 질의 하나에 행 하나로 답하는 데 필요한 바이트를 짓습니다.
+
+```cpp
+// PostgreSQL 와이어 프로토콜 흉내: 진짜 클라이언트가 알아듣는 바이트를 만든다.
+// 시작 메시지를 읽고, 질의 하나에 행 하나로 답한다.
+#include <cstdint>
+#include <format>
+#include <map>
+#include <print>
+#include <string>
+#include <string_view>
+
+void put16(std::string& out, int v) {            // 수는 모두 큰 쪽부터 적는다
+    out += char(v >> 8);
+    out += char(v);
+}
+void put32(std::string& out, std::int32_t v) {
+    put16(out, v >> 16);
+    put16(out, v & 0xffff);
+}
+void put_text(std::string& out, std::string_view s) {    // 0으로 끝나는 글자열
+    out.append(s);
+    out += '\0';
+}
+std::string message(char type, const std::string& body) {
+    std::string out{type};
+    put32(out, std::int32_t(body.size()) + 4);   // 길이는 자기를 센다. 종류는 빼고
+    return out + body;
+}
+std::int32_t get32(std::string_view in, std::size_t at) {
+    std::int32_t v = 0;
+    for (std::size_t i = 0; i < 4; ++i)
+        v = v << 8 | static_cast<unsigned char>(in[at + i]);
+    return v;
+}
+
+// 시작 메시지에는 종류 바이트가 없다: 길이, 프로토콜 판, 그리고 이름과 값의 짝들
+std::map<std::string, std::string> parse_startup(std::string_view in, int& major) {
+    major = get32(in, 4) >> 16;
+    std::map<std::string, std::string> params;
+    for (std::size_t at = 8; in[at] != '\0';) {
+        std::string name(in.data() + at);
+        at += name.size() + 1;
+        std::string value(in.data() + at);
+        at += value.size() + 1;
+        params[name] = value;
+    }
+    return params;
+}
+
+std::string startup_reply() {
+    std::string ok, encoding, key;
+    put32(ok, 0);                                // 인증이 됐다
+    put_text(encoding, "client_encoding");
+    put_text(encoding, "UTF8");
+    put32(key, 4242);                            // 취소 요청에 쓸 번호와 열쇠
+    put32(key, 12345);
+    return message('R', ok) + message('S', encoding) + message('K', key) +
+           message('Z', "I");                    // I: 트랜잭션 밖에서 기다리는 중
+}
+
+std::string query_reply(std::string_view column, std::string_view value) {
+    std::string desc, row, done;
+    put16(desc, 1);                              // 열 하나
+    put_text(desc, column);
+    put32(desc, 0);                              // 어느 표의 열도 아니다
+    put16(desc, 0);
+    put32(desc, 23);                             // 타입 번호: 4바이트 정수
+    put16(desc, 4);                              // 그 타입의 크기
+    put32(desc, -1);                             // 타입의 꾸밈 없음
+    put16(desc, 0);                              // 글자 형식
+    put16(row, 1);
+    put32(row, std::int32_t(value.size()));      // 값의 길이. -1이면 없는 값
+    row.append(value);
+    put_text(done, "SELECT 1");
+    return message('T', desc) + message('D', row) + message('C', done) +
+           message('Z', "I");
+}
+
+void dump(const char* what, std::string_view bytes) {
+    std::println("{} ({}바이트)", what, bytes.size());
+    for (std::size_t i = 0; i < bytes.size(); i += 16) {
+        std::string line;
+        for (unsigned char c : bytes.substr(i, 16))
+            line += std::format(" {:02x}", c);
+        std::println(" {}", line);
+    }
+}
+
+int main() {
+    std::string startup;                         // 클라이언트가 보내는 꼴 그대로
+    put32(startup, 0);
+    put32(startup, 3 << 16);
+    for (const char* s : {"user", "app", "database", "shop"}) put_text(startup, s);
+    startup += '\0';
+    startup.replace(0, 4, std::string_view(message('?', startup)).substr(1, 4));
+
+    int major = 0;
+    auto params = parse_startup(startup, major);
+    std::println("시작 메시지: 프로토콜 {}, user={}, database={}", major,
+                 params["user"], params["database"]);
+    dump("시작에 대한 답: R S K Z", startup_reply());
+    dump("질의에 대한 답: T D C Z", query_reply("answer", "42"));
+}
+```
+
+```text
+시작 메시지: 프로토콜 3, user=app, database=shop
+시작에 대한 답: R S K Z (54바이트)
+  52 00 00 00 08 00 00 00 00 53 00 00 00 19 63 6c
+  69 65 6e 74 5f 65 6e 63 6f 64 69 6e 67 00 55 54
+  46 38 00 4b 00 00 00 0c 00 00 10 92 00 00 30 39
+  5a 00 00 00 05 49
+질의에 대한 답: T D C Z (65바이트)
+  54 00 00 00 1f 00 01 61 6e 73 77 65 72 00 00 00
+  00 00 00 00 00 00 00 17 00 04 ff ff ff ff 00 00
+  44 00 00 00 0c 00 01 00 00 00 02 34 32 43 00 00
+  00 0d 53 45 4c 45 43 54 20 31 00 5a 00 00 00 05
+  49
+```
+
+- **시작 메시지에는 종류 바이트가 없다**: 길이, 프로토콜의 판, 그리고 이름과 값의 짝들이 0으로 끝나는 글자열로 이어집니다. 판은 위쪽 16비트가 큰 번호입니다
+- **시작에 대한 답은 넷이다**: 인증이 됐다는 `R`(`52`), 세션의 설정을 알리는 `S`, 취소할 때 쓸 번호와 열쇠인 `K`, 그리고 질의를 받을 준비가 됐다는 `Z`입니다. 마지막 바이트 `49`는 트랜잭션 밖이라는 `I`입니다
+- **질의에 대한 답도 넷이다**: 열을 설명하는 `T`, 행 하나인 `D`, 끝났다는 `C`, 다시 `Z`입니다
+- **열의 설명에 든 것**: 이름 `answer`, 어느 표의 열도 아니라는 0들, 타입의 번호 23(`00 00 00 17`), 그 타입의 크기 4, 꾸밈이 없다는 -1(`ff ff ff ff`), 글자 형식이라는 0입니다
+- **행에 든 것**: 값의 수 1, 값의 길이 2, 그리고 `34 32`입니다. 수 42를 글자 둘로 보냈습니다
+- **수는 큰 쪽 바이트부터 적는다**: 길이 8이 `00 00 00 08`입니다
+- **진짜 클라이언트가 읽는다**: 이 바이트를 소켓으로 내보내는 작은 서버에 `psql` 16으로 붙으면, `answer`라는 머리 아래에 42가 든 표가 찍힙니다
+
+## 실제 DBMS에서는
+
+- **길이의 규칙**: 모든 메시지의 길이는 자기 자신을 세고 종류 바이트는 세지 않습니다. 종류 바이트가 없는 시작 메시지에서는 길이가 메시지 전체입니다
+- **시작 메시지의 짝들**: `user`는 꼭 있어야 하고, `database`가 없으면 사용자의 이름과 같다고 봅니다
+- **시작 메시지보다 먼저 오는 것**: 클라이언트는 암호화를 청하는 여덟 바이트짜리 메시지를 먼저 보낼 수 있습니다. 이것도 종류 바이트가 없습니다. 서버는 여기에도 답해야 합니다
+- **행의 값**: 값마다 길이가 앞서고, 길이가 -1이면 없는 값이며 값의 바이트가 따라오지 않습니다
+- **완료의 꼬리표**: SELECT에서는 `SELECT`와 행의 수를 적습니다
+- **오류의 꼴**: 한 바이트의 종류와 글자열의 짝이 이어지고 0으로 끝납니다. 심각도 `S`, 오류의 코드 `C`, 사람이 읽을 메시지 `M`은 늘 있습니다. 문서는 클라이언트가 모르는 종류의 짝을 조용히 무시해야 한다고 적습니다
+- **취소의 열쇠**: 클라이언트가 나중에 질의를 취소하려면 `K`로 받은 번호와 열쇠를 간직해야 합니다
+
+## 정할 것
+
+- **어디까지 흉내 낼 것인가**: 위의 것만으로 명령줄 도구는 붙습니다. 언어마다의 드라이버는 대개 문장을 준비하고 값을 묶는 주기를 쓰므로, 그것까지 해야 응용이 붙습니다([「프로토콜」](#/read/cpp-dbms/srv-protocol))
+- **도구가 접속하자마자 묻는 것**: 도구에 따라서는 접속한 직후에 서버의 판이나 타입의 목록을 묻는 질의를 보냅니다. 그 질의들에도 그럴듯하게 답해야 합니다([「시스템 테이블」](#/read/cpp-dbms/cat-system))
+- **타입의 번호를 맞춘다**: 클라이언트는 번호로 값을 풉니다. 자기 타입을 PostgreSQL의 어느 타입으로 보일지를 표로 정해 둡니다
+- **인증을 건너뛰지 않는다**: 예제는 누가 오든 됐다고 답합니다. 실제로는 비밀번호를 확인하는 주고받기와 암호화가 있어야 합니다([「TLS」](#/read/cpp-service-server/http-tls))
+- **오류의 코드를 맞춘다**: 응용은 코드를 보고 다시 시도할지를 정합니다. 직렬화에 실패했다는 코드 같은 것은 PostgreSQL과 같은 값을 내야 합니다([「재시도」](#/read/cpp-database/tx-retry))
+- **말이 통한다고 같은 것은 아니다**: 프로토콜이 같아도 SQL의 사투리와 동작은 다릅니다. 무엇이 다른지를 적어 둡니다
+
+<Note>
+흉내 낸 프로토콜의 시험은 진짜 클라이언트입니다. 바이트를 문서와 맞춰 보는 것만으로는 놓치는 것이 있습니다. 클라이언트가 시작 메시지보다 먼저 보내는 것이 있다는 것이 그런 예입니다. 명령줄 도구로 붙어 질의 하나를 보내는 것을 시험에 넣고, 쓰려는 언어의 드라이버로도 붙어 봅니다. 받은 메시지를 종류와 길이로 찍어 두면 어디서 어긋났는지 바로 보입니다.
+</Note>
+
+## 정리
+
+- 있는 프로토콜을 말하면 클라이언트와 드라이버와 도구를 새로 만들지 않아도 된다
+- 접속에는 인증, 설정, 취소의 열쇠, 준비됨으로 답하고, 질의에는 열의 설명, 행, 완료, 준비됨으로 답한다
+- 진짜 클라이언트로 붙어 보는 것이 시험이다. 인증과 오류의 코드와 타입의 번호까지 맞춰야 응용이 붙는다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Message Formats(메시지마다의 바이트 배치)](https://www.postgresql.org/docs/current/protocol-message-formats.html)
+- [PostgreSQL 문서: Message Flow(접속과 질의의 주기)](https://www.postgresql.org/docs/current/protocol-flow.html)
+- [PostgreSQL 문서: Error and Notice Message Fields(오류의 짝들)](https://www.postgresql.org/docs/current/protocol-error-fields.html)

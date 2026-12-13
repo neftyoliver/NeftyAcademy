@@ -1,0 +1,122 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '느려지는 것을 빌드마다 잡기: 평균 대신 백분위, 일마다 두는 예산, 지난 빌드와 견줄 때의 흔들림';
+export const terms = ['cachegrind'];
+
+프로그램은 한 번에 느려지지 않습니다. 커밋 하나가 문서 여는 시간을 1% 늘리고, 그런 커밋이 백 번 쌓입니다. 하나하나는 눈에 띄지 않아 아무도 막지 않습니다. 성능 예산은 일마다 "이 시간 안에 끝난다"를 수치로 적어 두고 빌드마다 견주는 것입니다. 수치를 어떻게 읽느냐에 따라 같은 측정이 통과가 되기도 하고 실패가 되기도 하므로, 먼저 읽는 법을 봅니다.
+
+```cpp
+// 성능 예산: 평균이 아니라 백분위로 보고, 일마다 예산과 견주고, 지난 빌드와 견준다
+#include <algorithm>
+#include <print>
+#include <random>
+#include <string>
+#include <vector>
+
+using Samples = std::vector<double>;
+// 재 온 시간의 흉내: 대부분은 base 근처이고, 백에 slow번은 훨씬 오래 걸린다
+Samples measure(unsigned seed, double base, int slow_per_100, double slow_ms) {
+    std::mt19937 rng(seed);
+    Samples out;
+    for (int i = 0; i < 1000; ++i) {
+        double jitter = double(rng() % 1000) / 1000 * base * 0.2;
+        bool slow = int(rng() % 100) < slow_per_100;
+        out.push_back(base + jitter + (slow ? slow_ms : 0));
+    }
+    return out;
+}
+double percentile(Samples s, double p) {
+    std::ranges::sort(s);
+    return s[std::size_t(p / 100 * double(s.size() - 1))];
+}
+double mean(const Samples& s) {
+    double sum = 0;
+    for (double v : s) sum += v;
+    return sum / double(s.size());
+}
+
+struct Budget {
+    std::string what;
+    double p50_ms, p99_ms;           // 보통 때와 나쁠 때를 따로 약속한다
+};
+
+int main() {
+    Samples typing = measure(1, 4, 3, 60);       // 글자를 치고 화면에 나올 때까지
+    std::println("글자 입력: 평균 {:.1f}ms, p50 {:.1f}, p95 {:.1f}, p99 {:.1f}",
+                 mean(typing), percentile(typing, 50), percentile(typing, 95),
+                 percentile(typing, 99));
+
+    struct Row { Budget budget; Samples now; };
+    std::vector<Row> rows = {
+        {{"글자 입력", 8, 16}, typing},
+        {{"100MB 문서 열기", 1500, 3000}, measure(2, 1200, 1, 900)},
+        {{"붓질 한 점", 2, 8}, measure(3, 1.5, 0, 0)},
+    };
+    for (const Row& r : rows) {
+        double p50 = percentile(r.now, 50), p99 = percentile(r.now, 99);
+        bool ok = p50 <= r.budget.p50_ms && p99 <= r.budget.p99_ms;
+        std::println("{}: p50 {:.1f}/{:.0f}, p99 {:.1f}/{:.0f} -> {}",
+                     r.budget.what,
+                     p50, r.budget.p50_ms, p99, r.budget.p99_ms,
+                     ok ? "예산 안" : "예산 넘음");
+    }
+
+    // 지난 빌드와 견준다. 잴 때마다 조금씩 다르므로 그 흔들림보다 커야 알린다
+    Samples before = measure(4, 100, 0, 0), noise = measure(5, 100, 0, 0);
+    Samples slower = measure(6, 108, 0, 0);
+    auto compare = [&](const char* what, const Samples& after) {
+        double change = percentile(after, 50) / percentile(before, 50) * 100 - 100;
+        std::println("{}: {:+.1f}% -> {}", what, change,
+                     change > 3 ? "느려짐" : "그대로");
+    };
+    compare("같은 코드를 다시 잼", noise);
+    compare("고친 빌드", slower);
+}
+```
+
+```text
+글자 입력: 평균 6.3ms, p50 4.4, p95 4.8, p99 64.5
+글자 입력: p50 4.4/8, p99 64.5/16 -> 예산 넘음
+100MB 문서 열기: p50 1317.1/1500, p99 1439.3/3000 -> 예산 안
+붓질 한 점: p50 1.7/2, p99 1.8/8 -> 예산 안
+같은 코드를 다시 잼: -0.5% -> 그대로
+고친 빌드: +7.1% -> 느려짐
+```
+
+- **평균은 나쁜 때를 숨긴다**: 글자 하나를 치고 화면에 나올 때까지의 평균은 6.3ms입니다. 예산 8ms 안으로 보입니다. 실제로는 대부분이 4ms쯤이고 백 번에 세 번이 60ms를 넘습니다. 사용자가 기억하는 것은 그 세 번의 끊김입니다
+- **백분위도 어디를 보느냐에 달렸다**: p50은 4.4, p95는 4.8로 멀쩡합니다. 느린 것이 3%뿐이라 p95까지도 보이지 않습니다. p99에서야 64.5가 나옵니다. 드물게 생기는 끊김을 잡으려면 꼬리를 봅니다
+- **보통 때와 나쁠 때를 따로 약속한다**: 예산은 p50과 p99의 둘입니다. 글자 입력은 보통 때는 예산 안이지만 나쁠 때가 넘어서 실패입니다
+- **일마다 예산이 다르다**: 글자 입력은 8ms, 붓질 한 점은 2ms, 100MB 문서 열기는 1.5초입니다. 사람이 기다릴 줄 아는 일과 손에 붙어 있어야 하는 일은 자릿수가 다릅니다
+- **흔들림보다 커야 알린다**: 같은 코드를 다시 쟀는데 0.5%가 달랐습니다. 문턱을 3%로 두어 이것은 지나가고 7.1%는 잡았습니다. 문턱이 흔들림보다 작으면 거짓 경보가 이어져 아무도 보지 않게 되고, 너무 크면 작은 퇴보가 쌓입니다
+
+## 실제 프로그램들
+
+- **사람이 느끼는 구간**: web.dev의 RAIL 글은 100ms 안의 반응은 곧바로 일어난 것으로 느끼고, 1초까지는 일이 자연스럽게 이어지는 것으로 느끼며, 1초를 넘으면 하던 일에서 마음이 떠나고, 10초를 넘으면 그만두기 쉽다고 적습니다. 그래서 입력은 50ms 안에 처리하라고 합니다
+- **프레임의 예산**: 같은 글은 초당 60장이면 한 장에 16ms쯤이라고 적습니다. 화면이 움직이는 동안 UI 스레드의 일 하나는 이 안에 끝나야 합니다([「UI 스레드의 규칙」](#/read/cpp-complex-app/rsp-ui-thread))
+- **시계 대신 사이클을 센다**: SQLite의 글은 벽시계 시간이 유효 숫자 한 자리를 넘어서는 거의 되풀이되지 않는다고 적습니다. 그래서 cachegrind로 CPU 사이클을 셉니다. 일곱 자리 넘게 되풀이되므로 0.1%보다 작은 개선도 잴 수 있고, 그런 것 수백 개가 쌓여 2008년부터 2025년 사이에 사이클이 처음의 29%쯤으로 줄었다고 적습니다
+- **센 것의 한계**: 같은 글은 사이클만 잰 것이고 입출력 시간은 빠져 있으며, 실제 시간과 꼭 같이 움직이지는 않는다고 덧붙입니다
+
+## 정할 것
+
+- **무엇에 예산을 두나**: 사용자가 날마다 하는 몇 가지에 둡니다. 켜는 시간, 문서 열기, 글자 입력, 스크롤, 붓질, 저장입니다. 시간만이 아니라 큰 문서를 연 뒤의 메모리와 설치 크기에도 둡니다
+- **끝에서 끝까지 잰다**: 글자 입력의 시간은 키가 눌린 때부터 화면에 그려진 때까지입니다. 명령을 실행한 시간만 재면 레이아웃과 그리기에서 생긴 퇴보가 보이지 않습니다([「글 조판: 줄 나눔과 쪽 나눔」](#/read/cpp-complex-app/lay-text))
+- **무엇으로 재나**: 작은 시험 문서로는 무엇이든 빠릅니다. 사용자가 실제로 만드는 크기와 모양의 문서를 기준 문서로 정하고, 정해진 대본을 스크립트로 돌립니다([「큰 문서 늦게 불러오기」](#/read/cpp-complex-app/rsp-lazy), [「테스트 전략」](#/read/cpp-complex-app/qa-tests))
+- **어디서 재나**: 개발자의 기계는 사용자의 기계보다 빠릅니다. 예산은 느린 기준 기계 하나를 정해 그 위에서 적습니다. 여럿이 나눠 쓰는 CI 기계는 흔들림이 커서 전용 기계를 두거나 사이클을 세는 쪽으로 갑니다([「지속적 통합」](#/read/cpp-advanced/tool-ci))
+- **흔들림을 줄인다**: 여러 번 재어 가운데 값을 쓰고, 처음 몇 번은 버리고, 최적화한 배포 빌드로 잽니다. 새니타이저를 켠 빌드의 시간은 아무것도 말해 주지 않습니다
+- **넘었을 때**: 병합을 막을지 알리기만 할지를 정합니다. 예산을 올리는 것은 할 수 있는 일이지만 누가 왜 올렸는지가 남아야 합니다. 말없이 올라가는 예산은 없는 것과 같습니다
+- **사용자의 기계에서 확인한다**: 실험실의 측정은 사용자의 문서와 기계를 모릅니다. 원격 측정으로 받은 구간별 횟수에서 같은 백분위를 내어 예산과 견줍니다([「원격 측정」](#/read/cpp-complex-app/qa-telemetry))
+
+<Note>
+예산이 깨졌을 때 원인을 찾는 가장 빠른 길은 커밋을 반씩 나눠 가며 재는 것입니다. 측정이 명령 하나로 돌고 되풀이될 때에만 할 수 있습니다. 범인 커밋을 찾은 다음에 프로파일러로 어디가 느려졌는지를 봅니다([「벤치마크와 프로파일러」](#/read/cpp-advanced/perf-measure)). 프로그램 안에 구간별 시간을 재는 장치를 심어 두면 사용자의 기계에서 온 느리다는 보고도 같은 눈금으로 읽을 수 있습니다([「엔진 안의 프로파일러」](#/read/cpp-game-engine/ed-profiler)).
+</Note>
+
+## 정리
+
+- 성능은 평균이 아니라 백분위로 읽는다. 드문 끊김은 p99 같은 꼬리에서만 보인다
+- 일마다 보통 때와 나쁠 때의 예산을 적고 빌드마다 견준다. 알리는 문턱은 측정의 흔들림보다 커야 한다
+- 기준 문서와 기준 기계를 정해 되풀이되게 재고, 사용자의 기계에서 온 수치로 다시 확인한다
+
+## 참고 문서
+
+- [web.dev: Measure performance with the RAIL model(사람이 느끼는 지연의 구간, 입력 50ms, 프레임 16ms)](https://web.dev/articles/rail)
+- [SQLite: Measuring and Reducing CPU Usage(벽시계 대신 cachegrind 사이클, 되풀이되는 자릿수, 줄어든 양, 측정의 한계)](https://www.sqlite.org/cpu.html)

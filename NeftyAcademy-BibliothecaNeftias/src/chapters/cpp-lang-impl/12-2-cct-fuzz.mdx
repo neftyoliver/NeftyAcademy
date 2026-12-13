@@ -1,0 +1,148 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '차등 시험과 퍼징: 프로그램 마구 만들기, 기준 인터프리터와 답 견주기, 씨앗, 가장 짧은 반례';
+export const terms = [];
+
+사람이 쓴 시험은 사람이 떠올린 경우만 봅니다. 컴파일러의 버그는 떠올리지 못한 조합에서 납니다. 프로그램을 마구 만들어 넣으면 그런 조합에 닿을 수 있습니다. 문제는 만든 프로그램의 맞는 답을 모른다는 것입니다. 답을 아는 대신 두 구현의 답을 견줍니다. 다르면 둘 가운데 하나가 틀린 것입니다.
+
+```cpp
+// 차등 시험과 퍼징: 사람이 생각해 낸 시험은 사람이 생각한 곳만 본다. 프로그램을
+// 마구 만들어 두 구현에 넣고 답을 견준다. 기준은 느리지만 믿을 수 있는 인터프리터,
+// 시험할 것은 컴파일러다. 답이 다르면 둘 가운데 하나가 틀렸다.
+#include <cstdint>
+#include <memory>
+#include <print>
+#include <random>
+#include <string>
+#include <vector>
+
+struct Node {
+    char op = 0;                                 // 0이면 수
+    std::int64_t value = 0;
+    std::unique_ptr<Node> left, right;
+};
+using Ptr = std::unique_ptr<Node>;
+
+Ptr generate(std::mt19937& rng, int depth) {     // 문법에 맞는 식만 만든다
+    auto node = std::make_unique<Node>();
+    if (depth == 0 || rng() % 4 == 0) {
+        node->value = std::int64_t(rng() % 20);
+        return node;
+    }
+    node->op = "+-*"[rng() % 3];
+    node->left = generate(rng, depth - 1);
+    node->right = generate(rng, depth - 1);
+    return node;
+}
+std::string text(const Node& n) {
+    if (!n.op) return std::to_string(n.value);
+    return "(" + text(*n.left) + " " + n.op + " " + text(*n.right) + ")";
+}
+std::int64_t apply(char op, std::int64_t a, std::int64_t b) {
+    std::uint64_t x = std::uint64_t(a), y = std::uint64_t(b);    // 넘치면 감긴다
+    return std::int64_t(op == '+' ? x + y : op == '-' ? x - y : x * y);
+}
+
+// ---- 기준: 나무를 그대로 걷는다 ----
+std::int64_t interpret(const Node& n) {
+    return n.op ? apply(n.op, interpret(*n.left), interpret(*n.right)) : n.value;
+}
+
+// ---- 시험할 것: 스택 기계의 코드로 컴파일해 돌린다 ----
+struct Instr { char op; std::int64_t value; };
+void compile(const Node& n, std::vector<Instr>& out) {
+    if (!n.op) return out.push_back({'p', n.value});
+    // "최적화": a - (b - c) 를 a - b - c 로 편다. 마지막이 +c여야 하는데 틀렸다
+    if (n.op == '-' && n.right->op == '-') {
+        compile(*n.left, out);
+        compile(*n.right->left, out);
+        out.push_back({'-', 0});
+        compile(*n.right->right, out);
+        return out.push_back({'-', 0});
+    }
+    compile(*n.left, out);
+    compile(*n.right, out);
+    out.push_back({n.op, 0});
+}
+std::int64_t execute(const std::vector<Instr>& code) {
+    std::vector<std::int64_t> stack;
+    for (const Instr& in : code) {
+        if (in.op == 'p') {
+            stack.push_back(in.value);
+            continue;
+        }
+        std::int64_t b = stack.back();
+        stack.pop_back();
+        stack.back() = apply(in.op, stack.back(), b);
+    }
+    return stack.back();
+}
+
+int main() {
+    std::mt19937 rng(2026);                      // 씨앗이 있어야 다시 만들 수 있다
+    int mismatches = 0, first = 0;
+    std::string smallest;
+    for (int i = 1; i <= 2000; ++i) {
+        Ptr program = generate(rng, 3);
+        std::vector<Instr> code;
+        compile(*program, code);
+        std::int64_t want = interpret(*program), got = execute(code);
+        if (want == got) continue;
+        if (++mismatches == 1) {
+            first = i;
+            std::println("{}번째 프로그램에서 답이 갈림", i);
+            std::println("  {}", text(*program));
+            std::println("  인터프리터 {}, 컴파일러 {}", want, got);
+        }
+        std::string source = text(*program);
+        if (smallest.empty() || source.size() < smallest.size()) smallest = source;
+    }
+    std::println("2000개 가운데 답이 갈린 것 {}개 (첫 번째는 {}번째)", mismatches,
+                 first);
+    std::println("가장 짧은 것: {}", smallest);
+}
+```
+
+```text
+7번째 프로그램에서 답이 갈림
+  ((3 * (5 - 12)) - ((19 + 10) - 5))
+  인터프리터 -45, 컴파일러 -55
+2000개 가운데 답이 갈린 것 242개 (첫 번째는 7번째)
+가장 짧은 것: (2 - (19 - 5))
+```
+
+- **맞는 프로그램을 만든다**: 글자를 마구 늘어놓으면 거의 다 파서에서 떨어집니다. 나무를 직접 만들면 모두 문법에 맞습니다. 뒤 단계까지 닿으려면 이렇게 합니다
+- **기준은 단순한 쪽이다**: 나무를 걷는 인터프리터는 네 줄입니다. 틀릴 곳이 거의 없습니다. 시험받는 쪽은 스택 기계의 코드로 컴파일해 돌리는 구현입니다
+- **넘침의 뜻을 맞춘다**: 두 구현이 같은 `apply`를 씁니다. 넘칠 때의 답이 구현마다 달라도 되는 언어라면 답이 갈려도 버그라고 할 수 없습니다
+- **씨앗을 적는다**: 같은 씨앗은 같은 프로그램들을 다시 만듭니다. 고친 뒤에 같은 것으로 다시 돌릴 수 있습니다
+- **일곱 번째에서 갈렸다**: 컴파일러에 심어 둔 틀린 최적화가 걸렸습니다. 2000개 가운데 242개에서 답이 갈립니다. 모두 같은 버그입니다
+- **가장 짧은 것을 본다**: `(2 - (19 - 5))`를 보면 버그가 바로 보입니다. 괄호를 풀면서 마지막 수의 부호를 바꾸지 않았습니다
+
+## 실제 컴파일러에서는
+
+- **보고하기 전에 할 일**: rustc의 지침은 퍼징으로 찾은 버그를 알리기 전에 할 일을 적습니다. 가장 새 판에서도 나는지 확인하고, 꽤 작고 혼자서 도는 예를 붙이고, 같은 메시지의 보고가 이미 있는지 찾습니다
+- **같은 것을 다시 찾지 않게**: 같은 지침은 이미 컴파일러를 죽이는 파일을 씨앗 묶음에서 빼라고 합니다. 그대로 두면 퍼저가 같은 원인을 되풀이해 찾습니다
+- **빨리 돌리는 법**: 기계어까지 만들지 않고 그 앞에서 멈추는 옵션을 쓰고, 컴파일러 안의 단언을 켠 빌드로 돌리라고 권합니다
+- **있는 파일을 섞는 도구**: 처음부터 만드는 대신 있는 소스 파일들을 문법이 깨지지 않게 합쳐 새 입력을 만드는 도구가 있습니다
+
+## 정할 것
+
+- **만드는 프로그램이 지킬 것**: 문법만 맞추면 대부분 타입 검사에서 떨어집니다. 타입까지 맞추면 뒤 단계에 닿습니다. 루프가 들어가면 끝나는 것만 만들거나 돌리는 횟수에 한도를 둡니다
+- **언어가 정하지 않은 것**: 0으로 나누기나 인자를 셈하는 차례처럼 정하지 않은 것이 있으면, 답이 갈려도 버그가 아닙니다. 그런 것이 없도록 언어를 정하거나 만들 때 피합니다([「만들 언어와 범위」](#/read/cpp-lang-impl/cc-language))
+- **무엇과 무엇을 견줄지**: 인터프리터와 컴파일러, 최적화를 켠 것과 끈 것, 두 뒷단, 두 기계가 모두 짝이 됩니다([「LLVM IR로 내보내기」](#/read/cpp-lang-impl/be-llvm))
+- **틀린 입력**: 바이트를 뒤섞은 입력은 앞단이 죽지 않는지를 봅니다. 새니타이저를 켠 컴파일러로 돌립니다([「새니타이저」](#/read/cpp-advanced/tool-sanitizers))
+- **찾은 것을 남기는 법**: 줄여서 회귀 시험으로 넣습니다([「실패한 입력 줄이기」](#/read/cpp-lang-impl/cct-reduce), [「기대 출력과 견주기」](#/read/cpp-lang-impl/cct-golden))
+
+<Note>
+퍼저도 시험합니다. 예제처럼 버그를 일부러 심고 그것을 찾아내는지를 봅니다. 못 찾으면 만드는 프로그램이 그 꼴에 닿지 않는 것입니다. 만든 프로그램들에서 연산자마다 나온 횟수와 나무의 깊이를 세어 보면, 한 번도 만들어지지 않는 꼴이 드러납니다.
+</Note>
+
+## 정리
+
+- 프로그램을 마구 만들어 두 구현에 넣고 답을 견준다. 맞는 답을 몰라도 틀린 것을 찾을 수 있다
+- 기준은 느려도 단순한 구현으로 둔다. 언어가 모든 경우의 답을 정해 두어야 견줄 수 있다
+- 씨앗을 적어 다시 만들 수 있게 하고, 찾은 것 가운데 가장 짧은 것부터 본다
+
+## 참고 문서
+
+- [Rust Compiler Development Guide: Fuzzing(알리기 전에 할 일, 씨앗 묶음, 빨리 돌리는 법, 도구)](https://rustc-dev-guide.rust-lang.org/fuzzing.html)

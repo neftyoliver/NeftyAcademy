@@ -1,0 +1,136 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '자원과 메서드로 짜는 API: 두 번 보내도 되는 요청, 남이 먼저 고친 것을 알아채는 표, 상태 코드';
+export const terms = [];
+
+HTTP로 API를 만들 때 가장 흔한 꼴은 다루는 것에 주소를 주고, 하려는 일을 메서드로 말하는 것입니다. 메모는 `/notes/1`이고, 읽기는 GET, 통째로 바꾸기는 PUT, 지우기는 DELETE, 새로 만들기는 `/notes`에 POST입니다. 이 꼴의 값은 이름이 가지런하다는 데 있지 않습니다. 메서드마다 정해진 성질이 있어서, 클라이언트와 사이의 장비가 그 성질에 기대어 다시 보내고, 캐시하고, 충돌을 알아챌 수 있다는 데 있습니다.
+
+```cpp
+// 자원 하나를 HTTP의 메서드로 다루기: 만들기, 읽기, 통째로 바꾸기, 지우기.
+// 같은 요청을 두 번 보내면 어떻게 되는가, 남이 먼저 고쳤으면 어떻게 되는가.
+#include <map>
+#include <print>
+#include <string>
+
+struct Note { std::string text; int version = 1; };
+struct Response { int status; std::string etag, location, body; };
+
+class Notes {
+    std::map<int, Note> notes_;
+    int next_id_ = 1;
+    static std::string tag(const Note& n) {              // 판마다 달라지는 표
+        return "\"v" + std::to_string(n.version) + "\"";
+    }
+
+public:
+    Response post(const std::string& text) {             // 번호는 서버가 정한다
+        int id = next_id_++;
+        notes_[id] = {text};
+        return {201, tag(notes_[id]), "/notes/" + std::to_string(id), ""};
+    }
+    Response get(int id, const std::string& if_none_match = "") {
+        auto it = notes_.find(id);
+        if (it == notes_.end()) return {404, "", "", ""};
+        if (if_none_match == tag(it->second)) return {304, tag(it->second), "", ""};
+        return {200, tag(it->second), "", it->second.text};
+    }
+    Response put(int id, const std::string& text,
+                 const std::string& if_match = "") {
+        auto it = notes_.find(id);
+        if (it == notes_.end()) return {404, "", "", ""};
+        if (!if_match.empty() && if_match != tag(it->second))
+            return {412, tag(it->second), "", ""};       // 그 사이에 누가 고쳤다
+        if (it->second.text != text) {
+            it->second.text = text;
+            ++it->second.version;
+        }
+        return {200, tag(it->second), "", ""};
+    }
+    Response del(int id) { return {notes_.erase(id) ? 204 : 404, "", "", ""}; }
+    std::size_t size() const { return notes_.size(); }
+};
+
+void show(const char* what, const Response& r) {
+    std::print("{} -> {}", what, r.status);
+    if (!r.location.empty()) std::print(", Location {}", r.location);
+    if (!r.etag.empty()) std::print(", ETag {}", r.etag);
+    if (!r.body.empty()) std::print(", 본문 \"{}\"", r.body);
+    std::println("");
+}
+
+int main() {
+    Notes notes;
+    show("POST /notes", notes.post("우유 사기"));
+    show("POST /notes (같은 것을 한 번 더)", notes.post("우유 사기"));
+    std::println("  메모는 {}개", notes.size());
+
+    show("GET /notes/1", notes.get(1));
+    show("GET /notes/1 If-None-Match \"v1\"", notes.get(1, "\"v1\""));
+
+    show("PUT /notes/1 If-Match \"v1\"", notes.put(1, "두유 사기", "\"v1\""));
+    show("PUT /notes/1 If-Match \"v1\" (낡은 표)",
+         notes.put(1, "귀리유 사기", "\"v1\""));
+    show("PUT /notes/2", notes.put(2, "빵 사기"));
+    show("PUT /notes/2 (같은 것을 한 번 더)", notes.put(2, "빵 사기"));
+
+    show("DELETE /notes/2", notes.del(2));
+    show("DELETE /notes/2 (한 번 더)", notes.del(2));
+    std::println("  메모는 {}개", notes.size());
+}
+```
+
+```text
+POST /notes -> 201, Location /notes/1, ETag "v1"
+POST /notes (같은 것을 한 번 더) -> 201, Location /notes/2, ETag "v1"
+  메모는 2개
+GET /notes/1 -> 200, ETag "v1", 본문 "우유 사기"
+GET /notes/1 If-None-Match "v1" -> 304, ETag "v1"
+PUT /notes/1 If-Match "v1" -> 200, ETag "v2"
+PUT /notes/1 If-Match "v1" (낡은 표) -> 412, ETag "v2"
+PUT /notes/2 -> 200, ETag "v2"
+PUT /notes/2 (같은 것을 한 번 더) -> 200, ETag "v2"
+DELETE /notes/2 -> 204
+DELETE /notes/2 (한 번 더) -> 404
+  메모는 1개
+```
+
+- **POST는 만든다**: 응답은 201이고, 새로 생긴 것의 주소가 `Location`에 실립니다. 번호는 서버가 정합니다
+- **POST를 두 번 보내면 둘이 생긴다**: 같은 요청을 한 번 더 보내자 메모가 2개가 됐습니다. 응답을 못 받은 클라이언트가 다시 보내면 이렇게 됩니다([「멱등성」](#/read/cpp-service-server/srel-idempotent))
+- **읽은 판에 표가 붙는다**: GET의 응답에 `ETag`가 옵니다. 그 표를 `If-None-Match`에 실어 다시 물으면, 바뀌지 않았을 때 본문 없이 304가 옵니다
+- **내가 읽은 판일 때만 고친다**: PUT에 `If-Match`로 표를 실으면 서버의 판이 그것과 같을 때만 고쳐집니다. 고친 뒤에는 표가 "v2"로 바뀝니다
+- **낡은 표는 거절된다**: 그 사이에 판이 바뀌었으면 412입니다. 남이 고친 것을 모르는 채 덮어쓰는 일이 없습니다
+- **PUT은 두 번 보내도 같다**: 같은 내용으로 한 번 더 보낸 PUT 뒤에 서버의 상태는 그대로입니다. 표도 바뀌지 않았습니다
+- **DELETE도 그렇다**: 첫 번째는 204이고 두 번째는 404입니다. 응답은 다르지만 서버에 남은 것은 같습니다
+
+## 문서가 말하는 것
+
+- **두 번 보내도 같다는 것의 정의**: MDN의 풀이에서 메서드가 멱등하다는 것은, 같은 요청을 여러 번 보낸 것이 서버에 남기려는 효과가 한 번 보낸 것과 같다는 뜻입니다. GET, HEAD, PUT, DELETE, OPTIONS, TRACE가 그렇고, POST와 PATCH는 그렇다는 보장이 없습니다
+- **응답까지 같다는 뜻은 아니다**: 같은 글은 DELETE를 되풀이할 때 첫 응답과 그다음 응답의 상태 코드가 다를 수 있다고 적습니다. 따지는 것은 서버에 남는 효과입니다
+- **조건을 다는 요청**: MDN의 안내에서 `ETag`는 판 하나하나를 가리키는, 뜻을 알 수 없는 글자열입니다. `If-None-Match`는 서버의 표가 그것과 다를 때만 통하고, 캐시를 확인할 때 바뀐 것이 없으면 304가 옵니다. `If-Match`가 PUT 같은 메서드에서 통하지 않으면 412가 옵니다
+- **잃어버리는 갱신**: 같은 안내는 두 클라이언트가 같은 것을 읽어 각자 고친 뒤 PUT으로 올리면 뒤의 것이 앞의 것을 말없이 덮는다고 설명하고, `If-Match`를 그 해법으로 듭니다. 412를 받은 클라이언트는 새 판을 다시 읽어야 합니다
+- **없을 때만 만들기**: `If-None-Match`에 별표를 실은 PUT은 그 주소에 아무것도 없을 때만 통합니다. 둘이 함께 같은 것을 만드는 일을 막습니다
+
+## 정할 것
+
+- **표를 무엇으로 만드나**: 예제는 판 번호를 썼습니다. 데이터베이스의 행에 판 번호 열을 두면 같은 값을 잠금에도 씁니다([「낙관적 잠금」](#/read/cpp-database/tx-optimistic))
+- **만들기의 중복**: POST가 두 번 오는 일은 반드시 생깁니다. 클라이언트가 요청마다 붙인 열쇠로 같은 요청을 알아보게 합니다([「멱등성」](#/read/cpp-service-server/srel-idempotent))
+- **부분만 고치기**: PATCH는 두 번 보내도 같다는 보장이 없습니다. "1을 더하라" 같은 꼴을 피하고 "이 값으로 하라"의 꼴로 받습니다
+- **목록은 끊어서 준다**: 목록의 응답에는 크기의 한도를 두고 다음 쪽을 가리키는 값을 함께 줍니다. 쪽 번호보다 "이 항목 다음부터"가 중간에 끼어드는 것에 강합니다([「인덱스 설계」](#/read/cpp-database/dbperf-index))
+- **오류의 꼴**: 상태 코드에 더해, 프로그램이 읽을 오류 이름과 사람이 읽을 글과 요청 번호를 담은 본문의 꼴을 하나로 정합니다([「구조화 로그」](#/read/cpp-service-server/obs-logs))
+- **캐시해도 되는 것**: GET의 응답이 얼마 동안 그대로 써도 되는 것인지를 헤더로 알립니다([「캐시」](#/read/cpp-service-server/sdata-cache))
+- **이 꼴이 맞지 않는 때**: 서버끼리 함수를 부르듯 쓰는 호출에는 gRPC가, 서버가 먼저 말해야 하는 일에는 WebSocket이 맞습니다([「gRPC와 Protobuf」](#/read/cpp-service-server/api-grpc), [「WebSocket」](#/read/cpp-service-server/api-websocket))
+
+<Note>
+API의 시험에 두 가지를 꼭 넣습니다. 하나는 쓰는 요청을 모두 두 번씩 보내는 것입니다. 두 번째 뒤의 상태가 한 번 보낸 뒤와 같아야 하는 메서드에서 그렇지 않으면 버그입니다. 다른 하나는 두 클라이언트가 같은 것을 읽고 차례로 고치는 것입니다. 뒤의 클라이언트가 412를 받지 않고 200을 받는다면 앞의 변경이 사라진 것입니다.
+</Note>
+
+## 정리
+
+- 다루는 것에 주소를 주고 하려는 일을 메서드로 말한다. PUT과 DELETE는 두 번 보내도 서버의 상태가 같고, POST는 그렇지 않다
+- 응답에 판을 가리키는 표를 붙이면, 바뀌지 않은 것을 다시 받지 않고 남이 먼저 고친 것을 덮어쓰지 않는다
+- 만드는 요청의 중복, 목록의 크기, 오류의 꼴은 처음에 정해 둔다
+
+## 참고 문서
+
+- [MDN: Idempotent(정의, 메서드마다의 성질, 응답은 달라도 된다는 것)](https://developer.mozilla.org/en-US/docs/Glossary/Idempotent)
+- [MDN: HTTP conditional requests(표, 조건 헤더, 잃어버리는 갱신)](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Conditional_requests)

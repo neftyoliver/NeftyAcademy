@@ -1,0 +1,124 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '부르기와 알리기: 답을 기다리는 호출과 일어난 일을 흘리는 알림, 쓰고 알리는 두 걸음 사이의 틈';
+export const terms = [];
+
+서비스가 서로에게 말을 거는 방법은 둘입니다. 불러서 답을 기다리는 것과, 일어난 일을 알리고 지나가는 것입니다. 주문 서비스가 재고를 확인할 때는 답이 지금 필요하므로 부릅니다. 주문이 생겼다는 것을 배송과 통계에 전할 때는 답이 필요 없으므로 알립니다. 알리는 쪽에는 함정이 하나 있습니다. 자기 데이터베이스에 쓰는 일과 남에게 알리는 일은 한 트랜잭션에 들어가지 않습니다. 그 둘 사이에서 서버가 죽으면 어떻게 되는지 봅니다.
+
+```cpp
+// DB에 쓰고 다른 서비스에 알리기. 두 일 사이에서 죽을 때,
+// 따로따로 하는 방식과 "알릴 것"을 같은 트랜잭션에 적어 두는 방식.
+#include <print>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Db {
+    std::vector<std::string> orders;
+    std::vector<std::string> outbox;             // 아직 내보내지 않은 알림
+};
+struct Broker { std::vector<std::string> events; };
+
+struct Crash {};                                 // 프로세스가 죽는 것을 흉내 낸다
+
+// 방식 1: DB에 쓰고, 그다음에 알린다
+void dual_write(Db& db, Broker& broker, const std::string& id, bool crash_between) {
+    db.orders.push_back(id);
+    if (crash_between) throw Crash{};
+    broker.events.push_back(id);
+}
+
+// 방식 2: 주문과 알릴 것을 한 트랜잭션에 쓴다. 내보내는 일은 따로 돈다
+void with_outbox(Db& db, const std::string& id) {
+    Db staged = db;                              // 둘 다 되거나 둘 다 안 되거나
+    staged.orders.push_back(id);
+    staged.outbox.push_back(id);
+    db = staged;                                 // 커밋
+}
+void relay(Db& db, Broker& broker, bool crash_after_publish) {
+    while (!db.outbox.empty()) {
+        broker.events.push_back(db.outbox.front());      // 내보내고
+        if (crash_after_publish) throw Crash{};
+        db.outbox.erase(db.outbox.begin());              // 내보냈다고 적는다
+    }
+}
+
+void report(const char* title, const Db& db, const Broker& broker) {
+    std::set<std::string> seen(broker.events.begin(), broker.events.end());
+    int missing = 0;
+    for (const std::string& o : db.orders) missing += !seen.contains(o);
+    std::println("{}:", title);
+    std::println("  주문 {}건, 알림 {}건", db.orders.size(), broker.events.size());
+    std::println("  알리지 못한 주문 {}건, 두 번 간 알림 {}건", missing,
+                 broker.events.size() - seen.size());
+}
+
+int main() {
+    Db db1;
+    Broker broker1;
+    dual_write(db1, broker1, "A", false);
+    try {
+        dual_write(db1, broker1, "B", true);     // 두 일 사이에서 죽는다
+    } catch (Crash&) {}
+    dual_write(db1, broker1, "C", false);
+    report("따로따로 쓰기", db1, broker1);
+
+    Db db2;
+    Broker broker2;
+    with_outbox(db2, "A");
+    with_outbox(db2, "B");
+    try {
+        relay(db2, broker2, true);               // 내보낸 직후에 죽는다
+    } catch (Crash&) {}
+    with_outbox(db2, "C");
+    relay(db2, broker2, false);                  // 다시 떠서 이어 한다
+    report("알릴 것을 함께 적어 두기", db2, broker2);
+}
+```
+
+```text
+따로따로 쓰기:
+  주문 3건, 알림 2건
+  알리지 못한 주문 1건, 두 번 간 알림 0건
+알릴 것을 함께 적어 두기:
+  주문 3건, 알림 4건
+  알리지 못한 주문 0건, 두 번 간 알림 1건
+```
+
+- **두 걸음 사이에서 죽는다**: 주문 B를 데이터베이스에 쓰고 알리기 전에 죽었습니다. 주문은 셋인데 알림은 둘입니다. B는 영영 배송에 전해지지 않고, 그것을 아는 프로그램이 없습니다
+- **차례를 바꿔도 같다**: 먼저 알리고 쓰기 전에 죽으면, 이번에는 없는 주문의 알림이 나갑니다. 두 곳에 따로 쓰는 한 틈은 남습니다
+- **알릴 것을 함께 적는다**: 주문을 쓰는 트랜잭션 안에서 "알릴 것"도 같은 데이터베이스의 표에 씁니다. 둘은 함께 커밋되거나 함께 사라집니다
+- **내보내는 일은 따로 돈다**: 다른 일꾼이 그 표에서 꺼내 내보내고, 내보냈다고 적습니다. 서버가 죽어도 표에 남아 있으므로 다시 떠서 이어 합니다
+- **잃는 대신 겹친다**: 내보낸 직후, 내보냈다고 적기 전에 죽자 A의 알림이 두 번 나갔습니다. 알림은 넷이고 알리지 못한 주문은 없습니다. 잃어버리는 것을 겹치는 것으로 바꾼 것입니다
+
+## 문서가 말하는 것
+
+- **문제의 이름**: 패턴을 모아 둔 microservices.io는 이것을 데이터베이스의 갱신과 메시지 보내기를 한 덩어리로 하는 문제로 적습니다. 두 곳을 한 번에 묶는 트랜잭션은 데이터베이스나 브로커가 받쳐 주지 않을 수 있어 선택지가 아니라고 합니다
+- **해법의 꼴**: 보내는 쪽은 메시지를 업무 데이터를 고치는 바로 그 트랜잭션에서 표 하나에 저장합니다. 따로 도는 전달자가 그것을 브로커로 보냅니다. 전달자를 만드는 길로는 표를 주기적으로 읽는 것과 데이터베이스의 변경 기록을 따라가는 것을 듭니다
+- **남는 약점**: 전달자는 메시지를 한 번 넘게 보낼 수 있습니다. 보내고 나서 보냈다고 적기 전에 죽는 경우입니다. 그래서 받는 쪽은 이미 처리한 메시지의 번호를 기억해 두 번 하지 않아야 합니다
+- **원격 호출의 값**: Martin Fowler의 글은 서비스를 나눈 값의 첫째로 원격 호출이 느리고 실패할 수 있다는 것을 듭니다. 호출이 줄지어 있으면 지연이 더해집니다
+
+## 정할 것
+
+- **부를 것인가 알릴 것인가**: 답이 있어야 다음 걸음을 갈 수 있으면 부릅니다. 일어났다는 것만 전하면 되면 알립니다. 알림은 받는 쪽이 죽어 있어도 보내는 쪽이 멈추지 않습니다
+- **부르는 사슬을 짧게**: 요청 하나를 처리하려고 서비스 셋을 차례로 부르면, 셋 가운데 하나만 죽어도 실패합니다. 미리 받아 둘 수 있는 것은 알림으로 받아 자기 쪽에 둡니다([「타임아웃, 재시도, 서킷 브레이커」](#/read/cpp-service-server/srel-timeouts))
+- **받는 쪽의 몫**: 겹쳐 오는 알림과 차례가 바뀐 알림을 견뎌야 합니다. 알림에 번호와 판을 실어 보냅니다([「메시지 큐」](#/read/cpp-service-server/sdata-queue))
+- **알림의 꼴도 API다**: 알림의 필드를 바꾸면 그것을 읽는 모든 서비스가 영향을 받습니다. 요청과 응답만큼 조심해서 바꿉니다([「버전 관리와 문서」](#/read/cpp-service-server/api-versioning))
+- **길을 잇는다**: 알림에도 추적 번호를 싣습니다. 그러지 않으면 요청의 길이 알림에서 끊깁니다([「분산 추적」](#/read/cpp-service-server/obs-tracing))
+- **누가 불렀는지 안다**: 안쪽 망이라고 아무 호출이나 받지 않습니다. 서비스끼리도 서로를 확인합니다([「TLS」](#/read/cpp-service-server/http-tls), [「OAuth 2」](#/read/cpp-service-server/auth-oauth))
+- **쌓인 것을 본다**: 내보내지 못한 알림의 수와 가장 오래된 것의 나이를 숫자로 내놓습니다. 전달자가 멈추면 이 값만 늡니다([「지표」](#/read/cpp-service-server/obs-metrics))
+
+<Note>
+이 방식의 시험은 죽는 자리를 옮겨 가며 합니다. 트랜잭션의 앞, 커밋 직후, 내보낸 직후, 내보냈다고 적은 직후입니다. 어느 자리에서 죽어도, 다시 뜬 뒤에 모든 주문의 알림이 적어도 한 번은 나가야 합니다. 그리고 받는 쪽에 같은 알림을 두 번 넣어 결과가 한 번 넣은 것과 같은지를 봅니다. 게임 서버끼리의 호출에서도 같은 장치를 씁니다([「서버 사이의 통신」](#/read/cpp-game-server/scl-interserver)).
+</Note>
+
+## 정리
+
+- 답이 지금 필요하면 부르고, 일어난 일을 전하기만 하면 되면 알린다. 알림은 받는 쪽이 죽어 있어도 보내는 쪽을 멈추지 않는다
+- 데이터베이스에 쓰는 일과 알리는 일을 따로 하면 그 사이에서 죽을 때 하나가 빠진다. 알릴 것을 같은 트랜잭션에 적어 두고 따로 내보낸다
+- 그렇게 하면 알림을 잃지 않는 대신 두 번 보낼 수 있다. 받는 쪽이 번호로 걸러 낸다
+
+## 참고 문서
+
+- [microservices.io: Transactional outbox(문제, 해법, 남는 약점)](https://microservices.io/patterns/data/transactional-outbox.html)
+- [Martin Fowler: Microservice Trade-Offs(원격 호출의 값)](https://martinfowler.com/articles/microservice-trade-offs.html)

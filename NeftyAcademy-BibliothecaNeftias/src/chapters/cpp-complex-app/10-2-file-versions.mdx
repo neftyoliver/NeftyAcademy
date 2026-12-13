@@ -1,0 +1,160 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '판 번호와 한 걸음씩 옮기는 사슬, 새 파일을 만난 옛 프로그램, 모르는 칸을 간직했다 다시 쓰기';
+export const terms = [];
+
+형식은 바뀝니다. 그러면 두 가지 만남이 생깁니다. 새 프로그램이 옛 파일을 여는 일과, 옛 프로그램이 새 파일을 여는 일입니다. 앞의 것은 내가 짠 코드로 풀 수 있습니다. 뒤의 것은 이미 내보낸 프로그램이 하는 일이어서, 그 프로그램을 내보내던 날에 정해 둔 규칙만이 도와줍니다. 판 번호, 옛 판을 옮기는 사슬, 모르는 칸을 다루는 규칙을 한 예제에 넣었습니다.
+
+```cpp
+// 판 번호, 옛 판을 한 걸음씩 옮기는 사슬, 모르는 칸을 간직했다 다시 쓰기
+#include <expected>
+#include <format>
+#include <functional>
+#include <map>
+#include <print>
+#include <set>
+#include <string>
+#include <vector>
+
+using Fields = std::map<std::string, std::string>;
+struct Stored {                      // 디스크에 있는 꼴
+    int version;                     // 옛 프로그램이 못 읽게 바뀔 때에만 올린다
+    Fields fields;
+};
+struct Step {                        // 판 n의 칸들을 판 n+1의 칸들로
+    std::string what;
+    std::function<void(Fields&)> upgrade;
+};
+const std::vector<Step> kSteps = {
+    {"name을 title로", [](Fields& f) {
+         f["title"] = f["name"];
+         f.erase("name");
+     }},
+    {"width, height를 size로", [](Fields& f) {
+         f["size"] = f["width"] + "x" + f["height"];
+         f.erase("width"), f.erase("height");
+     }},
+};
+
+struct Doc {
+    Fields known, unknown;           // 아는 칸과, 뜻은 모르지만 간직할 칸
+};
+struct App {
+    int version;                     // 이 프로그램이 읽고 쓰는 판
+    std::set<std::string> knows;
+    bool keeps_unknown = true;
+
+    std::expected<Doc, std::string> open(Stored file) const {
+        if (file.version > version)
+            return std::unexpected(std::format(
+                "판 {} 형식이다. 이 프로그램은 판 {}까지 읽는다", file.version,
+                version));
+        for (; file.version < version; ++file.version) {
+            const Step& step = kSteps[file.version - 1];
+            std::println("  판 {} -> {}: {}", file.version, file.version + 1,
+                         step.what);
+            step.upgrade(file.fields);
+        }
+        Doc doc;
+        for (auto& [key, value] : file.fields)
+            if (knows.contains(key)) doc.known[key] = value;
+            else if (keeps_unknown) doc.unknown[key] = value;
+        if (!doc.unknown.empty()) {
+            std::print("  모르는 칸 {}개를 간직함:", doc.unknown.size());
+            for (auto& [key, value] : doc.unknown) std::print(" {}", key);
+            std::println("");
+        }
+        return doc;
+    }
+    Stored save(const Doc& doc) const {
+        Stored file{version, doc.known};
+        file.fields.insert(doc.unknown.begin(), doc.unknown.end());
+        return file;
+    }
+};
+std::string text(const Stored& file) {
+    std::string out = std::format("판 {}", file.version);
+    for (auto& [key, value] : file.fields) out += std::format(" {}={}", key, value);
+    return out;
+}
+
+int main() {
+    App v3{3, {"title", "size"}};
+    App v3_new{3, {"title", "size", "color_profile"}};     // 같은 판에 칸만 더했다
+    App v2{2, {"title", "width", "height"}};
+
+    Stored old{1, {{"name", "보고서"}, {"width", "800"}, {"height", "600"}}};
+    std::println("판 3 프로그램이 판 1 파일을 연다\n  {}", text(old));
+    Stored fresh = v3.save(*v3.open(old));
+    std::println("  {}", text(fresh));
+
+    std::println("판 2 프로그램이 판 3 파일을 연다");
+    if (auto doc = v2.open(fresh); !doc) std::println("  거절: {}", doc.error());
+
+    std::println("옛 빌드가 새 빌드의 파일을 열어 제목을 고치고 저장한다");
+    Doc made = *v3_new.open(fresh);
+    made.known["color_profile"] = "Display P3";
+    Doc edited = *v3.open(v3_new.save(made));
+    edited.known["title"] = "보고서 (고침)";
+    std::println("  {}", text(v3.save(edited)));
+
+    std::println("모르는 칸을 버리는 프로그램이 같은 일을 한다");
+    v3.keeps_unknown = false;
+    edited = *v3.open(v3_new.save(made));
+    edited.known["title"] = "보고서 (고침)";
+    std::println("  {}", text(v3.save(edited)));
+}
+```
+
+```text
+판 3 프로그램이 판 1 파일을 연다
+  판 1 height=600 name=보고서 width=800
+  판 1 -> 2: name을 title로
+  판 2 -> 3: width, height를 size로
+  판 3 size=800x600 title=보고서
+판 2 프로그램이 판 3 파일을 연다
+  거절: 판 3 형식이다. 이 프로그램은 판 2까지 읽는다
+옛 빌드가 새 빌드의 파일을 열어 제목을 고치고 저장한다
+  모르는 칸 1개를 간직함: color_profile
+  판 3 color_profile=Display P3 size=800x600 title=보고서 (고침)
+모르는 칸을 버리는 프로그램이 같은 일을 한다
+  판 3 size=800x600 title=보고서 (고침)
+```
+
+- **한 걸음씩 옮긴다**: 판 1의 파일을 판 3의 프로그램이 열 때 1에서 2로, 2에서 3으로 차례로 옮겼습니다. 1에서 3으로 바로 가는 코드는 없습니다. 판이 열 개가 되어도 걸음은 아홉 개이고, 걸음 하나는 한 번 짜면 다시 고치지 않습니다
+- **옮기는 것은 읽을 때 끝낸다**: 사슬을 지나면 칸들은 늘 지금 판의 꼴입니다. 프로그램의 나머지는 옛 판이 있었다는 것을 모릅니다. 쓰는 것은 늘 지금 판입니다
+- **모르는 판은 거절하고 까닭을 말한다**: 판 2의 프로그램은 판 3의 파일을 열지 않았고, 몇 판까지 읽는지를 알렸습니다. 가장 나쁜 것은 읽히는 칸만 읽어 반쯤 맞는 문서를 조용히 보여 주는 것입니다
+- **칸을 더하는 것은 판을 올리지 않는다**: `color_profile`을 더한 새 빌드는 여전히 판 3입니다. 옛 빌드는 그 칸의 뜻을 모르지만 파일을 엽니다. 판 번호는 옛 프로그램이 읽으면 안 되게 바뀔 때에만 올립니다
+- **모르는 칸을 간직했다 다시 쓴다**: 옛 빌드가 제목을 고쳐 저장한 파일에 `color_profile`이 그대로 있습니다. 마지막 두 줄은 모르는 칸을 버리는 프로그램입니다. 저장 한 번에 색 프로파일이 사라졌고, 그 프로그램도 사용자도 그것을 모릅니다([「확장 지점」](#/read/cpp-complex-app/plg-points))
+
+## 실제 프로그램들
+
+- **PNG**: 모르는 조각을 만난 편집기가 무엇을 할지를 조각의 이름에 적어 둡니다. 첫 글자는 몰라도 되는 조각인지를, 넷째 글자는 그림을 고친 뒤에도 그대로 옮겨 적어도 되는 조각인지를 말합니다([「자체 형식 설계」](#/read/cpp-complex-app/file-design))
+- **Protocol Buffers**: 칸마다 번호가 있고, 옛 코드는 모르는 번호의 칸을 읽을 때 건너뜁니다. 그 칸들은 읽은 메시지에 남아 있다가 다시 적을 때 함께 나갑니다. 다만 JSON으로 바꾸거나 칸을 하나씩 새 메시지에 옮겨 담으면 사라진다고 문서가 적습니다. 지운 칸의 번호는 `reserved`로 막아 다시 쓰지 못하게 합니다. 다시 쓰면 옛 데이터가 다른 뜻으로 읽힙니다
+- **Blender**: 옛 파일도 새 파일도 엽니다. 더 새 판의 파일을 고치는 동안에는 경고를 보이고, 그대로 덮어쓰려 하면 다시 묻습니다. 잃은 것이 그 순간에 굳기 때문입니다. 주 버전이 바뀔 때처럼 아예 읽을 수 없는 변화가 있으면 옛 Blender는 열기를 거절하고 몇 판 이상이 필요한지를 알립니다. 그때는 앞 주기의 마지막 LTS를 새 형식과 맞춰 두어, 그것으로 열어 다시 저장하면 옛 판들이 읽을 수 있게 합니다
+- **SQLite 파일**: 스키마의 판을 파일 머리의 `user_version`에 적고, 열 때 그 값부터 지금 판까지 고치는 문장을 차례로 돌립니다([「스키마 바꾸기」](#/read/sqlite/sc-migrate))
+
+## 정할 것
+
+- **무엇이 판을 올리는가**: 칸을 더하는 것은 올리지 않습니다. 칸을 지우는 것, 뜻이나 단위를 바꾸는 것은 올립니다. 뜻을 바꾸고 싶을 때는 있던 칸을 그대로 두고 새 이름의 칸을 더하면 올리지 않아도 됩니다
+- **이름을 다시 쓰지 않는다**: 지운 칸의 이름이나 번호를 나중에 다른 뜻으로 쓰면, 옛 파일의 값이 새 뜻으로 읽힙니다
+- **없는 칸의 기본값**: 새 칸이 없는 옛 파일을 읽을 때의 값은 그 칸이 생기기 전의 동작과 같아야 합니다. 새 문서의 기본값과는 다를 수 있습니다
+- **모르는 것에 딸린 것을 고칠 때**: 옛 프로그램이 레이어를 지웠는데 그 레이어에 딸린 모르는 칸은 남으면 파일이 서로 맞지 않게 됩니다. 모르는 칸이 든 문서를 고칠 때 Blender처럼 알리거나, PNG처럼 칸마다 옮겨도 되는지를 적어 둡니다
+- **옛 판을 읽는 코드를 언제까지 두나**: 걸음은 쌓이기만 합니다. Blender의 설명서는 큰 변화의 호환을 정해진 동안만 지키고 그 길이는 적어도 주 버전 한 주기라고 적습니다. 끊을 때는 가운데 판을 거쳐 옮기는 길을 남깁니다
+- **옛 판으로 쓰기**: 옛 프로그램을 쓰는 사람에게 보내려고 옛 판으로 적는 것은 잃는 것이 있는 일이어서, 저장보다 내보내기에 가깝습니다([「가져오기와 내보내기」](#/read/cpp-complex-app/file-convert))
+
+<Note>
+판을 올릴 때마다 그 판으로 쓴 실제 파일 몇 개를 시험 폴더에 넣어 둡니다. 시험은 그 파일들을 모두 열어 지금 판으로 옮겨지는지를 봅니다. 걸음을 짠 사람이 만든 견본만으로는 모자랍니다. 사용자가 만든 파일에는 칸이 비어 있거나 한도를 넘거나, 그 판의 버그가 남긴 값이 들어 있습니다.
+</Note>
+
+## 정리
+
+- 판 번호는 옛 프로그램이 읽으면 안 되는 변화에만 올린다. 옛 판은 읽을 때 한 걸음씩 지금 판으로 옮기고, 쓰는 것은 늘 지금 판이다
+- 모르는 판은 거절하며 까닭을 알린다. 칸을 더하는 변화는 판을 올리지 않고, 옛 프로그램은 모르는 칸을 간직했다가 그대로 다시 쓴다
+- 지운 이름은 다시 쓰지 않는다. 판마다의 실제 파일을 모아 두고 모두 열리는지를 시험한다
+
+## 참고 문서
+
+- [Protocol Buffers: Language Guide (proto 3)(Updating A Message Type, Unknown Fields, 지운 칸의 번호를 reserved로 막기)](https://protobuf.dev/programming-guides/proto3/)
+- [Blender 설명서: Compatibility(옛 파일과 새 파일 열기, 새 파일을 고칠 때의 경고, 열 수 없을 때 알리는 최소 판, LTS로 옮기기)](https://docs.blender.org/manual/en/4.2/files/blend/compatibility.html)
+- [PNG 명세 3판(조각 이름의 네 글자가 뜻하는 것)](https://www.w3.org/TR/png-3/)

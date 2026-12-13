@@ -1,0 +1,139 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '벡터와 광선: 세 수의 묶음, 내적과 외적, 시작점과 방향, 되튀는 방향, 법선에서 만드는 세 축';
+export const terms = [];
+
+광선 추적기의 셈은 거의 모두 세 수의 묶음 위에서 이뤄집니다. 점도, 방향도, 색도 같은 꼴입니다. 그 위에 내적과 외적 두 가지가 있으면 각을 재고, 수직인 방향을 만들고, 거울처럼 되튀는 방향을 구할 수 있습니다. 광선은 시작점 하나와 방향 하나이고, 수 하나로 그 위의 점을 고릅니다.
+
+```cpp
+// 벡터와 광선: 광선 추적기의 모든 셈은 세 수의 묶음 위에서 한다. 점, 방향,
+// 색이 모두 같은 꼴이다. 광선은 시작점과 방향이고, 수 하나로 그 위의 점을 고른다.
+#include <cmath>
+#include <print>
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+    Vec3 operator-() const { return {-x, -y, -z}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+double length(Vec3 a) { return std::sqrt(dot(a, a)); }
+Vec3 normalize(Vec3 a) { return a * (1 / length(a)); }
+
+struct Ray {
+    Vec3 origin, direction;
+    Vec3 at(double t) const { return origin + direction * t; }
+};
+
+// 거울처럼 되튀는 방향: 들어온 방향에서 법선 쪽 성분을 두 번 뺀다
+Vec3 reflect(Vec3 incoming, Vec3 normal) {
+    return incoming - normal * (2 * dot(incoming, normal));
+}
+
+// 법선 하나에서 서로 수직인 세 축을 만든다. 표면 위의 방향을 다룰 때 쓴다
+struct Frame { Vec3 tangent, bitangent, normal; };
+Frame frame_from(Vec3 n) {
+    // n과 덜 나란한 축을 골라야 외적이 0에 가까워지지 않는다
+    Vec3 helper = std::abs(n.x) < 0.6 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    Vec3 tangent = normalize(cross(helper, n));
+    return {tangent, cross(n, tangent), n};
+}
+
+void show(const char* name, Vec3 v) {
+    std::println("  {:<22} ({:6.3f}, {:6.3f}, {:6.3f})", name, v.x, v.y,
+                 v.z);
+}
+
+int main() {
+    Vec3 a{1, 2, 2}, b{3, 0, -4};
+    double cosine = dot(normalize(a), normalize(b));
+    std::println("내적 {:.3f}, 사이의 각 {:.1f}도", dot(a, b),
+                 std::acos(cosine) * 180 / std::acos(-1.0));
+    show("외적", cross(a, b));
+    std::println("  외적은 둘 다에 수직: {:.3f}, {:.3f}",
+                 std::abs(dot(cross(a, b), a)), std::abs(dot(cross(a, b), b)));
+    show("x 축 x y 축", cross({1, 0, 0}, {0, 1, 0}));
+
+    Ray ray{{0, 1, 0}, {3, 0, -4}};              // 방향의 길이가 5다
+    show("t = 2인 점", ray.at(2));
+    std::println("  시작점에서의 거리 {:.3f} (t의 5배)",
+                 length(ray.at(2) - ray.origin));
+    Ray unit{ray.origin, normalize(ray.direction)};
+    std::println("  방향을 길이 1로 하면 {:.3f} (t 그대로)",
+                 length(unit.at(2) - unit.origin));
+
+    Vec3 n = normalize({0.3, 0.9, 0.2});
+    show("되튄 방향", reflect(normalize({1, -1, 0}), n));
+    Frame f = frame_from(n);
+    std::println("  세 축의 길이 {:.3f} {:.3f} {:.3f}", length(f.tangent),
+                 length(f.bitangent), length(f.normal));
+    std::println("  서로의 내적 {:.3f} {:.3f} {:.3f}",
+                 std::abs(dot(f.tangent, f.bitangent)),
+                 std::abs(dot(f.bitangent, f.normal)),
+                 std::abs(dot(f.normal, f.tangent)));
+    show("접선 x 종접선", cross(f.tangent, f.bitangent));
+    show("법선", f.normal);
+}
+```
+
+```text
+내적 -5.000, 사이의 각 109.5도
+  외적                   (-8.000, 10.000, -6.000)
+  외적은 둘 다에 수직: 0.000, 0.000
+  x 축 x y 축            ( 0.000,  0.000,  1.000)
+  t = 2인 점             ( 6.000,  1.000, -8.000)
+  시작점에서의 거리 10.000 (t의 5배)
+  방향을 길이 1로 하면 2.000 (t 그대로)
+  되튄 방향              ( 0.978,  0.105,  0.181)
+  세 축의 길이 1.000 1.000 1.000
+  서로의 내적 0.000 0.000 0.000
+  접선 x 종접선          ( 0.309,  0.928,  0.206)
+  법선                   ( 0.309,  0.928,  0.206)
+```
+
+- **세 수의 묶음**: `Vec3` 하나로 점과 방향을 모두 나타냅니다. 더하기, 빼기, 수를 곱하기가 있고 나머지는 함수 몇 개입니다
+- **내적**: 두 벡터가 얼마나 같은 쪽을 보는지입니다. 길이가 1인 두 벡터의 내적은 사이 각의 코사인입니다. 예제의 두 벡터는 내적이 음수이고 각이 109.5도로 90도를 넘습니다
+- **외적**: 두 벡터 모두에 수직인 벡터입니다. 출력에서 외적과 두 벡터의 내적이 0입니다. x 축과 y 축의 외적이 z 축으로 나오므로 이 책의 좌표계는 오른손 좌표계입니다
+- **광선**: 시작점과 방향입니다. `at(t)`가 시작점에서 방향의 `t`배만큼 간 점을 돌려줍니다
+- **방향의 길이**: 방향의 길이가 5이면 `t = 2`인 점까지의 거리는 10입니다. 길이를 1로 맞추면 `t`가 곧 거리입니다. 이 책은 따로 말하지 않는 한 방향의 길이를 1로 둡니다
+- **되튀는 방향**: `reflect`는 들어온 방향에서 법선 쪽 성분을 두 번 뺍니다. 법선의 길이가 1이어야 맞습니다
+- **표면의 세 축**: `frame_from`은 법선 하나에서 서로 수직인 세 축을 만듭니다. 출력에서 세 축의 길이가 1이고 서로의 내적이 0이며, 접선과 종접선의 외적이 법선과 같습니다
+- **나란한 축 피하기**: 외적에 쓸 도움 축이 법선과 거의 나란하면 결과가 0에 가까워져 정규화가 망가집니다. 예제는 법선의 x 성분을 보고 도움 축을 고릅니다
+
+## 실제 렌더러에서는
+
+- **광선의 정의**: 물리 기반 렌더링 책도 광선을 시작점과 방향으로 정하고, `t`가 0에서 무한대까지인 반직선으로 적습니다. 그 책의 광선에는 시각과, 시작점이 놓인 매질도 들어 있습니다
+- **이웃 광선**: 그 책에는 화면에서 한 표본만큼 옆과 아래로 비낀 광선 둘을 더 가진 광선이 있습니다. 텍스처를 걸러낼 넓이를 어림하는 데 씁니다
+- **각을 구하는 법**: 그 책은 두 벡터 사이의 각을 내적의 아크코사인으로 바로 구하지 않습니다. 두 벡터가 거의 나란하거나 거의 반대일 때 정확도를 잃기 때문입니다. 두 벡터의 합이나 차의 길이에서 아크사인으로 구합니다
+- **세 축 만들기**: 그 책에도 길이 1인 벡터 하나에서 수직인 둘을 만드는 함수가 있습니다. 곧이곧대로 적은 식은 z 성분이 -1에 가까울 때 정확도를 잃어서 식을 바꿔 쓴다고 적습니다
+- **수직 성분만 남기기**: 같은 장에 한 벡터에서 다른 벡터 쪽 성분을 빼 수직인 것만 남기는 함수가 있습니다. 빼는 쪽 벡터의 길이가 1이라고 가정합니다
+- **되튐의 식**: 광선 추적 입문서의 거울 반사도 들어온 방향에서 법선 쪽 성분의 두 배를 빼는 같은 식입니다
+
+## 정할 것
+
+- **실수의 크기**: 예제는 `double`입니다. `float`은 메모리와 SIMD에서 이롭지만 오차가 먼저 드러납니다([「부동소수 오차와 자기 교차」](#/read/cpp-raytracer/geo-precision))
+- **점과 방향을 다른 형으로**: 한 형으로 두면 짧지만 점에 점을 더하는 실수를 컴파일러가 못 잡습니다. 변환에서 점과 방향과 법선이 서로 다르게 바뀌는 것도 형으로 가를 수 있습니다([「변환과 인스턴스」](#/read/cpp-raytracer/geo-instance))
+- **방향의 길이**: 늘 1로 둘지, 호출하는 쪽에 맡길지 정합니다. 섞이면 거리가 틀립니다
+- **좌표계의 손**: 오른손인지 왼손인지, 어느 축이 위인지를 처음에 정합니다. 메시와 카메라가 다른 약속을 쓰면 그림이 뒤집힙니다([「좌표계의 약속」](#/read/cpp-game-engine/math-conventions))
+- **광선에 실을 것**: 시작점과 방향 말고도 유효한 거리의 범위, 시각, 되튄 횟수를 실을 수 있습니다([「움직임 흐림」](#/read/cpp-raytracer/fx-motion))
+
+<Note>
+아는 답으로 확인합니다. 축끼리의 외적, 변이 3, 4, 5인 삼각형을 이루는 벡터의 길이, 45도로 들어와 되튀는 방향이 그런 답입니다. 세 축은 여러 법선에서 길이가 1이고 서로 수직인지를 봅니다. 축에 나란한 법선과 (0, 0, -1)처럼 한 성분이 -1인 법선을 꼭 넣습니다. 0에 가까운 값을 출력할 때는 절댓값을 찍어 -0.000과 0.000이 갈리지 않게 합니다.
+</Note>
+
+## 정리
+
+- 점, 방향, 색은 모두 세 수의 묶음이다. 내적은 같은 쪽을 보는 정도이고 외적은 둘 다에 수직인 벡터다
+- 광선은 시작점과 방향이다. 방향의 길이가 1이면 `t`가 곧 거리다
+- 법선 하나에서 서로 수직인 세 축을 만들어 두면 표면 위의 방향을 다루기 쉽다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Rays(광선의 정의, 이웃 광선)](https://pbr-book.org/4ed/Geometry_and_Transformations/Rays.html)
+- [Physically Based Rendering 4판: Vectors(내적과 외적, 각, 세 축 만들기)](https://pbr-book.org/4ed/Geometry_and_Transformations/Vectors.html)
+- [Ray Tracing in One Weekend(광선의 식, 거울 반사의 식)](https://raytracing.github.io/books/RayTracingInOneWeekend.html)

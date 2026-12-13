@@ -1,0 +1,178 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '안개와 산란: 거리에 따라 줄어드는 빛, 부딪칠 거리 뽑기, 흡수와 흩어짐, 앞쪽으로 쏠린 방향';
+export const terms = [];
+
+지금까지는 면과 면 사이가 비어 있다고 보았습니다. 안개나 연기나 구름 속에서는 그렇지 않습니다. 빛은 가는 길에 흡수되어 줄어들고, 알갱이에 부딪혀 방향을 바꿉니다. 광선이 부딪치지 않고 갈 거리를 뽑고, 부딪친 자리에서 새 방향을 뽑아 다시 갑니다. 면이 없는 곳에서 되튀는 경로 추적입니다.
+
+```cpp
+// 안개와 산란: 빈 공간이 아니면 빛은 가는 길에 줄어들고 방향을 바꾼다. 광선이
+// 부딪치지 않고 갈 거리를 뽑고, 부딪친 자리에서 새 방향을 뽑아 다시 간다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+struct Vec3 { double x = 0, y = 0, z = 0; };
+
+// 고른 안개 속에서 부딪치지 않고 가는 거리. density가 짙을수록 짧다
+double free_path(double density, Rng& rng) {
+    return -std::log(1 - rng.uniform()) / density;
+}
+
+// 방향 d를 축으로, 앞쪽으로 쏠린 정도가 g인 새 방향을 뽑는다(헤니-그린스타인)
+Vec3 scatter(Vec3 d, double g, Rng& rng, double& cosine) {
+    double u = rng.uniform();
+    double phi = 2 * kPi * rng.uniform();
+    if (std::abs(g) < 1e-3) {
+        cosine = 1 - 2 * u;                      // 모든 쪽으로 고르게
+    } else {
+        double s = (1 - g * g) / (1 - g + 2 * g * u);
+        cosine = (1 + g * g - s * s) / (2 * g);
+    }
+    double sine = std::sqrt(std::max(0.0, 1 - cosine * cosine));
+    Vec3 a = std::abs(d.x) < 0.6 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    Vec3 t{a.y * d.z - a.z * d.y, a.z * d.x - a.x * d.z, a.x * d.y - a.y * d.x};
+    double len = std::sqrt(t.x * t.x + t.y * t.y + t.z * t.z);
+    t = {t.x / len, t.y / len, t.z / len};
+    Vec3 s{d.y * t.z - d.z * t.y, d.z * t.x - d.x * t.z, d.x * t.y - d.y * t.x};
+    double cx = sine * std::cos(phi), cy = sine * std::sin(phi);
+    return {t.x * cx + s.x * cy + d.x * cosine, t.y * cx + s.y * cy + d.y * cosine,
+            t.z * cx + s.z * cy + d.z * cosine};
+}
+
+// 반지름 1인 안개 공을 가운데로 꿰뚫어 본 밝기. 둘레는 어디나 밝기 1이다.
+// albedo: 부딪쳤을 때 흡수되지 않고 흩어지는 몫
+double through_ball(double density, double albedo, double g, Rng& rng,
+                    double& bounces) {
+    Vec3 p{0, 0, -1}, d{0, 0, 1};
+    double weight = 1;
+    for (;;) {
+        double t = free_path(density, rng);
+        p = {p.x + d.x * t, p.y + d.y * t, p.z + d.z * t};
+        if (p.x * p.x + p.y * p.y + p.z * p.z >= 1) return weight;   // 공을 나갔다
+        weight *= albedo;                        // 흡수된 몫을 덜어 낸다
+        bounces += 1;
+        double cosine;
+        d = scatter(d, g, rng, cosine);
+    }
+}
+
+int main() {
+    Rng rng(29);
+    const int n = 200000;
+    std::println("짙기 2인 안개를 지나고 남는 빛");
+    std::println("  거리    식 exp(-짙기 x 거리)   광선으로 센 몫");
+    for (double distance : {0.1, 0.5, 1.0, 2.0}) {
+        int passed = 0;
+        for (int i = 0; i < n; ++i) passed += free_path(2, rng) > distance;
+        std::println("  {:>4}        {:.4f}              {:.4f}", distance,
+                     std::exp(-2 * distance), double(passed) / n);
+    }
+    double total = 0;
+    for (int i = 0; i < n; ++i) total += free_path(2, rng);
+    std::println("부딪치기 전까지 간 거리의 평균 {:.3f} (짙기의 역수 0.5)",
+                 total / n);
+
+    for (double g : {0.0, 0.7}) {
+        double sum = 0, cosine;
+        for (int i = 0; i < n; ++i) {
+            scatter({0, 0, 1}, g, rng, cosine);
+            sum += cosine;
+        }
+        std::println("쏠림 {}: 뽑은 방향의 cos 평균 {:.3f}", g, std::abs(sum / n));
+    }
+
+    std::println("안개 공 너머의 밝기 (둘레의 밝기 1)");
+    std::println("  짙기   흩는 몫 1.0    0.9     0.5    부딪친 횟수(몫 1.0)");
+    for (double density : {0.25, 1.0, 4.0}) {
+        double value[3], bounces[3] = {};
+        const double albedos[3] = {1.0, 0.9, 0.5};
+        for (int k = 0; k < 3; ++k) {
+            double sum = 0;
+            for (int i = 0; i < 50000; ++i)
+                sum += through_ball(density, albedos[k], 0, rng, bounces[k]);
+            value[k] = sum / 50000;
+        }
+        std::println("  {:>4}       {:.3f}     {:.3f}   {:.3f}      {:.2f}",
+                     density, value[0], value[1], value[2], bounces[0] / 50000);
+    }
+}
+```
+
+```text
+짙기 2인 안개를 지나고 남는 빛
+  거리    식 exp(-짙기 x 거리)   광선으로 센 몫
+   0.1        0.8187              0.8184
+   0.5        0.3679              0.3674
+     1        0.1353              0.1351
+     2        0.0183              0.0185
+부딪치기 전까지 간 거리의 평균 0.500 (짙기의 역수 0.5)
+쏠림 0: 뽑은 방향의 cos 평균 0.002
+쏠림 0.7: 뽑은 방향의 cos 평균 0.699
+안개 공 너머의 밝기 (둘레의 밝기 1)
+  짙기   흩는 몫 1.0    0.9     0.5    부딪친 횟수(몫 1.0)
+  0.25       1.000     0.953   0.783      0.49
+     1       1.000     0.836   0.409      1.82
+     4       1.000     0.587   0.155      6.78
+```
+
+- **줄어드는 빛**: 고른 안개 속을 가는 빛은 거리에 따라 지수로 줄어듭니다. 짙기가 2이면 거리 0.5에서 0.37이 남고 거리 2에서 0.018이 남습니다
+- **부딪칠 거리 뽑기**: `free_path`는 고른 난수의 로그를 짙기로 나눠 거리를 뽑습니다. 뽑은 거리가 어떤 거리보다 긴 광선의 몫이 그 거리에서 남는 빛의 몫과 같습니다. 줄어듦을 따로 곱하지 않아도, 뽑은 거리대로 광선을 따라가면 맞는 답이 나옵니다
+- **평균 거리**: 부딪치기 전까지 가는 거리의 평균은 짙기의 역수입니다
+- **부딪친 자리에서**: 흡수되지 않고 흩어지는 몫을 곱하고, 새 방향을 뽑아 다시 갑니다. 면에서 되튀는 것과 같은 꼴입니다
+- **쏠림**: `scatter`는 가던 방향을 축으로 새 방향을 뽑습니다. 쏠림이 0이면 모든 쪽이 고르고, 0.7이면 앞쪽으로 몰립니다. 뽑은 방향과 가던 방향 사이의 cos을 평균하면 쏠림 값이 나옵니다
+- **안개 공**: 둘레가 어디나 같은 밝기일 때, 흡수가 없는 안개 공은 아무리 짙어도 둘레와 같은 밝기입니다. 들어온 빛이 방향만 바뀔 뿐 모두 나가기 때문입니다. 흡수가 있으면 짙을수록 어두워집니다
+- **부딪친 횟수**: 짙기 4에서는 광선이 공을 나가기까지 평균 6.78번 부딪칩니다. 짙고 흰 구름에서는 여러 번 흩어진 빛이 대부분이어서 경로가 길어집니다
+
+## 실제 렌더러에서는
+
+- **세 가지 일**: 물리 기반 렌더링 책은 매질 속에서 빛에 일어나는 일을 흡수, 방출, 산란으로 나눕니다. 산란은 광선에서 빛을 덜어 내기도 하고 다른 쪽에서 온 빛을 보태기도 합니다
+- **짙기의 이름과 단위**: 흡수의 짙기와 산란의 짙기는 거리의 역수를 단위로 가지며, 둘을 더한 것이 빛을 줄이는 짙기입니다. 0과 1 사이에 묶인 수가 아닙니다
+- **흩는 몫과 평균 거리**: 산란의 짙기를 전체 짙기로 나눈 값이 부딪침이 흡수가 아니라 산란일 확률입니다. 전체 짙기의 역수가 부딪치기 전까지 가는 평균 거리입니다
+- **남는 몫의 성질**: 두 점 사이에서 남는 몫은 그 사이의 짙기를 쌓은 값의 지수 함수입니다. 길을 둘로 나누면 전체에서 남는 몫은 두 토막에서 남는 몫의 곱입니다. 고른 매질에서는 예제의 식이 됩니다
+- **고르지 않은 매질**: 구름처럼 짙기가 자리마다 다르면 거리를 바로 뽑을 수 없습니다. 그 책은 가장 짙은 값으로 거리를 뽑고, 그 자리의 실제 짙기에 따라 진짜 부딪침인지 가짜인지를 정하는 방법을 씁니다. 짙기를 쌓은 값을 어림해 지수 함수에 바로 넣으면 남는 몫을 낮게 어림한다고 주의를 줍니다
+- **방향의 분포**: 매질에서 반사 분포 노릇을 하는 함수는 구 전체에서 적분하면 1입니다. 모든 쪽으로 고르게 흩는 함수의 값은 4π분의 1입니다
+- **쏠림의 식**: 예제의 분포는 그 책이 쓰는 헤니-그린스타인 함수입니다. 쏠림 값은 -1과 1 사이이고 흩어진 각의 cos의 평균입니다. 음수면 뒤쪽으로, 양수면 앞쪽으로 쏠립니다. 뽑는 식이 닫힌 꼴로 있고, 쏠림이 0.001보다 작으면 고르게 뽑습니다
+
+## 정할 것
+
+- **안개 속의 직접광**: 부딪친 자리에서도 전등을 겨눌 수 있습니다. 그때는 전등까지의 길에서 남는 몫을 곱합니다([「광원을 직접 겨누기」](#/read/cpp-raytracer/smp-light))
+- **매질의 경계**: 광선이 지금 어느 매질 안에 있는지를 알아야 합니다. 면을 지날 때 바꿔 적습니다([「거울과 유리」](#/read/cpp-raytracer/mat-specular))
+- **색마다 다른 짙기**: 색마다 짙기가 다르면 뽑을 거리도 다릅니다. 한 색으로 뽑고 나머지 색에는 무게를 곱합니다
+- **긴 경로**: 흡수가 적은 짙은 매질에서는 수십 번 부딪칩니다. 끊는 법을 함께 정합니다([「러시안 룰렛」](#/read/cpp-raytracer/lt-roulette))
+- **하늘**: 하늘이 푸른 것도 공기의 산란입니다. 대기를 매질로 그리지 않고 식이나 사진으로 대신할 수 있습니다([「하늘과 해」](#/read/cpp-raytracer/light-sky))
+
+<Note>
+흡수가 없는 안개 공을 고르게 밝은 둘레 안에 두면 보이지 않아야 합니다. 값이 1에서 벗어나면 몫을 잘못 곱했거나 방향을 뽑는 밀도가 틀린 것입니다. 뽑은 거리가 정한 거리를 넘는 몫을 지수 함수와 견줍니다. 뽑은 방향의 cos 평균이 쏠림 값과 같은지 봅니다. 짙기를 0에 가깝게 두면 안개가 없는 그림과 같아야 합니다.
+</Note>
+
+## 정리
+
+- 매질 속의 빛은 거리에 따라 지수로 줄어든다. 부딪칠 거리를 그 분포로 뽑으면 줄어듦이 저절로 들어간다
+- 부딪친 자리에서 흩어지는 몫을 곱하고 새 방향을 뽑는다. 방향의 쏠림은 수 하나로 정한다
+- 흡수가 없는 매질은 빛을 잃지 않는다. 고르게 밝은 둘레 안에서는 보이지 않는다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Volume Scattering Processes(세 가지 일, 짙기, 흩는 몫, 평균 거리)](https://pbr-book.org/4ed/Volume_Scattering/Volume_Scattering_Processes.html)
+- [Physically Based Rendering 4판: Transmittance(남는 몫, 고르지 않은 매질)](https://pbr-book.org/4ed/Volume_Scattering/Transmittance.html)
+- [Physically Based Rendering 4판: Phase Functions(방향의 분포, 쏠림의 식)](https://pbr-book.org/4ed/Volume_Scattering/Phase_Functions.html)

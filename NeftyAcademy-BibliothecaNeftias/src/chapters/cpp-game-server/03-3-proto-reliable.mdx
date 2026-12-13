@@ -1,0 +1,149 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'UDP 위에 필요한 만큼만: 최신만 보내는 상태, 확인될 때까지 싣는 사건, 다시 보내는 박자의 차이';
+export const terms = ['ack_bits'];
+
+UDP를 고른 게임에도 반드시 닿아야 하는 것이 있습니다. 누가 죽었다, 문이 열렸다, 채팅 한 줄 같은 사건입니다. 위치 같은 상태는 다릅니다. 하나를 잃어도 다음 것이 곧 오고, 늦게 온 옛 상태는 쓸모가 없습니다. 그래서 꾸러미 하나에 두 가지를 함께 싣습니다. 상태는 가장 새것만 싣고 다시 보내지 않으며, 사건은 닿았다는 확인을 받을 때까지 거듭 싣습니다. 다섯에 하나를 잃는 길에서 이 방식이 어떻게 도는지, 그리고 다시 보내기를 얼마나 서두르느냐가 무엇을 바꾸는지 봅니다.
+
+```cpp
+// 잃어버리는 길 위에서: 최신만 보내기, 빠짐없이 차례대로 보내기, 그리고 그 사이
+#include <algorithm>
+#include <map>
+#include <print>
+#include <random>
+#include <set>
+#include <vector>
+
+struct Packet {
+    int seq = 0;
+    int state = -1;                  // 가장 새 상태(만든 틱). 다시 보내지 않는다
+    std::vector<int> events;         // 아직 확인받지 못한 사건들의 번호
+};
+struct Sender {
+    int resend_after;                // 같은 사건을 다시 싣기까지 기다리는 틱
+    int next_seq = 0, resent = 0;
+    explicit Sender(int wait) : resend_after(wait) {}
+    std::map<int, int> unacked;      // 사건 번호 -> 마지막으로 실어 보낸 틱
+    std::map<int, std::vector<int>> carried;     // 꾸러미 번호 -> 실었던 사건들
+
+    Packet build(int now) {
+        Packet p{next_seq++, now, {}};
+        for (auto& [id, last] : unacked) {
+            if (last >= 0 && now - last < resend_after) continue;
+            if (last >= 0) ++resent;
+            p.events.push_back(id), last = now;
+        }
+        carried[p.seq] = p.events;
+        return p;
+    }
+    void acked(int seq) {            // 이 꾸러미가 닿았다: 실었던 사건은 끝났다
+        for (int id : carried[seq]) unacked.erase(id);
+        carried.erase(seq);
+    }
+};
+struct Receiver {
+    int newest_state = -1, next_event = 0, duplicates = 0;
+    std::set<int> early;             // 앞의 것이 아직 안 와서 기다리는 사건
+    std::vector<int> delivered;      // 게임에 넘긴 차례
+
+    void receive(const Packet& p) {
+        newest_state = std::max(newest_state, p.state);
+        for (int id : p.events) {
+            if (id < next_event || !early.insert(id).second) {
+                ++duplicates;        // 이미 받은 것이 또 왔다
+                continue;
+            }
+            while (early.erase(next_event)) delivered.push_back(next_event++);
+        }
+    }
+};
+
+struct Result { double stale; int worst, delivered, duplicates, resent; };
+// 틱마다 사건 하나가 생긴다. 꾸러미도, 닿았다는 확인도 다섯에 하나는 잃는다
+Result run(int resend_after) {
+    std::mt19937 rng(2026);
+    auto lost = [&] { return rng() % 100 < 20; };
+    Sender a(resend_after);
+    Receiver b;
+    long stale_state = 0, stale_events = 0;
+    int worst = 0;
+    for (int now = 0; now < 1100; ++now) {       // 끝의 100틱은 남은 것을 보낸다
+        if (now < 1000) a.unacked[now] = -1;
+        Packet p = a.build(now);
+        if (!lost()) {
+            b.receive(p);
+            if (!lost()) a.acked(p.seq);
+        }
+        if (now >= 1000) continue;
+        stale_state += now - b.newest_state;
+        stale_events += now - (b.next_event - 1);
+        worst = std::max(worst, now - (b.next_event - 1));
+    }
+    std::println("  최신 상태는 평균 {:.2f}틱 낡음", double(stale_state) / 1000);
+    return {double(stale_events) / 1000, worst, int(b.delivered.size()),
+            b.duplicates, a.resent};
+}
+
+int main() {
+    for (int wait : {1, 6}) {
+        std::println("확인이 없으면 {}틱 뒤에 다시 실음:", wait);
+        Result r = run(wait);
+        std::println("  차례대로 받은 사건은 평균 {:.2f}틱, 길면 {}틱 낡음",
+                     r.stale, r.worst);
+        std::println("  사건 1000개 가운데 {}개가 차례대로 닿음", r.delivered);
+        std::println("  다시 실은 것 {}번, 겹쳐 와서 버린 것 {}개", r.resent,
+                     r.duplicates);
+    }
+}
+```
+
+```text
+확인이 없으면 1틱 뒤에 다시 실음:
+  최신 상태는 평균 0.21틱 낡음
+  차례대로 받은 사건은 평균 0.21틱, 길면 4틱 낡음
+  사건 1000개 가운데 1000개가 차례대로 닿음
+  다시 실은 것 493번, 겹쳐 와서 버린 것 244개
+확인이 없으면 6틱 뒤에 다시 실음:
+  최신 상태는 평균 0.21틱 낡음
+  차례대로 받은 사건은 평균 3.96틱, 길면 24틱 낡음
+  사건 1000개 가운데 1000개가 차례대로 닿음
+  다시 실은 것 497번, 겹쳐 와서 버린 것 225개
+```
+
+- **상태는 잃어도 금방 따라온다**: 다시 보내지 않는데도 받는 쪽이 아는 최신 상태는 평균 0.21틱 낡았을 뿐입니다. 다음 꾸러미가 더 새것을 싣고 오기 때문입니다
+- **사건은 하나도 빠지지 않았다**: 두 경우 모두 1000개가 차례대로 닿았습니다. 꾸러미가 닿았다는 확인이 오면 그 꾸러미에 실었던 사건을 끝난 것으로 칩니다. 확인이 없으면 다시 싣습니다
+- **겹쳐 오는 것은 받는 쪽이 버린다**: 꾸러미는 닿았는데 확인을 잃으면 보내는 쪽은 같은 사건을 또 싣습니다. 받는 쪽은 번호를 보고 이미 받은 것을 버렸습니다. 한 번만 처리되는 것은 받는 쪽의 일입니다
+- **차례를 지키면 뒤의 것이 기다린다**: 앞의 사건이 아직 오지 않았으면 뒤에 온 사건을 넘기지 않고 지니고 있습니다. 바로 다음 틱에 다시 실으면 이 기다림이 평균 0.21틱입니다
+- **다시 보내기를 미루면 기다림이 길어진다**: 확인 없이 6틱을 기다렸다가 다시 싣자 평균 3.96틱, 길게는 24틱을 기다렸습니다. 다시 실은 횟수는 거의 같습니다. 달라진 것은 잃은 하나 때문에 뒤의 것들이 묶여 있는 시간입니다. TCP가 박자 있는 게임에 맞지 않는 까닭이 이 숫자입니다
+
+## 실제 라이브러리들
+
+- **꾸러미 단위의 확인**: Glenn Fiedler의 글은 꾸러미 머리에 내 번호, 가장 최근에 받은 상대의 번호, 그 앞의 32개를 받았는지 적는 `ack_bits`를 둡니다. 같은 확인이 꾸러미 32개에 걸쳐 되풀이되므로 확인 하나를 잃어도 괜찮습니다
+- **메시지는 확인될 때까지 실린다**: 같은 글에서 메시지는 따로 보내지 않고 나가는 꾸러미에 실리며, 그것을 실은 꾸러미가 확인될 때까지 계속 실립니다. 한 메시지를 0.1초 안에 다시 싣지는 않게 해서 회선을 아낍니다
+- **받는 쪽의 차례**: 메시지마다 늘어나는 번호가 있고, 받는 쪽은 번호 자리에 넣어 두었다가 다음 번호부터 차례대로 넘깁니다
+- **ENet의 통로**: ENet은 연결 하나에 따로 번호를 매기는 통로 여럿을 둡니다. 한 통로가 잃은 꾸러미를 기다리며 멈춰도 다른 통로는 흐릅니다. 믿을 수 없는 통로에서는 더 새것이 이미 왔으면 늦게 온 것을 버립니다
+- **다시 보내기와 흐름 조절**: ENet은 확인이 없으면 다시 보내되 실패할 때마다 기다림을 늘리고, 확인받지 못한 양에 한도를 두며, 망이 나빠지면 보내는 양을 줄인다고 적습니다
+
+## 정할 것
+
+- **무엇이 어느 쪽인가**: 메시지마다 잃어도 되는지, 차례가 중요한지를 정합니다. 위치는 잃어도 되고, 체력은 최신만 닿으면 되고, 아이템을 주웠다는 사건은 빠지면 안 됩니다. 채팅과 전투처럼 서로 기다릴 까닭이 없는 것은 통로를 가릅니다
+- **다시 싣는 박자**: 서두르면 회선을 더 쓰고 미루면 기다림이 깁니다. 왕복 시간을 재서 그보다 조금 길게 잡는 것이 보통입니다([「하트비트」](#/read/cpp-game-server/sess-heartbeat))
+- **쌓이는 것의 한도**: 확인받지 못한 사건이 계속 쌓이면 상대가 사라졌거나 회선이 못 따라오는 것입니다. 한도를 넘으면 끊습니다([「논블로킹 I/O」](#/read/cpp-game-server/sock-nonblocking))
+- **번호가 한 바퀴 돌 때**: 16비트 번호는 1초에 60개씩 보내면 18분에 한 바퀴를 돕니다. 크고 작음은 돌아가는 것을 셈에 넣어 견줍니다
+- **큰 메시지**: 꾸러미 하나에 안 들어가는 것은 조각으로 나누고 조각마다 확인을 받습니다. 지도나 처음 상태처럼 큰 것에 씁니다([「패킷 나누기」](#/read/cpp-game-server/proto-framing))
+- **보내는 양을 줄여야 할 때**: 잃는 비율과 왕복 시간이 오르면 보내는 횟수나 싣는 양을 줄입니다. 줄이지 않고 다시 보내기만 늘리면 막힌 회선을 더 막습니다
+
+<Note>
+이 층은 진짜 망 없이 시험합니다. 예제의 `lost`처럼 씨앗이 있는 난수로 잃기, 늦추기, 차례 바꾸기, 겹치기를 넣는 가짜 통로를 두면 같은 씨앗에서 같은 일이 되풀이됩니다. 버그가 나온 씨앗을 적어 두면 그대로 다시 볼 수 있습니다. 확인할 성질은 셋입니다. 사건이 하나도 빠지지 않는다, 두 번 넘겨지지 않는다, 차례가 뒤바뀌지 않는다.
+</Note>
+
+## 정리
+
+- 상태는 가장 새것만 싣고 다시 보내지 않는다. 사건은 그것을 실은 꾸러미가 확인될 때까지 거듭 싣는다
+- 받는 쪽은 번호로 겹친 것을 버리고 차례를 맞춘다. 차례를 지키는 통로에서는 잃은 하나가 뒤의 것을 붙잡는다
+- 다시 싣는 박자가 그 기다림을 정한다. 서로 기다릴 까닭이 없는 메시지는 통로를 가른다
+
+## 참고 문서
+
+- [Gaffer On Games: Reliable Ordered Messages(꾸러미 단위의 확인, 확인될 때까지 싣기, 받는 쪽의 차례)](https://gafferongames.com/post/reliable_ordered_messages/)
+- [ENet: Features and Architecture(통로, 다시 보내기, 흐름 조절)](http://enet.bespin.org/Features.html)

@@ -1,0 +1,166 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '자체 형식의 뼈대: 머리의 표식, 길이가 앞서는 조각과 CRC, 몰라도 되는 조각, 적힌 길이를 믿지 않기';
+export const terms = ['application_id'];
+
+문서를 파일로 적는 형식은 프로그램보다 오래 삽니다. 프로그램은 다음 판에서 고칠 수 있지만, 사용자의 디스크에 이미 있는 파일은 고칠 수 없습니다. 그래서 형식에는 처음부터 넣어 두어야 하는 것들이 있습니다. 이 파일이 내 형식인지 알아보는 표식, 모르는 부분을 건너뛰는 방법, 깨졌을 때 알아채는 방법입니다. 작은 조각 형식을 만들어 그 셋이 일하는 것을 봅니다.
+
+```cpp
+// 조각으로 나눈 파일 형식: 머리, 조각(길이·이름·내용·CRC), 읽을 때의 검사
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdint>
+#include <expected>
+#include <format>
+#include <print>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using Bytes = std::vector<std::uint8_t>;
+using View = std::span<const std::uint8_t>;
+constexpr std::array<std::uint8_t, 8> kMagic{0x89, 'N',  'F',  'D',
+                                             '\r', '\n', 0x1a, '\n'};
+constexpr std::uint32_t kMaxChunk = 1u << 20;        // 조각 하나는 1MB까지만 받는다
+
+std::uint32_t crc32(View data) {
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (std::uint8_t b : data) {
+        c ^= b;
+        for (int i = 0; i < 8; ++i) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+    }
+    return ~c;
+}
+void put32(Bytes& out, std::uint32_t v) {            // 바이트 순서를 형식이 정한다
+    for (int shift = 24; shift >= 0; shift -= 8)
+        out.push_back(std::uint8_t(v >> shift));
+}
+std::uint32_t get32(View in) {
+    return std::uint32_t(in[0]) << 24 | in[1] << 16 | in[2] << 8 | in[3];
+}
+void chunk(Bytes& out, std::string_view type, std::string_view body) {
+    put32(out, std::uint32_t(body.size()));          // 길이가 내용보다 먼저 온다
+    std::size_t from = out.size();
+    out.insert(out.end(), type.begin(), type.end());
+    out.insert(out.end(), body.begin(), body.end());
+    put32(out, crc32(View(out).subspan(from)));      // 이름과 내용을 함께 덮는다
+}
+
+struct Doc {
+    std::string title, text;
+    int skipped = 0;
+};
+using Refuse = std::unexpected<std::string>;
+std::expected<Doc, std::string> read(View in) {
+    if (in.size() < 8 || !std::ranges::equal(kMagic, in.first(8)))
+        return Refuse("이 형식의 파일이 아니다");
+    Doc doc;
+    for (std::size_t at = 8;;) {
+        auto cut = [&] { return Refuse(std::format("{}바이트에서 끊겼다", at)); };
+        if (in.size() - at < 12) return cut();
+        std::uint32_t len = get32(in.subspan(at));
+        if (len > kMaxChunk)             // 적힌 길이를 믿고 메모리를 잡지 않는다
+            return Refuse(std::format("조각의 길이 {}는 받지 않는다", len));
+        if (in.size() - at - 12 < len) return cut();
+        View typed = in.subspan(at + 4, 4 + len);
+        std::string type(typed.begin(), typed.begin() + 4);
+        std::string body(typed.begin() + 4, typed.end());
+        if (crc32(typed) != get32(in.subspan(at + 8 + len)))
+            return Refuse(std::format("{} 조각이 깨졌다", type));
+        if (type == "TITL") doc.title = body;
+        else if (type == "TEXT") doc.text += body;
+        else if (type == "DEND") return doc;
+        else if (std::islower(static_cast<unsigned char>(type[0]))) ++doc.skipped;
+        else return Refuse(std::format("모르는 필수 조각 {}", type));
+        at += 12 + len;
+    }
+}
+void show(std::string_view what, const Bytes& file) {
+    if (auto doc = read(file))
+        std::println("{}: 제목 '{}', 글 '{}', 건너뛴 조각 {}개", what, doc->title,
+                     doc->text, doc->skipped);
+    else
+        std::println("{}: 거절 - {}", what, doc.error());
+}
+
+int main() {
+    auto build = [](std::string_view extra) {
+        Bytes f(kMagic.begin(), kMagic.end());
+        chunk(f, "TITL", "보고서");
+        chunk(f, "TEXT", "첫 문단. ");
+        chunk(f, "thMb", "작게 줄인 그림");      // 소문자로 시작: 몰라도 되는 조각
+        if (!extra.empty()) chunk(f, extra, "...");
+        chunk(f, "TEXT", "둘째 문단.");
+        chunk(f, "DEND", "");
+        return f;
+    };
+    Bytes good = build("");
+    std::println("파일 {}바이트", good.size());
+    show("그대로", good);
+
+    Bytes flipped = good;
+    flipped[40] ^= 0x01;                             // 비트 하나가 뒤집혔다
+    show("비트 하나", flipped);
+    show("절반만 옴", Bytes(good.begin(), good.begin() + good.size() / 2));
+    Bytes huge = good;
+    huge[8] = 0xFF;                                  // 첫 조각의 길이를 4GB쯤으로
+    show("거짓 길이", huge);
+    show("새 필수 조각", build("LAYR"));
+    Bytes text_mode = good;                          // 줄바꿈을 바꾸는 길을 거쳤다
+    text_mode.erase(text_mode.begin() + 4);
+    show("줄바꿈 변환", text_mode);
+}
+```
+
+```text
+파일 123바이트
+그대로: 제목 '보고서', 글 '첫 문단. 둘째 문단.', 건너뛴 조각 1개
+비트 하나: 거절 - TEXT 조각이 깨졌다
+절반만 옴: 거절 - 53바이트에서 끊겼다
+거짓 길이: 거절 - 조각의 길이 4278190089는 받지 않는다
+새 필수 조각: 거절 - 모르는 필수 조각 LAYR
+줄바꿈 변환: 거절 - 이 형식의 파일이 아니다
+```
+
+- **머리의 표식**: 파일은 정해진 여덟 바이트로 시작합니다. 첫 바이트는 글자가 아닌 값이고, 그 뒤에 이름과 줄바꿈 두 가지가 들어 있습니다. 마지막 줄이 그 까닭입니다. 줄바꿈을 바꿔 주는 길을 거친 파일은 머리부터 맞지 않아서, 조각을 읽기도 전에 걸립니다
+- **길이가 내용보다 먼저 온다**: 조각마다 길이, 이름, 내용, CRC의 차례입니다. 길이를 먼저 읽으므로 뜻을 모르는 조각도 건너뛸 수 있습니다. `thMb`는 이 읽는 코드가 모르는 조각인데 한 개를 건너뛰었다고만 적고 지나갔습니다
+- **이름이 약속을 담는다**: 소문자로 시작하는 조각은 몰라도 되는 것, 대문자로 시작하는 조각은 모르면 열면 안 되는 것으로 정했습니다. `LAYR`을 모르는 채로 연다면 레이어가 빠진 문서를 온전한 것처럼 보여 주게 됩니다. 그래서 거절합니다
+- **CRC는 조각마다 둔다**: 비트 하나가 뒤집힌 파일에서 어느 조각이 깨졌는지를 말할 수 있습니다. 파일 전체에 하나만 두면 깨졌다는 것만 압니다
+- **적힌 길이를 믿지 않는다**: 길이 칸이 4GB쯤이라고 적힌 파일을 받았습니다. 그 값으로 메모리를 잡기 전에 한도와 남은 바이트 수를 봅니다. 파일은 남이 만든 입력이고, 길이 칸은 그 가운데 가장 흔히 조작되는 곳입니다
+- **끝을 적는다**: `DEND`가 나와야 다 읽은 것입니다. 절반만 온 파일은 조각의 경계에서 잘렸더라도 끝 조각이 없어서 걸립니다
+- **바이트 순서는 형식이 정한다**: `put32`와 `get32`는 기계의 순서와 상관없이 높은 바이트부터 씁니다. 구조체를 그대로 쓰면 다른 CPU에서 못 읽는 파일이 됩니다
+
+## 실제 형식들
+
+- **PNG**: 예제의 틀이 PNG의 것입니다. 머리는 `89 50 4E 47 0D 0A 1A 0A`의 여덟 바이트이고, 명세는 이것이 전송 중의 오류를 일찍 알아채게 한다고 적습니다. 조각은 길이 4바이트, 이름 4바이트, 내용, CRC 4바이트이고 CRC는 이름과 내용을 덮습니다. 정수는 높은 바이트부터 적습니다. 이름의 첫 글자가 소문자면 몰라도 되는 조각이고, 모르는 필수 조각을 만난 디코더는 안전하게 해석할 수 없는 정보가 있다고 사용자에게 알려야 합니다
+- **ZIP으로 묶은 형식**: 파일 여럿을 ZIP 하나에 담습니다. EPUB과 ODT가 그렇고, Krita의 `.kra`도 이름을 `.zip`으로 바꾸면 열립니다. 문서가 파일 하나로 보이고 안의 XML과 그림을 흔한 도구로 꺼낼 수 있습니다. 대신 일부만 바꿔도 대개 묶음 전체를 다시 써야 합니다
+- **미리 본 그림을 넣어 둔다**: `.kra` 안에는 화면에 보이는 대로 합친 `mergedimage.png`가 들어 있어서, 레이어를 모르는 프로그램도 그것만 꺼내 그림을 엽니다. 디스크를 아끼려고 그것을 뺀 것이 `.krz`입니다
+- **SQLite 파일을 문서로**: 데이터베이스 파일 하나를 문서 형식으로 씁니다. SQLite의 글은 저장이 다 되거나 안 되거나 둘 중 하나라는 것, 바뀐 쪽만 쓴다는 것, 표와 열을 더해 넓힐 수 있다는 것을 장점으로 듭니다. 파일 머리의 68번째 바이트에 있는 `application_id`에 내 형식의 번호를 적어 두면 도구가 그냥 SQLite 파일이 아니라 무슨 문서인지를 알아봅니다
+- **GIMP의 XCF**: 타일과 속성 목록으로 된 자체 이진 형식입니다([「그림의 자료 구조: 레이어 트리와 타일」](#/read/cpp-complex-app/doc-layers))
+
+## 형식을 정할 때
+
+- **글과 이진을 섞는다**: 구조와 설정은 글(XML, JSON)로 적으면 사람이 읽고 고치고 견줄 수 있습니다. 픽셀이나 소리 같은 큰 덩이는 이진으로 둡니다. ZIP으로 묶은 형식이 흔한 까닭이 이 둘을 한 파일에 담기 쉬워서입니다
+- **필요한 곳만 읽게 한다**: 조각을 처음부터 차례로 읽어야만 하는 형식은 큰 문서에서 여는 시간이 길어집니다. 어느 조각이 어디에 있는지의 표를 두면 보이는 쪽만 먼저 읽습니다([「큰 문서 늦게 불러오기」](#/read/cpp-complex-app/rsp-lazy))
+- **고친 곳만 쓰게 할 것인가**: 저장할 때마다 전체를 다시 쓰는 형식은 단순하고, 문서가 커지면 저장이 느려집니다. 일부만 쓰는 형식은 빠르고, 쓰다 멈췄을 때 파일이 깨지지 않게 하는 장치가 따로 듭니다([「자동 저장과 복구」](#/read/cpp-complex-app/file-autosave))
+- **판 번호와 넓힐 자리**: 다음 판이 무엇을 더할지 지금은 모릅니다. 판 번호와, 모르는 것을 건너뛰는 규칙이 첫 판에 있어야 합니다([「버전과 호환」](#/read/cpp-complex-app/file-versions))
+- **형식을 글로 적어 둔다**: 읽고 쓰는 코드가 유일한 설명이면 그 코드의 버그가 형식의 일부가 됩니다. 조각마다 뜻, 단위, 한도를 문서로 적고 코드가 그것을 따르게 합니다
+
+<Note>
+읽는 코드의 시험은 멀쩡한 파일보다 망가진 파일로 합니다. 예제의 다섯 경우처럼 비트를 뒤집고, 자르고, 길이를 속이고, 모르는 조각을 끼운 파일을 만들어 모두 거절되는지 봅니다. 멀쩡한 파일의 모든 자리를 한 바이트씩 바꿔 가며 읽히는 시험을 새니타이저와 함께 돌리면, 거절하지 못하고 메모리 밖을 읽는 곳이 드러납니다.
+</Note>
+
+## 정리
+
+- 형식의 첫 판에 표식, 길이가 앞서는 조각, 조각마다의 검사값, 끝 표시를 넣는다. 그래야 내 파일인지, 어디가 깨졌는지, 다 왔는지를 안다
+- 조각의 이름으로 몰라도 되는 것과 모르면 안 되는 것을 가른다. 적힌 길이는 한도와 남은 크기를 본 뒤에만 쓴다
+- 직접 만든 이진 형식, ZIP 묶음, SQLite 파일은 일부만 읽고 쓰기, 도구로 열어 보기, 직접 짤 코드의 양에서 갈린다
+
+## 참고 문서
+
+- [PNG 명세 3판(머리의 여덟 바이트, 조각의 길이·이름·내용·CRC, 이름의 대소문자가 뜻하는 것, 모르는 조각을 만난 디코더)](https://www.w3.org/TR/png-3/)
+- [SQLite As An Application File Format(자체 형식·파일 더미·ZIP 묶음의 약점, SQLite를 문서 형식으로 쓸 때의 장점)](https://www.sqlite.org/appfileformat.html)
+- [SQLite: Pragma statements(application_id의 자리와 쓰임)](https://www.sqlite.org/pragma.html)
+- [Krita 설명서: \*.kra(ZIP으로 열리는 것, mergedimage.png, .krz)](https://docs.krita.org/en/general_concepts/file_formats/file_kra.html)

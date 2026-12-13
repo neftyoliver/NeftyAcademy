@@ -1,0 +1,155 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '거울과 유리: 되튀는 방향과 꺾이는 방향, 스넬의 법칙, 프레넬 식과 어림식, 전반사';
+export const terms = [];
+
+매끄러운 면은 빛을 정해진 방향으로만 보냅니다. 거울은 되튀는 방향 하나로, 유리는 되튀는 방향과 꺾여 들어가는 방향 둘로 보냅니다. 빛이 그 둘에 어떻게 나뉘는지는 보는 각에 달려 있고, 프레넬 식이 그 몫을 정합니다. 유리 안에서 밖으로 나가는 빛은 각이 크면 아예 나가지 못합니다.
+
+```cpp
+// 거울과 유리: 매끄러운 면은 빛을 정해진 방향으로만 보낸다. 되튀는 방향 하나와
+// 꺾여 들어가는 방향 하나가 있고, 빛이 둘에 어떻게 나뉘는지는 프레넬 식이 정한다.
+#include <algorithm>
+#include <cmath>
+#include <optional>
+#include <print>
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+const double kPi = std::acos(-1.0);
+double degrees(double r) { return r * 180 / kPi; }
+
+// d: 면으로 들어오는 방향. n: 들어오는 쪽을 향한 법선. 둘 다 길이 1
+Vec3 reflect(Vec3 d, Vec3 n) { return d - n * (2 * dot(d, n)); }
+
+// ratio: 지금 있는 쪽의 굴절률을 건너편의 굴절률로 나눈 값.
+// 꺾여 나갈 방향이 없으면(전반사) 빈 값
+std::optional<Vec3> refract(Vec3 d, Vec3 n, double ratio) {
+    double cos_i = -dot(d, n);
+    double sin2_t = ratio * ratio * (1 - cos_i * cos_i);     // 스넬의 법칙
+    if (sin2_t >= 1) return std::nullopt;
+    return d * ratio + n * (ratio * cos_i - std::sqrt(1 - sin2_t));
+}
+
+// 되튀는 빛의 몫. 두 편광의 평균
+double fresnel(double cos_i, double ratio) {
+    double sin2_t = ratio * ratio * (1 - cos_i * cos_i);
+    if (sin2_t >= 1) return 1;                   // 전반사: 모두 되튄다
+    double cos_t = std::sqrt(1 - sin2_t);
+    double rs = (ratio * cos_i - cos_t) / (ratio * cos_i + cos_t);
+    double rp = (cos_i - ratio * cos_t) / (cos_i + ratio * cos_t);
+    return (rs * rs + rp * rp) / 2;
+}
+// 프레넬 식의 어림. 수직으로 볼 때의 값에서 5제곱으로 1까지 올린다
+double schlick(double cos_i, double ratio) {
+    double r0 = (1 - ratio) / (1 + ratio);
+    r0 *= r0;
+    return r0 + (1 - r0) * std::pow(1 - cos_i, 5);
+}
+
+void row(double angle, double ratio, bool with_schlick) {
+    double rad = angle * kPi / 180;
+    Vec3 n{0, 0, 1}, d{std::sin(rad), 0, -std::cos(rad)};
+    double f = fresnel(std::cos(rad), ratio);
+    std::print("  {:>4}도  ", angle);
+    if (auto t = refract(d, n, ratio))
+        std::print("{:5.1f}도  ", degrees(std::asin(std::min(1.0, t->x))));
+    else
+        std::print(" 전반사  ");
+    std::print("{:.3f}  {:.3f}", f, 1 - f);
+    if (with_schlick) std::print("  {:.3f}", schlick(std::cos(rad), ratio));
+    std::println("");
+}
+
+int main() {
+    Vec3 n{0, 0, 1}, d{0.6, 0, -0.8};
+    Vec3 r = reflect(d, n), t = *refract(d, n, 1 / 1.5);
+    std::println("들어온 방향 (0.6, 0, -0.8)");
+    std::println("  되튄 방향 ({:.3f}, {:.3f}, {:.3f})", r.x, r.y + 0.0, r.z);
+    std::println("  꺾인 방향 ({:.3f}, {:.3f}, {:.3f}), 길이 {:.3f}", t.x,
+                 t.y + 0.0, t.z, std::sqrt(dot(t, t)));
+    std::println("  sin의 비 {:.3f} (굴절률의 비 1.5)", d.x / t.x);
+
+    std::println("공기에서 유리(1.5)로");
+    std::println("  들어온  꺾인     되튐   통과   되튐(어림)");
+    for (double angle : {0.0, 30.0, 45.0, 60.0, 75.0, 85.0})
+        row(angle, 1 / 1.5, true);
+    std::println("유리에서 공기로");
+    std::println("  들어온  꺾인     되튐   통과");
+    for (double angle : {0.0, 20.0, 40.0, 41.0, 42.0, 60.0})
+        row(angle, 1.5, false);
+}
+```
+
+```text
+들어온 방향 (0.6, 0, -0.8)
+  되튄 방향 (0.600, 0.000, 0.800)
+  꺾인 방향 (0.400, 0.000, -0.917), 길이 1.000
+  sin의 비 1.500 (굴절률의 비 1.5)
+공기에서 유리(1.5)로
+  들어온  꺾인     되튐   통과   되튐(어림)
+     0도    0.0도  0.040  0.960  0.040
+    30도   19.5도  0.042  0.958  0.040
+    45도   28.1도  0.050  0.950  0.042
+    60도   35.3도  0.089  0.911  0.070
+    75도   40.1도  0.253  0.747  0.255
+    85도   41.6도  0.613  0.387  0.648
+유리에서 공기로
+  들어온  꺾인     되튐   통과
+     0도    0.0도  0.040  0.960
+    20도   30.9도  0.042  0.958
+    40도   74.6도  0.245  0.755
+    41도   79.8도  0.380  0.620
+    42도   전반사  1.000  0.000
+    60도   전반사  1.000  0.000
+```
+
+- **되튀는 방향**: 들어온 방향에서 법선 쪽 성분을 두 번 뺍니다. (0.6, 0, -0.8)로 들어온 빛이 (0.6, 0, 0.8)로 나갑니다
+- **꺾이는 방향**: 스넬의 법칙을 벡터로 적은 것입니다. 들어온 각과 꺾인 각의 sin의 비가 굴절률의 비인 1.5로 나옵니다. 꺾인 방향의 길이는 따로 맞추지 않아도 1입니다
+- **프레넬**: 유리는 정면에서 받은 빛의 4%만 되튀깁니다. 60도에서 8.9%, 85도에서 61%입니다. 스치듯 볼수록 거울에 가까워집니다
+- **몫의 합**: 되튄 몫과 통과한 몫을 더하면 늘 1입니다. 면에서 사라지는 빛은 없습니다
+- **어림식**: `schlick`은 정면에서의 값 하나로 곡선 전체를 흉내 냅니다. 60도에서 0.070으로 정확한 값 0.089보다 낮고, 85도에서 0.648로 0.613보다 높습니다
+- **안에서 밖으로**: 유리에서 공기로 나갈 때는 41도에서 79.8도로 꺾여 나가지만 42도부터는 나갈 방향이 없습니다. 모두 되튑니다. 물속에서 올려다본 수면이 거울처럼 보이는 까닭입니다
+- **비를 뒤집기**: `refract`는 법선이 빛이 들어오는 쪽을 향한다고 봅니다. 안에서 나갈 때는 법선을 뒤집고 굴절률의 비도 뒤집어 넣습니다([「구와 평면」](#/read/cpp-raytracer/geo-sphere))
+
+## 실제 렌더러에서는
+
+- **굴절률**: 물리 기반 렌더링 책의 표에는 진공 1.0, 공기 1.00029, 얼음 1.31, 물 1.333, 유리 1.5에서 1.6, 다이아몬드 2.42가 실려 있습니다. 경계 양쪽의 굴절률 차이가 클수록 더 많이 되튑니다
+- **꺾는 함수**: 그 책의 함수도 빛이 물체 안에서 오면 굴절률의 비를 뒤집고 법선을 뒤집습니다. 꺾인 각의 sin 제곱이 1 이상이면 전반사로 보고 실패를 알립니다. 공기와 유리 사이의 임계각은 42도쯤이라고 적습니다
+- **프레넬 식**: 그 책은 편광 방향 둘에 대한 계수를 따로 구하고, 편광이 없는 빛에는 두 계수의 제곱의 평균을 씁니다. 전반사일 때는 1을 돌려줍니다
+- **색에 따라 다른 굴절률**: 굴절률은 파장마다 달라서 흰빛이 여러 방향으로 갈라집니다. RGB 셋으로 셈하는 렌더러는 이것을 그대로는 못 그립니다
+- **금속**: 금속에는 흡수를 나타내는 허수부가 붙은 굴절률을 씁니다. 꺾여 들어간 빛은 곧 흡수된다고 보고 따라가지 않습니다
+- **둘 가운데 하나 고르기**: 그 책의 유전체 모델은 방향을 뽑을 때 되튀는 몫과 통과하는 몫에 비례한 확률로 둘 가운데 하나를 고릅니다
+- **한 방향뿐인 분포**: 매끄러운 면은 값을 묻는 함수와 밀도를 묻는 함수가 모두 0을 돌려주고, 방향을 뽑는 함수만 뜻이 있습니다
+- **통과한 빛의 세기**: 굴절률이 다른 곳으로 넘어간 빛의 세기는 굴절률 비의 제곱만큼 바뀝니다
+- **입문서의 선택**: 광선 추적 입문서는 프레넬 식 대신 예제의 어림식을 씁니다
+
+## 정할 것
+
+- **둘 다 따라갈지**: 되튄 빛과 꺾인 빛을 모두 따라가면 광선이 유리를 만날 때마다 두 배가 됩니다. 프레넬 값을 확률로 써서 하나만 따라가면 광선 수가 그대로입니다([「러시안 룰렛」](#/read/cpp-raytracer/lt-roulette))
+- **빛을 직접 겨눌 수 없는 면**: 방향이 하나뿐이어서 전등 쪽으로 쏜 광선이 그 방향일 확률이 없습니다. 이런 면에서는 직접 겨누기를 건너뜁니다([「광원을 직접 겨누기」](#/read/cpp-raytracer/smp-light))
+- **정확한 식과 어림식**: 어림식은 싸지만 굴절률이 낮거나 안에서 나가는 경우에 차이가 큽니다
+- **시작점 띄우기**: 꺾인 광선은 법선의 반대쪽으로 띄웁니다([「부동소수 오차와 자기 교차」](#/read/cpp-raytracer/geo-precision))
+- **겹친 물체**: 물이 든 유리잔에서는 지금 어느 물질 안에 있는지를 광선이 기억해야 굴절률의 비를 알 수 있습니다
+- **거친 거울과 유리**: 완전히 매끄럽지 않은 면은 다음 쪽에서 다룹니다([「미세면 모델」](#/read/cpp-raytracer/mat-microfacet))
+
+<Note>
+아는 값을 확인합니다. 굴절률 1.5인 유리는 정면에서 4%를 되튀깁니다. 되튄 몫과 통과한 몫의 합은 어느 각에서나 1입니다. 꺾인 방향은 길이가 1이고 스넬의 법칙을 지켜야 합니다. 임계각의 양옆을 하나씩 넣습니다. 평평한 유리판을 들어갔다가 나온 광선이 처음 방향과 나란한지도 봅니다.
+</Note>
+
+## 정리
+
+- 매끄러운 면은 빛을 되튀는 방향과 꺾이는 방향으로만 보낸다. 꺾이는 방향은 스넬의 법칙이 정한다
+- 두 방향에 나뉘는 몫은 프레넬 식이 정한다. 스치듯 볼수록 되튀는 몫이 커진다
+- 굴절률이 큰 쪽에서 작은 쪽으로 나갈 때 각이 임계각을 넘으면 모두 되튄다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Specular Reflection and Transmission(굴절률, 스넬의 법칙, 프레넬 식)](https://pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission.html)
+- [Physically Based Rendering 4판: Dielectric BSDF(둘 가운데 하나 고르기, 통과한 빛의 세기)](https://pbr-book.org/4ed/Reflection_Models/Dielectric_BSDF.html)
+- [Physically Based Rendering 4판: BSDF Representation(한 방향뿐인 분포)](https://pbr-book.org/4ed/Reflection_Models/BSDF_Representation.html)
+- [Ray Tracing in One Weekend(금속, 유리, 프레넬의 어림식)](https://raytracing.github.io/books/RayTracingInOneWeekend.html)

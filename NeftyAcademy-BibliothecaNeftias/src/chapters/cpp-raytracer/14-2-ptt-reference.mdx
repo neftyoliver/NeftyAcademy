@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '기준 그림과 견주기: 벗어난 정도, 표본을 늘려도 남는 차이, 오차에 견준 차이, 같은 씨앗의 지문';
+export const terms = [];
+
+답을 식으로 알 수 없는 장면은 기준 그림과 견줍니다. 표본을 아주 많이 써서 그린 그림입니다. 잡음이 있는 그림은 기준과 똑같을 수 없으므로, 다르다는 것만으로는 아무것도 알 수 없습니다. 그 차이가 잡음 때문인지 틀려서인지를 가려야 합니다. 표본을 늘려 차이가 계속 주는지 보고, 차이를 오차의 크기에 견줘 봅니다.
+
+```cpp
+// 기준 그림과 견주기: 잡음이 있는 그림은 기준과 똑같을 수 없다. "다르다"가
+// 잡음 때문인지 틀려서인지를 가려야 한다. 표본을 늘려 보고, 오차에 견줘 본다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <vector>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+
+const int kPixels = 256;
+struct Pixel { double mean, error; };            // 값과, 스스로 잰 오차
+
+// 픽셀마다 답이 다른 장난감 렌더러. 표본은 답의 둘레로 넓게 흩어진다.
+// clamp가 3이면 큰 표본을 잘라 넣는다(흰 점을 없애려는 흔한 손질)
+std::vector<Pixel> render(int samples, double clamp, std::uint64_t seed) {
+    std::vector<Pixel> image;
+    for (int p = 0; p < kPixels; ++p) {
+        Rng rng(seed * 1000003 + std::uint64_t(p));
+        double truth = 0.2 + 0.8 * (p % 16) / 15.0, sum = 0, squares = 0;
+        for (int k = 0; k < samples; ++k) {
+            double x = std::min(clamp, -truth * std::log(1 - rng.uniform()));
+            sum += x, squares += x * x;
+        }
+        double mean = sum / samples;
+        double variance = (squares - sum * mean) / (samples - 1);
+        image.push_back({mean, std::sqrt(variance / samples)});
+    }
+    return image;
+}
+
+struct Report { double rmse, relative, mean_z, outliers; };
+using Image = std::vector<Pixel>;
+Report compare(const Image& test, const Image& reference) {
+    Report r{};
+    for (int p = 0; p < kPixels; ++p) {
+        const Pixel& a = test[std::size_t(p)];
+        const Pixel& b = reference[std::size_t(p)];
+        double d = a.mean - b.mean;
+        r.rmse += d * d / kPixels;
+        r.relative += d * d / (b.mean * b.mean + 0.01) / kPixels;
+        // 차이를 두 그림의 오차를 합친 크기로 나눈다. 잡음뿐이면 대개 3 안쪽이다
+        double z = d / std::sqrt(a.error * a.error + b.error * b.error);
+        r.mean_z += z / kPixels;
+        r.outliers += (std::abs(z) > 3) / double(kPixels);
+    }
+    r.rmse = std::sqrt(r.rmse), r.relative = std::sqrt(r.relative);
+    return r;
+}
+
+int main() {
+    std::vector<Pixel> reference = render(65536, 1e30, 1);
+    for (double clamp : {1e30, 3.0}) {
+        std::println("{}",
+                     clamp > 100 ? "옳은 렌더러" : "큰 표본을 3에서 자르는 렌더러");
+        std::println("  표본    벗어난 정도   비로 잰 것   z의 평균   "
+                     "z가 3을 넘는 픽셀");
+        for (int samples : {16, 64, 256, 1024, 4096}) {
+            Report r = compare(render(samples, clamp, 2), reference);
+            std::println("  {:>4}     {:.4f}       {:.4f}      {:>6.2f}       "
+                         "{:>5.1f}%", samples, r.rmse, r.relative, r.mean_z,
+                         100 * r.outliers);
+        }
+    }
+    // 같은 씨앗으로 다시 그리면 끝자리까지 같다. 씨앗이 다르면 잡음만큼 다르다
+    std::vector<Pixel> again = render(64, 1e30, 2), other = render(64, 1e30, 3);
+    std::vector<Pixel> first = render(64, 1e30, 2);
+    int same = 0;
+    for (int p = 0; p < kPixels; ++p)
+        same += again[std::size_t(p)].mean == first[std::size_t(p)].mean;
+    std::println("같은 씨앗으로 다시 그림: 같은 픽셀 {} / {}", same, kPixels);
+    std::println("다른 씨앗으로 그림: 벗어난 정도 {:.4f}",
+                 compare(other, first).rmse);
+}
+```
+
+```text
+옳은 렌더러
+  표본    벗어난 정도   비로 잰 것   z의 평균   z가 3을 넘는 픽셀
+    16     0.1658       0.2535       -0.25         3.5%
+    64     0.0853       0.1272       -0.21         2.0%
+   256     0.0437       0.0632       -0.19         0.8%
+  1024     0.0215       0.0317       -0.15         1.2%
+  4096     0.0116       0.0171       -0.05         1.2%
+큰 표본을 3에서 자르는 렌더러
+  표본    벗어난 정도   비로 잰 것   z의 평균   z가 3을 넘는 픽셀
+    16     0.1566       0.2443       -0.27         3.5%
+    64     0.0802       0.1227       -0.30         2.3%
+   256     0.0452       0.0643       -0.43         2.3%
+  1024     0.0289       0.0379       -0.65         3.5%
+  4096     0.0221       0.0265       -1.04        11.7%
+같은 씨앗으로 다시 그림: 같은 픽셀 256 / 256
+다른 씨앗으로 그림: 벗어난 정도 0.1183
+```
+
+- **기준 그림**: 픽셀마다 표본 65,536개로 그린 그림을 기준으로 삼았습니다. 기준에도 잡음이 조금 남아 있습니다
+- **벗어난 정도**: 픽셀마다의 차이를 제곱해 평균하고 제곱근을 냅니다. 비로 잰 것은 차이를 기준의 밝기로 나눈 뒤 같은 일을 한 것입니다. 어두운 픽셀의 작은 차이가 묻히지 않습니다
+- **옳은 렌더러**: 표본을 네 배로 늘릴 때마다 벗어난 정도가 절반이 됩니다. 0.1658에서 0.0116까지 꾸준히 줍니다
+- **치우친 렌더러**: 큰 표본을 3에서 자르는 판은 표본이 16개일 때 옳은 판과 가려낼 수 없습니다. 표본을 늘리면 드러납니다. 4096개에서 0.0221에 머물러 옳은 판의 두 배입니다
+- **오차에 견준 차이**: `z`는 차이를 두 그림의 스스로 잰 오차를 합친 크기로 나눈 값입니다. 옳은 판은 평균이 0 가까이에 있고, 3을 넘는 픽셀이 100개에 한둘입니다. 치우친 판은 4096개에서 평균이 -1.04이고 3을 넘는 픽셀이 11.7%입니다
+- **표본이 적을 때**: 16개일 때는 옳은 판도 3.5%가 3을 넘습니다. 스스로 잰 오차가 아직 부정확해서입니다. 적은 표본으로는 치우침도 잡음에 묻힙니다
+- **같은 씨앗**: 같은 씨앗으로 다시 그리면 256개 픽셀이 끝자리까지 같습니다. 씨앗이 다르면 잡음만큼 다릅니다. 결과를 바꾸지 않아야 하는 손질은 같은 씨앗의 그림이 그대로인지로 확인합니다
+
+## 실제 렌더러에서는
+
+- **오차의 두 몫**: 물리 기반 렌더링 책은 어림이 답에서 벗어난 정도의 제곱 평균을 분산과 치우침의 제곱의 합으로 적습니다. 표본을 늘리면 앞의 것만 줍니다. 예제의 치우친 판이 머무는 값이 뒤의 것입니다
+- **기준에 견줘 재기**: 그 책은 답을 모를 때 표본을 많이 써서 얻은 정확한 어림에 견줘 이 값을 어림할 수 있다고 적습니다. 그 렌더러에 딸린 그림 도구가 기준 그림과의 이 값을 계산해 줍니다
+- **같은 시간으로 견주기**: 그 책은 방법의 효율을 분산과 시간의 곱의 역수로 잽니다. 표본 수가 같은 그림끼리가 아니라 걸린 시간이 같은 그림끼리 견줍니다
+- **기준을 모으는 수**: 그 책의 필름은 픽셀의 합을 배정밀도로 둡니다. 표본이 아주 많은 기준 그림에서 단정밀도가 정확도를 잃을 수 있어서입니다
+- **CPU 판과 GPU 판**: 그 렌더러의 사용 설명서는 두 판이 똑같은 결과를 내지 않는다고 적습니다. 삼각형과의 교차를 푸는 방법이 달라 작은 차이가 생깁니다
+- **여러 스레드가 한 픽셀에**: 그 책은 필름에 값을 뿌리는 함수가 여러 스레드에서 한꺼번에 불려 같은 픽셀을 고칠 수 있다고 적습니다. 그래서 잠그거나 원자 연산을 써야 합니다. 설명서는 스레드를 하나만 쓰는 옵션을 경쟁에서 온 탈을 가려내는 데 쓰라고 권합니다
+
+## 정할 것
+
+- **기준을 만드는 법**: 같은 렌더러로 표본만 늘린 기준은 그 렌더러의 치우침을 함께 갖고 있습니다. 식으로 답을 아는 장면이나 다른 렌더러의 그림을 함께 씁니다([「에너지 보존 확인」](#/read/cpp-raytracer/ptt-furnace))
+- **기준을 만들 때 끄는 것**: 큰 값을 자르는 일과 잡음을 줄이는 필터를 끕니다([「분산과 수렴」](#/read/cpp-raytracer/dn-variance))
+- **통과의 기준**: 정한 값보다 작으면 통과라는 기준은 표본 수에 따라 뜻이 달라집니다. 오차에 견준 차이의 평균과, 3을 넘는 픽셀의 몫으로 정합니다
+- **기계가 다를 때**: 다른 컴파일러나 다른 CPU에서는 같은 씨앗의 그림도 끝자리가 다를 수 있습니다. 같은 기계에서는 지문으로, 다른 기계와는 오차의 범위로 견줍니다([「부동소수 오차와 자기 교차」](#/read/cpp-raytracer/geo-precision))
+- **그림의 보관**: 기준 그림은 실수 값 그대로 담아 둡니다([「픽셀과 이미지 파일」](#/read/cpp-raytracer/img-file))
+
+<Note>
+일부러 치우침을 넣은 판이 시험에 걸리는지부터 봅니다. 예제의 자르는 판이 그런 것입니다. 표본을 16개에서 4096개까지 늘려 가며 벗어난 정도가 네 배마다 절반이 되는지 봅니다. 어느 수에서 멈추면 그 값이 치우침입니다. 차이가 큰 픽셀이 그림의 어디에 모여 있는지도 봅니다. 잡음은 고르게 흩어져 있고, 탈은 한곳에 모여 있습니다.
+</Note>
+
+## 정리
+
+- 기준 그림과의 차이는 잡음과 치우침이 섞인 것이다. 표본을 늘리면 잡음만 준다
+- 차이를 스스로 잰 오차에 견주면 잡음으로 설명되는 차이인지 알 수 있다
+- 결과를 바꾸지 않아야 하는 손질은 같은 씨앗의 그림이 끝자리까지 같은지로 확인한다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Monte Carlo: Basics(오차의 두 몫, 기준에 견줘 재기, 효율)](https://pbr-book.org/4ed/Monte_Carlo_Integration/Monte_Carlo_Basics.html)
+- [Physically Based Rendering 4판: Film and Imaging(기준을 모으는 수, 여러 스레드가 뿌리는 값)](https://pbr-book.org/4ed/Cameras_and_Film/Film_and_Imaging.html)
+- [pbrt-v4 User's Guide(CPU 판과 GPU 판의 차이, 스레드 하나로 돌리기)](https://pbrt.org/users-guide-v4)

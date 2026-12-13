@@ -1,0 +1,143 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장치가 나타날 때 권한과 이름을 정하는 udev 규칙: 읽는 법, 쓰는 법, 고친 뒤 확인하는 법.';
+export const terms = ['uevent', 'SYMLINK', 'ATTRS', 'SYSTEMD_WANTS'];
+
+커널은 장치 파일을 만들 뿐입니다. 그 파일을 누가 열 수 있는지, 꽂을 때마다 바뀌는 `ttyUSB0`과 `ttyUSB1` 가운데 어느 것이 내 센서인지는 정해 주지 않습니다. 이 일을 맡은 것이 udev입니다. 장치가 나타나거나 사라질 때마다 커널이 알림(uevent)을 보내고, `systemd-udevd`가 규칙 파일을 훑어 맞는 줄대로 처리합니다.
+
+## 규칙 한 줄 읽기
+
+```text
+KERNEL=="ttyUSB*", ATTRS{idVendor}=="0403", ATTRS{serial}=="A1B2C3", SYMLINK+="gps"
+KERNEL=="ttyUSB*", ATTRS{idVendor}=="0403", GROUP="dialout", MODE="0660"
+```
+
+규칙은 쉼표로 이은 `키 연산자 "값"`들입니다. `==`로 견주는 것이 모두 맞으면 나머지가 적용됩니다. 첫 줄은 그 일련번호의 어댑터에 `/dev/gps`라는 이름을 덧붙이고, 둘째 줄은 그 회사의 어댑터를 `dialout` 그룹이 쓸 수 있게 합니다.
+
+| 연산자 | 뜻 |
+| --- | --- |
+| `==` | 같으면 맞는다. 값에 `*`, `?`, `[]`를 쓸 수 있다 |
+| `!=` | 다르거나 그 키가 없으면 맞는다 |
+| `=` | 값을 정한다 |
+| `+=` | 목록에 더한다 |
+| `:=` | 값을 정하고 뒤의 규칙이 못 바꾸게 한다 |
+
+| 키 | 견주거나 정하는 것 |
+| --- | --- |
+| `KERNEL`, `SUBSYSTEM` | 그 장치의 커널 이름과 종류 |
+| `ATTR{파일}` | 그 장치의 sysfs 파일 값 |
+| `KERNELS`, `SUBSYSTEMS`, `DRIVERS` | 부모 쪽 장치의 이름, 종류, 드라이버 |
+| `ATTRS{파일}` | 부모 쪽 장치의 sysfs 파일 값 |
+| `ACTION` | `add`, `remove` 같은 일의 종류 |
+| `SYMLINK` | 덧붙일 이름 |
+| `OWNER`, `GROUP`, `MODE` | 장치 파일의 주인, 그룹, 권한 |
+
+- **장치 파일의 이름은 못 바꾼다**: `ttyUSB0`이라는 이름은 커널이 붙인 것입니다. 규칙은 그 파일을 가리키는 링크를 더할 수 있을 뿐입니다
+- **끝에 S가 붙은 키**: 장치 자신이 아니라 그 위쪽을 찾아 올라갑니다. USB 어댑터의 회사 번호는 `ttyUSB0`이 아니라 그 위의 USB 장치에 붙어 있으므로 `ATTRS`로 견줍니다
+- **같은 부모여야 한다**: 한 줄에 S가 붙은 키를 여럿 쓰면 모두 같은 한 부모에서 맞아야 합니다. 위의 `idVendor`와 `serial`은 둘 다 USB 장치의 것이라 함께 쓸 수 있습니다
+
+## 부모를 따라 올라가기
+
+규칙을 쓰려면 장치 위에 무엇이 있는지 알아야 합니다. 아래 예제는 libudev로 장치 파일 하나의 부모들을 차례로 적습니다.
+
+```c nocheck
+// Prints a device and its parents the way udev sees them. KERNEL, SUBSYSTEM
+// and ATTR in a rule match the first line; KERNELS, SUBSYSTEMS, DRIVERS and
+// ATTRS search the lines below it.
+//   cc udevup.c $(pkg-config --cflags --libs libudev)     ./udevup /dev/ttyUSB0
+#include <libudev.h>
+#include <stdio.h>
+#include <sys/stat.h>
+
+static const char *or_dash(const char *text)
+{
+    return text != NULL ? text : "-";
+}
+
+int main(int argc, char **argv)
+{
+    struct stat st;
+    if (argc != 2 || stat(argv[1], &st) != 0) {
+        fprintf(stderr, "usage: %s <device file>\n", argv[0]);
+        return 2;
+    }
+    struct udev *udev = udev_new();
+    char type = S_ISBLK(st.st_mode) ? 'b' : 'c';
+    struct udev_device *device =
+        udev_device_new_from_devnum(udev, type, st.st_rdev);
+    if (device == NULL) {
+        fprintf(stderr, "%s: not a device file udev knows\n", argv[1]);
+        udev_unref(udev);
+        return 1;
+    }
+    printf("%-12s %-10s %s\n", "subsystem", "kernel", "driver");
+    for (struct udev_device *d = device; d != NULL;
+         d = udev_device_get_parent(d))
+        printf("%-12s %-10s %s\n", or_dash(udev_device_get_subsystem(d)),
+               udev_device_get_sysname(d), or_dash(udev_device_get_driver(d)));
+    udev_device_unref(device);
+    udev_unref(udev);
+    return 0;
+}
+```
+
+`./udevup /dev/ttyS0`의 출력입니다.
+
+```text
+subsystem    kernel     driver
+tty          ttyS0      -
+serial-base  00:00:0.0  port
+serial-base  00:00:0    ctrl
+pnp          00:00      serial
+-            pnp0       -
+```
+
+- **첫 줄이 장치 자신**: `KERNEL=="ttyS0"`, `SUBSYSTEM=="tty"`가 여기에 맞습니다
+- **아래 줄들이 부모**: `SUBSYSTEMS=="pnp"`나 `DRIVERS=="serial"`이 이 줄들 가운데 하나에 맞습니다
+- **`udevadm info -a`가 같은 일을 한다**: `udevadm info -a -n /dev/ttyUSB0`은 장치와 부모마다 규칙에 쓸 수 있는 sysfs 값을 모두 적어 줍니다. 규칙을 쓸 때는 이 출력에서 값을 그대로 옮겨 옵니다
+
+## 규칙 파일의 자리
+
+- **디렉터리**: 배포판의 규칙은 `/usr/lib/udev/rules.d`에, 내가 쓰는 규칙은 `/etc/udev/rules.d`에 둡니다. 파일 이름은 `.rules`로 끝나야 합니다
+- **차례**: 모든 디렉터리의 파일을 한데 모아 이름 차례로 읽습니다. 그래서 이름을 숫자로 시작합니다. 배포판의 규칙이 정한 것을 고치려면 그보다 뒤에 오는 이름을 씁니다
+- **같은 이름**: `/etc`의 파일이 `/usr/lib`의 같은 이름 파일을 통째로 가립니다. `/etc`에 같은 이름으로 `/dev/null`을 가리키는 링크를 두면 그 규칙 파일이 꺼집니다
+
+## 고친 뒤에
+
+```sh
+sudo udevadm control --reload            # 규칙 파일을 다시 읽게 한다
+sudo udevadm trigger                     # 이미 있는 장치에 다시 적용한다
+udevadm monitor --udev --property        # 일어나는 일을 지켜본다
+udevadm verify /etc/udev/rules.d/90-gps.rules
+```
+
+- **다시 읽기만으로는 모자라다**: `--reload`는 새 규칙을 앞으로 올 일에만 씁니다. 이미 꽂혀 있는 장치에는 `trigger`를 하거나 뽑았다 꽂아야 적용됩니다
+- **`monitor`**: 장치를 꽂고 뽑을 때 어떤 일이 지나가는지 보입니다. `--property`를 주면 규칙이 붙인 값까지 나옵니다
+- **`verify`**: 규칙 파일의 문법을 검사합니다
+
+## 프로그램을 띄우고 싶을 때
+
+- **`RUN`은 짧은 일만**: 규칙에서 프로그램을 돌릴 수는 있지만, 금방 끝나는 일이어야 합니다. 문서는 오래 도는 프로세스를 금하고, 남아 있는 프로세스는 일을 마친 뒤 죽인다고 적습니다. 네트워크를 쓰거나 파일 시스템을 붙이는 것도 막혀 있습니다
+- **서비스를 부른다**: 장치가 꽂혔을 때 프로그램을 계속 돌리려면 그 프로그램을 서비스로 만들고, 규칙에서는 `ENV{SYSTEMD_WANTS}`로 그 서비스를 부릅니다. systemd가 그 장치를 보게 하는 `TAG+="systemd"`도 함께 붙어 있어야 합니다([「내 프로그램을 서비스로 만들기」](#/read/sbc-linux/sd-service))
+- **sysfs 값 넣기**: `ATTR{파일}="값"`은 장치가 나타날 때 그 파일에 값을 씁니다. [「sysfs」](#/read/sbc-linux/dev-sysfs)에서 손으로 쓰던 값을 켤 때마다 넣는 방법입니다
+
+## 이미 있는 이름들
+
+배포판의 규칙이 미리 만들어 주는 링크가 있습니다. USB-시리얼 어댑터는 `/dev/serial/by-id/` 아래에 회사와 일련번호로 된 이름이 생기고, 저장 장치는 `/dev/disk/by-uuid/`와 `/dev/disk/by-label/` 아래에 생깁니다. 규칙을 쓰기 전에 이 이름으로 충분한지 먼저 봅니다([「USB-시리얼 어댑터」](#/read/termios/pi-usb)).
+
+<Note>
+이 쪽을 쓴 가상 머신에는 `systemd-udevd`가 돌지 않고 `udevadm`도 없어서, 규칙을 적용해 보지 못했습니다. 규칙의 문법과 `udevadm`의 옵션은 udev(7)과 udevadm(8)에서 옮겼습니다. 예제는 같은 기계(x86-64, libudev 255)에서 지어 돌렸습니다. libudev가 udevd 없이도 sysfs를 직접 읽어 부모를 찾아 주었습니다. 규칙 보기의 회사 번호와 일련번호는 지어낸 값입니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이에서 udevadm info -a -n /dev/ttyUSB0 의 출력, 위 규칙을 넣었을 때 /dev/gps 가 생기는지, /dev/serial/by-id 의 이름, SYSTEMD_WANTS 로 서비스가 뜨는지와 TAG+="systemd" 가 이미 붙어 있는 장치 종류 */}
+
+## 정리
+
+- udev는 장치가 나타날 때 규칙에 따라 장치 파일의 그룹과 권한을 정하고 링크를 덧붙입니다
+- 규칙은 `==`로 견주고 `=`나 `+=`로 정합니다. 끝에 S가 붙은 키는 부모 쪽을 찾고, 한 줄 안에서는 같은 부모에 맞아야 합니다
+- 내 규칙은 `/etc/udev/rules.d`에 두고, 고친 뒤에는 `--reload`와 `trigger`를 합니다
+
+## 참고 문서
+
+- [udev(7)](https://www.man7.org/linux/man-pages/man7/udev.7.html): 규칙 파일의 자리, 연산자, 키, RUN의 제약
+- [udevadm(8)](https://www.man7.org/linux/man-pages/man8/udevadm.8.html): info, control, trigger, monitor, verify

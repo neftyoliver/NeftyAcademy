@@ -1,0 +1,107 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'MPI와 OpenMP 함께 쓰기: 스레드 지원 수준, FUNNELED, 노드 안의 묶음, 프로세스와 스레드의 배치';
+export const terms = [];
+
+클러스터의 노드 하나에는 코어가 수십 개 있습니다. 코어마다 MPI 프로세스를 하나씩 띄울 수도 있고, 노드나 소켓마다 프로세스를 하나 두고 그 안에서 OpenMP 스레드를 여럿 쓸 수도 있습니다. 뒤의 방법은 프로세스 수가 줄어 메시지와 메모리 사본이 줄어듭니다. 대신 MPI에게 스레드가 있다는 것을 알려야 하고, 프로세스와 스레드를 코어에 어떻게 놓을지도 정해야 합니다.
+
+```cpp mpi=2 flags=-fopenmp
+// MPI와 OpenMP 함께 쓰기: 노드마다 프로세스 몇 개, 프로세스마다 스레드 여럿.
+// MPI는 스레드를 얼마나 받아 줄지 초기화 때 정한다.
+// 여기서는 처음 스레드만 MPI를 부른다.
+// 실행: mpirun -n 2 ./a.out
+#include <mpi.h>
+#include <omp.h>
+#include <print>
+#include <vector>
+
+int main(int argc, char** argv) {
+    int provided = 0;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // 같은 기계의 프로세스끼리 묶는다
+    MPI_Comm node;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank,
+                        MPI_INFO_NULL, &node);
+    int node_size = 0;
+    MPI_Comm_size(node, &node_size);
+
+    // 원 안의 격자점 세기: 행을 프로세스에 나누고, 그 안에서 스레드에 나눈다
+    const long n = 4000;                          // n x n 격자
+    long rows_begin = n * rank / size, rows_end = n * (rank + 1) / size;
+    long inside = 0;
+    int threads_used = 0;
+#pragma omp parallel num_threads(4) reduction(+ : inside)
+    {
+#pragma omp single
+        threads_used = omp_get_num_threads();
+#pragma omp for schedule(static)
+        for (long i = rows_begin; i < rows_end; ++i)
+            for (long j = 0; j < n; ++j)
+                if ((2 * i + 1 - n) * (2 * i + 1 - n) +
+                        (2 * j + 1 - n) * (2 * j + 1 - n) <= n * n)
+                    ++inside;
+    }   // 영역이 끝난 뒤, 처음 스레드만 MPI를 부른다
+    long total = 0;
+    MPI_Reduce(&inside, &total, 1, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+
+    if (rank == 0) {
+        std::println("바란 수준 FUNNELED, 받은 수준이 그 이상인가: {}",
+                     provided >= MPI_THREAD_FUNNELED ? "예" : "아니오");
+        std::println("프로세스 {}개, 같은 기계에 {}개, 프로세스마다 스레드 {}개",
+                     size, node_size, threads_used);
+        std::println("원 안의 점 {}개 / {}개, 4배 한 비율 {:.6f}", total, n * n,
+                     4.0 * total / (n * n));
+    }
+    MPI_Comm_free(&node);
+    MPI_Finalize();
+}
+```
+
+```text
+바란 수준 FUNNELED, 받은 수준이 그 이상인가: 예
+프로세스 2개, 같은 기계에 2개, 프로세스마다 스레드 4개
+원 안의 점 12566400개 / 16000000개, 4배 한 비율 3.141600
+```
+
+- **수준을 요청하기**: `MPI_Init_thread`로 FUNNELED를 바랐습니다. 프로세스가 스레드 여럿을 갖되 MPI는 처음 스레드만 부른다는 약속입니다. 받은 수준이 그 이상인지 확인한 뒤 진행합니다
+- **영역 밖에서 부르기**: OpenMP 영역 안에서는 계산만 하고, 영역이 끝난 뒤 처음 스레드가 `MPI_Reduce`를 부릅니다. 이 꼴이면 FUNNELED로 충분합니다
+- **두 단계로 나누기**: 격자의 행을 프로세스에 나누고, 각 프로세스의 행을 다시 스레드에 나눴습니다. 스레드의 몫은 `reduction`으로, 프로세스의 몫은 `MPI_Reduce`로 합쳤습니다
+- **정수로 세기**: 원 안의 격자점을 정수로 셌으므로 나누는 방법과 상관없이 답이 같습니다. 프로세스를 셋으로 바꿔도 12566400입니다
+- **노드 안의 묶음**: `MPI_Comm_split_type`에 `MPI_COMM_TYPE_SHARED`를 주면 같은 기계의 프로세스끼리 묶입니다. 이 기계에서는 둘이 모두 같은 기계에 있습니다. 클러스터에서는 노드마다의 수가 나옵니다
+- **몇 대 몇으로**: 프로세스 수와 스레드 수를 곱한 것이 코어 수를 넘지 않게 합니다. 예제는 둘 곱하기 넷입니다
+
+## 문서가 말하는 것
+
+- **수준**: Open MPI의 설명서는 SINGLE은 스레드가 하나, FUNNELED는 `MPI_Init_thread`를 부른 스레드만 MPI를 부름, SERIALIZED는 한 번에 한 스레드만 부름, MULTIPLE은 아무 제한 없이 여럿이 동시에 부름이라고 적습니다. 차례는 SINGLE이 가장 낮습니다
+- **받은 수준**: 받은 수준은 바란 수준보다 낮을 수 있으므로 부른 쪽이 확인해야 합니다
+- **MULTIPLE**: Open MPI가 스레드를 지원하는 환경에서 빌드되었을 때만 들어가고, `ompi_info`로 확인할 수 있습니다. 짧은 메시지의 지연이 조금 늘어납니다
+- **스레드와 MPI**: MPI 명세는 스레드끼리 따로 주소를 갖지 않아서, 프로세스에 보낸 메시지를 그 프로세스의 어느 스레드든 받을 수 있다고 적습니다. 블로킹 호출은 부른 스레드만 막습니다
+- **경쟁을 피하기**: 스레드마다 서로 부딪치는 호출을 하지 않게 하는 것은 사용자의 몫입니다. 스레드마다 커뮤니케이터를 따로 주는 방법을 예로 듭니다
+- **배치**: Open MPI 5.0의 `mpirun` 설명서는 프로세스가 둘 이하면 코어에, 그보다 많으면 패키지에 묶는다고 적습니다. `--map-by`의 `PE=n`은 프로세스마다 CPU n개를 묶어 스레드를 쓰는 프로그램에 맞습니다
+
+## 정할 것
+
+- **수준을 얼마나**: 영역 밖에서만 MPI를 부르면 FUNNELED로 충분합니다. 여러 스레드가 따로 통신해야 할 때만 MULTIPLE을 바랍니다. 값이 더 듭니다
+- **노드마다 몇 프로세스**: 소켓이나 NUMA 노드마다 프로세스 하나가 흔한 출발점입니다. 메모리가 자기 노드에 놓입니다([「NUMA」](#/read/cpp-openmp-mpi/omp-numa))
+- **묶음을 맞추기**: `mpirun --map-by ppr:1:package:PE=8`처럼 프로세스마다 코어를 묶고, 그 안에서 `OMP_PLACES=cores`로 스레드를 묶습니다. 스레드 수는 `-x OMP_NUM_THREADS=8`로 넘깁니다([「스레드 친화도」](#/read/cpp-openmp-mpi/omp-affinity))
+- **작업 스케줄러와**: 스케줄러에게 프로세스마다의 CPU 수를 알려야 그만큼 잡아 줍니다([「작업 스케줄러」](#/read/cpp-openmp-mpi/clu-slurm))
+
+<Note>
+`mpirun -n 2 --display bindings`로 각 프로세스가 묶인 코어를 봅니다. 맥에서는 묶기가 되지 않을 수 있습니다. 리눅스에서 `-n 1`과 `-n 4`로 바꾸면서 `num_threads(4)`의 4도 바꿔, 곱이 코어 수를 넘지 않는 조합의 시간을 재어 견줘 봅니다. 답은 어느 조합에서나 12566400이어야 합니다.
+</Note>
+
+## 정리
+
+- MPI와 OpenMP를 함께 쓰면 `MPI_Init_thread`로 스레드 지원 수준을 바라고, 받은 수준을 확인한다
+- 영역 밖에서 처음 스레드만 MPI를 부르면 FUNNELED로 충분하다
+- 프로세스와 스레드의 수, 코어에 묶는 법을 함께 정한다
+
+## 참고 문서
+
+- [Open MPI 5.0: MPI_Init_thread(수준, 받은 수준, MULTIPLE)](https://docs.open-mpi.org/en/v5.0.x/man-openmpi/man3/MPI_Init_thread.3.html)
+- [MPI 5.0 명세: MPI and Threads: General(스레드와 MPI)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node284.htm)
+- [Open MPI 5.0: mpirun(기본 묶음, --map-by, PE=n)](https://docs.open-mpi.org/en/v5.0.x/man-openmpi/man1/mpirun.1.html)

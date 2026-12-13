@@ -1,0 +1,107 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Open MPI 설치와 mpirun: 패키지와 소스 빌드, 같은 설치의 래퍼와 mpirun, 배치 확인';
+export const terms = [];
+
+MPI 프로그램은 빌드한 MPI와 실행하는 MPI가 같아야 합니다. `mpic++`는 Open MPI의 것이고 `mpirun`은 다른 구현의 것이면 프로세스가 서로를 찾지 못하거나 저마다 랭크 0인 프로그램 넷이 뜹니다. 클러스터에서 처음 돌릴 때는 계산보다 먼저, 프로그램이 기대한 노드에 기대한 수만큼 떴는지 확인합니다. 아래 예제가 그 확인을 프로그램 안에서 합니다.
+
+```cpp mpi=4
+// Open MPI 설치와 mpirun: 프로그램이 어디서 어떻게 떴는지 스스로 확인한다.
+// 클러스터에서 처음 돌릴 때 노드와 프로세스가 기대대로 놓였는지부터 본다.
+// 실행: mpirun -n 4 ./a.out
+#include <mpi.h>
+#include <cstring>
+#include <print>
+#include <vector>
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // 같은 기계(노드)의 프로세스끼리 묶고, 묶음의 0번이 노드의 대표가 된다
+    MPI_Comm node;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank,
+                        MPI_INFO_NULL, &node);
+    int local_rank = 0, local_size = 0;
+    MPI_Comm_rank(node, &local_rank);
+    MPI_Comm_size(node, &local_size);
+    MPI_Comm leaders;                           // 노드 대표끼리의 묶음
+    MPI_Comm_split(MPI_COMM_WORLD, local_rank == 0 ? 0 : MPI_UNDEFINED, rank,
+                   &leaders);
+    int nodes = 0;
+    if (leaders != MPI_COMM_NULL) MPI_Comm_size(leaders, &nodes);
+    MPI_Bcast(&nodes, 1, MPI_INT, 0, MPI_COMM_WORLD);   // 랭크 0은 늘 대표다
+
+    int mine[2] = {local_rank, local_size};
+    std::vector<int> all(2 * size);
+    MPI_Gather(mine, 2, MPI_INT, all.data(), 2, MPI_INT, 0, MPI_COMM_WORLD);
+
+    // 라이브러리가 스스로 밝히는 이름. 판 번호는 깐 것마다 다르므로 앞만 본다
+    char version[MPI_MAX_LIBRARY_VERSION_STRING];
+    int length = 0;
+    MPI_Get_library_version(version, &length);
+    bool is_open_mpi = std::strncmp(version, "Open MPI", 8) == 0;
+
+    if (rank == 0) {
+        std::println("라이브러리가 Open MPI인가: {}",
+                     is_open_mpi ? "예" : "아니오");
+        std::println("노드 {}개, 프로세스 {}개", nodes, size);
+        for (int r = 0; r < size; ++r)
+            std::println("  랭크 {}: 노드 안의 번호 {} / {}", r, all[2 * r],
+                         all[2 * r + 1]);
+    }
+    if (leaders != MPI_COMM_NULL) MPI_Comm_free(&leaders);
+    MPI_Comm_free(&node);
+    MPI_Finalize();
+}
+```
+
+```text
+라이브러리가 Open MPI인가: 예
+노드 1개, 프로세스 4개
+  랭크 0: 노드 안의 번호 0 / 4
+  랭크 1: 노드 안의 번호 1 / 4
+  랭크 2: 노드 안의 번호 2 / 4
+  랭크 3: 노드 안의 번호 3 / 4
+```
+
+- **라이브러리 이름**: `MPI_Get_library_version`이 구현이 스스로 밝히는 글을 줍니다. 판 번호는 깐 것마다 다르므로 앞부분만 확인했습니다
+- **노드 세기**: 같은 기계의 프로세스끼리 묶고, 묶음마다 0번을 대표로 두어 대표의 수를 셌습니다. 이 기계에서는 노드 하나에 넷이 모두 있습니다
+- **노드 안의 번호**: 노드 안의 번호는 노드의 GPU나 소켓을 고를 때 씁니다. 클러스터에서는 노드마다 0부터 다시 시작합니다
+- **모두 0번이면**: 래퍼와 `mpirun`이 서로 다른 MPI의 것이면 프로세스마다 크기가 1이고 랭크가 0으로 나옵니다. 이 예제의 표가 바로 그것을 보여 줍니다
+- **mpirun의 옵션**: `-n`은 프로세스 수, `--hostfile`은 기계의 목록입니다. 코어보다 많이 띄우려면 `--oversubscribe`를 붙입니다. 뜰 곳을 정하는 `--map-by`와 묶을 곳을 정하는 `--bind-to`도 있습니다
+
+## 문서가 말하는 것
+
+- **소스에서 빌드**: Open MPI의 설명서는 공식 사이트의 소스 묶음을 받아 `./configure --prefix=<경로>`, `make all`, `make install`로 깐다고 적습니다. GitHub가 저절로 만든 묶음은 빠진 것이 있어 쓰지 말라고 합니다
+- **패키지**: Open MPI가 직접 바이너리를 내지는 않고, 리눅스 배포판과 Homebrew, MacPorts가 냅니다. 그런 패키지는 특정 네트워크 스택 같은 기능이 빠졌거나 오래되었을 수 있어서, 소스 빌드가 나을 수 있다고 적습니다
+- **래퍼**: C++는 `mpic++`로 빌드합니다. 링크 줄에 `-lmpi`만 붙여서는 올바른 실행 파일이 되지 않습니다
+- **mpirun의 기본**: `-n`이 없으면 슬롯마다 하나씩 띄웁니다. 호스트 파일은 한 줄에 기계 하나이고 `slots=N`을 붙일 수 있습니다
+- **묶기**: 기본으로 프로세스가 둘 이하면 코어에, 그보다 많으면 패키지에 묶고, 코어보다 많이 띄우면 묶지 않습니다
+- **root로 돌리기**: 설명서는 root로 돌리는 것을 강하게 말립니다. 파일 시스템을 망칠 위험이 있어서입니다
+- **환경 변수 넘기기**: `-x 이름`은 지금의 값을, `-x 이름=값`은 정한 값을 모든 프로세스에 넘깁니다
+
+## 정할 것
+
+- **패키지인가 소스인가**: 노트북에서 배우는 데는 패키지로 충분합니다. 클러스터에서는 관리자가 깐 판을 쓰고, 고속 망을 쓰려면 그 망을 지원하게 빌드된 것이어야 합니다([「인터커넥트」](#/read/cpp-openmp-mpi/clu-interconnect))
+- **같은 설치에서**: `which mpic++`와 `which mpirun`이 같은 설치를 가리키는지 확인합니다. 클러스터에서는 모듈 시스템으로 한 판을 고릅니다
+- **스케줄러 아래에서는**: 기계 목록과 프로세스 수를 스케줄러가 줍니다. 호스트 파일을 따로 쓰지 않습니다([「작업 스케줄러」](#/read/cpp-openmp-mpi/clu-slurm))
+- **첫 실행의 확인**: 이 예제 같은 확인을 작업의 맨 앞에 둡니다. 노드와 프로세스가 틀리면 계산 결과를 볼 필요도 없습니다
+
+<Note>
+이 책의 예제는 맥에 Homebrew로 깐 Open MPI 5.0으로 돌렸습니다. `mpirun -n 4`를 `-n 1`로 바꾸면 노드 1개, 프로세스 1개여야 합니다. 일부러 래퍼 없이 `g++`로 빌드해 보면 머리 파일을 찾지 못해 실패합니다. 클러스터에서는 노드 둘을 잡아 노드의 수가 2로 나오는지 봅니다.
+</Note>
+
+## 정리
+
+- 빌드에 쓴 MPI와 실행에 쓰는 MPI가 같은 설치여야 한다
+- 패키지는 배우기에 충분하고, 클러스터에서는 그 망을 지원하게 빌드된 판을 쓴다
+- 첫 실행에서는 노드와 프로세스가 기대대로 놓였는지부터 확인한다
+
+## 참고 문서
+
+- [Open MPI 5.0: Quick start: Installing Open MPI(소스 빌드, 패키지)](https://docs.open-mpi.org/en/v5.0.x/installing-open-mpi/quickstart.html)
+- [Open MPI 5.0: Quick start: Building MPI applications(래퍼)](https://docs.open-mpi.org/en/v5.0.x/building-apps/quickstart.html)
+- [Open MPI 5.0: mpirun(기본, 호스트 파일, 묶기, root, -x)](https://docs.open-mpi.org/en/v5.0.x/man-openmpi/man1/mpirun.1.html)

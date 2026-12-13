@@ -1,0 +1,176 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '부를 수 있는 시스템 콜을 줄이는 seccomp와, root의 힘을 덜어 내는 capability 한계.';
+export const terms = ['SystemCallFilter', 'SystemCallErrorNumber', 'SECCOMP_MODE_STRICT'];
+
+파일과 사용자를 다 좁혀도 길이 하나 남습니다. 프로세스는 커널에게 시스템 콜로 일을 시키고, 커널에는 그런 시스템 콜이 수백 개 있습니다. 센서를 읽어 올리는 프로그램이 쓰는 것은 그 가운데 수십 개입니다. 나머지는 쓸 일이 없는데도 열려 있고, 커널의 구멍은 흔히 그런 잘 쓰이지 않는 시스템 콜에서 나옵니다. seccomp는 프로세스가 부를 수 있는 시스템 콜의 목록을 줄이는 커널의 장치입니다.
+
+## 가장 단순한 꼴
+
+seccomp에는 목록이 미리 정해진 가장 엄격한 방식이 있습니다. 읽기, 쓰기, 끝내기만 남습니다.
+
+```c nocheck
+// seccomp in its simplest form: after the switch, this process may only
+// read, write and exit. Any other system call ends it on the spot.
+#define _GNU_SOURCE
+#include <linux/seccomp.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void say(const char *text)
+{
+    size_t length = 0;
+    while (text[length] != '\0')
+        length += 1;
+    syscall(SYS_write, 1, text, length);         // write is still allowed
+}
+
+int main(void)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT);
+        say("child: locked down, writing still works\n");
+        say("child: now asking for my process number\n");
+        syscall(SYS_getpid);                     // not on the list
+        say("child: never printed\n");
+        syscall(SYS_exit, 0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    if (WIFSIGNALED(status))
+        printf("parent: the child was killed by signal %d\n", WTERMSIG(status));
+    else
+        printf("parent: the child exited with %d\n", WEXITSTATUS(status));
+    return 0;
+}
+```
+
+```sh
+gcc -std=c23 -O2 -Wall -Wextra strict.c -o strict && ./strict
+```
+
+```text
+child: locked down, writing still works
+child: now asking for my process number
+parent: the child was killed by signal 9
+```
+
+- **쓰기는 된다**: 잠근 뒤에도 `write`는 통했습니다
+- **제 번호를 묻는 것조차 안 된다**: `getpid`는 아무 해가 없는 시스템 콜이지만 목록에 없습니다. 부르는 순간 커널이 프로세스를 죽였고, 다음 줄은 찍히지 않았습니다
+- **자식을 따로 둔 까닭**: 죽는 것을 밖에서 보려고 자식에게 시키고 부모가 지켜보았습니다. 신호 9는 SIGKILL입니다
+- **실제로는 목록을 직접 짠다**: 이 방식은 너무 좁아서 쓸 데가 드뭅니다. 보통은 허락할 시스템 콜을 적은 거르개를 거는 방식을 쓰고, 한번 건 거르개는 자식 프로세스에게 물려집니다
+
+## 유닛에서 거르기
+
+거르개를 손으로 짜는 대신 systemd에 맡길 수 있습니다.
+
+```ini
+[Service]
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+```
+
+센서 프로그램에게는 필요 없는 시스템 콜 셋을 불러 보는 프로그램으로 시험했습니다. 있지도 않은 것을 겨냥해서 어느 쪽이든 아무것도 바뀌지 않게 했습니다.
+
+```c nocheck
+// Makes three system calls that a sensor daemon never needs. They are
+// aimed at things that do not exist, so they change nothing either way;
+// what differs is who says no: the kernel's own checks, or the filter.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/swap.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static void report(const char *what, long result)
+{
+    printf("%-22s %s\n", what, result == 0 ? "done" : strerror(errno));
+}
+
+int main(void)
+{
+    report("unmount a file system", umount2("/no/such/mount", 0));
+    report("turn off a swap file", swapoff("/no/such/file"));
+    report("load a kernel module", syscall(SYS_finit_module, -1, "", 0));
+    return 0;
+}
+```
+
+거르개 없이 root로 돌렸을 때입니다.
+
+```text
+unmount a file system  No such file or directory
+turn off a swap file   No such file or directory
+load a kernel module   Function not implemented
+```
+
+위의 두 줄을 준 유닛으로 돌렸을 때입니다.
+
+```text
+unmount a file system  Operation not permitted
+turn off a swap file   Operation not permitted
+load a kernel module   Operation not permitted
+```
+
+- **거절하는 쪽이 달라졌다**: 거르개가 없을 때에는 커널이 일을 하려다가 그런 것이 없다고 답했습니다. 거르개가 있을 때에는 커널의 그 코드까지 가지도 못하고 돌아왔습니다. 구멍이 있는 코드에 닿지 못하게 하는 것이 목적입니다
+- **`@system-service`**: 보통의 서비스가 쓰는 시스템 콜을 systemd가 묶어 둔 것입니다. 여기에 없는 것은 모두 거절됩니다. 무엇이 들었는지는 `systemd-analyze syscall-filter @system-service`가 보여 줍니다
+- **빼는 식으로도 적는다**: `SystemCallFilter=~@mount @swap @module`처럼 `~`를 붙이면 적은 묶음만 막습니다. 같은 프로그램에 돌려 보니 결과가 같았습니다. 허락할 것을 적는 쪽이 더 단단합니다
+
+`SystemCallErrorNumber=`를 빼면 거절하는 대신 죽입니다.
+
+```text
+sysprobe.service: Main process exited, code=killed, status=31/SYS
+sysprobe.service: Failed with result 'signal'.
+Failed to start sysprobe.service.
+```
+
+- **`status=31/SYS`**: 막힌 시스템 콜을 부른 프로세스가 SIGSYS로 죽었다는 뜻입니다. 저널에서 이 글자를 보면 거르개에 걸린 것입니다
+- **죽일까 거절할까**: 죽이면 이상한 일이 바로 드러납니다. 다만 라이브러리가 되는지 한번 불러 보는 시스템 콜에도 죽으므로, 처음 걸 때에는 `EPERM`으로 시작하고 걸리는 것이 없음을 확인한 뒤에 뺍니다
+
+## capability의 한계
+
+seccomp가 무엇을 부를 수 있는지를 줄인다면, capability의 한계는 불렀을 때 될 수 있는 일을 줄입니다.
+
+- **`CapabilityBoundingSet=`**: 비워 두면 그 서비스의 프로세스는 어떤 수로도 capability를 얻지 못합니다. 앞 쪽에서 가둔 root가 날것의 소켓을 열지 못하고 기계의 이름을 바꾸지 못한 것이 이것 때문입니다
+- **하나가 필요하면 하나만**: 낮은 포트에 붙어야 하는 서비스라면 그 하나만 남깁니다([「capabilities」](#/read/sbc-linux/usr-capabilities))
+- **`NoNewPrivileges=`와 짝이다**: 이것이 없으면 setuid가 붙은 프로그램을 띄워서 권한을 얻는 길이 남습니다
+
+## 컨테이너에서는
+
+Docker는 컨테이너를 띄울 때 기본 seccomp 거르개를 걸고 capability도 덜어 냅니다. `--privileged`는 그 둘을 다 끕니다([「컨테이너에 장치 넘기기」](#/read/sbc-linux/ctr-devices)).
+
+## 층을 겹친다
+
+| 층 | 줄이는 것 | 쪽 |
+| --- | --- | --- |
+| 전용 사용자 | 읽고 쓸 수 있는 파일 | [「전용 사용자로 돌리기」](#/read/sbc-security/lp-user) |
+| 유닛의 옵션 | 보이는 파일 시스템과 장치 | [「systemd 샌드박스 옵션」](#/read/sbc-security/lp-systemd) |
+| capability의 한계 | root만 하는 일 | 이 쪽 |
+| seccomp | 커널에 걸 수 있는 말 | 이 쪽 |
+
+한 층이 뚫려도 다음 층이 남습니다. 어느 층도 혼자서는 충분하지 않습니다.
+
+<Note>
+두 프로그램은 x86-64 리눅스 가상 머신에서 돌렸습니다. 유닛은 루트로 띄운 systemd 255의 사용자 관리자에서 돌렸고, 저널의 줄은 거기서 옮겼습니다. 셋째 시스템 콜(모듈 싣기)이 거르개 없이 Function not implemented를 낸 것은 그 기계의 커널에 모듈 기능이 없어서입니다. 보통의 커널에서는 다른 오류가 납니다. 가장 엄격한 방식에서 허락되는 시스템 콜과 거르개가 물려진다는 것은 seccomp(2)에서 옮겼습니다. Docker의 기본 거르개는 돌려서 확인하지 않았습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이의 커널에서 strict 와 sysprobe 의 결과, 실제 센서 서비스에 SystemCallFilter=@system-service 를 걸었을 때 걸리는 시스템 콜이 있는지 */}
+
+## 정리
+
+- seccomp는 프로세스가 부를 수 있는 시스템 콜을 줄입니다. 유닛에서는 `SystemCallFilter=@system-service` 한 줄입니다
+- 막힌 시스템 콜을 부르면 죽거나(`status=31/SYS`) 오류를 받습니다. 처음에는 오류로 시작합니다
+- capability의 한계, 전용 사용자, 유닛의 옵션과 겹쳐서 씁니다
+
+## 참고 문서
+
+- [seccomp(2)](https://man7.org/linux/man-pages/man2/seccomp.2.html): 엄격한 방식에서 남는 시스템 콜, 거르개 방식, 물려받기
+- [systemd.exec(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html): SystemCallFilter=, SystemCallErrorNumber=, CapabilityBoundingSet=
+- [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html): capability의 한계 집합

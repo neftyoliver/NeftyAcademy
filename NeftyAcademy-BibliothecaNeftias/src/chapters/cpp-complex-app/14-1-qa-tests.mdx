@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '화면 없이 명령으로 하는 시험: 손으로 고른 예가 놓치는 것, 무작위 대본과 성질, 실패 줄이기';
+export const terms = ['testcase'];
+
+큰 데스크톱 프로그램의 시험이 어려운 까닭은 화면입니다. 단추를 누르고 결과를 눈으로 보는 시험은 느리고, 배치가 조금만 바뀌어도 깨집니다. 문서를 명령으로만 고치게 만들어 둔 프로그램은 다른 길이 있습니다. 화면 없이 명령을 줄지어 돌리고 문서를 견주는 것입니다. 그 길에서도 무엇을 돌릴지를 사람이 고르면 사람이 생각한 경우만 시험됩니다. 되돌리기에 버그가 하나 든 작은 편집기로 그 차이를 봅니다.
+
+```cpp
+// 테스트 전략: 화면 없이 명령으로 시험한다. 고른 예 하나와, 무작위 대본 수천 개
+#include <cctype>
+#include <print>
+#include <random>
+#include <string>
+#include <vector>
+
+struct Command {
+    char kind;                       // 'i' 넣기, 'e' 지우기, 'u' 대문자로
+    int at;
+    char ch = 0;                     // 넣을 글자, 또는 되돌릴 때 쓸 옛 글자
+};
+using Script = std::vector<Command>;
+char upper(char c) { return char(std::toupper(static_cast<unsigned char>(c))); }
+char lower(char c) { return char(std::tolower(static_cast<unsigned char>(c))); }
+
+void apply(std::string& doc, Command& c) {
+    if (c.kind == 'i') doc.insert(doc.begin() + c.at, c.ch);
+    if (c.kind == 'e') c.ch = doc[c.at], doc.erase(doc.begin() + c.at);
+    if (c.kind == 'u') doc[c.at] = upper(doc[c.at]);
+}
+void revert(std::string& doc, const Command& c) {
+    if (c.kind == 'i') doc.erase(doc.begin() + c.at);
+    if (c.kind == 'e') doc.insert(doc.begin() + c.at, c.ch);
+    if (c.kind == 'u') doc[c.at] = lower(doc[c.at]);     // 버그: 옛 글자를 모른다
+}
+bool fits(const Script& script) {                // 자리가 모두 문서 안에 있는가
+    int length = 5;
+    for (const Command& c : script) {
+        if (c.at >= length + (c.kind == 'i')) return false;
+        length += (c.kind == 'i') - (c.kind == 'e');
+    }
+    return true;
+}
+// 성질: 명령을 몇 개 하든, 모두 되돌리면 처음 문서다
+bool holds(Script script) {
+    std::string doc = "Hello";
+    for (Command& c : script) apply(doc, c);
+    for (auto c = script.rbegin(); c != script.rend(); ++c) revert(doc, *c);
+    return doc == "Hello";
+}
+Script random_script(unsigned seed) {
+    std::mt19937 rng(seed);
+    Script script;
+    int length = 5;
+    for (int n = 1 + int(rng() % 40); n > 0; --n) {
+        char kind = length == 0 ? 'i' : "ieu"[rng() % 3];
+        int at = int(rng() % (length + (kind == 'i')));
+        char ch = kind == 'i' ? char('a' + rng() % 26) : char(0);
+        script.push_back({kind, at, ch});
+        length += (kind == 'i') - (kind == 'e');
+    }
+    return script;
+}
+int weight(const Script& script) {               // 작을수록 단순한 대본
+    int sum = int(script.size()) * 1000;
+    for (const Command& c : script) sum += c.at;
+    return sum;
+}
+Script shrunk(Script script) {                   // 더 단순한데도 실패하면 그것으로
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::size_t i = 0; i < script.size() && !changed; ++i) {
+            Script alone = {script[i]}, dropped = script, nearer = script;
+            alone[0].at = 0;                     // 이 명령 하나만, 맨 앞 자리에서
+            dropped.erase(dropped.begin() + i);  // 이 명령만 빼고
+            nearer[i].at /= 2;                   // 자리를 앞으로 당겨서
+            for (const Script& simpler : {alone, dropped, nearer}) {
+                bool smaller = weight(simpler) < weight(script);
+                if (!smaller || !fits(simpler) || holds(simpler)) continue;
+                script = simpler, changed = true;
+                break;
+            }
+        }
+    }
+    return script;
+}
+
+int main() {
+    Script picked = {{'i', 5, '!'}, {'e', 0}, {'u', 1}};
+    std::println("손으로 고른 예: {}", holds(picked) ? "통과" : "실패");
+
+    int failed = 0, first = -1;
+    for (int seed = 0; seed < 2000; ++seed)
+        if (!holds(random_script(seed)) && ++failed == 1) first = seed;
+    std::println("무작위 대본 2000개 가운데 실패 {}개, 첫 실패의 씨앗 {}", failed,
+                 first);
+
+    Script script = random_script(first), small = shrunk(script);
+    std::println("씨앗 {}의 명령 {}개를 줄이면 {}개", first, script.size(),
+                 small.size());
+    for (const Command& c : small)
+        std::println("  '{}' 명령, {}번 자리", c.kind, c.at);
+}
+```
+
+```text
+손으로 고른 예: 통과
+무작위 대본 2000개 가운데 실패 842개, 첫 실패의 씨앗 4
+씨앗 4의 명령 11개를 줄이면 1개
+  'u' 명령, 0번 자리
+```
+
+- **손으로 고른 예는 통과했다**: 넣기, 지우기, 대문자로 바꾸기를 하나씩 하고 모두 되돌리는 시험입니다. 세 명령을 모두 지나갔지만 버그를 건드리지 않았습니다. 대문자로 바꾼 글자가 마침 소문자였기 때문입니다
+- **성질을 적고 대본은 기계가 만든다**: 시험이 확인하는 것은 특정한 결과가 아니라 "무엇을 몇 번 하든 모두 되돌리면 처음 문서다"라는 성질입니다. 무작위 대본 2000개 가운데 842개가 그것을 깼습니다
+- **씨앗이 있어야 다시 만든다**: 대본은 씨앗 하나에서 나옵니다. 실패한 씨앗 4를 적어 두면 같은 대본을 언제든 다시 만들 수 있습니다. 시계로 씨앗을 뿌리고 적어 두지 않는 시험은 실패해도 다시 볼 수 없습니다
+- **줄여야 읽을 수 있다**: 씨앗 4의 대본은 명령 열한 개입니다. 명령을 하나씩 빼 보고 자리를 앞으로 당겨 보면서, 여전히 실패하는 더 단순한 대본으로 바꿔 갔습니다. 남은 것은 "0번 자리를 대문자로" 하나입니다. 원래 대문자였던 `H`를 되돌릴 때 소문자로 만든다는 것이 그대로 보입니다
+- **줄이는 걸음이 대본을 깨면 안 된다**: 명령을 빼면 뒤 명령의 자리가 문서 밖으로 나갈 수 있습니다. `fits`가 그런 대본을 버립니다. 엉뚱한 까닭으로 실패하는 대본을 "더 작은 재현"으로 착각하지 않으려는 것입니다
+
+## 층마다 다른 시험
+
+| 층 | 무엇을 시험하나 | 값 |
+| --- | --- | --- |
+| 문서와 명령 | 명령의 결과, 되돌리기, 저장과 다시 읽기 | 싸고 빠르다. 대부분을 여기에 둔다 |
+| 레이아웃과 그리기 | 같은 문서가 같은 그림이 되는가 | 기준 그림을 견준다. 글꼴과 기계에 민감하다 |
+| 창과 입력 | 사건이 옳은 명령이 되는가 | 가짜 사건을 넣는다. 화면은 필요 없다 |
+| 프로그램 전체 | 실제 창에서 한 작업을 끝까지 | 비싸고 잘 깨진다. 몇 개만 둔다 |
+
+- **스크립트가 가장 싼 시험 도구다**: 프로그램에 스크립트 엔진이 있으면 문서를 만들고 명령을 돌리고 결과를 뽑는 시험을 스크립트로 적습니다. 사용자가 보낸 재현 절차도 스크립트 한 장이 됩니다([「스크립트 엔진」](#/read/cpp-complex-app/plg-script))
+- **프로그램 전체의 시험은 접근성 트리로**: 단추를 화면 좌표가 아니라 역할과 이름으로 찾아 누릅니다. 배치가 바뀌어도 깨지지 않고, 접근성이 빠진 곳이 시험할 수 없는 곳으로 드러납니다([「접근성과 국제화」](#/read/cpp-complex-app/accessibility))
+
+## SQLite가 하는 시험
+
+- **코드보다 시험이 590배**: SQLite의 글은 라이브러리가 15만 줄쯤인데 시험 코드와 스크립트가 그 590배라고 적습니다. 서로 독립된 시험 틀을 넷 돌립니다
+- **고장을 일부러 낸다**: 메모리 할당이 실패하는 경우, 디스크 입출력이 실패하는 경우, 쓰는 도중에 전원이 나가는 경우를 흉내 내어 돌립니다. 되살리는 도중에 또 실패하는 겹친 고장도 넣습니다([「자동 저장과 복구」](#/read/cpp-complex-app/file-autosave))
+- **퍼징**: 말이 안 되는 SQL과 깨진 데이터베이스 파일을 끝없이 만들어 넣습니다. 깨진 파일은 오류로 거절되어야 하고 메모리 밖을 읽어서는 안 됩니다. 시험에 쓰는 CPU 시간의 대부분이 이제 퍼징에 간다고 적습니다([「자체 형식 설계」](#/read/cpp-complex-app/file-design))
+- **고친 버그는 시험이 된다**: 보고된 버그는 그것을 잡는 시험이 들어간 뒤에야 고쳐진 것으로 칩니다
+- **경계의 양쪽을 다 지났는지 센다**: `testcase()` 매크로로 조건의 양쪽이 시험에서 실제로 일어났는지를 확인합니다. 코드 안의 assert는 6754개이고 개발 빌드에서만 켭니다
+
+## 정할 것
+
+- **무엇을 견주나**: 문서를 글로 풀어 적는 함수를 하나 두고 그 글을 견줍니다. 메모리의 구조를 바로 견주면 구조를 고칠 때마다 시험을 고쳐야 합니다. 풀어 적은 글은 실패했을 때 사람이 읽을 수도 있습니다
+- **기준 그림**: 그림을 견주는 시험은 글꼴 판과 그래픽 드라이버에 따라 한두 픽셀이 달라집니다. 조금의 차이를 허용하거나, 그리기 직전의 그리기 명령 목록을 견줍니다([「2D 가속 그리기」](#/read/cpp-complex-app/rnd-2d))
+- **실제 문서**: 사용자가 만든 크고 오래된 문서는 어떤 생성기도 못 만드는 경우를 담고 있습니다. 판마다의 문서를 모아 두고 모두 열어 봅니다([「버전과 호환」](#/read/cpp-complex-app/file-versions))
+- **때에 달린 시험**: 스레드가 든 코드의 시험은 가끔만 실패합니다. 시험이 정해진 자리에서 끼어들 수 있게 해 두고 ThreadSanitizer와 함께 돌립니다([「백그라운드 작업과 취소」](#/read/cpp-complex-app/rsp-background))
+- **언제 돌리나**: 빠른 시험은 커밋마다, 무작위 시험과 퍼징은 밤새 돌립니다. 밤에 찾은 실패는 씨앗과 줄인 대본을 함께 남깁니다([「단위 테스트와 퍼징」](#/read/cpp-advanced/tool-testing), [「지속적 통합」](#/read/cpp-advanced/tool-ci))
+
+<Note>
+성질을 찾는 것이 이 방법의 어려운 곳입니다. 큰 편집기에서 늘 쓸 수 있는 것은 몇 가지입니다. 모두 되돌리면 처음과 같다. 저장하고 다시 읽으면 같다. 기록을 다시 실행하면 같은 문서가 된다. 두 복제본이 같은 연산을 다른 차례로 받아도 같아진다. 그리고 어떤 대본을 돌려도 죽지 않고 새니타이저가 조용하다는 것만으로도 많은 버그가 나옵니다.
+</Note>
+
+## 정리
+
+- 문서를 명령으로만 고치는 프로그램은 화면 없이 명령을 돌려 시험한다. 시험의 대부분을 이 층에 둔다
+- 손으로 고른 예는 생각한 경우만 본다. 성질을 적고 무작위 대본을 돌리며, 실패는 씨앗을 남기고 가장 단순한 대본으로 줄인다
+- 고장을 일부러 내는 시험, 깨진 입력을 넣는 퍼징, 실제 사용자 문서가 손으로 짠 시험이 놓치는 것을 잡는다
+
+## 참고 문서
+
+- [How SQLite Is Tested(시험 코드의 양, 네 가지 시험 틀, 고장 흉내, 퍼징, testcase 매크로와 assert, 고친 버그의 시험)](https://www.sqlite.org/testing.html)
+- [Microsoft Learn: UI Automation Overview(자동 시험 스크립트가 UI에 닿는 길)](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-uiautomationoverview)

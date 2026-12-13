@@ -1,0 +1,149 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '칩이 뜨거워지면 스스로 느려진다: 온도 읽기, 문턱들, 팬을 돌리는 규칙과 히스테리시스.';
+export const terms = ['thermal_zone0', 'cooling_device', 'temp_limit', 'temp_soft_limit'];
+
+CPU는 일하는 만큼 열을 냅니다. 열이 빠져나가지 못하면 칩의 온도가 오르고, 정해진 문턱에 닿으면 칩은 망가지지 않으려고 스스로 클럭을 낮춥니다. 이것이 스로틀링입니다. 책상 위에서는 잘 돌던 프로그램이 케이스에 넣은 뒤나 한여름에 느려지는 까닭이 대개 이것입니다. 지금의 상태를 한 번 들여다보는 법은 [「온도와 스로틀링 확인하기」](#/read/sbc-start/care-thermal)에서 보았습니다. 여기서는 커널이 온도를 어떻게 내놓는지와 문턱이 어떻게 짜여 있는지를 봅니다.
+
+## 커널이 내놓는 온도
+
+커널은 온도 센서 하나를 구역(thermal zone)이라고 부르고, 구역마다 `/sys/class/thermal` 아래에 디렉터리를 둡니다.
+
+```sh
+cd /sys/class/thermal/thermal_zone0
+cat type                    # 어떤 센서인지
+cat temp                    # 1000분의 1도. 47200이면 47.2도
+grep . trip_point_*         # 문턱들
+```
+
+| 파일 | 뜻 |
+| --- | --- |
+| `type` | 구역의 이름 |
+| `temp` | 지금의 온도 |
+| `trip_point_N_temp` | N번 문턱의 온도 |
+| `trip_point_N_type` | 문턱의 종류. `passive`, `active`, `critical` 같은 것 |
+| `trip_point_N_hyst` | 문턱의 히스테리시스. 아래에서 본다 |
+| `policy` | 이 구역을 맡은 열 거버너 |
+
+- **문턱의 종류**: `passive`는 클럭을 낮추는 것처럼 일을 줄여 식히는 문턱이고, `active`는 팬처럼 전기를 써서 식히는 문턱입니다
+- **`critical`에 닿으면 꺼진다**: 커널이 시스템을 차례로 끄려고 하고, 정해진 시간 안에 끝나지 않으면 강제로 끕니다
+- **식히는 장치**: 팬이나 클럭 조절처럼 식히는 수단은 `/sys/class/thermal/cooling_deviceN`으로 나옵니다. `cur_state`가 지금의 단계이고 `max_state`가 가장 센 단계입니다
+
+## 라즈베리파이의 문턱
+
+| 온도 | 일어나는 일 |
+| --- | --- |
+| 80도 | Arm 코어를 조금씩 늦추기 시작한다 |
+| 85도 | Arm 코어와 GPU를 모두 늦춘다 |
+| 60도 (3B+만) | 클럭을 1.4GHz에서 1.2GHz로 낮춘다 |
+
+- **85도는 올릴 수 없다**: `config.txt`의 `temp_limit`으로 이 한도를 낮출 수는 있지만 85보다 높게 적으면 85로 깎입니다
+- **3B+의 부드러운 한도**: 60도는 `temp_soft_limit`의 기본값이고 70까지 올릴 수 있습니다. 4B에는 이 한도가 없습니다
+- **전압이 떨어져도 느려진다**: 전원이 모자라 전압이 4.63V 아래로 내려가도 같은 식으로 늦춥니다. 느려졌는데 온도가 멀쩡하면 전원을 봅니다([「전원: 5V 5A와 USB-PD」](#/read/sbc-start/prt-power))
+- **지나간 일도 남는다**: 켠 뒤에 한 번이라도 늦춰진 적이 있는지는 `vcgencmd get_throttled`의 비트에 남습니다
+
+## 팬과 히스테리시스
+
+라즈베리파이 5는 팬 단자에 꽂힌 팬을 온도에 따라 돌립니다. 문서에 적힌 규칙은 50도에 30%, 60도에 50%, 67.5도에 70%, 75도에 100%이고, 속도를 내리는 것은 그 문턱보다 5도 아래로 내려갔을 때입니다. 올리는 온도와 내리는 온도 사이를 벌려 두는 것을 히스테리시스라고 합니다. 왜 벌려 두는지를 같은 온도 기록에 두 규칙을 돌려서 봅니다.
+
+```c
+// Fan control with and without hysteresis, using the steps documented for
+// the Raspberry Pi 5 fan: a step switches on at its temperature and lets
+// go only when the board is 5 degrees cooler than that.
+#include <stdio.h>
+
+struct step { double on_at; int percent; };
+static const struct step steps[] = {
+    {50.0, 30}, {60.0, 50}, {67.5, 70}, {75.0, 100},
+};
+static const int count = sizeof steps / sizeof steps[0];
+
+// level: how many steps are active now (0 = fan off).
+static int next_level(int level, double temperature, double hysteresis)
+{
+    while (level < count && temperature >= steps[level].on_at)
+        level += 1;                                   // hot enough: step up
+    while (level > 0 && temperature < steps[level - 1].on_at - hysteresis)
+        level -= 1;                                   // cool enough: step down
+    return level;
+}
+
+static int percent(int level)
+{
+    return level == 0 ? 0 : steps[level - 1].percent;
+}
+
+int main(void)
+{
+    const double readings[] = {45, 51, 49.5, 50.5, 49, 46, 44, 58, 60.5,
+                               59.5, 60.5, 59.5, 61, 56, 54, 70, 62};
+    int with = 0, without = 0, with_changes = 0, without_changes = 0;
+    printf(" temp   5 C gap   no gap\n");
+    for (size_t i = 0; i < sizeof readings / sizeof readings[0]; ++i) {
+        int a = next_level(with, readings[i], 5.0);
+        int b = next_level(without, readings[i], 0.0);
+        with_changes += a != with;
+        without_changes += b != without;
+        with = a;
+        without = b;
+        printf("%5.1f   %6d%%  %6d%%\n", readings[i], percent(a), percent(b));
+    }
+    printf("speed changes: %d with the gap, %d without\n", with_changes,
+           without_changes);
+    return 0;
+}
+```
+
+```text
+ temp   5 C gap   no gap
+ 45.0        0%       0%
+ 51.0       30%      30%
+ 49.5       30%       0%
+ 50.5       30%      30%
+ 49.0       30%       0%
+ 46.0       30%       0%
+ 44.0        0%       0%
+ 58.0       30%      30%
+ 60.5       50%      50%
+ 59.5       50%      30%
+ 60.5       50%      50%
+ 59.5       50%      30%
+ 61.0       50%      50%
+ 56.0       50%      30%
+ 54.0       30%      30%
+ 70.0       70%      70%
+ 62.0       50%      50%
+speed changes: 7 with the gap, 13 without
+```
+
+- **문턱 근처에서 갈린다**: 온도가 50도와 60도 근처를 오르내리는 동안 틈이 없는 규칙은 팬을 켰다 껐다 했고, 틈이 있는 규칙은 한 번 올린 속도를 지켰습니다. 속도를 바꾼 횟수가 7번과 13번입니다
+- **온도는 늘 조금씩 흔들린다**: 센서 값에는 잡음이 있고 부하도 들쭉날쭉합니다. 문턱 하나로만 판단하면 그 흔들림이 그대로 팬 소리와 릴레이의 딸깍거림이 됩니다
+- **내가 팬을 돌릴 때에도 같다**: GPIO로 팬이나 히터를 켜고 끄는 프로그램을 짤 때에도 켜는 문턱과 끄는 문턱을 따로 둡니다. `trip_point_N_hyst`가 커널이 같은 일을 하려고 둔 값입니다
+- **5의 문턱을 바꾸려면**: 첫 단계는 `config.txt`의 `dtparam=fan_temp0=50000`, `fan_temp0_hyst=5000`, `fan_temp0_speed=75`가 기본값입니다. 온도는 1000분의 1도이고 속도는 0에서 255까지라서 75가 30%쯤입니다
+
+## 열을 줄이는 길
+
+- **먼저 잰다**: 실제 케이스에 넣고, 실제로 돌릴 일을 돌리면서 온도를 적습니다. 몇 분이 아니라 온도가 더 오르지 않을 때까지 봅니다
+- **열이 나갈 길을 낸다**: 방열판과 팬, 그리고 공기가 드나드는 케이스입니다
+- **일을 줄인다**: 서비스가 쓸 수 있는 CPU 시간에 한도를 걸면 열도 줄어듭니다([「cgroup으로 몫 나누기」](#/read/sbc-linux/res-cgroups))
+- **최고 클럭을 낮춘다**: `scaling_max_freq`를 낮춰 두면 늦춰졌다 풀렸다 하는 대신 처음부터 고른 빠르기로 돕니다([「CPU 주파수와 거버너」](#/read/sbc-linux/res-cpu))
+- **기록에 온도를 함께 남긴다**: 측정값 옆에 보드의 온도를 적어 두면, 값이 이상할 때 보드가 뜨거웠는지부터 볼 수 있습니다
+
+<Note>
+예제는 문서에 적힌 5의 팬 규칙을 코드로 옮겨 본보기 온도에 돌린 것이고, 보드의 팬이 실제로 이렇게 도는지를 본 것은 아닙니다. x86-64 리눅스 가상 머신과 macOS에서 같은 출력을 냈습니다. 그 가상 머신에는 `/sys/class/thermal` 아래에 구역이 하나도 없어서 파일을 읽는 명령은 돌려 보지 못했습니다. 파일의 뜻은 커널 문서에서, 문턱과 팬의 숫자는 라즈베리파이 문서에서 옮겼습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이 4 와 5 의 thermal_zone0 에 있는 문턱의 수와 종류, 5 의 cooling_device 가 팬인지와 cur_state 의 단계 수, 둘째 단계부터의 dtparam 이름과 기본값, 케이스에 넣었을 때의 온도 */}
+
+## 정리
+
+- 칩은 80도 근처부터 스스로 느려집니다. 느려진 까닭이 열인지는 온도와 `get_throttled`로 가립니다
+- 커널은 온도와 문턱을 `/sys/class/thermal`의 파일로 내놓습니다. `temp`는 1000분의 1도입니다
+- 켜는 문턱과 끄는 문턱 사이를 벌려 두어야 문턱 근처에서 켰다 껐다 하지 않습니다
+
+## 참고 문서
+
+- [Generic Thermal Sysfs driver How To](https://docs.kernel.org/driver-api/thermal/sysfs-api.html): thermal_zone과 cooling_device의 파일, 문턱의 종류, critical에서의 동작
+- [Raspberry Pi 문서: Raspberry Pi computer hardware](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html): 80도와 85도, 3B+의 60도, 5의 팬 속도 단계
+- [Raspberry Pi 문서: config.txt](https://www.raspberrypi.com/documentation/computers/config_txt.html): temp_limit, temp_soft_limit, 저전압일 때의 동작
+- [펌웨어의 overlays/README](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README): fan_temp0, fan_temp0_hyst, fan_temp0_speed

@@ -1,0 +1,143 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'DBMS의 프로토콜: 바이트의 흐름을 메시지로 끊기, 길이를 앞세운 틀, 여러 메시지로 오는 답';
+export const terms = [];
+
+지금까지 만든 것은 함수를 불러 쓰는 라이브러리입니다. 다른 프로세스나 다른 기계에서 쓰게 하려면 네트워크 너머로 질의를 받고 결과를 돌려줘야 합니다. TCP가 주는 것은 바이트의 흐름뿐이고, 어디서 질의 하나가 끝나는지는 알려 주지 않습니다. 그 흐름을 메시지로 끊는 약속이 프로토콜의 바닥입니다.
+
+```cpp
+// 프로토콜: TCP는 바이트의 흐름일 뿐이다. 그것을 메시지로 끊는 약속이 필요하다.
+// 종류 한 바이트, 길이 네 바이트(자기 자신을 포함, 큰 쪽부터), 그리고 본문.
+#include <algorithm>
+#include <cstdint>
+#include <format>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct Message { char type; std::string body; };
+
+std::string encode(char type, std::string_view body) {
+    std::uint32_t length = std::uint32_t(body.size()) + 4;
+    std::string out{type};
+    for (int shift = 24; shift >= 0; shift -= 8) out += char(length >> shift);
+    return out.append(body);
+}
+
+class Decoder {
+    std::string buffer_;                         // 아직 메시지가 못 된 바이트들
+    static constexpr std::uint32_t kMaxLength = 1 << 20;
+
+public:
+    enum class Status { need_more, ok, bad };
+    void feed(std::string_view bytes) { buffer_ += bytes; }
+
+    Status next(Message& out) {                  // 다 모인 메시지를 하나 꺼낸다
+        if (buffer_.size() < 5) return Status::need_more;
+        std::uint32_t length = 0;
+        for (std::size_t i = 1; i <= 4; ++i)
+            length = length << 8 | static_cast<unsigned char>(buffer_[i]);
+        if (length < 4 || length > kMaxLength) return Status::bad;   // 믿지 않는다
+        if (buffer_.size() < 1 + length) return Status::need_more;
+        out = {buffer_[0], buffer_.substr(5, length - 4)};
+        buffer_.erase(0, 1 + length);
+        return Status::ok;
+    }
+};
+
+std::string hex(std::string_view bytes) {
+    std::string out;
+    for (unsigned char c : bytes) out += std::format(" {:02x}", c);
+    return out;
+}
+
+int main() {
+    // 질의 하나에 대한 서버의 답: 열의 이름, 행 둘, 끝났다는 표시, 다음을 받을 준비
+    std::vector<std::string> reply{encode('T', "id,name"), encode('D', "1,garam"),
+                                   encode('D', "2,narae"), encode('C', "SELECT 2"),
+                                   encode('Z', "I")};
+    std::println("첫 메시지의 바이트:{}", hex(reply[0]));
+
+    std::string stream;
+    for (const std::string& m : reply) stream += m;
+    std::println("흐름 {}바이트를 7바이트씩 끊어서 받으면:", stream.size());
+    Decoder decoder;
+    for (std::size_t at = 0; at < stream.size(); at += 7) {
+        decoder.feed(std::string_view(stream).substr(at, 7));
+        Message m;
+        std::string got;
+        while (decoder.next(m) == Decoder::Status::ok)
+            got += std::format(" {}({})", m.type, m.body);
+        std::println("  {:>2}바이트째까지:{}", std::min(at + 7, stream.size()),
+                     got.empty() ? " (아직 없음)" : got);
+    }
+
+    Decoder two;                                 // 질의 둘이 한 덩어리로 도착
+    two.feed(encode('Q', "SELECT 1") + encode('Q', "SELECT 2"));
+    Message m;
+    int count = 0;
+    while (two.next(m) == Decoder::Status::ok) ++count;
+    std::println("한 번에 받은 덩어리에서 꺼낸 메시지: {}개", count);
+
+    Decoder bad;
+    bad.feed(std::string("Q\xff\xff\xff\xff", 5));
+    std::println("길이가 40억이라고 적힌 메시지: {}",
+                 bad.next(m) == Decoder::Status::bad ? "거절" : "받음");
+}
+```
+
+```text
+첫 메시지의 바이트: 54 00 00 00 0b 69 64 2c 6e 61 6d 65
+흐름 55바이트를 7바이트씩 끊어서 받으면:
+   7바이트째까지: (아직 없음)
+  14바이트째까지: T(id,name)
+  21바이트째까지: (아직 없음)
+  28바이트째까지: D(1,garam)
+  35바이트째까지: (아직 없음)
+  42바이트째까지: D(2,narae)
+  49바이트째까지: C(SELECT 2)
+  55바이트째까지: Z(I)
+한 번에 받은 덩어리에서 꺼낸 메시지: 2개
+길이가 40억이라고 적힌 메시지: 거절
+```
+
+- **메시지마다 종류와 길이를 앞세운다**: 첫 메시지는 종류 `T`를 뜻하는 `54`, 길이 11을 뜻하는 네 바이트, 그리고 본문 일곱 바이트입니다. 길이는 자기 자신의 네 바이트를 포함합니다
+- **흐름에는 경계가 없다**: 55바이트를 7바이트씩 받으면 메시지가 아무 데서나 잘려 옵니다. 받는 쪽이 버퍼에 모아 두고, 길이만큼 다 모인 것만 꺼냅니다
+- **한 번에 여럿이 와도 된다**: 질의 둘이 한 덩어리로 도착해도 둘로 꺼냈습니다. 한 번 읽은 것이 메시지 하나라고 보면 안 됩니다
+- **답은 메시지 여럿이다**: 열의 이름, 행마다 하나, 끝났다는 표시, 다음 질의를 받을 준비가 따로 옵니다. 서버는 행을 만드는 대로 보낼 수 있고, 결과 전체를 메모리에 들지 않아도 됩니다
+- **마지막 메시지가 차례를 넘긴다**: 준비됐다는 메시지를 받아야 클라이언트는 답이 끝난 것을 압니다
+- **길이를 믿지 않는다**: 40억 바이트라고 적힌 메시지는 본문을 기다리지 않고 거절합니다. 믿으면 그만큼의 메모리를 잡으려다 죽습니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 메시지**: 첫 바이트가 종류이고, 다음 네 바이트가 나머지의 길이입니다. 길이는 자기 자신을 세고 종류 바이트는 세지 않습니다. 위 예제가 그 꼴을 따랐습니다
+- **받는 쪽에 주는 권고**: 문서는 길이를 써서 메시지 전체를 버퍼에 읽은 뒤에 내용을 처리하라고 적습니다. 그래야 경계가 어긋나지 않고 오류에서 되살아날 수 있습니다
+- **보내는 쪽에 주는 권고**: 메시지를 다 지은 뒤에 보내고, 반쯤 된 메시지를 보내지 않습니다. 보내거나 받는 도중에 통신이 끊기면 경계를 되찾을 수 없으므로 그 연결을 버립니다
+- **질의 하나의 주기**: 클라이언트가 질의의 글을 보내면, 행을 내는 문장에는 행의 설명, 행들, 완료의 차례로 답하고, 주기는 준비됐다는 메시지로 끝납니다. 오류가 나면 오류 메시지 다음에 준비됐다는 메시지가 옵니다
+- **나눠서 하는 주기**: 문장을 준비하고, 값을 묶고, 실행하는 걸음을 따로 보내는 길도 있습니다. 도중에 오류가 나면 서버는 맞춤 메시지가 올 때까지 받은 것을 읽어 버립니다. 그 메시지가 양쪽이 다시 발을 맞추는 자리입니다
+- **값의 형식**: 값마다 글자 형식인지 이진 형식인지를 코드로 밝힙니다. 이진 정수는 큰 쪽 바이트부터 적습니다
+
+## 정할 것
+
+- **값을 글자로 보낼까 바이트로 보낼까**: 글자는 어느 클라이언트든 읽고 디버깅하기 쉽습니다. 이진은 작고 빠르지만 타입마다 약속이 필요합니다([「레코드 형식」](#/read/cpp-dbms/stor-record))
+- **느린 클라이언트**: 클라이언트가 받는 것보다 서버가 빨리 만들면 보낼 것이 서버에 쌓입니다. 쌓인 양에 한도를 두고, 넘으면 실행을 멈춥니다([「백프레셔」](#/read/cpp-service-server/aio-backpressure))
+- **값이 들어올 자리를 따로**: 문장과 값을 따로 보내는 걸음을 두면 값이 문장의 글에 섞이지 않습니다([「SQL 주입과 매개변수 바인딩」](#/read/cpp-database/injection))
+- **도는 질의를 멈추는 길**: 답을 기다리는 연결로는 멈추라는 말을 보낼 수 없습니다. 다른 연결로 받거나, 실행 중에도 소켓을 봅니다
+- **판과 암호화**: 첫 메시지에서 프로토콜의 판을 주고받고, 그 위나 아래에 암호화를 둡니다([「TLS」](#/read/cpp-service-server/http-tls))
+- **새로 짓지 않는 길**: 이미 있는 프로토콜을 그대로 말하면 클라이언트를 만들 필요가 없습니다([「PostgreSQL 와이어 프로토콜 흉내 내기」](#/read/cpp-dbms/srv-pgwire))
+
+<Note>
+끊는 코드는 소켓 없이 시험합니다. 메시지들을 이어 붙인 바이트를 한 바이트씩, 두 바이트씩, 통째로 넣어 보고 꺼낸 메시지가 같은지 봅니다. 위 예제의 7바이트가 그 가운데 하나입니다. 길이가 4보다 작은 것, 한도보다 큰 것, 길이만 오고 본문이 오지 않은 것을 넣습니다. 아무 바이트나 넣는 시험도 붙입니다. 어떤 입력에도 죽지 않고, 더 달라고 하거나 거절해야 합니다([「퍼징」](#/read/cpp-dbms/dtest-fuzz)).
+</Note>
+
+## 정리
+
+- TCP는 경계 없는 바이트의 흐름이다. 메시지마다 종류와 길이를 앞세워 받는 쪽이 끊을 수 있게 한다
+- 받는 쪽은 길이만큼 모일 때까지 기다리고, 한 번에 여럿이 와도 하나씩 꺼낸다. 적힌 길이는 한도와 견준 뒤에 믿는다
+- 질의의 답은 메시지 여럿으로 나뉘어 온다. 마지막 메시지가 답이 끝났음을 알린다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Protocol Overview(메시지의 구조, 읽고 보내는 법, 값의 형식)](https://www.postgresql.org/docs/current/protocol-overview.html)
+- [PostgreSQL 문서: Message Flow(질의의 주기, 나눠서 하는 주기)](https://www.postgresql.org/docs/current/protocol-flow.html)

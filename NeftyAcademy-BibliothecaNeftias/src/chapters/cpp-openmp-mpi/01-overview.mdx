@@ -1,0 +1,114 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '공유 메모리와 분산 메모리: 한 프로세스의 스레드, 메모리가 따로인 프로세스, 둘을 함께 쓰기';
+export const terms = [];
+
+계산을 여럿에게 나누는 방법은 두 가지입니다. 한 프로세스 안에서 스레드 여럿이 같은 메모리를 함께 쓰는 방법과, 메모리가 따로인 프로세스 여럿이 메시지를 주고받는 방법입니다. 앞의 것은 한 대의 컴퓨터 안에서만 됩니다. 뒤의 것은 여러 대로 넓힐 수 있습니다. 이 책은 앞의 것을 OpenMP로, 뒤의 것을 MPI로 다룹니다. MPI의 구현으로는 Open MPI를 씁니다. 아래 예제는 둘을 한 프로그램에서 보입니다.
+
+```cpp mpi=4 flags=-fopenmp
+// 공유 메모리와 분산 메모리: 스레드는 한 프로세스의 메모리를 함께 쓰고,
+// 프로세스는 저마다 자기 메모리를 갖는다. 남의 값은 메시지로 받아야 보인다.
+// 빌드: mpic++ -fopenmp overview.cpp, 실행: mpirun -n 4 ./a.out
+#include <mpi.h>
+#include <omp.h>
+#include <print>
+#include <vector>
+
+int counter = 0;                      // 프로세스마다 따로 하나씩 있다
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // 공유 메모리: 한 프로세스의 스레드 넷이 같은 배열의 칸을 나눠 채운다
+    std::vector<int> filled(4, -1);
+#pragma omp parallel num_threads(4)
+    {
+        int t = omp_get_thread_num();
+        filled[t] = t * 10;           // 다른 스레드가 쓴 칸도 끝나면 다 보인다
+    }
+
+    // 분산 메모리: 프로세스 1만 자기 counter를 바꾼다
+    if (rank == 1) counter = 99;
+    MPI_Barrier(MPI_COMM_WORLD);      // 1이 바꾼 뒤까지 기다려도
+    int mine = counter;               // 0의 counter는 그대로다
+    int received = -1;
+    if (rank == 1) MPI_Send(&counter, 1, MPI_INT, 0, 7, MPI_COMM_WORLD);
+    if (rank == 0)
+        MPI_Recv(&received, 1, MPI_INT, 1, 7, MPI_COMM_WORLD,
+                 MPI_STATUS_IGNORE);
+
+    // 둘을 함께: 1부터 n까지의 합을 프로세스가 나누고, 그 안에서 스레드가 나눈다
+    const long long n = 1'000'000;
+    long long begin = n * rank / size + 1, end = n * (rank + 1) / size;
+    long long part = 0;
+#pragma omp parallel for num_threads(4) reduction(+ : part)
+    for (long long i = begin; i <= end; ++i) part += i;
+    long long total = 0;
+    MPI_Reduce(&part, &total, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+
+    if (rank == 0) {
+        std::println("스레드 넷이 채운 배열: {} {} {} {}", filled[0], filled[1],
+                     filled[2], filled[3]);
+        std::println("프로세스 1이 counter를 99로 바꾼 뒤");
+        std::println("  프로세스 0의 counter: {}", mine);
+        std::println("  메시지로 받은 프로세스 1의 counter: {}", received);
+        std::println("프로세스 {}개, 프로세스마다 스레드 4개", size);
+        std::println("1부터 {}까지의 합: {} (식으로는 {})", n, total,
+                     n * (n + 1) / 2);
+    }
+    MPI_Finalize();
+}
+```
+
+```text
+스레드 넷이 채운 배열: 0 10 20 30
+프로세스 1이 counter를 99로 바꾼 뒤
+  프로세스 0의 counter: 0
+  메시지로 받은 프로세스 1의 counter: 99
+프로세스 4개, 프로세스마다 스레드 4개
+1부터 1000000까지의 합: 500000500000 (식으로는 500000500000)
+```
+
+- **빌드와 실행**: MPI 프로그램은 `mpic++`로 빌드하고 `mpirun -n 4 ./a.out`으로 돌립니다. 같은 프로그램이 프로세스 넷으로 뜨고, 저마다 자기 번호를 받습니다. 그 번호를 랭크라 합니다
+- **스레드 넷**: 한 프로세스 안의 스레드는 같은 배열을 봅니다. 저마다 자기 칸에 쓰고, 영역이 끝나면 처음 스레드가 네 칸을 모두 읽습니다. 따로 주고받는 일이 없습니다
+- **프로세스 넷**: `counter`는 전역 변수지만 프로세스마다 하나씩 있습니다. 프로세스 1이 99로 바꿔도 프로세스 0의 값은 0입니다. 기다려도 소용없습니다. 프로세스 1이 보내고 프로세스 0이 받은 뒤에야 99를 압니다
+- **함께 쓰기**: 1부터 백만까지의 합을 프로세스 넷이 넷으로 나누고, 각 프로세스 안에서 스레드 넷이 다시 나눕니다. 스레드의 몫은 `reduction`으로, 프로세스의 몫은 `MPI_Reduce`로 모읍니다
+- **출력은 한 곳에서**: 네 프로세스가 저마다 출력하면 줄의 차례가 돌릴 때마다 바뀝니다. 예제는 프로세스 0만 출력합니다. 이 책의 예제는 모두 이렇게 해서 출력이 늘 같습니다
+- **무엇이 다른가**: 스레드는 같은 메모리를 보는 대신, 둘이 같은 곳을 동시에 고치면 탈이 납니다. 프로세스는 그런 탈이 없는 대신, 남의 값이 필요하면 보내고 받는 값을 치릅니다
+
+## 문서가 말하는 것
+
+- **OpenMP의 실행 모델**: 명세는 OpenMP가 갈라졌다 모이는 모델을 쓴다고 적습니다. 프로그램은 스레드 하나로 시작하고, `parallel`을 만나면 팀을 꾸립니다
+- **MPI가 무엇인가**: MPI 명세는 MPI를 메시지 전달 라이브러리의 인터페이스 명세라고 적습니다. 언어도 아니고 구현도 아닙니다. 데이터는 두 프로세스가 함께 하는 연산으로 한 주소 공간에서 다른 주소 공간으로 옮겨집니다
+- **넓혀진 모델**: 그 명세는 이 기본 모델에 집합 통신, 원격 메모리 접근, 프로세스를 새로 띄우기, 병렬 입출력을 더했다고 적습니다
+- **명세의 판**: MPI 포럼은 2025년 6월에 MPI 5.0을 승인했습니다
+- **래퍼 컴파일러**: Open MPI 문서는 C++ 프로그램을 `mpic++`로 빌드하라고 적습니다. 래퍼는 소스를 읽지 않고, 옵션을 붙여 바탕의 컴파일러를 부를 뿐입니다. 링크 줄에 `-lmpi`만 붙이는 것으로는 부족하다고 적습니다
+- **mpirun**: `-n`을 주면 그만큼의 복사본을 띄웁니다. 주지 않으면 코어마다 하나를 띄웁니다. Slurm 같은 작업 스케줄러 아래에서는 수와 기계를 스케줄러에게서 받습니다
+
+## 정할 것
+
+- **어디까지 나눌지**: 기계 한 대의 코어로 충분하면 OpenMP만 씁니다. 메모리나 코어가 한 대를 넘으면 MPI가 필요합니다([「MPI와 OpenMP 함께 쓰기」](#/read/cpp-openmp-mpi/hybrid))
+- **OpenMP인가 표준 스레드인가**: 반복문을 나누는 일은 OpenMP가 짧습니다. 오래 사는 일꾼이나 서로 다른 일을 맡는 스레드는 표준 스레드가 맞습니다([「thread, jthread, stop_token」](#/read/cpp-advanced/thr-jthread))
+- **구현**: 컴파일러마다 OpenMP 런타임이 다르고, MPI도 Open MPI 말고 다른 구현이 있습니다. 클러스터에서는 거기 깔린 것을 씁니다([「Open MPI 설치와 mpirun」](#/read/cpp-openmp-mpi/clu-openmpi))
+- **확인하는 법**: 나눈 결과가 나누지 않은 결과와 같은지부터 봅니다. 예제처럼 식으로 아는 값과 견줍니다([「재현성」](#/read/cpp-openmp-mpi/hdbg-repro))
+
+<Note>
+이 책의 OpenMP 예제는 GCC의 `-fopenmp`로 빌드합니다. 맥의 Apple clang은 이 옵션을 받지 않으므로 Homebrew의 GCC나 LLVM과 libomp를 씁니다. MPI 예제는 Open MPI를 깔고 `mpic++`와 `mpirun`으로 돌립니다. 프로세스 수를 바꿔 돌려도 합이 같아야 합니다. 코어가 프로세스보다 적으면 `--oversubscribe`를 붙입니다.
+</Note>
+
+## 정리
+
+- 스레드는 한 프로세스의 메모리를 함께 쓰고, 프로세스는 메모리가 따로다
+- OpenMP는 한 대 안의 스레드를, MPI는 여러 대에 걸친 프로세스를 다룬다
+- 남의 프로세스의 값은 보내고 받아야 보인다
+
+## 참고 문서
+
+- [OpenMP 5.1 명세: Execution Model(갈라졌다 모이는 모델)](https://www.openmp.org/spec-html/5.1/openmpse3.html)
+- [MPI 5.0 명세: Overview and Goals(MPI가 무엇인가, 넓혀진 모델)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node11.htm)
+- [MPI 포럼: MPI Documents(명세의 판)](https://www.mpi-forum.org/docs/)
+- [Open MPI 5.0: Quick start: Building MPI applications(래퍼 컴파일러)](https://docs.open-mpi.org/en/v5.0.x/building-apps/quickstart.html)
+- [Open MPI 5.0: Quick start: Launching MPI applications(mpirun)](https://docs.open-mpi.org/en/v5.0.x/launching-apps/quickstart.html)

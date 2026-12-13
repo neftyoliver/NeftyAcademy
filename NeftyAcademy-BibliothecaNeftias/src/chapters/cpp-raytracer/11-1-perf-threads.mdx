@@ -1,0 +1,166 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '타일과 스레드: 그림을 조각내 코어에 나누기, 원자 카운터로 일감 가져가기, 픽셀에 묶은 씨앗';
+export const terms = [];
+
+픽셀 하나를 셈하는 일은 다른 픽셀에 기대지 않습니다. 그림을 조각내 여러 코어에 나눠 주면 코어 수만큼 빨라집니다. 조심할 것은 하나입니다. 누가 어느 조각을 언제 맡든 같은 그림이 나와야 합니다. 그러려면 난수의 씨앗을 스레드가 아니라 픽셀에 묶습니다.
+
+```cpp
+// 타일과 스레드: 픽셀들은 서로 기대지 않으므로 그림을 조각내 여러 코어에 나눠
+// 준다. 누가 어느 조각을 맡든 같은 그림이 나오려면 난수의 씨앗을 픽셀에 묶는다.
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <thread>
+#include <vector>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+
+// 픽셀 하나의 값: 공 하나가 덮은 몫에 밝기를 곱한 것. 표본 16개
+double shade(int x, int y, int width, int height, Rng& rng) {
+    double sum = 0;
+    for (int k = 0; k < 16; ++k) {
+        double sx = ((x + rng.uniform()) / width * 2 - 1) * 1.5;
+        double sy = (y + rng.uniform()) / height * 2 - 1;
+        double d2 = sx * sx + sy * sy;
+        if (d2 < 0.64) sum += 0.2 + 0.8 * std::sqrt(1 - d2 / 0.64);
+    }
+    return sum / 16;
+}
+
+struct Image {
+    int width, height;
+    std::vector<double> pixels;
+    Image(int w, int h) : width(w), height(h), pixels(std::size_t(w * h)) {}
+    std::uint32_t checksum() const {             // 바이트로 줄인 그림의 지문
+        std::uint32_t hash = 2166136261u;
+        for (double p : pixels)
+            hash = (hash ^ std::uint32_t(p * 255 + 0.5)) * 16777619u;
+        return hash;
+    }
+};
+
+// pixel_seeds가 참이면 픽셀마다 씨앗을 주고, 거짓이면 스레드마다 난수 줄기
+// 하나를 쓴다
+void render(Image& image, int threads, bool pixel_seeds) {
+    const int tile = 8;
+    int across = (image.width + tile - 1) / tile;
+    int down = (image.height + tile - 1) / tile;
+    std::atomic<int> next{0};                    // 다음에 맡을 타일의 번호
+    auto work = [&](int worker) {
+        Rng shared(1000 + std::uint64_t(worker));
+        for (int turn = 0;; ++turn) {
+            // 옳은 쪽은 먼저 온 스레드가 다음 타일을 가져간다. 견줄 쪽은
+            // 타일을 돌아가며 맡는다(되풀이해도 같은 결과가 나오게)
+            int t = pixel_seeds ? next.fetch_add(1) : worker + threads * turn;
+            if (t >= across * down) break;
+            int x0 = t % across * tile, y0 = t / across * tile;
+            for (int y = y0; y < std::min(y0 + tile, image.height); ++y)
+                for (int x = x0; x < std::min(x0 + tile, image.width); ++x) {
+                    Rng mine(std::uint64_t(y) * std::uint64_t(image.width) +
+                             std::uint64_t(x));
+                    image.pixels[std::size_t(y * image.width + x)] =
+                        shade(x, y, image.width, image.height,
+                              pixel_seeds ? mine : shared);
+                }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int w = 1; w < threads; ++w) pool.emplace_back(work, w);
+    work(0);                                     // 부른 스레드도 일한다
+    for (std::thread& t : pool) t.join();
+}
+
+int main() {
+    Image image(96, 48);
+    std::println("그림 {} x {}, 한 변이 8인 타일 {}개", image.width, image.height,
+                 image.width / 8 * (image.height / 8));
+    for (bool pixel_seeds : {true, false}) {
+        std::println("{}",
+                     pixel_seeds ? "픽셀마다 씨앗" : "스레드마다 난수 줄기 하나");
+        for (int threads : {1, 2, 4}) {
+            render(image, threads, pixel_seeds);
+            std::println("  스레드 {}개: 지문 {:08x}", threads, image.checksum());
+        }
+    }
+    std::println("차례로 해야 하는 일이 5%일 때 빨라지는 한도");
+    for (int cores : {2, 4, 16, 1000})
+        std::println("  코어 {:>4}개: {:.2f}배", cores, 1 / (0.05 + 0.95 / cores));
+}
+```
+
+```text
+그림 96 x 48, 한 변이 8인 타일 72개
+픽셀마다 씨앗
+  스레드 1개: 지문 9d134c39
+  스레드 2개: 지문 9d134c39
+  스레드 4개: 지문 9d134c39
+스레드마다 난수 줄기 하나
+  스레드 1개: 지문 7506de21
+  스레드 2개: 지문 1bf6680f
+  스레드 4개: 지문 90899e15
+차례로 해야 하는 일이 5%일 때 빨라지는 한도
+  코어    2개: 1.90배
+  코어    4개: 3.48배
+  코어   16개: 9.14배
+  코어 1000개: 19.63배
+```
+
+- **타일**: 그림을 한 변이 8인 조각 72개로 나눕니다. 스레드마다 다른 조각을 맡으면 서로 다른 픽셀에만 쓰므로 잠글 것이 없습니다
+- **일감 가져가기**: 다음에 맡을 타일의 번호를 원자 변수 하나에 둡니다. 스레드는 `fetch_add`로 번호를 하나씩 가져갑니다. 어려운 타일을 맡은 스레드가 늦어져도 나머지 타일은 다른 스레드가 가져갑니다
+- **부른 스레드도 일한다**: 스레드를 하나 적게 만들고, `render`를 부른 스레드가 같은 일을 함께 합니다
+- **픽셀에 묶은 씨앗**: 픽셀마다 그 번호로 난수 생성기를 새로 만듭니다. 어느 스레드가 언제 그리든 그 픽셀은 같은 난수를 씁니다. 스레드가 1개든 4개든 그림의 지문이 같습니다
+- **스레드에 묶은 난수**: 스레드마다 난수 줄기를 하나씩 쓰면 스레드 수에 따라 지문이 달라집니다. 예제는 견주기 좋게 타일을 돌아가며 맡겼습니다. 먼저 온 스레드가 가져가게 하면 돌릴 때마다 달라집니다
+- **지문**: `checksum`은 그림을 바이트로 줄여 수 하나로 섞습니다. 그림 둘이 같은지를 한 줄로 견줄 수 있습니다
+- **한도**: 차례로 해야 하는 일이 전체의 5%이면 코어 4개에서 3.48배, 16개에서 9.14배이고, 코어를 아무리 늘려도 20배를 넘지 못합니다
+
+## 실제 렌더러에서는
+
+- **타일로 나누기**: 물리 기반 렌더링 책의 렌더러도 그림을 타일로 나눠 프로세서마다 다른 타일을 그리게 합니다. 타일의 크기는 타일의 수와 타일마다 드는 덧일 사이에서 저절로 정합니다
+- **스레드를 만드는 때**: 그 책은 스레드를 시작할 때 한 번만 만들어 모아 두고 일감을 나눠 줍니다. 대개 코어마다 하나이고, 부르는 쪽 스레드도 일하므로 하나 적게 만듭니다
+- **일감의 덩어리**: 반복문을 나눌 때 한 번에 가져가는 덩어리는 전체 반복 수를 스레드 수의 여덟 배로 나눈 크기입니다
+- **스레드마다 따로 두는 것**: 표본을 뽑는 객체는 여러 스레드가 함께 쓸 수 없어서 스레드마다 복제해 둡니다. 픽셀의 표본을 시작할 때 픽셀의 자리와 표본의 번호를 넘겨 줍니다
+- **물결로 그리기**: 처음 두 번은 픽셀마다 표본을 하나씩, 그 뒤로는 두 배씩 늘려 가며 그립니다. 물결 사이에 중간 그림을 낼 수 있습니다
+- **실수의 덧셈**: 정수의 원자 연산은 스레드의 차례와 상관없이 같은 결과를 냅니다. 실수는 더하는 차례에 따라 결과가 달라질 수 있습니다. 그 책은 여러 스레드가 한 픽셀에 값을 보태는 경우에 이 차이를 받아들입니다
+- **캐시 줄**: 여러 스레드가 고치는 값이 한 캐시 줄에 놓이면 느려집니다. 그 책은 그런 자료를 캐시 줄의 크기에 맞춰 떼어 놓습니다([「거짓 공유」](#/read/cpp-advanced/atm-false-sharing))
+- **한도의 식**: 예제 끝의 식은 그 책에도 실려 있고, 차례로 해야 하는 일이 5%이면 20배가 한도라는 같은 수를 듭니다
+
+## 정할 것
+
+- **타일의 크기**: 작으면 일감이 고르게 나뉘고 번호를 가져가는 일이 잦아집니다. 크면 마지막에 한 스레드만 남아 일하는 시간이 깁니다
+- **스레드의 수**: 코어 수에 맞춥니다([「코어 수와 스레드 친화도」](#/read/cpp-advanced/thr-hardware))
+- **한 픽셀에 여럿이 쓰는 경우**: 표본 하나가 이웃 픽셀에도 보태지게 하면 타일의 경계에서 두 스레드가 같은 픽셀에 씁니다. 타일마다 따로 모았다가 합치거나, 원자 연산을 씁니다([「std::atomic」](#/read/cpp-advanced/atm-atomic))
+- **중간 그림과 멈추기**: 긴 렌더는 도중에 그림을 내고, 멈추라는 요청을 타일 사이에서 확인합니다([「thread, jthread, stop_token」](#/read/cpp-advanced/thr-jthread))
+
+<Note>
+스레드 수를 바꿔 가며 그림의 지문이 같은지 봅니다. 같은 수로 여러 번 돌려도 같아야 합니다. 스레드 1개로 그린 그림을 기준으로 둡니다. 지문이 다르면 난수가 스레드에 묶였거나 두 스레드가 같은 자리에 쓴 것입니다. 경쟁은 스레드 검사 도구를 켜고 돌려서 찾습니다([「새니타이저」](#/read/cpp-advanced/tool-sanitizers)).
+</Note>
+
+## 정리
+
+- 그림을 타일로 나누고, 스레드들이 원자 카운터에서 타일의 번호를 가져가며 그린다
+- 난수의 씨앗을 픽셀에 묶으면 스레드가 몇 개든 같은 그림이 나온다
+- 차례로 해야 하는 일이 남아 있는 만큼 빨라지는 데 한도가 있다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: pbrt: System Overview(타일, 스레드마다 두는 것, 물결로 그리기)](https://pbr-book.org/4ed/Introduction/pbrt_System_Overview.html)
+- [Physically Based Rendering 4판: Parallelism(스레드 모음, 일감의 덩어리, 실수의 덧셈, 한도의 식)](https://pbr-book.org/4ed/Utilities/Parallelism.html)

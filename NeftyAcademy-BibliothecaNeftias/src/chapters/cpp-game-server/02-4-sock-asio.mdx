@@ -1,0 +1,123 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'Asio로 쓰는 서버: io_context와 완료 처리기, 연결마다 코루틴 하나, 정확히 읽기, 타이머로 끊기';
+export const terms = ['co_spawn', 'use_awaitable'];
+
+epoll과 IOCP를 직접 다루면 운영체제마다 코드를 따로 써야 하고, 연결마다의 상태를 손으로 이어 붙여야 합니다. Asio는 그 둘을 감싼 C++ 라이브러리입니다. 일을 걸어 두고 끝나면 불리는 방식은 그대로인데, C++20의 코루틴과 함께 쓰면 "읽고, 처리하고, 쓴다"를 위에서 아래로 적을 수 있습니다. 서버와 클라이언트를 스레드 하나에서 함께 돌려 봅니다. 예제는 Boost에 든 Asio로 썼고, 따로 나오는 Asio에서는 이름 공간이 `asio`입니다.
+
+```cpp nocheck
+// Asio: 연결마다 코루틴 하나. 읽기도 쓰기도 타이머도 같은 io_context에서 돈다
+#include <boost/asio.hpp>
+
+#include <chrono>
+#include <print>
+#include <string>
+
+namespace asio = boost::asio;
+using asio::awaitable;
+using asio::use_awaitable;
+using asio::ip::tcp;
+using namespace std::chrono_literals;
+
+// 메시지 하나 = 길이 한 바이트 + 내용. 정확히 그만큼 읽힐 때까지 기다린다
+awaitable<std::string> read_message(tcp::socket& s) {
+    unsigned char size = 0;
+    co_await asio::async_read(s, asio::buffer(&size, 1), use_awaitable);
+    std::string body(size, '\0');
+    co_await asio::async_read(s, asio::buffer(body), use_awaitable);
+    co_return body;
+}
+awaitable<void> write_message(tcp::socket& s, std::string body) {
+    std::string frame(1, char(body.size()));
+    frame += body;
+    co_await asio::async_write(s, asio::buffer(frame), use_awaitable);
+}
+
+awaitable<void> session(tcp::socket s, int id) {     // 서버 쪽: 연결 하나의 일생
+    asio::steady_timer idle(co_await asio::this_coro::executor);
+    try {
+        for (;;) {
+            idle.expires_after(200ms);               // 조용하면 끊는다
+            idle.async_wait([&](boost::system::error_code ec) {
+                if (!ec) s.close();
+            });
+            std::string m = co_await read_message(s);
+            std::println("서버: {}번에게서 [{}]", id, m);
+            co_await write_message(s, "ok " + m);
+        }
+    } catch (const std::exception&) {
+        std::println("서버: {}번 연결이 끝남", id);
+    }
+}
+awaitable<void> serve(tcp::acceptor& acceptor) {
+    for (int id = 1;; ++id) {
+        tcp::socket s = co_await acceptor.async_accept(use_awaitable);
+        asio::co_spawn(acceptor.get_executor(), session(std::move(s), id),
+                       asio::detached);
+    }
+}
+awaitable<void> play(tcp::endpoint server, asio::io_context& io) {
+    tcp::socket s(io);
+    co_await s.async_connect(server, use_awaitable);
+    for (std::string m : {"MOVE 3 4", "FIRE"}) {
+        co_await write_message(s, m);
+        std::println("클라이언트: [{}]", co_await read_message(s));
+    }
+    asio::steady_timer nap(io, 400ms);               // 아무것도 보내지 않고 머문다
+    co_await nap.async_wait(use_awaitable);
+    io.stop();
+}
+
+int main() {
+    asio::io_context io;                             // 스레드 하나로 모두 돌린다
+    tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+    asio::co_spawn(io, serve(acceptor), asio::detached);
+    asio::co_spawn(io, play(acceptor.local_endpoint(), io), asio::detached);
+    io.run();
+}
+```
+
+```text nocheck
+서버: 1번에게서 [MOVE 3 4]
+클라이언트: [ok MOVE 3 4]
+서버: 1번에게서 [FIRE]
+클라이언트: [ok FIRE]
+서버: 1번 연결이 끝남
+```
+
+- **`io_context`가 루프다**: 받기, 쓰기, 타이머, 새 연결을 받는 일이 모두 여기에 걸립니다. `run`을 부른 스레드가 끝난 일을 하나씩 꺼내 이어 갑니다. 서버와 클라이언트의 줄이 번갈아 찍힌 것이 그 때문입니다
+- **연결마다 코루틴 하나**: `session`은 연결 하나의 일생을 위에서 아래로 적은 것입니다. `co_await`에서 기다리는 동안 스레드는 다른 연결의 일을 합니다. 스레드를 연결마다 두는 것이 아닙니다
+- **정확히 그만큼 읽는다**: `async_read`는 버퍼가 찰 때까지 읽습니다. 길이 한 바이트를 읽고 그 길이만큼을 읽으면 메시지 하나입니다. TCP의 흐름에서 경계를 되찾는 가장 단순한 틀입니다
+- **조용한 연결은 타이머가 끊는다**: 읽기를 걸 때마다 200ms짜리 타이머를 다시 맞춥니다. 클라이언트가 말없이 머물자 타이머가 소켓을 닫았고, 기다리던 읽기가 예외로 끝나 `session`이 정리됐습니다
+- **오류는 예외로 온다**: 상대가 끊었든 타이머가 닫았든 `co_await`에서 예외가 납니다. 연결 하나의 실패가 그 코루틴 안에서 끝납니다
+
+## 문서가 말하는 것
+
+- **일을 걸고 돌아온다**: Asio의 문서는 비동기 연산을 부르면 바로 돌아오고, 운영체제가 끝낸 결과가 줄에 놓였다가 `io_context::run`을 부른 스레드에서 완료 처리기가 불린다고 적습니다. `run`은 걸린 일이 남아 있는 동안 돌아오지 않습니다
+- **코루틴과 잇는 조각들**: `awaitable`은 코루틴의 반환형이고, `use_awaitable`을 넘기면 연산이 `co_await`할 수 있는 값을 돌려줍니다. `co_spawn`은 코루틴을 어느 실행기에서 돌릴지 정해 시작하고, `detached`는 그 결과를 받지 않겠다는 뜻입니다
+- **오류를 값으로 받기**: 기본은 예외입니다. `as_tuple`을 쓰면 오류 값을 결과와 함께 돌려받아 직접 확인하고, `redirect_error`는 준 변수에 오류를 적습니다. 끊김이 흔한 서버에서는 예외보다 이쪽이 쌉니다
+- **둘 가운데 먼저 끝나는 쪽**: 문서는 두 연산을 `||`로 묶어 먼저 끝난 쪽을 받고 다른 쪽을 거두는 연산자를 실험적인 기능으로 싣고 있습니다. 읽기와 타이머를 묶으면 시간 제한이 됩니다
+
+## 정할 것
+
+- **스레드를 몇 개 돌리나**: `run`을 한 스레드에서만 부르면 처리기들이 겹쳐 돌지 않아 잠금이 필요 없습니다. 여러 스레드에서 부르면 한 연결의 처리기들이 겹치지 않게 묶는 장치가 필요합니다([「단일 스레드 루프」](#/read/cpp-game-server/gconc-single), [「락 설계」](#/read/cpp-game-server/gconc-locks))
+- **처리기에서 오래 걸리는 일을 하지 않는다**: 처리기 하나가 막히면 그 스레드에 걸린 모든 연결이 멈춥니다. DB에 묻는 일처럼 긴 것은 다른 곳으로 보냅니다([「잡 시스템」](#/read/cpp-game-server/gconc-jobs))
+- **객체가 언제까지 사나**: 걸어 둔 일이 끝날 때 소켓과 버퍼가 살아 있어야 합니다. 코루틴에서는 그것들이 코루틴의 지역 변수라 함께 살고 함께 사라집니다. 이 예제의 타이머 처리기처럼 참조를 잡은 곳은 따로 살핍니다
+- **보내기를 겹치지 않는다**: 한 소켓에 쓰기 둘을 동시에 걸면 바이트가 섞입니다. 연결마다 보내기 큐를 두고 한 번에 하나만 겁니다([「논블로킹 I/O」](#/read/cpp-game-server/sock-nonblocking))
+- **게임의 틱과 어떻게 잇나**: 소켓의 루프와 세계의 틱을 한 스레드에 둘 수도 있고 나눌 수도 있습니다. 나누면 받은 메시지를 줄에 넣어 틱이 꺼내 가게 합니다([「틱 루프」](#/read/cpp-game-server/sim-tick))
+- **UDP도 같은 틀이다**: 소켓의 종류만 바뀌고 `io_context`와 코루틴은 같습니다
+
+<Note>
+Asio 프로그램의 시험은 이 예제의 모양으로 합니다. 서버와 가짜 클라이언트를 같은 `io_context`에 올리면 스레드가 하나라 순서가 매번 같고, 포트를 0으로 주면 빈 포트가 잡혀 시험끼리 부딪히지 않습니다. 디버깅에서 가장 흔한 것은 이미 사라진 객체를 처리기가 건드리는 일입니다. 주소 새니타이저를 켜고 연결을 도중에 끊는 시험을 돌리면 잡힙니다.
+</Note>
+
+## 정리
+
+- Asio는 일을 걸어 두고 끝나면 불리는 방식을 운영체제에 상관없이 쓰게 해 준다. 끝난 일은 `io_context`를 돌리는 스레드에서 이어진다
+- 코루틴을 쓰면 연결 하나의 일생을 위에서 아래로 적을 수 있다. 기다리는 동안 스레드는 다른 연결의 일을 한다
+- 처리기에서 오래 걸리는 일을 하지 않고, 한 소켓에 쓰기를 겹쳐 걸지 않으며, 조용한 연결은 타이머로 끊는다
+
+## 참고 문서
+
+- [Boost.Asio: Basic Boost.Asio Anatomy(io_context와 I/O 객체, 비동기 연산이 끝나는 차례)](https://www.boost.org/doc/libs/1_83_0/doc/html/boost_asio/overview/basics.html)
+- [Boost.Asio: C++20 Coroutines Support(awaitable, use_awaitable, co_spawn, 오류를 받는 방법, 연산자)](https://www.boost.org/doc/libs/1_83_0/doc/html/boost_asio/overview/composition/cpp20_coroutines.html)

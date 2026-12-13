@@ -1,0 +1,125 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'broadcast, scatter, gather: 루트와 모두 사이의 통신, 같은 차례로 부르기, v가 붙은 판';
+export const terms = [];
+
+설정 값을 모두에게 알리거나, 큰 배열을 조각내 나눠 주거나, 저마다의 결과를 한 곳에 모으는 일은 점대점 송수신으로도 됩니다. 그러나 프로세스가 많아지면 루트 하나가 차례로 보내는 것보다 나무 꼴로 퍼뜨리는 편이 훨씬 빠릅니다. 집합 통신은 그런 방법을 MPI에 맡기는 함수입니다. 커뮤니케이터의 모든 프로세스가 같은 함수를 부르고, 한 프로세스가 루트 역할을 합니다.
+
+```cpp mpi=4
+// broadcast, scatter, gather: 한 프로세스(루트)와 모두 사이의 통신을 한 번에 한다.
+// 커뮤니케이터의 모든 프로세스가 같은 차례로 같은 함수를 불러야 한다.
+// 실행: mpirun -n 4 ./a.out
+#include <mpi.h>
+#include <print>
+#include <vector>
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // broadcast: 루트가 정한 설정을 모두에게
+    int setting[2] = {0, 0};                   // {곱할 수, 더할 수}
+    if (rank == 0) setting[0] = 3, setting[1] = 1;
+    MPI_Bcast(setting, 2, MPI_INT, 0, MPI_COMM_WORLD);
+
+    // scatter: 12칸을 3칸씩 나눠 보낸다. gather: 결과를 랭크 차례로 모은다
+    const int each = 3;
+    std::vector<int> all;
+    if (rank == 0)
+        for (int i = 0; i < each * size; ++i) all.push_back(i);
+    int part[each];
+    MPI_Scatter(all.data(), each, MPI_INT, part, each, MPI_INT, 0,
+                MPI_COMM_WORLD);
+    for (int& x : part) x = x * setting[0] + setting[1];
+    std::vector<int> back(each * size);
+    MPI_Gather(part, each, MPI_INT, back.data(), each, MPI_INT, 0,
+               MPI_COMM_WORLD);
+
+    // scatterv: 10칸을 3, 3, 2, 2로 나눈다. 개수와 시작 자리를 루트가 정한다
+    const int n = 10;
+    std::vector<int> counts(size), starts(size);
+    for (int r = 0, at = 0; r < size; ++r) {
+        counts[r] = n / size + (r < n % size ? 1 : 0);
+        starts[r] = at;
+        at += counts[r];
+    }
+    std::vector<int> word(n);
+    if (rank == 0)
+        for (int i = 0; i < n; ++i) word[i] = 100 + i;
+    std::vector<int> mine(counts[rank]);
+    MPI_Scatterv(word.data(), counts.data(), starts.data(), MPI_INT, mine.data(),
+                 counts[rank], MPI_INT, 0, MPI_COMM_WORLD);
+    int first = mine.empty() ? -1 : mine.front();
+    std::vector<int> firsts(size);
+    MPI_Gather(&first, 1, MPI_INT, firsts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
+    for (int& x : mine) x = -x;                // 표시를 바꿔 되돌려 모은다
+    std::vector<int> gathered(n);
+    MPI_Gatherv(mine.data(), counts[rank], MPI_INT, gathered.data(),
+                counts.data(), starts.data(), MPI_INT, 0, MPI_COMM_WORLD);
+
+    if (rank == 0) {
+        std::println("받은 설정: 곱 {} 더함 {}", setting[0], setting[1]);
+        std::print("gather로 모은 칸:");
+        for (int x : back) std::print(" {}", x);
+        std::println("\nscatterv의 몫");
+        for (int r = 0; r < size; ++r)
+            std::println("  랭크 {}: {}칸, 첫 칸 {}", r, counts[r], firsts[r]);
+        std::print("gatherv로 모은 10칸:");
+        for (int x : gathered) std::print(" {}", x);
+        std::println("");
+    }
+    MPI_Finalize();
+}
+```
+
+```text
+받은 설정: 곱 3 더함 1
+gather로 모은 칸: 1 4 7 10 13 16 19 22 25 28 31 34
+scatterv의 몫
+  랭크 0: 3칸, 첫 칸 100
+  랭크 1: 3칸, 첫 칸 103
+  랭크 2: 2칸, 첫 칸 106
+  랭크 3: 2칸, 첫 칸 108
+gatherv로 모은 10칸: -100 -101 -102 -103 -104 -105 -106 -107 -108 -109
+```
+
+- **broadcast**: 루트만 설정을 채우고 모두가 `MPI_Bcast`를 부릅니다. 돌아오면 모두의 `setting`이 같습니다. 보내는 쪽과 받는 쪽이 같은 함수, 같은 버퍼 이름을 씁니다
+- **scatter**: 루트의 12칸을 3칸씩 랭크 차례로 나눠 줍니다. 루트도 자기 몫을 받습니다. 루트가 아닌 프로세스의 보내는 버퍼는 쓰이지 않으므로 비어 있어도 됩니다
+- **gather**: 저마다 계산한 3칸을 루트가 랭크 차례로 이어 받습니다. 받는 개수는 한 프로세스에게서 받는 개수입니다
+- **v가 붙은 판**: 열 칸은 넷으로 나누어떨어지지 않습니다. `MPI_Scatterv`는 랭크마다의 개수와 시작 자리를 배열로 받아 3, 3, 2, 2칸으로 나눕니다. `MPI_Gatherv`가 같은 배열로 되돌려 모읍니다
+- **모두가 같은 차례로**: 다섯 번의 집합 통신을 네 프로세스가 같은 차례로 불렀습니다. 한 프로세스라도 차례가 다르면 멈추거나 엉뚱한 데이터가 맞물립니다
+
+## 문서가 말하는 것
+
+- **broadcast**: MPI 명세는 루트의 메시지가 루트를 포함한 모두에게 가고, 모두가 같은 커뮤니케이터와 같은 루트로 부른다고 적습니다. 받는 쪽의 타입 서명은 루트의 것과 맞아야 합니다
+- **gather**: 모두가 보낸 것을 루트가 랭크 차례로 저장합니다. 받는 인자는 루트에서만 뜻이 있습니다. `MPI_Gatherv`는 프로세스마다 개수가 다르고, 받는 자리를 배열로 정합니다
+- **scatter**: `MPI_Gather`의 거꾸로입니다. 루트가 버퍼를 같은 크기의 조각으로 나눠 i번째 조각을 랭크 i에게 줍니다. 보내는 인자는 루트에서만 뜻이 있습니다
+- **같은 차례**: 커뮤니케이터의 모든 프로세스는 집합 통신을 같은 차례로 불러야 합니다. 둘이 브로드캐스트 둘을 반대 차례로 부르면 멈출 수 있습니다
+- **기다림을 기대지 않기**: 집합 통신은 모두를 기다릴 수도 있고 아닐 수도 있습니다. 모두를 기다린다고 기대야 맞는 프로그램은 잘못된 프로그램입니다
+- **점대점과 섞을 때**: 한 랭크는 브로드캐스트 뒤에 보내고 다른 랭크는 받은 뒤에 브로드캐스트하면 멈출 수 있습니다
+
+## 정할 것
+
+- **루트를 누구로**: 대개 랭크 0입니다. 파일을 읽는 프로세스가 따로 있으면 그것을 루트로 씁니다
+- **나눌 때의 식**: 개수와 시작 자리를 계산하는 식을 한 곳에 두고 모두가 씁니다([「초기화와 랭크」](#/read/cpp-openmp-mpi/mpi-init))
+- **모두가 결과를 받아야 하면**: `MPI_Allgather`처럼 all이 붙은 판은 루트 없이 모두에게 돌려줍니다. 모아서 다시 브로드캐스트하는 것보다 쌉니다
+- **큰 데이터를 모으지 않기**: 전체 결과를 루트 하나에 모으면 그 프로세스의 메모리가 넘칩니다. 결과는 저마다 파일에 나눠 씁니다([「병렬 입출력과 원격 메모리 접근」](#/read/cpp-openmp-mpi/mpi-io))
+
+<Note>
+랭크 2만 `MPI_Bcast`를 건너뛰게 고쳐 봅니다. 나머지가 다음 집합 통신에서 엉뚱하게 맞물리거나 영영 기다립니다. 멈추면 `Ctrl+C`로 끝냅니다. 프로세스를 3개로 바꾸면 12칸이 넷으로 고정된 `MPI_Scatter` 부분의 `each * size`가 9칸이 되어도 맞게 돌아야 하고, `MPI_Scatterv`는 4, 3, 3칸으로 나눠야 합니다.
+</Note>
+
+## 정리
+
+- 집합 통신은 커뮤니케이터의 모두가 같은 함수를 같은 차례로 부른다
+- scatter는 루트의 데이터를 랭크 차례로 나누고, gather는 랭크 차례로 모은다
+- 개수가 다르면 v가 붙은 판에 개수와 시작 자리를 준다
+
+## 참고 문서
+
+- [MPI 5.0 명세: Broadcast](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node122.htm)
+- [MPI 5.0 명세: Gather(Gather, Gatherv)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node124.htm)
+- [MPI 5.0 명세: Scatter(Scatter, Scatterv)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node126.htm)
+- [MPI 5.0 명세: Correctness(같은 차례, 기다림을 기대지 않기)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node174.htm)

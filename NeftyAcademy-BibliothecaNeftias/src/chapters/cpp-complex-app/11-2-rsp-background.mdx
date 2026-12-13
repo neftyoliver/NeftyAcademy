@@ -1,0 +1,145 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '작업 스레드로 보낸 일: 조각마다 보는 그만두라는 청, 낡은 결과 버리기, 예외를 결과로 넘기기';
+export const terms = ['request_stop', 'CancellationToken'];
+
+오래 걸리는 일을 작업 스레드로 보내면 UI는 풀려나지만 새 문제가 셋 생깁니다. 사용자가 그사이에 마음을 바꾸면 하던 일을 그만두게 해야 합니다. 그만두는 것보다 결과가 먼저 올 수도 있으므로 낡은 결과를 알아보아야 합니다. 그리고 작업 안에서 난 오류를 UI까지 가져와야 합니다. 슬라이더를 움직일 때마다 미리 보기를 다시 계산하는 경우로 셋을 봅니다.
+
+```cpp
+// 백그라운드 작업과 취소: 조각마다 그만두라는 청을 보고, 낡은 결과는 버린다
+#include <functional>
+#include <mutex>
+#include <print>
+#include <semaphore>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct Ui {                                      // UI 스레드의 받은 일 상자
+    std::mutex m;
+    std::vector<std::function<void()>> inbox;
+    void post(std::function<void()> task) {
+        std::scoped_lock lock(m);
+        inbox.push_back(std::move(task));
+    }
+    void drain() {
+        std::vector<std::function<void()>> batch;
+        { std::scoped_lock lock(m); batch.swap(inbox); }
+        for (auto& task : batch) task();
+    }
+};
+
+// 슬라이더를 움직일 때마다 미리 보기를 다시 계산한다. 한 번에 하나만 돈다
+struct Preview {
+    static constexpr int kTiles = 8;
+    Ui& ui;
+    int latest = 0;                              // UI 스레드에서만 읽고 쓴다
+    std::string shown = "(없음)";
+    std::jthread worker;
+    explicit Preview(Ui& u) : ui(u) {}
+
+    using Hook = std::function<void(int)>;       // 시험이 끼어들 자리
+    void start(int strength, Hook at_tile = {}) {
+        int mine = ++latest;
+        // 새 스레드를 대입하면 앞의 것에 그만두라고 청하고, 끝나기를 기다린다
+        worker = std::jthread([=, this](std::stop_token stop) {
+            int done = 0;
+            std::string error;
+            try {
+                for (int tile = 0; tile < kTiles; ++tile, ++done) {
+                    if (at_tile) at_tile(tile);
+                    if (stop.stop_requested()) break;    // 조각을 하기 전마다 본다
+                    if (strength > 100)
+                        throw std::runtime_error("세기가 한도를 넘었다");
+                }
+            } catch (const std::exception& e) {
+                error = e.what();                // 예외는 여기서 잡아 글로 넘긴다
+            }
+            ui.post([=, this] { deliver(mine, strength, done, error); });
+        });
+    }
+    void deliver(int id, int strength, int done, const std::string& error) {
+        if (id != latest)                        // 그사이에 더 새 것이 시작되었다
+            return std::println("  {}번: 낡은 결과라 버림({}/{}에서 멈춤)", id,
+                                done, kTiles);
+        if (!error.empty())
+            return std::println("  {}번: 실패 - {}", id, error);
+        shown = std::format("세기 {}", strength);
+        std::println("  {}번: {}/{} -> 화면에 반영", id, done, kTiles);
+    }
+};
+
+int main() {
+    Ui ui;
+    Preview preview(ui);
+    std::binary_semaphore reached{0}, resume{0};
+
+    std::println("세기 10으로 시작, 세 조각을 했을 때 슬라이더가 또 움직인다");
+    preview.start(10, [&](int tile) {
+        if (tile == 3) reached.release(), resume.acquire();
+    });
+    reached.acquire();
+    preview.worker.request_stop();               // 먼저 청하고
+    resume.release();                            // 작업이 다음 조각으로 가게 둔다
+    preview.start(20);
+    preview.worker.join();
+    ui.drain();
+    std::println("화면: {}", preview.shown);
+
+    std::println("세기 500으로 시작");
+    preview.start(500);
+    preview.worker.join();
+    ui.drain();
+    std::println("화면: {}", preview.shown);
+}
+```
+
+```text
+세기 10으로 시작, 세 조각을 했을 때 슬라이더가 또 움직인다
+  1번: 낡은 결과라 버림(3/8에서 멈춤)
+  2번: 8/8 -> 화면에 반영
+화면: 세기 20
+세기 500으로 시작
+  3번: 실패 - 세기가 한도를 넘었다
+화면: 세기 20
+```
+
+- **그만두라는 것은 청이다**: `request_stop`은 스레드를 멈추지 않습니다. 깃발을 세울 뿐이고, 작업이 조각 하나를 하기 전마다 그 깃발을 봅니다. 1번 작업은 세 조각을 한 뒤에 청을 보고 3/8에서 스스로 나왔습니다. 깃발을 보지 않는 작업은 끝까지 갑니다
+- **청하고 나서 반응할 때까지가 있다**: 그 사이는 조각 하나의 길이입니다. 조각이 길면 취소 단추를 누른 뒤에도 한참 돌므로, 조각을 짧게 하거나 조각 안에서도 봅니다
+- **낡은 결과를 번호로 가린다**: 작업마다 시작할 때의 번호를 들고 다니고, 결과를 받을 때 지금의 번호와 견줍니다. 1번은 그만두면서도 결과를 보냈고 UI는 그것을 버렸습니다. 취소가 늦어 끝까지 계산한 결과가 와도 같은 검사에 걸립니다. 취소만 믿고 이 검사를 빼면 가끔 옛 그림이 새 그림을 덮습니다
+- **결과는 UI 스레드에서 받는다**: 작업 스레드는 화면도 `latest`도 만지지 않습니다. `ui.post`로 넘긴 `deliver`가 UI 스레드에서 돕니다([「UI 스레드의 규칙」](#/read/cpp-complex-app/rsp-ui-thread))
+- **예외는 결과로 바꿔 넘긴다**: 스레드의 함수 밖으로 나간 예외는 프로그램을 끝냅니다. 3번 작업은 예외를 잡아 글로 바꿔 보냈고, UI는 실패를 알리되 화면은 마지막으로 성공한 세기 20 그대로입니다
+- **새 스레드를 대입하면 기다린다**: `std::jthread`에 새 스레드를 대입하면 앞의 것에 그만두라고 청하고 끝나기를 기다립니다. 예제는 그 기다림이 조각 하나라서 넘어갔습니다. 실제로는 UI 스레드가 여기서 막히면 안 되므로, 그만두게 한 작업은 풀이나 따로 둔 목록에 넘겨 제 속도로 끝나게 합니다([「thread, jthread, stop_token」](#/read/cpp-advanced/thr-jthread))
+
+## 실제 틀들의 취소
+
+- **.NET**: 취소를 청하는 쪽(`CancellationTokenSource`)과 듣는 쪽(`CancellationToken`)을 나눕니다. 문서는 이 모델이 협조하는 것이고 강제하지 않으며, 듣는 쪽이 어떻게 끝낼지를 정한다고 적습니다. 듣는 방법은 셋입니다. 때때로 물어보기, 청이 올 때 불릴 함수를 등록하기, 다른 기다림과 함께 기다리기입니다. 한번 청한 취소는 되돌릴 수 없어서 토큰을 다시 쓰지 못합니다
+- **C++**: `std::stop_source`와 `std::stop_token`이 같은 나눔이고, `std::stop_callback`이 등록하는 길입니다. 막혀서 기다리는 호출은 깃발을 볼 수 없으므로 등록한 함수에서 그 기다림을 깨웁니다
+- **Chromium**: 일을 스레드 풀에 보내고 답을 받는 함수가 있고, 답을 받을 객체가 사라지면 답이 돌지 않게 하는 약한 참조를 씁니다. 취소 도구에 대해서는 이미 돌기 시작한 일은 취소하지 못한다고 적습니다. 아직 큐에 있는 일을 빼는 것과 도는 일을 멈추는 것은 다른 일입니다
+- **Qt**: `QtConcurrent`와 `QFutureWatcher`가 풀에 보내고 결과를 시그널로 받는 틀입니다([「QtConcurrent와 스레드 풀」](#/read/cpp-qt/qthr-concurrent))
+
+## 정할 것
+
+- **작업이 읽는 것**: 작업이 도는 동안 사용자는 문서를 고칩니다. 작업에는 시작할 때의 판을 넘기고, 그 판은 누가 고치든 그대로여야 합니다([「불변 모델과 변경 추적」](#/read/cpp-complex-app/doc-immutable))
+- **그만둘 때 남는 것**: 반쯤 한 결과를 버리는 작업은 그냥 나오면 됩니다. 파일을 쓰던 작업은 쓰던 것을 치워야 합니다. 임시 파일에 쓰고 끝에서 이름을 바꾸는 방식이면 치울 것이 임시 파일 하나입니다([「자동 저장과 복구」](#/read/cpp-complex-app/file-autosave))
+- **새 일이 올 때 옛 일을**: 미리 보기처럼 마지막 것만 뜻이 있으면 옛것을 그만두게 합니다. 타일 그리기는 보이는 타일의 일을 앞에 세우고 화면 밖으로 나간 타일의 일을 거둡니다([「캔버스: 확대와 타일 렌더링」](#/read/cpp-complex-app/lay-canvas)). 글의 쪽 나눔은 고친 곳 뒤만 다시 합니다([「글 조판: 줄 나눔과 쪽 나눔」](#/read/cpp-complex-app/lay-text))
+- **명령 하나가 오래 걸릴 때**: 사용자가 시킨 필터처럼 결과가 문서를 바꾸는 일은 끝난 뒤에 명령 하나로 기록에 넣습니다. 도는 동안 문서를 고치지 못하게 막을지, 고치면 작업을 그만둘지를 정합니다([「트랜잭션」](#/read/cpp-complex-app/cmd-transaction))
+- **스레드를 몇 개 두나**: 일마다 스레드를 만들지 않고 풀에 맡깁니다. 급한 일과 느긋한 일을 같은 풀에 넣으면 썸네일 수백 장이 미리 보기를 밀어내므로 차례를 따로 둡니다([「스레드 풀 만들기」](#/read/cpp-advanced/asy-pool))
+- **끝낼 때**: 프로그램을 닫을 때 도는 작업들에 그만두라고 청하고 기다립니다. 기다리지 않고 나가면 작업이 이미 사라진 객체를 만집니다
+
+<Note>
+이 코드의 버그는 때에 달려 있어서 시험에서 잘 안 나옵니다. 예제의 `Hook`처럼 작업의 정해진 자리에서 시험이 끼어들 수 있게 해 두면 "세 조각째에서 취소"를 매번 똑같이 만들 수 있습니다. 조각마다 임의로 쉬게 하는 스위치를 넣고 ThreadSanitizer와 함께 돌리는 것도 값을 합니다. 예제는 그렇게 돌려도 깨끗했습니다.
+</Note>
+
+## 정리
+
+- 취소는 청이다. 작업이 조각마다 깃발을 보고 스스로 나오며, 청한 뒤 반응까지는 조각 하나의 시간이 걸린다
+- 결과는 번호와 함께 UI 스레드로 보내고, 받을 때 지금의 번호와 견줘 낡은 것을 버린다. 예외는 스레드 안에서 잡아 결과로 넘긴다
+- 작업에는 바뀌지 않는 판을 넘기고, 그만둘 때 치울 것을 줄이고, 끝낼 때는 도는 작업을 기다린다
+
+## 참고 문서
+
+- [Microsoft Learn: Cancellation in Managed Threads(협조하는 취소, 청하는 쪽과 듣는 쪽, 듣는 세 가지 방법, 되돌릴 수 없는 청)](https://learn.microsoft.com/en-us/dotnet/standard/threading/cancellation-in-managed-threads)
+- [Chromium: Threading and Tasks(스레드 풀에 보내고 답 받기, 약한 참조로 답 막기, 돌기 시작한 일은 취소하지 못함)](https://chromium.googlesource.com/chromium/src/+/main/docs/threading_and_tasks.md)

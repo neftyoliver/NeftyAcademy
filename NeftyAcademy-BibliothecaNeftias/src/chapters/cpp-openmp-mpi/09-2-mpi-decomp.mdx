@@ -1,0 +1,154 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '영역 분할: Dims_create로 모양 고르기, 좌표와 이웃, 부분 배열 타입으로 블록 모으기';
+export const terms = [];
+
+격자 위의 계산은 격자를 블록으로 나눠 프로세스마다 한 블록을 맡깁니다. 블록끼리는 경계를 주고받아야 하므로, 누가 누구의 이웃인지를 알아야 합니다. 데카르트 토폴로지는 프로세스를 격자 모양으로 놓고 랭크와 좌표를 이어 줍니다. 이웃의 랭크도 계산해 줍니다. 블록 하나의 모양은 부분 배열 타입으로 적습니다.
+
+```cpp mpi=4
+// 영역 분할: 8x8 격자를 프로세스 넷에 2x2 블록으로 나눈다. 데카르트 토폴로지가
+// 랭크와 좌표를 이어 주고, 부분 배열 타입이 블록의 모양을 나타낸다.
+// 실행: mpirun -n 4 ./a.out
+#include <mpi.h>
+#include <print>
+#include <string>
+#include <vector>
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int size = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    int dims[2] = {0, 0}, periods[2] = {0, 0};
+    MPI_Dims_create(size, 2, dims);             // 고르게 나눌 모양을 고른다
+    MPI_Comm grid;
+    MPI_Cart_create(MPI_COMM_WORLD, 2, dims, periods, 0, &grid);
+    int rank = 0, coords[2];
+    MPI_Comm_rank(grid, &rank);
+    MPI_Cart_coords(grid, rank, 2, coords);
+
+    const int n = 8;
+    int rows = n / dims[0], cols = n / dims[1];
+    // 내 블록을 전체 격자의 번호(행 * 8 + 열)로 채운다
+    std::vector<int> block(rows * cols);
+    for (int i = 0; i < rows; ++i)
+        for (int j = 0; j < cols; ++j)
+            block[i * cols + j] = (coords[0] * rows + i) * n + coords[1] * cols + j;
+
+    // 위아래, 왼오른 이웃. 가장자리 밖은 MPI_PROC_NULL
+    int up, down, left, right;
+    MPI_Cart_shift(grid, 0, 1, &up, &down);
+    MPI_Cart_shift(grid, 1, 1, &left, &right);
+    int near[5] = {rank, up, down, left, right};
+    std::vector<int> all_near(5 * size);
+    MPI_Gather(near, 5, MPI_INT, all_near.data(), 5, MPI_INT, 0, grid);
+
+    if (rank != 0) {
+        MPI_Send(block.data(), rows * cols, MPI_INT, 0, 0, grid);
+    } else {
+        std::vector<int> owner(n * n, -1), whole(n * n, -1);
+        for (int r = 0; r < size; ++r) {
+            int c[2];
+            MPI_Cart_coords(grid, r, 2, c);
+            int sizes[2] = {n, n}, sub[2] = {rows, cols};
+            int starts[2] = {c[0] * rows, c[1] * cols};
+            MPI_Datatype piece;                 // 전체 격자 속의 이 블록
+            MPI_Type_create_subarray(2, sizes, sub, starts, MPI_ORDER_C, MPI_INT,
+                                     &piece);
+            MPI_Type_commit(&piece);
+            if (r == 0)
+                MPI_Sendrecv(block.data(), rows * cols, MPI_INT, 0, 0,
+                             whole.data(), 1, piece, 0, 0, grid,
+                             MPI_STATUS_IGNORE);
+            else
+                MPI_Recv(whole.data(), 1, piece, r, 0, grid, MPI_STATUS_IGNORE);
+            MPI_Type_free(&piece);
+            for (int i = 0; i < rows; ++i)
+                for (int j = 0; j < cols; ++j)
+                    owner[(starts[0] + i) * n + starts[1] + j] = r;
+        }
+        bool right_place = true;
+        for (int k = 0; k < n * n; ++k)
+            right_place = right_place && whole[k] == k;
+        std::println("격자 {}x{}, 블록 {}x{}", dims[0], dims[1], rows, cols);
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < n; ++j) std::print("{}", owner[i * n + j]);
+            std::println("");
+        }
+        std::println("모은 격자의 칸이 제자리인가: {}",
+                     right_place ? "예" : "아니오");
+        auto show = [](int r) { return r == MPI_PROC_NULL ? std::string("-")
+                                                         : std::to_string(r); };
+        for (int r = 0; r < size; ++r) {
+            const int* m = &all_near[5 * r];
+            std::println("랭크 {}: 위 {} 아래 {} 왼 {} 오른 {}", m[0], show(m[1]),
+                         show(m[2]), show(m[3]), show(m[4]));
+        }
+        int six[2] = {0, 0}, seven[2] = {0, 0};
+        MPI_Dims_create(6, 2, six);
+        MPI_Dims_create(7, 2, seven);
+        std::println("6을 둘로: {}x{}, 7을 둘로: {}x{}", six[0], six[1], seven[0],
+                     seven[1]);
+    }
+    MPI_Comm_free(&grid);
+    MPI_Finalize();
+}
+```
+
+```text
+격자 2x2, 블록 4x4
+00001111
+00001111
+00001111
+00001111
+22223333
+22223333
+22223333
+22223333
+모은 격자의 칸이 제자리인가: 예
+랭크 0: 위 - 아래 2 왼 - 오른 1
+랭크 1: 위 - 아래 3 왼 0 오른 -
+랭크 2: 위 0 아래 - 왼 - 오른 3
+랭크 3: 위 1 아래 - 왼 2 오른 -
+6을 둘로: 3x2, 7을 둘로: 7x1
+```
+
+- **모양 고르기**: `MPI_Dims_create(4, 2, ...)`가 넷을 2x2로 나눴습니다. 여섯은 3x2, 일곱은 7x1입니다. 소수 개의 프로세스로는 고른 2차원 격자를 만들 수 없습니다
+- **좌표**: `MPI_Cart_coords`가 랭크를 (행, 열)로 바꿉니다. 블록의 시작 칸을 좌표로 계산하고, 칸마다 전체 격자에서의 번호를 적었습니다
+- **이웃**: `MPI_Cart_shift`가 한 방향의 앞뒤 이웃을 줍니다. 주기가 없는 방향이라 가장자리 밖은 `MPI_PROC_NULL`이고, 표에 `-`로 보였습니다
+- **블록을 제자리로**: 0번은 랭크마다 부분 배열 타입을 만들어, 받은 4x4 블록을 8x8 격자의 제자리에 바로 받았습니다. 받은 칸의 값이 모두 자기 번호와 같아 제자리임을 확인했습니다
+- **자기 블록**: 0번이 자기에게서 받을 때는 `MPI_Sendrecv`로 보내고 받기를 한 번에 했습니다. 같은 프로세스가 블로킹으로 자기에게 보내기만 하면 멈출 수 있습니다
+- **reorder**: `MPI_Cart_create`의 다섯째 인자 0은 랭크를 다시 매기지 말라는 뜻입니다. 1이면 기계에 맞춰 바꿀 수 있으므로, 그 뒤로는 새 커뮤니케이터의 랭크를 써야 합니다
+
+## 문서가 말하는 것
+
+- **Cart_create**: MPI 명세는 이 함수가 데카르트 토폴로지가 붙은 새 커뮤니케이터를 만든다고 적습니다. 차원의 수, 차원마다의 프로세스 수, 차원마다 주기가 있는지, 랭크를 다시 매겨도 되는지를 받습니다
+- **reorder**: 거짓이면 프로세스마다 원래 랭크를 그대로 갖고, 참이면 구현이 랭크를 바꿀 수 있습니다. 가상의 모양을 실제 기계에 맞추기 위해서입니다
+- **남는 프로세스**: 격자보다 프로세스가 많으면 남는 프로세스는 `MPI_COMM_NULL`을 받고, 격자가 그룹보다 크면 잘못입니다
+- **Dims_create**: 고른 나눔을 골라 줍니다. 미리 양수를 적은 칸은 그대로 두고 0인 칸만 채우며, 채운 칸은 커지지 않는 차례입니다
+- **Cart_shift**: 방향과 걸음을 받아 보낼 곳과 받을 곳의 랭크를 줍니다. 그대로 `MPI_SENDRECV`에 넘기게 되어 있습니다. 주기가 없는 방향의 밖은 `MPI_PROC_NULL`입니다
+- **부분 배열**: `MPI_TYPE_CREATE_SUBARRAY`는 n차원 배열 속의 n차원 부분 배열을 나타냅니다. 전체 크기, 부분 크기, 0부터 센 시작 좌표, 행 우선인지 열 우선인지를 받습니다. 명세는 이 타입을 주로 한 파일에 담긴 전체 배열의 블록을 프로세스마다 읽고 쓰는 데 쓴다고 적습니다
+
+## 정할 것
+
+- **몇 차원으로 나눌지**: 1차원으로 길게 자르면 경계가 둘이지만 길고, 2차원 블록은 경계가 넷이지만 짧습니다. 주고받는 양은 경계의 길이에 비례합니다
+- **나누어떨어지지 않을 때**: 예제는 8이 2로 나누어떨어집니다. 아니면 앞의 블록에 하나씩 더 주는 식으로 블록마다 크기가 달라집니다([「초기화와 랭크」](#/read/cpp-openmp-mpi/mpi-init))
+- **주기**: 고리 꼴의 경계 조건이면 그 방향을 주기로 둡니다. 가장자리 처리가 사라집니다
+- **모으지 않기**: 예제는 확인하려고 0번에 모았습니다. 큰 격자는 병렬 입출력으로 저마다 파일의 제자리에 씁니다([「병렬 입출력과 원격 메모리 접근」](#/read/cpp-openmp-mpi/mpi-io))
+
+<Note>
+`mpirun -n 2`로 돌리면 `MPI_Dims_create`가 2x1을 골라 블록이 4x8이 됩니다. 소유자의 표가 위아래 둘로 나뉘어야 하고, 제자리 확인은 여전히 예여야 합니다. `periods`를 `{1, 1}`로 바꾸면 이웃 표에서 `-`가 사라지고 반대편 랭크가 들어갑니다.
+</Note>
+
+## 정리
+
+- 데카르트 토폴로지는 프로세스를 격자로 놓고 랭크와 좌표, 이웃을 이어 준다
+- `MPI_Dims_create`가 고른 모양을 고르고, `MPI_Cart_shift`가 이웃의 랭크를 준다
+- 부분 배열 타입은 큰 격자 속 블록의 모양을 나타낸다
+
+## 참고 문서
+
+- [MPI 5.0 명세: Cartesian Constructor(Cart_create, reorder)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node226.htm)
+- [MPI 5.0 명세: Cartesian Convenience Function(Dims_create)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node227.htm)
+- [MPI 5.0 명세: Cartesian Shift Coordinates(Cart_shift)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node231.htm)
+- [MPI 5.0 명세: Subarray Datatype Constructor](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node101.htm)

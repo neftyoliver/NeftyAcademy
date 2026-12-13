@@ -1,0 +1,187 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '컴파일러의 세 토막: 글을 나무로 만드는 앞단, 명령의 줄인 중간 표현, 어셈블리를 찍는 뒷단';
+export const terms = [];
+
+컴파일러는 사람이 쓴 글을 받아 기계가 돌릴 수 있는 것을 내놓는 프로그램입니다. 안은 세 토막으로 나뉩니다. 글을 이해하는 앞단, 고치기 좋은 꼴로 들고 있는 가운데, 기계의 명령으로 옮기는 뒷단입니다. 이 책은 세 토막을 차례로 만듭니다. 먼저 셋을 가장 작은 꼴로 한 파일에 놓고, 식 하나가 끝에서 끝까지 지나가는 것을 봅니다.
+
+```cpp
+// 컴파일러의 세 토막을 한 파일에: 앞단(글 -> 나무), 중간 표현(나무 -> 명령의 줄),
+// 뒷단(명령의 줄 -> 어셈블리). 가장 작은 꼴로 한 번 지나가 본다.
+#include <cctype>
+#include <memory>
+#include <print>
+#include <string>
+#include <vector>
+
+// ---- 앞단: 글을 토큰으로, 토큰을 나무로 ----
+std::vector<std::string> lex(const std::string& src) {
+    std::vector<std::string> tokens;
+    for (std::size_t i = 0; i < src.size();) {
+        if (src[i] == ' ') { ++i; continue; }
+        auto digit = [&](std::size_t k) {
+            if (k >= src.size()) return false;
+            return std::isdigit(static_cast<unsigned char>(src[k])) != 0;
+        };
+        std::size_t start = i++;
+        if (digit(start))
+            while (digit(i)) ++i;
+        tokens.push_back(src.substr(start, i - start));
+    }
+    return tokens;
+}
+
+struct Node {
+    std::string op;                              // "+", "-", "*" 또는 수
+    std::unique_ptr<Node> left, right;
+};
+using Tree = std::unique_ptr<Node>;
+
+struct Parser {
+    std::vector<std::string> tokens;
+    std::size_t at = 0;
+    bool peek(const char* s) const { return at < tokens.size() && tokens[at] == s; }
+    Tree primary() {
+        if (peek("(")) {
+            ++at;
+            Tree inside = sum();
+            ++at;                                // ")"
+            return inside;
+        }
+        return std::make_unique<Node>(tokens[at++]);
+    }
+    Tree product() {
+        Tree left = primary();
+        while (peek("*")) {
+            ++at;
+            left = std::make_unique<Node>("*", std::move(left), primary());
+        }
+        return left;
+    }
+    Tree sum() {
+        Tree left = product();
+        while (peek("+") || peek("-")) {
+            std::string op = tokens[at++];
+            left = std::make_unique<Node>(op, std::move(left), product());
+        }
+        return left;
+    }
+};
+
+std::string show(const Node& n) {
+    if (!n.left) return n.op;
+    return "(" + n.op + " " + show(*n.left) + " " + show(*n.right) + ")";
+}
+
+// ---- 중간 표현: "결과 = 왼쪽 연산 오른쪽" 꼴의 명령을 줄지어 놓는다 ----
+struct Instr { int result; std::string op, left, right; };
+
+std::string lower(const Node& n, std::vector<Instr>& out) {
+    if (!n.left) return "$" + n.op;              // 수는 그대로 피연산자가 된다
+    std::string l = lower(*n.left, out), r = lower(*n.right, out);
+    int t = int(out.size());
+    out.push_back({t, n.op, l, r});
+    return "t" + std::to_string(t);
+}
+
+// ---- 뒷단: 명령 하나를 x86-64 명령 몇 개로. 임시 값은 모두 스택에 둔다 ----
+std::string operand(const std::string& v) {
+    if (v[0] == '$') return v;
+    return std::to_string(-4 * (std::stoi(v.substr(1)) + 1)) + "(%rbp)";
+}
+void emit(const std::vector<Instr>& code) {
+    std::println("    .globl main\nmain:\n    pushq %rbp\n    movq %rsp, %rbp");
+    std::size_t frame = (code.size() * 4 + 15) / 16 * 16;    // 16의 배수로 올린다
+    std::println("    subq ${}, %rsp", frame);
+    for (const Instr& i : code) {
+        const char* op = i.op == "+" ? "addl" : i.op == "-" ? "subl" : "imull";
+        std::println("    movl {}, %eax", operand(i.left));
+        std::println("    {} {}, %eax", op, operand(i.right));
+        std::println("    movl %eax, {}", operand("t" + std::to_string(i.result)));
+    }
+    std::println("    leave\n    ret");            // 마지막 결과가 %eax에 남아 있다
+}
+
+int main() {
+    std::string source = "2 + 3 * (4 - 1)";
+    std::println("원문:   {}", source);
+    Parser parser{lex(source)};
+    std::print("토큰:  ");
+    for (const std::string& t : parser.tokens) std::print(" [{}]", t);
+    Tree tree = parser.sum();
+    std::println("\n나무:   {}", show(*tree));
+    std::vector<Instr> code;
+    lower(*tree, code);
+    std::println("중간 표현:");
+    for (const Instr& i : code)
+        std::println("    t{} = {} {} {}", i.result, i.left, i.op, i.right);
+    std::println("어셈블리:");
+    emit(code);
+}
+```
+
+```text
+원문:   2 + 3 * (4 - 1)
+토큰:   [2] [+] [3] [*] [(] [4] [-] [1] [)]
+나무:   (+ 2 (* 3 (- 4 1)))
+중간 표현:
+    t0 = $4 - $1
+    t1 = $3 * t0
+    t2 = $2 + t1
+어셈블리:
+    .globl main
+main:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $16, %rsp
+    movl $4, %eax
+    subl $1, %eax
+    movl %eax, -4(%rbp)
+    movl $3, %eax
+    imull -4(%rbp), %eax
+    movl %eax, -8(%rbp)
+    movl $2, %eax
+    addl -8(%rbp), %eax
+    movl %eax, -12(%rbp)
+    leave
+    ret
+```
+
+- **앞단은 글을 나무로 만든다**: 글자를 토큰 아홉 개로 자르고, 토큰을 나무로 엮었습니다. 괄호는 사라지고, 곱셈이 덧셈보다 먼저라는 것이 나무의 모양에 담겼습니다
+- **중간 표현은 명령의 줄이다**: 나무의 겹침이 차례로 펴져, 한 줄에 연산이 하나씩입니다. 가운데 결과에는 `t0`, `t1` 같은 임시 이름이 붙고, 이름은 얼마든지 만들 수 있습니다
+- **뒷단은 명령을 기계의 말로 옮긴다**: 중간 표현의 한 줄이 x86-64 명령 셋이 됐습니다. 왼쪽을 레지스터에 옮기고, 오른쪽과 셈하고, 결과를 스택의 자리에 넣습니다. 미련하지만 맞습니다
+- **토막마다 받는 것이 정해져 있다**: 뒷단은 원문도 나무도 모릅니다. 명령의 줄만 받습니다. 그래서 한 토막을 고쳐도 다른 토막이 그대로입니다
+- **찍힌 글이 프로그램이다**: 이 어셈블리를 리눅스에서 어셈블러와 링커에 넘겨 돌리면 종료 코드가 11입니다. 2 + 3 × 3입니다
+
+## 실제 컴파일러에서는
+
+- **세 단계의 설계**: LLVM을 만든 사람의 글은 고전적인 컴파일러를 셋으로 나눕니다. 앞단은 글을 읽고 오류를 살피고 나무를 만듭니다. 최적화기는 대체로 언어와도 기계와도 상관없이 코드를 고칩니다. 뒷단은 명령을 고르고 레지스터를 나눠 줍니다
+- **가운데가 하나면 얻는 것**: 같은 글은 최적화기가 쓰는 표현이 하나로 정해져 있으면, 새 언어의 앞단이 있는 모든 뒷단과 짝을 이룬다고 적습니다. 언어 M개와 기계 N개에 컴파일러 M×N개가 필요하지 않습니다
+- **LLVM의 중간 표현**: 타입이 있는 저수준의 가상 명령입니다. 입력 둘을 받아 다른 이름에 결과를 내는 세 주소의 꼴이고, 이름 붙은 임시 값을 한도 없이 씁니다. 글로도, 메모리 안의 자료로도, 이진 파일로도 같은 것을 나타냅니다
+- **Clang의 단계**: 전처리, 파싱과 의미 분석, 코드 생성과 최적화, 어셈블러, 링커가 차례로 돕니다. 문서는 경고와 오류의 대부분이 파싱과 의미 분석에서 나온다고 적습니다
+- **가운데가 여럿인 컴파일러**: Rust의 컴파일러는 나무에서 기계어까지 가는 길에 중간 표현을 넷 더 둡니다. 타입 검사에 맞는 것, 빌림 검사와 최적화에 맞는 것이 따로입니다
+
+## 정할 것
+
+- **이 책의 차례**: 앞단은 어휘 분석부터 의미 분석까지, 가운데는 중간 표현과 최적화, 뒷단은 x86-64 코드 생성과 런타임입니다([「토큰과 원문 위치」](#/read/cpp-lang-impl/lex-tokens), [「세 주소 코드와 기본 블록」](#/read/cpp-lang-impl/ir-design), [「명령어 집합과 호출 규약」](#/read/cpp-lang-impl/cg-target))
+- **오류는 앞단이 다 낸다**: 가운데와 뒷단은 이미 맞는 프로그램만 받습니다. 그 뒤에서 생기는 문제는 사용자의 잘못이 아니라 컴파일러의 버그입니다
+- **토막 사이에 검사를 둔다**: 중간 표현이 약속을 지키는지 살피는 검증기가 있으면, 어느 토막이 틀렸는지 바로 압니다([「찍어 보기와 검증기」](#/read/cpp-lang-impl/ir-verify))
+- **뒷단을 남에게 맡기는 길**: 중간 표현을 LLVM의 것으로 찍으면 최적화와 여러 기계의 뒷단을 그대로 얻습니다([「LLVM IR로 내보내기」](#/read/cpp-lang-impl/be-llvm))
+- **쓰는 쪽에서 본 컴파일러**: 컴파일러를 도구로 쓰는 이야기는 다른 책에 있습니다([「LLVM (Clang)」](#/read/c-mid/cc-llvm), [「GCC」](#/read/c-mid/cc-gcc))
+- **다른 곳의 같은 틀**: 질의를 처리하는 DBMS도 글, 나무, 계획, 실행의 같은 층으로 짜입니다([「질의 처리, 실행, 저장의 층」](#/read/cpp-dbms/dbms-layers))
+
+<Note>
+토막을 나누면 토막마다 가운데 결과를 찍어 볼 수 있습니다. 위 예제가 토큰, 나무, 중간 표현을 모두 찍은 것처럼, 컴파일러에는 단계마다의 결과를 내놓는 옵션을 처음부터 둡니다. 시험은 그 찍힌 글을 견주는 것으로 시작합니다. 마지막에는 찍힌 어셈블리를 실제로 돌려 답이 맞는지를 봅니다. 가운데가 다 맞아 보여도 끝의 답이 틀릴 수 있습니다.
+</Note>
+
+## 정리
+
+- 컴파일러는 앞단, 중간 표현, 뒷단으로 나뉜다. 앞단은 글을 나무로, 가운데는 나무를 명령의 줄로, 뒷단은 그것을 기계의 명령으로 옮긴다
+- 토막 사이를 오가는 것이 정해져 있어서, 언어를 바꿀 때는 앞단만, 기계를 바꿀 때는 뒷단만 바꾼다
+- 토막마다 가운데 결과를 찍어 볼 수 있어야 한다. 그것이 디버깅과 시험의 바탕이다
+
+## 참고 문서
+
+- [The Architecture of Open Source Applications: LLVM(세 단계의 설계, 중간 표현)](https://aosabook.org/en/v1/llvm.html)
+- [Clang 문서: clang 명령(단계들)](https://clang.llvm.org/docs/CommandGuide/clang.html)
+- [Rust Compiler Development Guide: Overview(여러 중간 표현)](https://rustc-dev-guide.rust-lang.org/overview.html)

@@ -1,0 +1,223 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '광원을 직접 겨누기: 닿은 자리마다 전등으로 쏘는 광선, 전등이 차지하는 원뿔 뽑기, 두 번 세지 않기';
+export const terms = [];
+
+앞의 경로 추적은 되튈 방향을 뽑아 놓고 우연히 전등에 닿기를 기다렸습니다. 전등이 작을수록 닿는 일이 드물어 얼룩이 심합니다. 전등이 어디 있는지는 이미 압니다. 닿은 자리마다 전등 쪽으로 광선을 하나 더 쏘아 전등의 빛을 바로 셉니다. 같은 장면을 두 방법으로 그려 견줍니다.
+
+```cpp
+// 광원을 직접 겨누기: 되튈 방향을 뽑아 우연히 전등에 닿기를 기다리는 대신,
+// 닿은 자리마다 전등 쪽으로 광선을 하나 더 쏘아 전등의 빛을 바로 센다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+
+struct Sphere { Vec3 center; double radius, albedo, light; };
+const Sphere kScene[] = {
+    {{0, -1000, 0}, 1000, 0.6, 0},               // 바닥
+    {{-1.2, 1, 0}, 1, 0.7, 0},                   // 공
+    {{1.4, 0.6, 1}, 0.6, 0.3, 0},                // 어두운 작은 공
+    {{6, 10, 4}, 6, 0, 4},                       // 전등. 화면 밖 오른쪽 위
+};
+const Sphere& kLamp = kScene[3];
+const double kSky = 0.01;
+
+const Sphere* closest(Vec3 origin, Vec3 direction, double& t_hit) {
+    const Sphere* found = nullptr;
+    t_hit = 1e30;
+    for (const Sphere& s : kScene) {
+        Vec3 oc = origin - s.center;
+        double b = dot(oc, direction);
+        double disc = b * b - dot(oc, oc) + s.radius * s.radius;
+        if (disc < 0) continue;
+        double t = -b - std::sqrt(disc);
+        if (t > 1e-6 && t < t_hit) t_hit = t, found = &s;
+    }
+    return found;
+}
+
+// 축 n의 둘레로, n과 이루는 각의 cos이 cos_theta인 방향
+Vec3 around(Vec3 n, double cos_theta, double phi) {
+    Vec3 helper = std::abs(n.x) < 0.6 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    Vec3 t = normalize(cross(helper, n)), s = cross(n, t);
+    double r = std::sqrt(std::max(0.0, 1 - cos_theta * cos_theta));
+    return t * (r * std::cos(phi)) + s * (r * std::sin(phi)) + n * cos_theta;
+}
+
+// 점 p(법선 n)에 전등이 바로 보태는 밝기. 전등이 차지하는 원뿔 안을 고르게 뽑는다
+double direct(Vec3 p, Vec3 n, double albedo, Rng& rng) {
+    Vec3 to_lamp = kLamp.center - p;
+    double dist2 = dot(to_lamp, to_lamp);
+    double cos_edge = std::sqrt(1 - kLamp.radius * kLamp.radius / dist2);
+    double u = rng.uniform();
+    double phi = 2 * kPi * rng.uniform();
+    Vec3 wi = around(normalize(to_lamp), 1 - u * (1 - cos_edge), phi);
+    double t, cosine = dot(n, wi);
+    if (cosine <= 0 || closest(p, wi, t) != &kLamp) return 0;    // 등졌거나 가려짐
+    double solid_angle = 2 * kPi * (1 - cos_edge);       // 밀도의 역수
+    return albedo / kPi * kLamp.light * cosine * solid_angle;
+}
+
+double radiance(Vec3 origin, Vec3 direction, bool aim, Rng& rng) {
+    double total = 0, weight = 1;
+    for (int depth = 0; depth < 8; ++depth) {
+        double t;
+        const Sphere* s = closest(origin, direction, t);
+        if (!s) return total + weight * kSky;
+        if (!aim || depth == 0) total += weight * s->light;  // 두 번 세지 않게
+        if (s->albedo == 0) return total;
+        origin = origin + direction * t;
+        Vec3 n = (origin - s->center) * (1 / s->radius);
+        if (aim) total += weight * direct(origin, n, s->albedo, rng);
+        weight *= s->albedo;
+        double u = rng.uniform();
+        double phi = 2 * kPi * rng.uniform();
+        direction = around(n, std::sqrt(1 - u), phi);
+    }
+    return total;
+}
+
+std::vector<double> render(bool aim, int samples, std::uint64_t seed) {
+    const int width = 60, height = 20;
+    Rng rng(seed);
+    std::vector<double> image;
+    for (int j = 0; j < height; ++j)
+        for (int i = 0; i < width; ++i) {
+            double pixel = 0;
+            for (int k = 0; k < samples; ++k) {
+                double sx = (i + rng.uniform()) / width;
+                double sy = (j + rng.uniform()) / height;
+                Vec3 d{(2 * sx - 1) * 1.2, (1 - 2 * sy) * 0.8 - 0.35, -2};
+                pixel += radiance({0, 1.6, 7}, normalize(d), aim, rng);
+            }
+            image.push_back(pixel / samples);
+        }
+    return image;
+}
+
+int main() {
+    for (bool aim : {false, true}) {
+        // 씨앗만 바꿔 두 번 그리고, 두 그림이 픽셀마다 얼마나 다른지 잰다
+        std::vector<double> a = render(aim, 16, 1), b = render(aim, 16, 2);
+        double mean = 0, squares = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            mean += (a[i] + b[i]) / 2;
+            squares += (a[i] - b[i]) * (a[i] - b[i]) / 2;
+        }
+        std::println("{}: 평균 밝기 {:.3f}, 픽셀의 흔들림 {:.4f}",
+                     aim ? "전등을 겨눔" : "우연에 맡김", mean / double(a.size()),
+                     std::sqrt(squares / double(a.size())));
+    }
+    std::vector<double> image = render(true, 16, 1);
+    for (int j = 0; j < 20; ++j) {
+        std::string row;
+        for (int i = 0; i < 60; ++i) {
+            double pixel = image[std::size_t(j * 60 + i)];
+            double shade = std::sqrt(pixel / (1 + pixel));
+            row += ".,:-=+*#%@"[std::min(9, int(shade * 10))];
+        }
+        std::println("{}", row);
+    }
+}
+```
+
+```text
+우연에 맡김: 평균 밝기 0.298, 픽셀의 흔들림 0.1813
+전등을 겨눔: 평균 밝기 0.300, 픽셀의 흔들림 0.0287
+............................................................
+............................................................
+............................................................
+............................................................
+.................,=+++**=-..................................
+...............:==+++******-................................
+..............:--=++++******:,,,,,.,,,,.,,..,,..............
+,,,,:::,:,:,:::--==++++*+***+::::-:::::-==-=--::::::::::::::
+::--:---------:=======+++*+*=========-=-===+++==============
+------=--======-=====+=++++=+=++++++=-:-=======+++++++++++++
+===-===---=--=-:-:=-=====++++++++++++::----====++++++*+*****
+======-==-:--:::-::--====++++*+++++===:::---==+*************
+==+===++++++=+++=+++++++++++++++++=-===-:-=:+++*************
+++=+++++++++++++++++++++++++++++++**++***+******************
++++++++++++++++++++++++++*+**+++***+************************
++++++++++++++++++++++++++++++++*****+***+*******************
++++++++++++++++++++++++++++*+****+**************************
++++++++++++++++++++++++++++++**++***+***********************
++++++++++++++++++++++++++*+**++++*+*+**++******+************
++++++++++++++++++++++++*+++++++*******+*********************
+```
+
+- **하는 일**: `direct`가 닿은 자리에서 전등 쪽으로 방향을 하나 뽑아 쏩니다. 그 광선이 다른 것에 가리지 않고 전등에 닿으면, 전등의 빛에 반사의 세기와 cos을 곱하고 밀도로 나눠 더합니다
+- **전등을 뽑는 법**: 그 자리에서 보면 공 모양의 전등은 원뿔 하나를 차지합니다. 그 원뿔 안의 방향을 고르게 뽑습니다. 밀도는 원뿔이 차지하는 각의 역수입니다
+- **두 번 세지 않기**: 전등을 겨누는 판에서는 되튄 광선이 우연히 전등에 닿아도 그 빛을 더하지 않습니다. 이미 센 빛입니다. 눈에서 바로 보이는 전등만 더합니다
+- **같은 답**: 평균 밝기가 0.298과 0.300으로 같습니다
+- **적은 잡음**: 픽셀의 흔들림이 0.1813에서 0.0287로 여섯 배 넘게 줄었습니다. 표본을 늘려서 이만큼 줄이려면 40배를 쏘아야 합니다
+- **그림**: 픽셀마다 16번만 쏘았는데 앞 쪽의 256번짜리보다 고릅니다([「경로 추적」](#/read/cpp-raytracer/lt-path))
+- **값**: 닿은 자리마다 광선을 하나씩 더 쏩니다. 광선의 수가 두 배 가까이 됩니다
+
+## 실제 렌더러에서는
+
+- **단순한 판의 방법**: 물리 기반 렌더링 책의 단순한 경로 추적기는 닿은 자리마다 전등 하나를 고르게 고르고, 그 위의 점을 뽑고, 가려지지 않았는지 그림자 광선으로 확인합니다. 아무 방향으로만 걷는 판보다 평균 제곱 오차가 101배 줄고 시간은 7.8배 걸렸다고 적습니다
+- **두 번 세지 않는 조건**: 그 판은 전등을 겨눌 때, 되튄 광선이 닿은 전등의 빛을 마지막 되튐이 거울 반사였을 때만 더합니다. 거울 반사는 전등을 겨누는 길로 잡을 수 없기 때문입니다
+- **공 전등 뽑기**: 그 책도 공 밖의 점에서는 공이 차지하는 원뿔 안을 뽑습니다
+- **전등의 뽑기 함수**: 그 책의 면 전등은 빛을 받는 점을 넘겨받아 도형 위의 점을 뽑고, 그 점의 밀도를 방향에 대한 밀도로 돌려받습니다. 뽑힌 쪽으로 내는 빛이 0이면 그림자 광선을 쏘지 않습니다
+- **그림자 광선의 끝**: 그 책은 그림자 광선이 전등의 표면에 닿기 바로 앞에서 멈추게 합니다
+- **전등이 많을 때**: 모든 전등으로 쏘는 대신 하나나 몇을 골라 쏘고 고른 확률로 나눕니다([「중요도 샘플링」](#/read/cpp-raytracer/smp-importance))
+
+## 정할 것
+
+- **작은 전등과 매끈한 면**: 반사가 좁은 면에서는 전등 쪽으로 뽑은 방향의 반사의 세기가 거의 0입니다. 이때는 반사를 따라 뽑는 쪽이 낫습니다. 둘을 함께 씁니다([「다중 중요도 샘플링」](#/read/cpp-raytracer/smp-mis))
+- **거울과 유리**: 방향이 하나뿐인 면에서는 전등을 겨눌 수 없습니다. 그런 면에서 되튄 뒤에 닿은 전등의 빛은 더합니다([「거울과 유리」](#/read/cpp-raytracer/mat-specular))
+- **전등의 꼴**: 공은 원뿔로 뽑지만 네모난 전등과 하늘은 뽑는 법이 다릅니다([「면 광원」](#/read/cpp-raytracer/light-area))
+- **넓이 없는 전등**: 점 전등은 이 길로만 셀 수 있습니다([「빛의 양을 재는 단위」](#/read/cpp-raytracer/lt-radiometry))
+- **가림만 묻는 교차**: 그림자 광선은 가장 가까운 것을 찾을 필요가 없습니다. 첫 교차에서 멈추는 함수를 따로 둡니다([「순회와 메모리 배치」](#/read/cpp-raytracer/acc-traverse))
+
+<Note>
+두 방법의 평균 밝기가 같아야 합니다. 겨누는 판이 더 밝으면 전등의 빛을 두 번 센 것이고, 더 어두우면 눈에서 바로 보이는 전등이나 거울 뒤의 전등을 빠뜨린 것입니다. 전등과 바닥 사이를 큰 물체로 가리면 직접 온 빛이 0이어야 합니다. 씨앗만 바꿔 두 번 그린 그림의 차이로 잡음을 재 두면 고칠 때마다 견줄 수 있습니다.
+</Note>
+
+## 정리
+
+- 닿은 자리마다 전등 쪽으로 광선을 하나 더 쏘아 전등의 빛을 바로 센다
+- 되튄 광선이 우연히 닿은 전등의 빛은 더하지 않는다. 같은 빛을 두 번 세지 않기 위해서다
+- 평균은 같고 잡음이 크게 준다. 전등이 작을수록 효과가 크다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: A Simple Path Tracer(전등 겨누기, 두 번 세지 않는 조건, 효과)](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/A_Simple_Path_Tracer.html)
+- [Physically Based Rendering 4판: Area Lights(전등의 뽑기 함수)](https://pbr-book.org/4ed/Light_Sources/Area_Lights.html)
+- [Physically Based Rendering 4판: Spheres(공이 차지하는 원뿔 뽑기)](https://pbr-book.org/4ed/Shapes/Spheres.html)
+- [Physically Based Rendering 4판: Managing Rounding Error(그림자 광선의 끝)](https://pbr-book.org/4ed/Shapes/Managing_Rounding_Error.html)

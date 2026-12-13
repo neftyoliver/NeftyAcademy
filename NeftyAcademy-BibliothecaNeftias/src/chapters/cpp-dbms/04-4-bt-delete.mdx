@@ -1,0 +1,219 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'B+트리 삭제: 모자란 노드가 형제에게 빌리거나 형제와 합치기, 위로 번지는 합침, 실제 DBMS가 줄이는 것';
+export const terms = ['MERGE_THRESHOLD'];
+
+지우기는 넣기의 거울입니다. 잎에서 키를 지우고, 그 잎의 키가 정해 둔 최소보다 적어지면 손을 씁니다. 옆 형제가 넉넉하면 하나를 빌려 오고, 그렇지 않으면 형제와 합칩니다. 합치면 부모의 키가 하나 줄므로 부모가 모자라질 수 있고, 그것이 뿌리까지 가면 나무가 한 층 낮아집니다.
+
+```cpp
+// B+트리 삭제: 잎에서 지우고, 모자라면 형제에게 빌리거나 형제와 합친다.
+// 합치면 부모의 키가 하나 줄어서, 모자람이 위로 번질 수 있다.
+#include <algorithm>
+#include <print>
+#include <random>
+#include <vector>
+
+constexpr std::size_t kMin = 2;                  // 뿌리가 아닌 노드의 최소 키 수
+
+struct Node {
+    bool leaf = true;
+    std::vector<int> keys, kids;
+    int next = -1;
+};
+
+struct Tree {
+    std::vector<Node> nodes;
+    int root = 0, height = 1, borrows = 0, merges = 0;
+
+    // 잎들을 받아, 부모 하나에 per개씩 묶어 위로 쌓는다
+    Tree(const std::vector<std::vector<int>>& leaves, std::size_t per) {
+        std::vector<int> level, firsts;
+        for (const auto& keys : leaves) {
+            nodes.push_back({true, keys, {}, int(nodes.size() + 1)});
+            level.push_back(int(nodes.size() - 1));
+            firsts.push_back(keys.front());
+        }
+        nodes.back().next = -1;
+        for (; level.size() > 1; ++height) {
+            std::vector<int> up, up_firsts;
+            for (std::size_t i = 0; i < level.size(); i += per) {
+                nodes.push_back({false, {}, {}, -1});
+                for (std::size_t j = i; j < i + per && j < level.size(); ++j) {
+                    nodes.back().kids.push_back(level[j]);
+                    if (j > i) nodes.back().keys.push_back(firsts[j]);
+                }
+                up.push_back(int(nodes.size() - 1));
+                up_firsts.push_back(firsts[i]);
+            }
+            level = up;
+            firsts = up_firsts;
+        }
+        root = level[0];
+    }
+
+    void fix(Node& parent, std::size_t at) {     // at번째 자식이 모자란가
+        auto kid = [&](std::size_t i) -> Node& { return nodes[parent.kids[i]]; };
+        Node& node = kid(at);
+        if (node.keys.size() >= kMin) return;
+        bool has_left = at > 0, has_right = at + 1 < parent.kids.size();
+        if (has_left && kid(at - 1).keys.size() > kMin) {    // 왼쪽에서 빌린다
+            Node& left = kid(at - 1);
+            int& sep = parent.keys[at - 1];
+            if (node.leaf) {
+                node.keys.insert(node.keys.begin(), left.keys.back());
+                sep = node.keys.front();
+            } else {                             // 부모의 키를 거쳐서 돈다
+                node.keys.insert(node.keys.begin(), sep);
+                sep = left.keys.back();
+                node.kids.insert(node.kids.begin(), left.kids.back());
+                left.kids.pop_back();
+            }
+            left.keys.pop_back();
+            ++borrows;
+        } else if (has_right && kid(at + 1).keys.size() > kMin) {
+            Node& right = kid(at + 1);           // 오른쪽에서 빌린다
+            int& sep = parent.keys[at];
+            if (node.leaf) {
+                node.keys.push_back(right.keys.front());
+                sep = right.keys[1];
+            } else {
+                node.keys.push_back(sep);
+                sep = right.keys.front();
+                node.kids.push_back(right.kids.front());
+                right.kids.erase(right.kids.begin());
+            }
+            right.keys.erase(right.keys.begin());
+            ++borrows;
+        } else {                                 // 빌릴 데가 없다: 합친다
+            std::size_t l = has_left ? at - 1 : at;
+            Node& a = kid(l);
+            Node& b = kid(l + 1);
+            if (!a.leaf) a.keys.push_back(parent.keys[l]);   // 가르던 키가 내려온다
+            a.keys.insert(a.keys.end(), b.keys.begin(), b.keys.end());
+            a.kids.insert(a.kids.end(), b.kids.begin(), b.kids.end());
+            if (a.leaf) a.next = b.next;
+            parent.keys.erase(parent.keys.begin() + long(l));
+            parent.kids.erase(parent.kids.begin() + long(l) + 1);
+            ++merges;
+        }
+    }
+    void erase(int n, int key) {
+        Node& node = nodes[n];
+        if (node.leaf) {
+            std::erase(node.keys, key);
+            return;
+        }
+        auto at = std::ranges::upper_bound(node.keys, key) - node.keys.begin();
+        erase(node.kids[at], key);
+        fix(node, std::size_t(at));
+    }
+    void erase(int key) {
+        erase(root, key);
+        if (!nodes[root].leaf && nodes[root].keys.empty()) {
+            root = nodes[root].kids[0];          // 뿌리가 비면 한 층이 준다
+            --height;
+        }
+    }
+    void print(const char* what) const {
+        std::print("{:<8}", what);
+        for (std::vector<int> level{root}; !level.empty();) {
+            std::vector<int> below;
+            for (int n : level) {
+                std::print(" [");
+                for (std::size_t i = 0; i < nodes[n].keys.size(); ++i)
+                    std::print("{}{}", i ? " " : "", nodes[n].keys[i]);
+                std::print("]");
+                for (int kid : nodes[n].kids) below.push_back(kid);
+            }
+            if (!below.empty()) std::print("  /");
+            level = below;
+        }
+        std::println("");
+    }
+    bool matches(const std::vector<int>& expected) const {   // 잎을 따라가 견준다
+        int n = root;
+        while (!nodes[n].leaf) n = nodes[n].kids[0];
+        std::vector<int> all;
+        for (; n != -1; n = nodes[n].next) {
+            if (n != root && nodes[n].keys.size() < kMin) return false;
+            all.insert(all.end(), nodes[n].keys.begin(), nodes[n].keys.end());
+        }
+        return all == expected;
+    }
+};
+
+int main() {
+    Tree t({{1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}, {11, 12, 13}}, 3);
+    t.print("처음");
+    t.erase(13);
+    t.print("13");
+    t.erase(12);
+    t.print("12");
+    t.erase(8);
+    t.print("8");
+    t.erase(1);
+    t.print("1");
+
+    std::vector<std::vector<int>> leaves;
+    for (int k = 0; k < 3072; k += 3) leaves.push_back({k, k + 1, k + 2});
+    Tree big(leaves, 4);
+    int before = big.height;
+    std::vector<int> keys(3072);
+    for (int i = 0; i < 3072; ++i) keys[std::size_t(i)] = i;
+    std::mt19937 rng(7);
+    for (std::size_t i = keys.size() - 1; i > 0; --i)
+        std::swap(keys[i], keys[rng() % (i + 1)]);
+    for (std::size_t i = 0; i < 3000; ++i) big.erase(keys[i]);
+    std::vector<int> rest(keys.begin() + 3000, keys.end());
+    std::ranges::sort(rest);
+    std::println("3072개에서 3000개를 지움: 남은 것이 맞는가 {}, 높이 {} -> {}",
+                 big.matches(rest) ? "예" : "아니오", before, big.height);
+    std::println("빌린 횟수 {}, 합친 횟수 {}", big.borrows, big.merges);
+}
+```
+
+```text
+처음     [7]  / [3 5] [9 11]  / [1 2] [3 4] [5 6] [7 8] [9 10] [11 12 13]
+13       [7]  / [3 5] [9 11]  / [1 2] [3 4] [5 6] [7 8] [9 10] [11 12]
+12       [3 5 7 9]  / [1 2] [3 4] [5 6] [7 8] [9 10 11]
+8        [3 5 7 10]  / [1 2] [3 4] [5 6] [7 9] [10 11]
+1        [5 7 10]  / [2 3 4] [5 6] [7 9] [10 11]
+3072개에서 3000개를 지움: 남은 것이 맞는가 예, 높이 6 -> 4
+빌린 횟수 950, 합친 횟수 1319
+```
+
+- **모자라지 않으면 지우고 끝이다**: 13을 지워도 그 잎에 둘이 남았습니다
+- **빌릴 데가 없으면 합친다**: 12를 지우자 `[11]`이 홀로 남았고, 왼쪽 형제 `[9 10]`은 줄 것이 없어 둘을 합쳤습니다
+- **합침이 위로 번진다**: 그 부모의 키가 하나로 줄어 부모도 모자라졌습니다. 부모끼리 합치면서 둘을 가르던 7이 뿌리에서 내려왔고, 빈 뿌리가 사라져 높이가 3에서 2가 됐습니다
+- **형제가 넉넉하면 빌린다**: 8을 지웠을 때는 오른쪽 형제 `[9 10 11]`에서 9를 가져오고, 부모의 가르는 키를 10으로 고쳤습니다
+- **안쪽 노드에서 빌릴 때는 부모를 거친다**: 부모의 가르는 키가 내려오고 형제의 끝 키가 부모로 올라갑니다. 자식 하나도 함께 옮깁니다
+- **많이 지우면 낮아진다**: 3072개 가운데 3000개를 지우는 동안 950번 빌리고 1319번 합쳤고, 높이가 6에서 4가 됐습니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL은 합치지 않는다**: 소스의 설명은 페이지를 항목이 하나도 없을 때만 지운다고 적습니다. 반쯤 찬 페이지끼리 합치지 않습니다. 층의 가장 오른쪽 페이지는 지우지 않습니다
+- **지운 페이지를 바로 쓰지 않는다**: 지운 페이지는 그것을 아직 가리킬 수 있는 훑기가 모두 사라진 뒤에야 다시 쓰입니다
+- **InnoDB의 문턱**: 페이지의 채움이 `MERGE_THRESHOLD` 아래로 떨어지면 나무를 줄여 그 페이지를 비우려 합니다. 따로 정하지 않으면 50%입니다
+- **교과서와 다른 까닭**: 위 예제의 "반 이상" 규칙은 가장 나쁜 경우를 묶어 줍니다. 실제로는 지운 자리에 곧 다시 넣는 일이 많아서, 합쳤다가 다시 나누는 값을 피하는 쪽을 고르기도 합니다
+
+## 정할 것
+
+- **합칠 것인가 둘 것인가**: 지우기가 드물거나 곧 다시 채워질 것이면, 빈 페이지만 치우는 쪽이 단순하고 동시성에도 좋습니다
+- **지운 페이지의 뒷일**: 빈 칸 목록에 돌려주되, 그 페이지에 서 있는 훑기가 없을 때 합니다([「가변 길이와 넘침」](#/read/cpp-dbms/stor-overflow), [「범위 스캔」](#/read/cpp-dbms/bt-scan))
+- **바로 지우지 않는 삭제**: 다른 트랜잭션이 아직 봐야 하는 행은 표시만 해 두고 나중에 치웁니다([「MVCC」](#/read/cpp-dbms/txn-mvcc))
+- **여러 페이지를 함께 고친다**: 합침은 형제 둘과 부모를 고칩니다. 한 덩어리로 되살아나야 합니다([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal))
+
+<Note>
+삭제는 경우가 많아서 무작위 시험이 꼭 필요합니다. 넣기와 지우기를 섞어 수만 번 하면서 `std::set`과 견주고, 걸음마다 나무의 불변식을 검사합니다. 위 예제의 마지막 줄이 그 작은 꼴입니다. 노드의 최소 키 수를 2로 두면 빌리기와 합치기가 자주 일어납니다.
+</Note>
+
+## 정리
+
+- 지워서 모자라진 노드는 넉넉한 형제에게 빌리고, 빌릴 데가 없으면 형제와 합친다
+- 합치면 부모의 키가 줄어 모자람이 위로 번진다. 뿌리가 비면 높이가 준다
+- 실제 DBMS는 합침을 미루거나 하지 않기도 한다. 다시 나누는 값과 동시성을 보고 고른다
+
+## 참고 문서
+
+- [PostgreSQL 소스: src/backend/access/nbtree/README(페이지 지우기)](https://github.com/postgres/postgres/blob/master/src/backend/access/nbtree/README)
+- [MySQL 문서: The Physical Structure of an InnoDB Index(MERGE_THRESHOLD)](https://dev.mysql.com/doc/refman/8.4/en/innodb-physical-structure.html)

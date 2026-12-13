@@ -1,0 +1,122 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '두 번 와도 한 번만 하기: 요청에 붙이는 열쇠, 같은 열쇠의 다른 요청, 겹쳐 온 요청, 실패의 처리';
+export const terms = [];
+
+클라이언트가 결제 요청을 보냈는데 응답이 오지 않습니다. 요청이 가다가 사라졌는지, 서버가 결제를 하고 답이 오다가 사라졌는지 클라이언트는 알 수 없습니다. 다시 보내지 않으면 결제가 안 됐을 수 있고, 다시 보내면 두 번 결제될 수 있습니다. 이 물음에 클라이언트 혼자서는 답이 없습니다. 서버가 "같은 요청을 다시 받으면 한 번만 한다"를 약속해야 합니다. 그 약속의 재료가 요청마다 붙이는 열쇠입니다.
+
+```cpp
+// 멱등 열쇠: 클라이언트가 요청마다 열쇠를 붙이고, 서버는 열쇠마다 한 일을 기억한다.
+#include <map>
+#include <print>
+#include <string>
+
+struct Response { int status; std::string body; };
+
+class Payments {
+    struct Entry { std::string request; bool done = false; Response response{}; };
+    std::map<std::string, Entry> seen_;          // 열쇠 -> 받은 요청과 그 결과
+    int charged_ = 0;
+    bool db_down_ = false;
+
+public:
+    void set_db_down(bool down) { db_down_ = down; }
+    int charged() const { return charged_; }
+
+    // begin과 finish 사이가 실제 일이다. 둘로 가른 것은 겹쳐 온 요청을 보이려는 것
+    Response begin(const std::string& key, const std::string& request) {
+        auto [it, fresh] = seen_.try_emplace(key, Entry{request});
+        if (fresh) return {0, ""};               // 처음 본 열쇠: 일을 시작한다
+        if (it->second.request != request)
+            return {422, "같은 열쇠에 다른 요청"};
+        if (!it->second.done) return {409, "같은 요청을 처리하는 중"};
+        return it->second.response;              // 이미 한 일: 그때의 답을 준다
+    }
+    Response finish(const std::string& key, int amount) {
+        if (db_down_) {
+            seen_.erase(key);                    // 한 일이 없다: 다시 해도 된다
+            return {503, "잠시 뒤에 다시"};
+        }
+        charged_ += amount;
+        Entry& e = seen_[key];
+        e.done = true;
+        e.response = {201, "결제 " + std::to_string(amount) + "원"};
+        return e.response;
+    }
+    Response pay(const std::string& key, int amount) {
+        Response r = begin(key, std::to_string(amount));
+        return r.status ? r : finish(key, amount);
+    }
+};
+
+void show(const char* what, const Response& r) {
+    std::println("{} -> {} {}", what, r.status, r.body);
+}
+
+int main() {
+    Payments p;
+    show("열쇠 A, 5000원", p.pay("A", 5000));
+    show("열쇠 A, 5000원 (응답을 못 받아 다시)", p.pay("A", 5000));
+    show("열쇠 A, 9000원 (열쇠를 잘못 다시 씀)", p.pay("A", 9000));
+
+    p.begin("B", "3000");                        // 첫 요청이 아직 도는 중에
+    show("열쇠 B, 3000원 (겹쳐 온 같은 요청)", p.pay("B", 3000));
+    show("열쇠 B의 첫 요청이 끝남", p.finish("B", 3000));
+
+    p.set_db_down(true);
+    show("열쇠 C, 1000원 (DB가 죽어 있음)", p.pay("C", 1000));
+    p.set_db_down(false);
+    show("열쇠 C, 1000원 (다시)", p.pay("C", 1000));
+    std::println("실제로 결제된 금액: {}원", p.charged());
+}
+```
+
+```text
+열쇠 A, 5000원 -> 201 결제 5000원
+열쇠 A, 5000원 (응답을 못 받아 다시) -> 201 결제 5000원
+열쇠 A, 9000원 (열쇠를 잘못 다시 씀) -> 422 같은 열쇠에 다른 요청
+열쇠 B, 3000원 (겹쳐 온 같은 요청) -> 409 같은 요청을 처리하는 중
+열쇠 B의 첫 요청이 끝남 -> 201 결제 3000원
+열쇠 C, 1000원 (DB가 죽어 있음) -> 503 잠시 뒤에 다시
+열쇠 C, 1000원 (다시) -> 201 결제 1000원
+실제로 결제된 금액: 9000원
+```
+
+- **같은 열쇠가 다시 오면 그때의 답을 준다**: 열쇠 A의 두 번째 요청은 처음과 같은 201을 받았습니다. 결제는 한 번만 됐습니다. 클라이언트는 처음 보낸 것이 성공했는지 몰라도 됩니다
+- **같은 열쇠에 다른 요청은 거절한다**: 열쇠 A에 금액이 다른 요청이 오자 422입니다. 열쇠를 잘못 다시 쓴 클라이언트의 버그를 조용히 넘기면, 5000원을 낸 줄 아는 요청에 9000원짜리 답이 가거나 그 반대가 됩니다
+- **겹쳐 온 요청은 기다리게 한다**: 열쇠 B의 첫 요청이 아직 도는 동안 같은 요청이 또 왔습니다. 409로 돌려보냈습니다. 둘을 함께 돌리면 둘 다 "아직 한 적 없음"을 보고 둘 다 결제합니다
+- **한 일이 없으면 열쇠를 지운다**: 데이터베이스가 죽어 열쇠 C의 요청은 아무것도 하지 못했습니다. 열쇠를 지웠으므로 다시 온 요청이 실제로 실행됐습니다. 지우지 않으면 다시 보낼 때마다 "실패했다"는 지난 답만 받습니다
+- **요청은 일곱 번, 결제는 세 번**: 결제된 금액은 5000원, 3000원, 1000원을 더한 9000원입니다
+
+## 문서가 말하는 것
+
+- **열쇠를 만드는 쪽**: Stripe의 문서에서 열쇠는 클라이언트가 만듭니다. 부딪치지 않을 만큼 무작위인 글을 쓰고, 길이는 255자까지입니다. 메일 주소 같은 민감한 값을 열쇠로 쓰지 말라고 합니다
+- **저장하는 것**: 그쪽의 첫 판 API는 그 열쇠의 첫 요청이 낸 상태 코드와 본문을 저장하고, 같은 열쇠의 재시도에 그것을 돌려줍니다. 500으로 끝난 것도 그렇게 합니다. 이 예제와 다른 선택입니다
+- **인자를 견준다**: 들어온 인자를 처음 요청의 것과 견줘, 다르면 잘못 쓴 것으로 보고 오류를 냅니다
+- **저장하지 않는 것**: 인자의 검증에서 떨어졌거나 함께 도는 다른 요청과 부딪친 경우에는 결과를 저장하지 않습니다. 처리가 시작된 적이 없으므로 다시 보내도 됩니다
+- **기억하는 기간**: 열쇠는 적어도 24시간이 지난 뒤에 지워지고, 그 뒤에 같은 열쇠가 오면 새 요청으로 봅니다
+- **붙이는 메서드**: POST에 붙입니다. GET과 DELETE는 본래 두 번 해도 같으므로 붙여도 뜻이 없다고 적습니다([「REST」](#/read/cpp-service-server/api-rest))
+
+## 정할 것
+
+- **열쇠와 결과를 한 트랜잭션에**: 결제의 기록과 열쇠의 기록을 함께 커밋합니다. 따로 쓰면 그 사이에 서버가 죽었을 때 결제는 됐는데 열쇠는 없는 상태가 남습니다([「RAII 트랜잭션」](#/read/cpp-database/tx-raii), [「트랜잭션과 아이템 복사 막기」](#/read/cpp-game-server/pers-dupe))
+- **밖을 부르는 일**: 카드사를 부른 뒤에 죽으면 우리 쪽 기록만으로는 알 수 없습니다. 밖을 부를 때도 같은 열쇠를 넘기고, 단계마다 어디까지 했는지를 적습니다([「일관성」](#/read/cpp-service-server/sarch-consistency))
+- **실패를 저장할 것인가**: 다시 하면 될 실패는 지우고, 다시 해도 같을 실패는 저장합니다. 잔액이 모자라다는 답은 저장해도 됩니다
+- **열쇠의 범위**: 열쇠는 사용자마다, 끝점마다 따로 봅니다. 남이 쓴 열쇠와 우연히 같아도 부딪치지 않아야 합니다
+- **기억하는 기간**: 클라이언트가 다시 시도하는 가장 긴 기간보다 길게 둡니다. 큐에 며칠 묵었다가 오는 요청이 있다면 그만큼입니다([「메시지 큐」](#/read/cpp-service-server/sdata-queue))
+- **이미 있는 번호를 쓴다**: 주문 번호처럼 일마다 본래 하나뿐인 값이 있으면 그것이 열쇠입니다. 데이터베이스의 유일 제약이 중복을 막습니다([「테이블과 키」](#/read/cpp-database/db-tables))
+- **결제의 다른 쪽**: 스토어가 내준 영수증을 한 번만 쓰게 하는 일도 같은 꼴입니다([「결제」](#/read/cpp-game-server/svc-payment))
+
+<Note>
+시험은 응답을 잃어버리는 쪽으로 합니다. 서버가 일을 마친 뒤 응답을 보내기 직전에 연결을 끊고, 클라이언트가 같은 열쇠로 다시 보내게 합니다. 일이 한 번만 됐는지는 응답이 아니라 장부로 확인합니다. 같은 열쇠의 요청 둘을 같은 순간에 보내는 시험도 둡니다. 하나만 실행되고 다른 하나는 기다리거나 거절돼야 합니다.
+</Note>
+
+## 정리
+
+- 응답을 못 받은 클라이언트는 다시 보낸다. 서버는 요청에 붙은 열쇠로 이미 한 일을 알아보고 그때의 답을 다시 준다
+- 같은 열쇠에 다른 내용이 오면 거절하고, 같은 요청이 겹쳐 오면 하나만 돌린다
+- 열쇠의 기록은 일의 결과와 같은 트랜잭션에 쓴다. 한 일이 없는 실패는 열쇠를 지워 다시 할 수 있게 한다
+
+## 참고 문서
+
+- [Stripe API: Idempotent requests(열쇠를 만드는 법, 저장하는 것과 하지 않는 것, 기억하는 기간)](https://docs.stripe.com/api/idempotent_requests)

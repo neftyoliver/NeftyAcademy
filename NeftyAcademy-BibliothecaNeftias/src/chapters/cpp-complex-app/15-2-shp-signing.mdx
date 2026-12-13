@@ -1,0 +1,176 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '받은 파일이 만든 이의 것인지 확인하기: 발급자의 사슬, 내용의 지문, 인증서 기간과 시각 도장, 취소';
+export const terms = ['notarytool'];
+
+내려받은 실행 파일을 앞에 두고 운영체제와 사용자가 알고 싶은 것은 둘입니다. 누가 만들었는가, 그리고 만든 뒤에 바뀌지 않았는가. 코드 서명이 이 둘에 답합니다. 서명 자체는 운영체제의 도구가 하므로([「업데이트에 서명하기」](#/read/sbc-security/upd-signing)), 여기서는 확인하는 쪽이 무엇을 어떤 차례로 보는지를 따라갑니다. 열쇠는 눈으로 볼 수 있게 장난감 크기로 줄였습니다. 실제 열쇠는 이보다 훨씬 길고, 이 크기의 열쇠는 금방 풀립니다.
+
+```cpp
+// 서명 확인의 차례. 열쇠가 장난감 크기라 안전하지 않다: 보는 차례만 본다
+#include <cstdint>
+#include <format>
+#include <map>
+#include <print>
+#include <set>
+#include <string>
+
+using u64 = std::uint64_t;
+u64 power(u64 base, u64 exp, u64 mod) {                 // 거듭제곱의 나머지
+    u64 out = 1;
+    for (base %= mod; exp; exp >>= 1, base = base * base % mod)
+        if (exp & 1) out = out * base % mod;
+    return out;
+}
+u64 digest(const std::string& text, u64 mod) {          // 내용의 지문
+    u64 h = 14695981039346656037u;
+    for (unsigned char c : text) h = (h ^ c) * 1099511628211u;
+    return h % mod;
+}
+struct Key { u64 n, e, d; };                            // d는 서명하는 쪽만 가진다
+u64 sign(const std::string& text, const Key& k) {
+    return power(digest(text, k.n), k.d, k.n);
+}
+bool matches(const std::string& text, u64 sig, u64 n, u64 e) {
+    return power(sig, e, n) == digest(text, n);         // 공개된 n, e만 쓴다
+}
+
+struct Cert {                                           // "이 열쇠는 이 사람 것"
+    std::string name, issuer;
+    u64 n, e;
+    int from, until;                                    // 날짜는 20260415 꼴
+    u64 sig = 0;                                        // 발급자의 서명
+    std::string body() const {
+        return std::format("{}|{}|{}|{}|{}", name, n, e, from, until);
+    }
+};
+struct Signed {
+    std::string content;
+    Cert cert;
+    u64 sig;
+    int stamped = 0;                                    // 시각 도장. 0이면 없음
+    u64 stamp_sig = 0;
+    std::string stamp() const { return std::format("{}|{}", sig, stamped); }
+};
+struct Trust {
+    std::map<std::string, Key> roots;                   // 믿는 발급자. n, e만 쓴다
+    Key clock;                                          // 믿는 시각 도장 기관
+    std::set<std::string> revoked;
+};
+
+std::string check(const Signed& s, const Trust& t, int today) {
+    auto root = t.roots.find(s.cert.issuer);
+    if (root == t.roots.end()) return "거절: 모르는 발급자";
+    if (!matches(s.cert.body(), s.cert.sig, root->second.n, root->second.e))
+        return "거절: 인증서가 발급자의 서명과 맞지 않음";
+    if (!matches(s.content, s.sig, s.cert.n, s.cert.e))
+        return "거절: 내용이 서명한 것과 다름";
+    if (t.revoked.contains(s.cert.name)) return "거절: 취소된 인증서";
+    int when = today;                                   // 언제 서명한 것으로 볼까
+    if (s.stamped) {
+        if (!matches(s.stamp(), s.stamp_sig, t.clock.n, t.clock.e))
+            return "거절: 시각 도장이 맞지 않음";
+        when = s.stamped;
+    }
+    if (when < s.cert.from || when > s.cert.until)
+        return s.stamped ? "거절: 인증서 기간 밖에서 서명함"
+                         : "거절: 인증서 기간이 지났고 시각 도장이 없음";
+    return "믿음";
+}
+
+int main() {
+    Key app_root{2435480953, 65537, 17242433};
+    Key plugin_root{1955128117, 65537, 510260673};
+    Key clock{2370579319, 65537, 2313694009};
+    Key maker{2259010051, 65537, 1129612481};
+    Key lens_key{2910526741, 65537, 1661065937};
+    Key stranger{2548552913, 65537, 1495310489};
+    Trust trust{{{"App Root", app_root}, {"Plugin Root", plugin_root}}, clock, {}};
+    int today = 20270301;
+
+    auto issue = [](Cert c, const Key& by) {
+        c.sig = sign(c.body(), by);
+        return c;
+    };
+    auto pack = [&](std::string content, const Cert& c, const Key& k, int stamped) {
+        Signed s{content, c, sign(content, k), stamped, 0};
+        if (stamped) s.stamp_sig = sign(s.stamp(), clock);
+        return s;
+    };
+    auto show = [&](const char* what, const Signed& s) {
+        std::println("{} {}", what, check(s, trust, today));
+    };
+    // 만든 회사의 인증서는 2026년 말까지였고, 오늘은 그 뒤다
+    Cert ours = issue({"Maker", "App Root", maker.n, maker.e, 20250101, 20261231},
+                      app_root);
+    Signed good = pack("app 3.1 실행 파일", ours, maker, 20260415);
+    show("도장 찍은 서명:    ", good);
+    show("도장 없는 서명:    ", pack("app 3.1 실행 파일", ours, maker, 0));
+    Signed patched = good;
+    patched.content += " + 덧붙인 코드";
+    show("서명 뒤에 고친 것: ", patched);
+    Signed backdated = pack("app 3.2 실행 파일", ours, maker, 0);
+    backdated.stamped = 20260415;                       // 날짜만 적어 넣었다
+    show("꾸며 낸 도장:      ", backdated);
+
+    Cert self{"Maker", "Maker", stranger.n, stranger.e, 20250101, 20291231};
+    show("스스로 발급:       ", pack("app", issue(self, stranger), stranger, 0));
+    Cert fake{"Maker", "App Root", stranger.n, stranger.e, 20250101, 20291231};
+    show("발급자 이름만 씀:  ", pack("app", issue(fake, stranger), stranger, 0));
+
+    Cert reviewed = issue({"Lens Studio", "Plugin Root", lens_key.n, lens_key.e,
+                           20260101, 20281231}, plugin_root);
+    Signed lens = pack("렌즈 보정 플러그인", reviewed, lens_key, 20260901);
+    show("검수받은 플러그인: ", lens);
+    trust.revoked.insert("Lens Studio");
+    show("취소된 뒤:         ", lens);
+}
+```
+
+```text
+도장 찍은 서명:     믿음
+도장 없는 서명:     거절: 인증서 기간이 지났고 시각 도장이 없음
+서명 뒤에 고친 것:  거절: 내용이 서명한 것과 다름
+꾸며 낸 도장:       거절: 시각 도장이 맞지 않음
+스스로 발급:        거절: 모르는 발급자
+발급자 이름만 씀:   거절: 인증서가 발급자의 서명과 맞지 않음
+검수받은 플러그인:  믿음
+취소된 뒤:          거절: 취소된 인증서
+```
+
+- **확인에는 공개된 것만 쓴다**: `matches`는 `n`과 `e`만 받습니다. 서명은 `d`를 가진 쪽만 만들 수 있습니다. 그래서 확인하는 코드는 누구에게나 나눠 줄 수 있고, 지켜야 하는 것은 `d` 하나입니다
+- **인증서는 발급자가 서명한 문장이다**: "이 열쇠는 이 이름의 것"에 발급자가 서명한 것이 인증서입니다. 스스로 발급한 것은 모양이 멀쩡해도 믿는 발급자가 아니어서 거절됐고, 발급자의 이름만 적어 넣은 것은 발급자의 열쇠로 확인되지 않아 거절됐습니다
+- **내용의 지문**: 서명한 뒤에 무엇을 덧붙이면 지문이 달라집니다. 한 글자만 달라도 같습니다
+- **기간이 지난 인증서와 시각 도장**: 인증서는 2026년 말까지였고 오늘은 2027년 3월입니다. 도장이 없으면 확인하는 쪽은 "지금 유효한가"만 물을 수 있어 거절합니다. 도장이 있으면 "서명한 날에 유효했는가"를 묻습니다. 도장은 제삼자의 서명이어서 날짜만 적어 넣은 것은 거절됐습니다
+- **취소**: 열쇠가 새면 발급자가 인증서를 취소합니다. 같은 플러그인이 취소 뒤에는 거절됐습니다
+- **플러그인은 따로 둔 뿌리로 받는다**: 프로그램이 검수한 개발자에게만 `Plugin Root`로 인증서를 내주었습니다. 같은 프로세스에 올리는 C++ 플러그인은 올린 뒤에는 가둘 수 없으므로, 올리기 전의 이 확인이 문입니다([「샌드박스」](#/read/cpp-complex-app/plg-sandbox))
+
+## 운영체제가 하는 일
+
+- **도장이 없으면 서명이 끝난다**: Windows의 Authenticode 문서는 시각 도장이 없으면 서명한 인증서의 기간이 끝날 때 서명이 무효가 되고, Windows가 그 파일을 서명이 없는 것으로 다룬다고 적습니다. 도장은 서명 값을 시각 도장 서버에 보내 받아 온 서명이고, 문서는 RFC 3161 방식을 권합니다
+- **공증**: macOS에서는 Developer ID로 서명한 소프트웨어를 Apple의 공증 서비스에 보냅니다. 문서는 이것이 앱 심사가 아니라, 악성 내용과 서명의 문제를 찾는 자동 검사라고 적습니다. 통과하면 표를 받아 꾸러미에 붙이고, 같은 표가 온라인에도 올라가 처음 실행할 때 확인됩니다
+- **공증의 조건**: 모든 실행 파일의 서명, 하드닝 런타임, 안전한 시각 도장이 있어야 합니다. 빌드 스크립트에서는 `notarytool`로 올리고 `stapler`로 표를 붙입니다
+- **새어 나간 열쇠**: 같은 문서는 공증이 그 열쇠로 배포된 것의 기록을 남기므로, 모르는 판이 돌면 그 표를 취소할 수 있다고 적습니다
+- **플러그인도 같다**: macOS 10.15부터 내려받은 플러그인은 공증된 것이어야 앱이 올리고, 아니면 사용자가 따로 허락해야 합니다. 플러그인은 호스트의 권한을 물려받으므로 호스트가 그 권한까지 선언합니다([「확장 지점」](#/read/cpp-complex-app/plg-points))
+
+## 정할 것
+
+- **열쇠를 어디에 두나**: 개발자의 노트북에 두지 않습니다. 하드웨어 장치나 서명 서비스에 두고 빌드 서버만 서명을 청하게 하며, 무엇에 서명했는지를 기록합니다([「키와 암호를 어디에 두나」](#/read/sbc-security/sec-where))
+- **무엇에 서명하나**: 실행 파일, 함께 가는 라이브러리, 설치 프로그램, 업데이트 꾸러미입니다. 하나라도 빠지면 그것이 바꿔치기할 자리가 됩니다
+- **서명한 뒤에는 바꾸지 않는다**: 프로그램이 자기 폴더에 설정이나 캐시를 쓰면 서명이 깨집니다. 프로그램의 자리와 사용자의 자리를 가르는 까닭이 하나 더 있는 셈입니다([「설치 프로그램」](#/read/cpp-complex-app/shp-installer))
+- **업데이트의 열쇠는 따로**: 운영체제에 보이는 서명과, 업데이터가 새 판을 확인하는 서명은 다른 열쇠로 합니다. 뒤의 것의 공개 열쇠는 프로그램 안에 들어 있으므로 바꾸는 길을 미리 마련합니다([「자동 업데이트」](#/read/cpp-complex-app/shp-update))
+- **서명이 말하지 않는 것**: 서명은 누가 만들었고 그 뒤에 바뀌지 않았다는 것만 말합니다. 버그가 없다는 것도 악의가 없다는 것도 말하지 않습니다. 플러그인의 검수는 서명과 별개의 일입니다
+
+<Note>
+서명은 배포할 꾸러미 그대로를 깨끗한 기계에서 내려받아 확인합니다. 빌드한 기계에서 복사한 파일로는 사용자가 볼 경고가 보이지 않습니다. 빌드의 마지막 단계에 운영체제의 서명 확인 명령을 두어 실패하면 빌드가 실패하게 하고, 인증서가 끝나는 날은 몇 달 앞서 알리게 해 둡니다. 도장을 빠뜨린 서명은 그날까지 멀쩡하다가 한꺼번에 깨집니다.
+</Note>
+
+## 정리
+
+- 서명의 확인은 믿는 발급자에서 인증서로, 인증서의 열쇠에서 내용의 지문으로 이어지는 사슬을 차례로 본다
+- 인증서에는 기간이 있다. 시각 도장이 있어야 기간이 지난 뒤에도 서명이 유효하고, 열쇠가 새면 취소로 막는다
+- 가둘 수 없는 플러그인은 올리기 전에 서명으로 거른다. 서명은 만든 이와 바뀌지 않았음만 말한다
+
+## 참고 문서
+
+- [Microsoft Learn: Time Stamping Authenticode Signatures(도장이 없을 때 생기는 일, 도장을 받아 오는 차례, RFC 3161 권장)](https://learn.microsoft.com/en-us/windows/win32/seccrypto/time-stamping-authenticode-signatures)
+- [Apple: Notarizing macOS software before distribution(공증이 하는 검사, 조건, 표와 붙이기, 표의 취소, 플러그인)](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)

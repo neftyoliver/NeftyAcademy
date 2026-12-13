@@ -1,0 +1,143 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '누구인지 확인하기: 로그인 서버가 끊는 표, 게임 서버의 도장 확인, 기한과 한 번만 쓰기';
+export const terms = ['EVP_Q_mac', 'BeginAuthSession'];
+
+게임 서버에 붙은 연결이 누구의 것인지는 연결만 봐서는 알 수 없습니다. 암호를 게임 서버가 직접 받아 확인하는 구조는 피합니다. 게임 서버는 수가 많고 자주 뜨고 지므로, 암호와 계정 DB를 거기까지 들고 가면 지킬 곳이 늘어납니다. 그래서 일을 나눕니다. 로그인 서버가 암호를 확인하고 짧게 쓰는 표를 끊어 주며, 게임 서버는 그 표가 진짜인지만 봅니다.
+
+```cpp pkg=openssl
+// 로그인 서버가 끊어 준 표를 게임 서버가 확인한다. 게임 서버는 암호를 보지 않는다
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+
+#include <charconv>
+#include <format>
+#include <print>
+#include <set>
+#include <string>
+#include <string_view>
+
+const std::string kSecret = "login-and-game-servers-share-this";  // 두 서버만 안다
+
+std::string mac(std::string_view text) {         // 열쇠가 있어야 만들 수 있는 도장
+    unsigned char out[32];
+    std::size_t size = 0;
+    EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, kSecret.data(),
+              kSecret.size(), reinterpret_cast<const unsigned char*>(text.data()),
+              text.size(), out, sizeof out, &size);
+    return std::string(reinterpret_cast<char*>(out), size);
+}
+// 로그인 서버: 암호를 확인한 뒤에 끊어 준다. 누구에게, 어느 서버로, 언제까지
+std::string issue(int user, int server, long expires, int serial) {
+    std::string body = std::format("{} {} {} {}", user, server, expires, serial);
+    return body + "|" + mac(body);
+}
+
+struct GameServer {
+    int id;
+    std::set<int> used;                          // 이미 쓴 표의 일련번호
+
+    std::string admit(std::string_view ticket, long now) {
+        auto bar = ticket.find('|');
+        if (bar == ticket.npos) return "거절: 표의 꼴이 아님";
+        std::string_view body = ticket.substr(0, bar);
+        std::string_view seal = ticket.substr(bar + 1);
+        std::string expect = mac(body);
+        if (seal.size() != expect.size() ||
+            CRYPTO_memcmp(seal.data(), expect.data(), expect.size()) != 0)
+            return "거절: 도장이 맞지 않음";
+        int field[4] = {};                       // 도장이 맞은 뒤에야 내용을 읽는다
+        const char* at = body.data();
+        for (int& f : field) at = std::from_chars(at, body.end(), f).ptr + 1;
+        if (field[1] != id) return "거절: 다른 서버로 끊은 표";
+        if (now > field[2]) return "거절: 기한이 지남";
+        if (!used.insert(field[3]).second) return "거절: 이미 쓴 표";
+        return std::format("입장: 사용자 {}", field[0]);
+    }
+};
+
+enum class State { fresh, playing };
+struct Connection {
+    State state = State::fresh;
+    std::string handle(GameServer& game, std::string_view message, long now) {
+        if (state == State::fresh) {             // 입장 전에는 표만 받는다
+            if (!message.starts_with("ENTER "))
+                return "끊음: 입장 전에 온 다른 메시지";
+            std::string result = game.admit(message.substr(6), now);
+            if (result.starts_with("입장")) state = State::playing;
+            return result;
+        }
+        return "처리: " + std::string(message);
+    }
+};
+
+int main() {
+    GameServer game{7, {}};
+    long now = 1000;
+    std::string good = issue(42, 7, now + 60, 1);
+    std::string forged = good;
+    forged[0] = '9';                             // 사용자 번호를 92로 고쳤다
+
+    auto attempt = [&](const char* what, const std::string& message) {
+        Connection c;
+        std::println("{} {}", what, c.handle(game, message, now));
+    };
+    attempt("표 없이 MOVE부터:   ", "MOVE 3 4");
+    attempt("고친 표:            ", "ENTER " + forged);
+    attempt("다른 서버의 표:     ", "ENTER " + issue(42, 8, now + 60, 2));
+    attempt("기한이 지난 표:     ", "ENTER " + issue(42, 7, now - 1, 3));
+    Connection player;
+    std::println("제대로 된 표:        {}",
+                 player.handle(game, "ENTER " + good, now));
+    std::println("입장한 뒤의 MOVE:    {}", player.handle(game, "MOVE 3 4", now));
+    attempt("같은 표를 또 냄:    ", "ENTER " + good);
+}
+```
+
+```text
+표 없이 MOVE부터:    끊음: 입장 전에 온 다른 메시지
+고친 표:             거절: 도장이 맞지 않음
+다른 서버의 표:      거절: 다른 서버로 끊은 표
+기한이 지난 표:      거절: 기한이 지남
+제대로 된 표:        입장: 사용자 42
+입장한 뒤의 MOVE:    처리: MOVE 3 4
+같은 표를 또 냄:     거절: 이미 쓴 표
+```
+
+- **표에는 도장이 찍혀 있다**: 표의 내용은 누구에게, 어느 서버로, 언제까지, 몇 번째 표인가입니다. 그 뒤에 두 서버만 아는 열쇠로 만든 도장이 붙습니다. 사용자 번호를 고친 표는 도장이 맞지 않아 거절됐습니다
+- **도장을 먼저 보고 내용을 읽는다**: 도장이 맞기 전의 내용은 누가 썼는지 모르는 바이트입니다. `admit`은 도장을 확인한 뒤에야 칸을 읽습니다. 도장은 걸린 시간으로 새지 않는 함수로 견줍니다
+- **어느 서버의 표인지**: 8번 서버로 끊은 표는 7번 서버에서 받지 않습니다. 이 칸이 없으면 한 서버에서 엿본 표를 다른 서버에 낼 수 있습니다
+- **기한과 한 번만 쓰기**: 기한이 지난 표와 이미 쓴 표는 거절됩니다. 표가 새어 나가더라도 쓸 수 있는 시간과 횟수가 좁습니다
+- **입장 전의 연결은 표만 낼 수 있다**: 표 없이 `MOVE`부터 보낸 연결은 끊었습니다. 누구인지 모르는 연결이 할 수 있는 일을 하나로 줄여 둡니다
+
+## 실제 서비스
+
+- **Steam의 세션 표**: Steam의 문서에서 클라이언트는 `GetAuthSessionTicket`으로 표를 받아 서버에 보내고, 서버는 `BeginAuthSession`으로 그 표를 Steam에 확인시킵니다. 결과는 조금 뒤에 콜백으로 옵니다. 판이 끝나면 양쪽이 표를 거둡니다
+- **한 번만 쓰는 표**: 같은 문서는 표가 한 번만 쓰는 것이며 표를 청하는 상대마다 새로 받아야 한다고 적습니다. 확인이 실패했다는 콜백을 받으면 그 상대와 더 이어 가지 말라고 합니다
+- **가졌는지도 함께**: 세션 표는 그 사용자가 이 게임을 가지고 있는지를 함께 확인합니다
+- **밖으로 묻지 않는 표**: 같은 문서의 암호화된 표는 백엔드가 비밀 열쇠로 직접 풀어 확인합니다. 그 열쇠를 게임 프로그램에 넣어 배포하면 안 된다고 적습니다. 이 쪽의 예제와 같은 방식입니다
+- **중계망의 표**: Steam Datagram Relay에서는 게임의 조정 서버가 서명한 표를 내주고, 그 표가 특정 클라이언트를 특정 서버에 정해진 시간 동안만 닿게 합니다
+
+## 정할 것
+
+- **열쇠를 나눠 가질 것인가**: 이 예제는 로그인 서버와 게임 서버가 같은 열쇠를 가집니다. 게임 서버 하나가 뚫리면 표를 지어낼 수 있습니다. 로그인 서버만 서명하고 게임 서버는 공개 열쇠로 확인만 하게 하면 그 위험이 없습니다([「코드 서명」](#/read/cpp-complex-app/shp-signing))
+- **표의 기한**: 표는 입장할 때 한 번 쓰는 것이라 기한을 초 단위로 짧게 잡습니다. 입장한 뒤의 세션은 연결이 살아 있는 동안 이어집니다([「재접속」](#/read/cpp-game-server/sess-reconnect))
+- **쓴 표를 어디에 기억하나**: 서버 한 대라면 메모리에 두면 됩니다. 여러 대가 같은 표를 받을 수 있다면 표에 서버를 적어 한 대만 받게 하거나, 함께 보는 저장소에 기억합니다([「캐시」](#/read/cpp-game-server/pers-cache))
+- **입장 전 연결의 한도**: 표를 내지 않는 연결은 몇 초 뒤에 끊습니다. 도장을 확인하는 계산도 값이 있으므로 주소마다 시도하는 횟수에 한도를 둡니다([「DDoS」](#/read/cpp-game-server/gsec-ddos))
+- **같은 사람이 두 번 들어올 때**: 먼저 들어온 쪽을 끊을지 나중 쪽을 막을지를 정합니다. 계정이 털렸을 때의 모습이 이것입니다
+- **표가 지나는 길**: 표는 잠긴 통로로만 보냅니다. 길목에서 읽히면 기한 안에 먼저 쓰는 쪽이 임자가 됩니다([「암호화」](#/read/cpp-game-server/proto-crypto))
+
+<Note>
+인증의 시험은 거절되어야 하는 표의 목록으로 합니다. 예제의 것에 더해 도장이 잘린 표, 칸이 모자란 표, 숫자 자리에 글자가 든 표, 아주 긴 표를 넣습니다. 도장을 확인하기 전에 내용을 읽는 코드가 남아 있으면 이 가운데 하나가 서버를 죽입니다. 운영 중에는 거절한 까닭별로 수를 셉니다. 기한이 지난 표가 갑자기 늘면 서버들의 시계가 어긋난 것입니다.
+</Note>
+
+## 정리
+
+- 암호는 로그인 서버만 본다. 게임 서버는 로그인 서버가 끊어 준 표의 도장, 받는 서버, 기한, 쓴 적이 있는지만 확인한다
+- 도장이 맞기 전에는 표의 내용을 읽지 않는다. 입장 전의 연결은 표를 내는 것 말고는 아무것도 할 수 없다
+- 표는 짧은 기한에 한 번만 쓰게 하고 잠긴 통로로만 보낸다
+
+## 참고 문서
+
+- [Steamworks: User Authentication and Ownership(세션 표의 흐름, 한 번만 쓰는 표, 암호화된 표)](https://partner.steamgames.com/doc/features/auth)
+- [Steamworks: Steam Datagram Relay(조정 서버가 서명하는 표)](https://partner.steamgames.com/doc/features/multiplayer/steamdatagramrelay)

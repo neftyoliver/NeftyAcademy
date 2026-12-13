@@ -1,0 +1,150 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '오류 보고와 회복: 첫 오류에서 멈추기, 그냥 계속 읽기, 문장의 경계까지 건너뛰고 다시 읽기';
+export const terms = ['FixItHint'];
+
+틀린 프로그램을 받았을 때 파서가 할 일은 둘입니다. 어디가 틀렸는지 알리는 것과, 나머지에서 틀린 곳을 더 찾는 것입니다. 둘째가 어렵습니다. 예제는 문장 다섯 가운데 둘이 틀린 입력을 세 가지 방식으로 읽습니다.
+
+```cpp
+// 오류 보고와 회복: 첫 오류에서 멈추면 하나씩만 고치게 되고, 그냥 계속 가면
+// 오류 하나가 수십 개로 번진다. 문장의 경계까지 건너뛴 뒤 다시 읽는다.
+#include <cctype>
+#include <print>
+#include <string>
+#include <vector>
+
+std::vector<std::string> lex(const std::string& s) {
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < s.size();) {
+        auto word = [&](std::size_t k) {
+            return k < s.size() && std::isalnum(static_cast<unsigned char>(s[k]));
+        };
+        if (s[i] == ' ') { ++i; continue; }
+        std::size_t start = i++;
+        if (word(start))
+            while (word(i)) ++i;
+        out.push_back(s.substr(start, i - start));
+    }
+    out.push_back("(끝)");
+    return out;
+}
+
+enum class Mode { stop_at_first, keep_going, synchronize };
+
+struct Parser {
+    std::vector<std::string> t;
+    Mode mode = Mode::stop_at_first;
+    std::size_t at = 0;
+    int errors = 0, statements = 0;
+    bool stopped = false;
+    std::vector<std::string> messages;
+
+    bool at_end() const { return t[at] == "(끝)"; }
+    void error(const std::string& wanted) {
+        ++errors;
+        if (messages.size() < 3)
+            messages.push_back(std::to_string(at + 1) + "번째 토큰: " + wanted +
+                               " 자리에 " + t[at]);
+        if (mode == Mode::stop_at_first) stopped = true;
+        if (mode != Mode::synchronize) return;
+        // 문장이 끝나는 곳까지 버린다. 그 사이의 토큰으로는 오류를 더 내지 않는다
+        while (!at_end() && t[at] != ";") ++at;
+    }
+    bool expect(const std::string& s) {
+        if (t[at] == s) { ++at; return true; }
+        error(s);
+        return false;
+    }
+    bool primary() {
+        bool ok = !at_end() && std::isalnum(static_cast<unsigned char>(t[at][0])) &&
+                  t[at] != "let";
+        if (ok) ++at;
+        else error("식");
+        return ok;
+    }
+    // Stmt = "let" name "=" primary {"+" primary} ";"
+    void statement() {
+        bool ok = expect("let") && primary() && expect("=") && primary();
+        while (ok && t[at] == "+") {
+            ++at;
+            ok = primary();
+        }
+        if (ok) ok = expect(";");
+        else if (mode == Mode::synchronize && t[at] == ";") ++at;    // 경계 넘기
+        if (ok) ++statements;
+        if (mode == Mode::keep_going && !ok && !at_end()) ++at;      // 하나만 버림
+    }
+    void program() {
+        while (!at_end() && !stopped) statement();
+    }
+};
+
+int main() {
+    // 넷째 줄까지 가운데 둘째와 넷째가 틀렸다
+    std::string source = "let a = 1; let b = + 2 + 3 + 4; let c = a + b; "
+                         "let d 5 + a + b + c; let e = d;";
+    const char* names[] = {"첫 오류에서 멈추기", "그냥 계속 읽기",
+                           "문장 끝까지 건너뛰기"};
+    for (Mode mode : {Mode::stop_at_first, Mode::keep_going, Mode::synchronize}) {
+        Parser p;
+        p.t = lex(source);
+        p.mode = mode;
+        p.program();
+        std::println("{}: 오류 {}개, 제대로 읽은 문장 {}개", names[int(mode)],
+                     p.errors, p.statements);
+        for (const std::string& m : p.messages) std::println("    {}", m);
+    }
+}
+```
+
+```text
+첫 오류에서 멈추기: 오류 1개, 제대로 읽은 문장 1개
+    9번째 토큰: 식 자리에 +
+그냥 계속 읽기: 오류 15개, 제대로 읽은 문장 3개
+    9번째 토큰: 식 자리에 +
+    10번째 토큰: let 자리에 2
+    11번째 토큰: let 자리에 +
+문장 끝까지 건너뛰기: 오류 2개, 제대로 읽은 문장 3개
+    9번째 토큰: 식 자리에 +
+    25번째 토큰: = 자리에 5
+```
+
+- **첫 오류에서 멈추기**: 오류 하나를 알리고 끝납니다. 넷째 문장의 오류는 첫 오류를 고치고 다시 돌려야 보입니다
+- **그냥 계속 읽기**: 오류가 열다섯 개 나옵니다. 진짜는 둘입니다. 틀린 문장의 나머지 토큰을 새 문장의 시작으로 읽으려다 토큰마다 오류를 냅니다
+- **경계까지 건너뛰기**: 오류를 하나 알린 뒤 세미콜론이 나올 때까지 토큰을 버리고, 그다음부터 다시 읽습니다. 오류는 둘, 제대로 읽은 문장은 셋입니다
+- **버리는 동안에는 알리지 않는다**: 건너뛰는 토큰에서는 오류를 내지 않습니다. 한 문장에서 오류는 하나만 나옵니다
+- **경계를 넘어야 한다**: 세미콜론 앞에서 멈춘 채 다시 읽으면 세미콜론이 또 오류가 됩니다. 회복할 때에는 토큰을 적어도 하나 넘어가야 같은 자리에서 맴돌지 않습니다
+- **맞는 문장은 그대로 읽힌다**: 틀린 문장 둘 사이의 셋째 문장과 마지막 문장은 세 번째 방식에서 정상으로 읽힙니다
+
+## 실제 컴파일러에서는
+
+- **파서가 지켜야 할 것**: 언어 구현을 다룬 책은 꼭 해야 하는 일로 오류를 찾아 알리는 것과 죽거나 멈춰 서지 않는 것을 듭니다. 바라는 일로는 빠를 것, 서로 다른 오류를 되도록 많이 알릴 것, 딸려 나오는 오류를 줄일 것을 듭니다
+- **경계로 삼는 것**: 같은 책의 파서는 오류를 만나면 문장의 경계까지 토큰을 버립니다. 세미콜론을 지났거나, 문장을 여는 키워드가 다음에 올 때 멈춥니다
+- **흔한 실수를 위한 규칙**: 틀린 꼴을 일부러 받아들이는 규칙을 문법에 넣는 방법도 같은 책에 있습니다. 그 꼴을 읽어 낸 뒤 그것에 맞는 메시지를 냅니다
+- **고치는 법을 붙이기**: Clang의 진단에는 넣기, 지우기, 바꾸기를 적은 힌트를 붙일 수 있습니다. 경고에 붙는 힌트는 코드의 뜻을 바꾸지 않아야 한다고 문서는 적습니다
+- **같은 문제에 오류 하나**: rustc의 지침은 한 가지 문제에 오류를 여러 번 내지 말라고 적습니다. 제안에는 기계가 그대로 적용해도 되는지를 나타내는 등급이 붙습니다
+
+## 정할 것
+
+- **경계의 집합**: 세미콜론만으로는 모자랍니다. 닫는 중괄호와 문장을 여는 키워드도 경계로 삼고, 괄호의 짝을 세어 안쪽 블록의 세미콜론에서 멈추지 않게 합니다
+- **빠진 토큰을 있었다고 치기**: 세미콜론 하나가 빠진 것이면 건너뛰지 않고 알리기만 한 뒤 이어 읽는 쪽이 낫습니다
+- **오류 노드**: 틀린 자리를 나무에 오류 노드로 남기면, 뒤 단계가 그 노드에 대해 오류를 다시 내지 않을 수 있습니다([「타입 검사」](#/read/cpp-lang-impl/sem-types))
+- **오류의 한도**: 일정한 수를 넘으면 멈춥니다
+- **오류가 있었으면 코드를 내지 않는다**: 회복은 오류를 더 찾으려는 것이지, 틀린 프로그램을 컴파일하려는 것이 아닙니다
+- **메시지의 꼴**: 무엇을 어떤 말로 알릴지는 따로 다룹니다([「읽기 좋은 진단 메시지」](#/read/cpp-lang-impl/tool-diagnostics))
+
+<Note>
+오류의 수와 자리를 기대한 값으로 적어 견줍니다. 맞는 프로그램에서 토큰 하나를 빼거나 바꾼 입력을 하나씩 만들어, 파서가 끝나는지와 오류가 하나 넘게 쏟아지지 않는지를 봅니다. 회복하다가 토큰을 넘어가지 않으면 파서가 끝나지 않으므로 시험에는 시간의 한도를 겁니다([「차등 시험과 퍼징」](#/read/cpp-lang-impl/cct-fuzz)).
+</Note>
+
+## 정리
+
+- 첫 오류에서 멈추면 오류를 하나씩만 보게 되고, 그냥 계속 읽으면 오류 하나가 여럿으로 번진다
+- 오류를 알린 뒤 문장의 경계까지 토큰을 버리고 다시 읽으면 문장마다 오류가 하나만 나온다
+- 회복할 때에는 토큰을 적어도 하나 넘어가야 파서가 끝난다
+
+## 참고 문서
+
+- [Crafting Interpreters: Parsing Expressions(파서가 지킬 것, 경계까지 버리기, 실수를 위한 규칙)](https://craftinginterpreters.com/parsing-expressions.html)
+- [Clang 문서: Internals Manual(진단에 붙이는 고치는 법)](https://clang.llvm.org/docs/InternalsManual.html)
+- [Rust Compiler Development Guide: Errors and lints(같은 문제에 오류 하나, 제안의 등급)](https://rustc-dev-guide.rust-lang.org/diagnostics.html)

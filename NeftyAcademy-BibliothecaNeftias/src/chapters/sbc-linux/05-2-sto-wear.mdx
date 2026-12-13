@@ -1,0 +1,138 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '플래시에 쓰는 양을 재는 법과, 작은 쓰기가 불어나는 까닭, 쓰기를 줄이는 설정들.';
+export const terms = ['strictatime', 'relatime', 'fstrim'];
+
+SD카드와 eMMC는 쓴 만큼 닳습니다. 얼마나 쓰면 죽는지는 카드마다 다르고 미리 알기도 어렵지만, 쓰는 양을 줄이면 오래 간다는 것만은 분명합니다([「SD카드가 망가지는 이유」](#/read/sbc-start/care-sd)). 줄이려면 먼저 재야 합니다. 프로그램이 쓴 바이트 수와 카드에 실제로 쓰인 양은 크게 다릅니다.
+
+## 쓴 양 재기
+
+커널은 블록 장치마다 지금까지 쓴 칸 수를 세고 있습니다. `/sys/block/장치/stat`의 일곱째 숫자가 그것이고, 한 칸은 512바이트입니다.
+
+```sh
+before=$(awk '{print $7}' /sys/block/mmcblk0/stat)
+sleep 3600
+after=$(awk '{print $7}' /sys/block/mmcblk0/stat)
+echo "$(( (after - before) * 512 / 1048576 )) MiB written in an hour"
+```
+
+- **아무것도 안 할 때부터 잰다**: 내 프로그램을 띄우기 전에 한 시간을 재어 둡니다. 로그, 패키지 갱신 확인 같은 것들이 이미 꽤 씁니다
+- **누가 쓰는지**: `sudo iotop -ao`가 프로세스별로 쌓인 양을 보여 줍니다
+
+이 쪽의 숫자는 모두 이 방법으로, 이미지 파일에 만든 ext4에서 잰 것입니다.
+
+## 작은 쓰기가 불어난다
+
+아래 예제는 23바이트짜리 줄을 파일 끝에 붙입니다. 줄마다 `fsync`를 할 수도, 끝에 한 번만 할 수도 있습니다.
+
+```c nocheck
+// Appends short lines to a file, the way a logger does, in one of two ways:
+//   ./logwrite <file> <lines> each    fsync after every line
+//   ./logwrite <file> <lines> once    fsync once at the end
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv)
+{
+    if (argc != 4) {
+        fprintf(stderr, "usage: %s <file> <lines> each|once\n", argv[0]);
+        return 2;
+    }
+    int lines = atoi(argv[2]);
+    bool each = strcmp(argv[3], "each") == 0;
+    int fd = open(argv[1], O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        perror(argv[1]);
+        return 1;
+    }
+    char line[64];
+    for (int i = 0; i < lines; ++i) {
+        int length = snprintf(line, sizeof line, "reading %06d: 23.5 C\n", i);
+        if (write(fd, line, (size_t)length) != length)
+            return 1;
+        if (each && fsync(fd) != 0)
+            return 1;
+    }
+    if (fsync(fd) != 0)
+        return 1;
+    close(fd);
+    return 0;
+}
+```
+
+200줄, 곧 4,600바이트를 두 가지 방법으로 두 번씩 쓰고 잰 것입니다.
+
+```text
+each: 6520 sectors = 3260 KiB for 4600 bytes of log
+once: 120 sectors = 60 KiB for 4600 bytes of log
+each: 6496 sectors = 3248 KiB for 4600 bytes of log
+once: 120 sectors = 60 KiB for 4600 bytes of log
+```
+
+- **700배**: 줄마다 `fsync`를 하면 4.6KB를 남기는 데 3.2MiB를 씁니다. 한 번에 33칸쯤입니다. `fsync` 한 번이 자료가 든 4KiB 블록 하나와 저널의 블록 여럿을 통째로 다시 쓰기 때문입니다
+- **끝에 한 번이면 60KiB**: 같은 내용인데 쉰 배가 넘게 차이 납니다
+- **카드 안에서는 더 불어난다**: 플래시는 훨씬 큰 덩어리 단위로만 지울 수 있어서, 카드의 컨트롤러가 받은 것보다 많이 씁니다. 그 양은 밖에서 볼 수 없습니다
+- **그래서**: 초마다 한 줄씩 `fsync` 하는 기록기는 하루에 86,400번, 위의 셈으로 1.3GiB를 씁니다. 줄을 모았다가 한꺼번에 쓰고, `fsync`는 잃으면 안 되는 지점에서만 합니다. 얼마나 잃어도 되는지가 얼마나 덜 쓸 수 있는지를 정합니다([「갑자기 꺼져도 안 깨지게」](#/read/sbc-linux/sto-power-loss))
+
+## 읽기만 해도 쓴다
+
+파일에는 마지막으로 읽은 시각이 적혀 있고, 읽을 때마다 그것을 고치는 것도 쓰기입니다. 파일 300개를 다시 읽을 때 쓰인 양을 붙이는 옵션마다 잰 것입니다.
+
+```text
+strictatime: reading 300 files again wrote 336 sectors
+relatime: reading 300 files again wrote 0 sectors
+noatime: reading 300 files again wrote 0 sectors
+strictatime: reading 300 files again wrote 336 sectors
+relatime: reading 300 files again wrote 0 sectors
+noatime: reading 300 files again wrote 0 sectors
+```
+
+- **`strictatime`**: 읽을 때마다 시각을 고칩니다
+- **`relatime`**: 옵션을 주지 않았을 때의 동작입니다. 읽은 시각이 고친 시각보다 옛것이거나 하루가 넘게 지났을 때만 고치므로, 한 번 읽은 파일을 곧 다시 읽는 것은 쓰기가 되지 않습니다
+- **`noatime`**: 아예 고치지 않습니다. 읽은 시각을 쓰는 프로그램이 거의 없으므로 플래시에서는 이것을 씁니다
+
+## 저널의 박자
+
+ext4는 바뀐 것을 5초마다 모아 저널에 적습니다. `fsync` 없이 0.5초마다 한 줄씩 12초 동안 쓰면서 그 박자를 바꿔 본 것입니다.
+
+```text
+commit=5: 96 sectors during 12 s, 104 more at the final sync
+commit=30: 0 sectors during 12 s, 136 more at the final sync
+```
+
+- **`commit=30`**: 12초 동안 한 칸도 쓰지 않았습니다. 모았다가 한 번에 쓰므로 전체 양도 줄었습니다
+- **대가**: 갑자기 꺼지면 마지막 30초의 쓰기가 사라집니다. `fsync`를 부른 것은 박자와 상관없이 바로 쓰이므로, 꼭 남겨야 하는 것만 `fsync` 하고 나머지는 긴 박자에 맡기는 식으로 씁니다
+
+## 쓰기를 다른 데로 돌리기
+
+- **로그**: 가장 꾸준히 쓰는 것이 로그입니다. 저널을 램에만 두거나 크기를 묶습니다([「로그가 디스크를 채우지 않게」](#/read/sbc-linux/rel-logs))
+- **임시 파일**: `/tmp`를 램에 둡니다([「tmpfs와 zram」](#/read/sbc-linux/sto-tmpfs))
+- **스왑**: 카드에 둔 스왑은 메모리가 모자랄 때마다 카드를 긁습니다. 끄거나 zram으로 옮깁니다
+- **자주 바뀌는 자료**: 센서 값처럼 계속 쌓이는 것은 램에 모았다가 묶어서 내려 적습니다
+- **아예 쓰지 않기**: 루트를 읽기 전용으로 만드는 길이 있습니다([「읽기 전용 루트와 overlayfs」](#/read/sbc-linux/sto-readonly))
+
+## 지운 자리 알려 주기
+
+- **`fstrim`**: 파일을 지워도 카드는 그 자리가 비었는지 모릅니다. `sudo fstrim -v /`가 빈 자리를 알려 주어 카드가 닳는 자리를 고르게 돌려 쓸 수 있게 합니다
+- **주마다 저절로**: `sudo systemctl enable --now fstrim.timer`가 타이머로 걸어 줍니다([「타이머」](#/read/sbc-linux/sd-timers))
+- **`discard` 옵션**: 지울 때마다 바로 알리게 하는 옵션입니다. ext4에서는 기본으로 꺼져 있습니다
+
+<Note>
+숫자는 x86-64 리눅스 가상 머신(커널 6.18)에서 이미지 파일에 만든 ext4(4KiB 블록, 저널 있음)를 `noatime`으로 붙여 잰 것이고, SD카드에서 잰 것이 아닙니다. 파일 시스템이 블록 장치에 넘긴 양이므로 카드에서도 비슷할 것이나, 카드 안에서 더 불어나는 양은 여기 없습니다. 갓 만든 ext4는 붙어 있는 동안 뒤에서 표를 초기화하며 쓰므로, 그것을 끄고 만든 파일 시스템에서 쟀습니다. `iotop`, `fstrim`, `fstrim.timer`는 돌려 보지 않았습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이의 SD카드에서 같은 예제로 잰 값, 아무것도 안 할 때 한 시간 동안 쓰는 양, 그 카드에서 fstrim 이 되는지 */}
+
+## 정리
+
+- 쓴 양은 `/sys/block/장치/stat`의 일곱째 숫자로 잽니다. 프로그램이 쓴 바이트 수와는 크게 다릅니다
+- 줄마다 `fsync` 하는 작은 쓰기는 수백 배로 불어납니다. 모아서 쓰고, `fsync`는 꼭 필요한 곳에서만 합니다
+- `noatime`으로 읽기가 쓰기가 되는 것을 막고, 로그와 임시 파일은 램으로 돌립니다
+
+## 참고 문서
+
+- [ext4(5)](https://man7.org/linux/man-pages/man5/ext4.5.html): commit=, discard, data=ordered

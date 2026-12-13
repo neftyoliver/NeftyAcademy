@@ -1,0 +1,188 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '분산과 수렴: 표본을 모으며 재는 흩어짐, 픽셀마다 다른 표본 수, 오차를 보고 멈추기, 드문 큰 값';
+export const terms = [];
+
+픽셀마다 필요한 표본의 수는 다릅니다. 하늘은 몇 개면 되고, 흐린 그림자의 가장자리는 수천 개가 필요합니다. 표본이 얼마나 흩어지는지를 표본을 모으면서 함께 재면, 픽셀마다 얼마나 믿을 만한지를 알 수 있습니다. 그 값으로 덜 된 픽셀에만 더 쏩니다. 다만 이 잣대는 아직 보지 못한 것은 알지 못합니다.
+
+```cpp
+// 분산과 수렴: 픽셀마다 표본이 얼마나 흩어지는지를 표본을 모으면서 함께 잰다.
+// 그 값으로 "이 픽셀은 얼마나 믿을 만한가"를 알고, 덜 된 픽셀에만 더 쏜다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <string>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+
+// 표본을 하나씩 받으면서 평균과 흩어짐을 고쳐 나간다. 표본을 쌓아 두지 않는다
+struct Running {
+    long count = 0;
+    double mean = 0, spread = 0;                 // spread: 벗어난 제곱의 합
+    void add(double x) {
+        ++count;
+        double before = x - mean;
+        mean += before / double(count);
+        spread += before * (x - mean);
+    }
+    double variance() const {
+        return count > 1 ? spread / double(count - 1) : 0;
+    }
+    double error() const { return std::sqrt(variance() / double(count)); }
+};
+
+// 가로로 늘어선 픽셀 32개. 자리에 따라 표본의 성질이 다르다
+double sample(int pixel, Rng& rng, double& truth) {
+    double u = rng.uniform();
+    if (pixel < 12) {                            // 하늘: 거의 흔들리지 않는다
+        truth = 0.8;
+        return 0.79 + 0.02 * u;
+    }
+    if (pixel < 24) {                            // 흐린 그림자: 전등이 보이다 말다
+        truth = 0.1 + 0.8 * (pixel - 12) / 11.0;
+        return u < truth ? 1 : 0;
+    }
+    if (pixel < 31) {                            // 간접광: 넓게 퍼진 값
+        truth = 0.3;
+        return -0.3 * std::log(1 - u);
+    }
+    truth = 0.002 * 200 + 0.998 * 0.1;           // 500번에 한 번 아주 큰 값
+    return u < 0.002 ? 200 : 0.1;
+}
+
+struct Result {
+    long samples = 0;
+    double worst = 0, last = 0;                  // 가장 크게 틀린 픽셀, 마지막 픽셀
+    std::string map;
+};
+
+// limit: 표본의 한도. target: 스스로 잰 오차가 이보다 작으면 멈춘다(0이면 끝까지)
+Result render(long limit, double target, double clamp, Rng& rng) {
+    Result result;
+    for (int pixel = 0; pixel < 32; ++pixel) {
+        Running stats;
+        double truth = 0;
+        while (stats.count < limit) {
+            stats.add(std::min(clamp, sample(pixel, rng, truth)));
+            if (target > 0 && stats.count >= 16 && stats.error() < target) break;
+        }
+        result.samples += stats.count;
+        double miss = std::abs(stats.mean - truth);
+        if (pixel < 31) result.worst = std::max(result.worst, miss);
+        else result.last = miss;
+        int level = int(std::log2(double(stats.count))) - 4;     // 16개가 0
+        result.map += "0123456789"[std::clamp(level, 0, 9)];
+    }
+    return result;
+}
+
+int main() {
+    Rng rng(37);
+    Running stats;
+    double truth;
+    std::println("간접광 픽셀 하나: 표본 수, 평균, 스스로 잰 오차");
+    for (long n = 1; n <= 4096; ++n) {
+        stats.add(sample(27, rng, truth));
+        if (n == 16 || n == 256 || n == 4096)
+            std::println("  {:>4}: {:.4f} +- {:.4f} (답 0.3)", n, stats.mean,
+                         stats.error());
+    }
+
+    std::println("픽셀마다 쓴 표본 (0은 16개, 숫자 하나에 두 배)");
+    Result adaptive = render(4096, 0.01, 1e30, rng);
+    Result fixed = render(adaptive.samples / 32, 0, 1e30, rng);
+    for (const Result* r : {&fixed, &adaptive}) {
+        std::println("  {}: {}",
+                     r == &fixed ? "모두 같은 수로 " : "오차를 보고 멈춤", r->map);
+        std::println("    표본 {}개, 가장 크게 틀린 픽셀 {:.3f}, "
+                     "마지막 픽셀 {:.3f}", r->samples, r->worst, r->last);
+    }
+
+    std::println("마지막 픽셀(드문 큰 값)만 4096개로 여러 번");
+    for (double clamp : {1e30, 10.0}) {
+        Running runs;
+        for (int trial = 0; trial < 200; ++trial) {
+            Running one;
+            for (int i = 0; i < 4096; ++i)
+                one.add(std::min(clamp, sample(31, rng, truth)));
+            runs.add(one.mean);
+        }
+        std::println("  {}: 평균 {:.3f}, 흔들림 {:.3f} (답 {:.3f})",
+                     clamp > 100 ? "그대로      " : "10에서 자르면", runs.mean,
+                     std::sqrt(runs.variance()), truth);
+    }
+}
+```
+
+```text
+간접광 픽셀 하나: 표본 수, 평균, 스스로 잰 오차
+    16: 0.3839 +- 0.0994 (답 0.3)
+   256: 0.2970 +- 0.0199 (답 0.3)
+  4096: 0.2921 +- 0.0044 (답 0.3)
+픽셀마다 쓴 표본 (0은 16개, 숫자 하나에 두 배)
+  모두 같은 수로 : 55555555555555555555555555555555
+    표본 28640개, 가장 크게 틀린 픽셀 0.023, 마지막 픽셀 0.176
+  오차를 보고 멈춤: 00000000000056677777766556555550
+    표본 28640개, 가장 크게 틀린 픽셀 0.013, 마지막 픽셀 0.400
+마지막 픽셀(드문 큰 값)만 4096개로 여러 번
+  그대로      : 평균 0.488, 흔들림 0.143 (답 0.500)
+  10에서 자르면: 평균 0.120, 흔들림 0.007 (답 0.500)
+```
+
+- **모으면서 재기**: `Running`은 표본을 쌓아 두지 않습니다. 표본이 올 때마다 평균과, 평균에서 벗어난 제곱의 합을 고쳐 나갑니다. 픽셀마다 수 셋이면 됩니다
+- **스스로 잰 오차**: 흩어짐을 표본 수로 나눠 제곱근을 낸 값입니다. 간접광 픽셀에서 표본 16개일 때 0.0994이고 256개일 때 0.0199입니다. 표본 16배에 4분의 1이 됩니다
+- **오차를 보고 멈추기**: 16개를 쏜 뒤부터는 스스로 잰 오차가 0.01보다 작아지면 멈춥니다. 하늘은 16개에서 끝나고, 흐린 그림자의 가운데는 2000개가 넘게 갑니다
+- **같은 표본으로 더 고르게**: 표본의 합이 28,640개로 같을 때, 모든 픽셀에 같은 수를 쏘면 가장 크게 틀린 픽셀이 0.023이고 오차를 보고 멈추면 0.013입니다
+- **속는 픽셀**: 마지막 픽셀은 500번에 한 번 아주 큰 값이 나옵니다. 처음 16개에 그 값이 없으면 흩어짐이 0으로 보여서 바로 멈춥니다. 답에서 0.400 벗어난 채입니다
+- **자르기**: 그 픽셀의 표본을 10에서 자르면 흔들림이 0.143에서 0.007로 줍니다. 대신 평균이 0.120이 되어 답 0.500에서 멀어집니다. 잡음을 치우침으로 바꾼 것입니다
+
+## 실제 렌더러에서는
+
+- **필름의 분산**: 물리 기반 렌더링 책에는 픽셀마다 색 채널별로 분산을 어림해 두는 필름이 있습니다
+- **표본 분산의 식**: 그 책은 표본에서 분산을 구할 때 표본 수에서 하나 뺀 값으로 나눕니다. 예제의 `variance`가 그 식입니다
+- **표본 분산의 한계**: 그 책은 표본에서 구한 분산이 그 자체로 흔들리며, 드물게 나오는 큰 값이 있으면 분산을 낮게 어림할 수 있다고 주의를 줍니다. 예제의 마지막 픽셀이 그 경우입니다
+- **더 쏠 곳 고르기의 어려움**: 그 책은 변화가 큰 곳에만 표본을 더 주는 방법이 실제로는 어렵다고 적습니다. 이웃한 표본의 차이가 믿을 만한 증거가 못 되기 때문입니다
+- **자르는 값**: 그 책의 필름에는 표본의 가장 큰 성분이 정한 값을 넘으면 줄여 넣는 설정이 있습니다. 기본값은 무한대여서 자르지 않습니다
+- **오차의 두 몫**: 어림이 답에서 벗어난 정도의 제곱 평균은 분산에 치우침의 제곱을 더한 값입니다. 자르면 앞의 것이 줄고 뒤의 것이 생깁니다
+- **물결로 그리기**: 그 책의 렌더러는 픽셀마다의 표본을 한꺼번에 쏘지 않고 두 배씩 늘려 가며 그립니다. 도중의 그림을 볼 수 있습니다([「타일과 스레드」](#/read/cpp-raytracer/perf-threads))
+
+## 정할 것
+
+- **멈추는 기준**: 오차를 그대로 볼지, 밝기에 견준 비로 볼지 정합니다. 어두운 곳의 작은 오차가 밝은 곳의 같은 오차보다 눈에 잘 띕니다([「선형 색, 감마, 톤 매핑」](#/read/cpp-raytracer/img-color))
+- **적어도 쏠 수**: 처음에 쏘는 수가 적을수록 속는 픽셀이 늡니다. 이웃 픽셀의 오차도 함께 보면 덜 속습니다
+- **자를지 말지**: 자르면 흰 점이 사라지고 그림이 조금 어두워집니다. 자르는 값을 장면마다 정하고, 기준 그림을 만들 때는 자르지 않습니다([「기준 그림과 견주기」](#/read/cpp-raytracer/ptt-reference))
+- **분산을 넘겨주기**: 픽셀마다의 분산을 그림과 함께 내보내면 잡음을 줄이는 필터가 잡음이 많은 곳을 더 세게 고르게 할 수 있습니다([「보조 버퍼와 필터」](#/read/cpp-raytracer/dn-filter))
+
+<Note>
+흩어짐을 아는 분포로 `Running`을 확인합니다. 확률 p로 1이고 아니면 0인 표본의 분산은 p에 (1 - p)를 곱한 값입니다. 스스로 잰 오차가 맞는지는 같은 어림을 여러 번 되풀이해 실제 흔들림과 견줘 봅니다. 드문 큰 값이 있는 픽셀을 시험에 꼭 넣습니다. 오차를 보고 멈추는 판이 그 픽셀에서 얼마나 틀리는지, 자른 판의 평균이 얼마나 벗어나는지를 적어 둡니다.
+</Note>
+
+## 정리
+
+- 표본을 모으면서 평균과 흩어짐을 함께 고쳐 나가면 픽셀마다의 오차를 어림할 수 있다
+- 그 오차를 보고 덜 된 픽셀에만 더 쏘면 같은 표본으로 그림이 더 고르다
+- 스스로 잰 오차는 아직 나오지 않은 드문 큰 값을 모른다. 큰 값을 자르면 잡음이 치우침으로 바뀐다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Monte Carlo: Basics(표본 분산의 식과 한계, 오차의 두 몫)](https://pbr-book.org/4ed/Monte_Carlo_Integration/Monte_Carlo_Basics.html)
+- [Physically Based Rendering 4판: Film and Imaging(필름의 분산, 자르는 값)](https://pbr-book.org/4ed/Cameras_and_Film/Film_and_Imaging.html)
+- [Physically Based Rendering 4판: Sampling Theory(더 쏠 곳 고르기의 어려움)](https://pbr-book.org/4ed/Sampling_and_Reconstruction/Sampling_Theory.html)
+- [Physically Based Rendering 4판: pbrt: System Overview(물결로 그리기)](https://pbr-book.org/4ed/Introduction/pbrt_System_Overview.html)

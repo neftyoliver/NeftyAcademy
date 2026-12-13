@@ -1,0 +1,218 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '오버커밋과 OOM 킬러: 커널이 누구를 죽이는지, 점수를 바꾸는 법, 서비스에 한도를 거는 법.';
+export const terms = ['overcommit_memory', 'oom_score_adj', 'OOMScoreAdjust', 'OOMPolicy'];
+
+앞 쪽에서 `malloc`으로 받은 메모리는 만지기 전까지 램을 쓰지 않는다는 것을 보았습니다. 그러면 프로세스들이 받아 둔 양의 합은 램보다 커질 수 있습니다. 모두가 받은 것을 실제로 쓰기 시작해서 램이 바닥나면 커널은 프로세스 하나를 골라 죽여서 메모리를 되찾습니다. 이 일을 OOM(out of memory) 킬러가 합니다. 램이 작은 보드에서는 드물지 않은 일이라서 누가 죽는지와 그 순서를 바꾸는 법을 알아 둡니다.
+
+## 약속은 램보다 클 수 있다
+
+```c nocheck
+// Asks for more and more memory without touching it, to see where the
+// kernel starts saying no.
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void)
+{
+    for (unsigned gib = 1; gib <= 64; gib *= 2) {
+        void *volatile block = malloc((size_t)gib << 30);   // volatile: see below
+        printf("malloc(%2u GiB): %s\n", gib, block != NULL ? "ok" : "refused");
+        free(block);
+    }
+    return 0;
+}
+```
+
+```sh
+gcc -std=c23 -O2 -Wall -Wextra askbig.c -o askbig && ./askbig
+```
+
+```text
+malloc( 1 GiB): ok
+malloc( 2 GiB): ok
+malloc( 4 GiB): ok
+malloc( 8 GiB): refused
+malloc(16 GiB): refused
+malloc(32 GiB): refused
+malloc(64 GiB): refused
+```
+
+- **4GiB까지는 내주고 8GiB부터 거절했다**: 램이 8GB이고 스왑이 없는 기계입니다. 만지지 않아서 4GiB를 받는 데에 램은 들지 않았습니다
+- **기본 방식은 뻔히 지나친 것만 거절한다**: 커널의 기본 방식은 누가 봐도 지나친 요청만 돌려보내고 나머지는 받아 줍니다. 이렇게 램보다 많이 약속하는 것을 오버커밋이라고 합니다
+- **NULL 검사만으로는 메모리 부족을 막지 못한다**: 보통 크기의 `malloc`은 램이 바닥나고 있어도 성공합니다. 실패는 나중에 그 메모리를 만질 때 오고, 그때는 돌려받을 오류 값이 없습니다. 그래도 위처럼 거절당할 때가 있으니 NULL 검사는 합니다
+- **`volatile`을 붙인 까닭**: 받자마자 놓는 `malloc`은 컴파일러가 통째로 지울 수 있습니다. 이 낱말 없이 clang의 `-O2`로 빌드하자 일곱 줄이 모두 ok였습니다
+
+받아 주는 방식은 셋이고 `/proc/sys/vm/overcommit_memory`에 적힌 숫자로 고릅니다.
+
+| 모드 | 하는 일 |
+| --- | --- |
+| 0 | 기본값. 뻔히 지나친 요청만 거절한다 |
+| 1 | 무엇이든 받아 준다 |
+| 2 | 스왑에 램의 일정 비율(기본 50%)을 더한 만큼까지만 약속한다 |
+
+```sh
+#!/bin/bash
+# Runs askbig under each of the three overcommit modes, then puts mode 0 back.
+for mode in 0 1 2; do
+    echo $mode > /proc/sys/vm/overcommit_memory
+    ./askbig > askbig.mode$mode.out
+done
+echo 0 > /proc/sys/vm/overcommit_memory
+for mode in 0 1 2; do
+    echo "mode $mode: $(grep -c ok askbig.mode$mode.out) of 7 accepted," \
+         "largest $(grep ok askbig.mode$mode.out | tail -n 1 | cut -c8-13)"
+done
+```
+
+```text
+mode 0: 3 of 7 accepted, largest  4 GiB
+mode 1: 7 of 7 accepted, largest 64 GiB
+mode 2: 2 of 7 accepted, largest  2 GiB
+```
+
+- **모드 2에서는 받을 때 실패한다**: 한도는 `/proc/meminfo`의 `CommitLimit`이고 지금까지 약속한 양은 `Committed_AS`입니다. 이 기계에서 한도는 램의 절반인 4108136kB였고, 이미 700MB쯤이 약속되어 있어서 4GiB가 거절당했습니다
+- **모드 2의 값**: 만지다가 죽는 일이 없어지고 `malloc`이 정직하게 실패합니다. 그 대신 받아 두고 쓰지 않는 프로그램이 많으면 램이 남아 있어도 새 프로그램이 뜨지 못합니다
+- **보통은 0으로 둔다**: 모드를 바꾸기보다 서비스마다 한도를 거는 쪽이 쉽습니다
+
+## 바닥나면 누군가 죽는다
+
+기계 전체를 바닥내 보는 것은 위험해서, 64MiB만 쓸 수 있는 울타리를 만들고 그 안에서 메모리를 계속 먹는 프로그램을 돌렸습니다. 울타리는 cgroup이라는 장치이고 [「cgroup으로 몫 나누기」](#/read/sbc-linux/res-cgroups)에서 다룹니다.
+
+```c nocheck
+// Takes memory 8 MiB at a time and really uses it, until something stops
+// it. Gives up on its own at 1 GiB.
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    for (int total = 8; total <= 1024; total += 8) {
+        volatile char *block = malloc(8u << 20);  // volatile: keep the writes
+        if (block == NULL) {
+            printf("malloc failed at %d MiB\n", total);
+            return 1;
+        }
+        for (size_t i = 0; i < 8u << 20; i += 4096)
+            block[i] = 1;                    // touch each page, so it is held
+        printf("holding %d MiB\n", total);
+    }
+    printf("nothing stopped it\n");
+    return 0;
+}
+```
+
+```sh
+#!/bin/bash
+# Runs hog inside a control group that may hold 64 MiB, so that the
+# out-of-memory kill happens to it alone and not to the whole machine.
+G=/sys/fs/cgroup/memory/book-demo
+mkdir $G
+echo 64M > $G/memory.limit_in_bytes
+( echo $BASHPID > $G/cgroup.procs; exec ./hog )
+echo "exit status $?"
+rmdir $G
+```
+
+```text
+holding 8 MiB
+holding 16 MiB
+holding 24 MiB
+holding 32 MiB
+holding 40 MiB
+holding 48 MiB
+holding 56 MiB
+exit status 137
+```
+
+```sh
+dmesg | grep "Killed process"
+```
+
+```text
+Memory cgroup out of memory: Killed process N (hog) total-vm:68252kB,
+    anon-rss:65280kB, file-rss:1424kB, shmem-rss:0kB, UID:0 pgtables:176kB
+    oom_score_adj:0
+```
+
+- **통보 없이 죽는다**: 종료 상태 137은 128에 9를 더한 값이고 9는 SIGKILL입니다. 프로그램은 미리 알 수 없고 정리할 틈도 없습니다. `malloc failed`는 끝내 찍히지 않았습니다
+- **한도에 닿는 순간에 죽었다**: 56MiB까지 쥐었다고 찍은 뒤 다음 8MiB를 만지다가 죽었습니다. 로그의 `anon-rss:65280kB`가 죽을 때 쥐고 있던 양입니다
+- **커널 로그에 남는다**: 죽인 프로세스의 이름과 그때의 메모리가 한 줄로 남습니다. 서비스가 까닭 없이 사라졌으면 `dmesg`나 `journalctl -k`에서 이 줄을 찾습니다
+- **울타리 안의 일이었다**: `Memory cgroup out of memory`라는 말머리는 한도를 건 무리 안에서 일어난 일이라는 뜻입니다. 고르는 대상도 그 무리 안의 프로세스뿐입니다
+- **울타리 없이 돌리지 않는다**: `hog`는 1GiB에서 스스로 멈추게 해 두었지만, 램이 그보다 작은 보드에서 그냥 돌리면 보드 전체가 바닥납니다
+
+## 누구를 죽이나
+
+커널은 프로세스마다 점수를 매겨 두었다가 점수가 가장 높은 것을 죽입니다. 메모리를 많이 쥘수록 점수가 높습니다.
+
+```sh
+#!/bin/bash
+# The kernel's badness score of a process, and how oom_score_adj shifts it.
+for adj in 0 300 500 -500; do
+    ( if echo $adj > /proc/self/oom_score_adj 2> /dev/null; then
+          echo "oom_score_adj $adj -> oom_score $(cat /proc/self/oom_score)"
+      else
+          echo "oom_score_adj $adj -> refused"
+      fi )
+done
+```
+
+```text
+oom_score_adj 0 -> oom_score 666
+oom_score_adj 300 -> oom_score 866
+oom_score_adj 500 -> oom_score 1000
+oom_score_adj -500 -> refused
+```
+
+- **`oom_score_adj`**: `oom_score`가 지금의 점수이고, 여기에 적은 값이 점수에 더해집니다. -1000에서 1000까지 적을 수 있습니다. -1000을 적으면 그 프로세스는 대상에서 빠집니다
+- **숫자의 눈금**: 이 커널에서는 메모리를 거의 쓰지 않는 셸의 점수가 666이었고, 300을 더하자 866, 500을 더하자 1000이 되었습니다. 매뉴얼이 말하는 0에서 1000까지의 눈금과는 달랐습니다. 숫자 자체보다 누가 더 높은지를 봅니다
+- **올리기는 되고 내리기는 거절당했다**: 제 점수를 올리는 것은 되었지만 -500은 거절당했습니다. 이 셸은 루트였지만 `CAP_SYS_RESOURCE`가 빠져 있었습니다([「capabilities」](#/read/sbc-linux/usr-capabilities))
+
+## 서비스에 거는 것
+
+서비스라면 손으로 적지 않고 유닛에 적습니다.
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/camera-preview
+MemoryHigh=96M
+MemoryMax=128M
+OOMScoreAdjust=500
+OOMPolicy=stop
+Restart=on-failure
+```
+
+- **`MemoryMax=`**: 서비스에 든 프로세스를 다 합친 한도입니다. 넘으면 OOM 킬러가 그 서비스 안에서 돕니다. 위의 실험과 같은 장치입니다. 다른 서비스는 다치지 않습니다
+- **`MemoryHigh=`**: 넘으면 프로세스를 늦추고 메모리를 거세게 되찾지만 죽이지는 않습니다. 문서는 이쪽을 주된 조절 수단으로, `MemoryMax=`를 마지막 방어선으로 쓰라고 권합니다
+- **`OOMScoreAdjust=`**: 기계 전체가 바닥났을 때의 순서를 정합니다. 없어도 되는 서비스에는 양수를, 꼭 살아 있어야 하는 서비스에는 음수를 적습니다. 서비스 관리자가 프로세스를 띄우면서 적어 줍니다
+- **`OOMPolicy=`**: 서비스의 프로세스 하나가 OOM으로 죽었을 때 나머지를 어떻게 할지입니다. `continue`는 그대로 두고, `stop`은 서비스를 깨끗이 멈추고, `kill`은 남은 프로세스를 커널이 함께 죽이게 합니다
+- **`Restart=on-failure`**: OOM으로 끝난 서비스도 다시 띄웁니다([「죽으면 다시 띄우기」](#/read/sbc-linux/sd-restart))
+- **메모리 컨트롤러가 켜져 있어야 한다**: `MemoryMax=`와 `MemoryHigh=`는 cgroup의 메모리 컨트롤러가 하는 일입니다. 라즈베리파이의 커널에는 이것을 꺼 둔 채로 부팅하는 판이 있어서 먼저 확인해야 합니다([「cgroup으로 몫 나누기」](#/read/sbc-linux/res-cgroups))
+
+## 바닥나기 전에
+
+- **한도를 정해 둔다**: 서비스에는 `MemoryMax=`를, tmpfs에는 `size=`를 줍니다. 한 군데의 잘못이 보드 전체로 번지지 않습니다
+- **추세를 본다**: `VmRSS`가 날마다 조금씩 느는 프로그램은 언젠가 죽습니다. 값을 적어 두면 죽기 전에 보입니다([「상태 지켜보기」](#/read/sbc-linux/rel-monitor))
+- **스왑이나 zram으로 여유를 둔다**: 잠깐 넘치는 것은 스왑이 받아 줍니다([「tmpfs와 zram」](#/read/sbc-linux/sto-tmpfs))
+- **죽어도 되게 만든다**: 언제 죽어도 다시 떠서 이어 갈 수 있게 상태를 안전하게 적어 둡니다([「갑자기 꺼져도 안 깨지게」](#/read/sbc-linux/sto-power-loss))
+
+<Note>
+세 프로그램과 스크립트는 x86-64 리눅스 가상 머신(커널 6.18, 램 8GB, 스왑 없음, 루트)에서 돌렸습니다. 그 기계는 cgroup v1이라서 한도를 `memory.limit_in_bytes`에 적었습니다. v2에서는 `memory.max`입니다. 커널 로그의 한 줄은 길어서 세 줄로 접었고 프로세스 번호를 N으로 바꿨습니다. 모드 2로 바꿔 둔 동안 옆에서 뜨던 `grep`이 공유 라이브러리를 올리지 못하고 실패한 일이 한 번 있었습니다. 까닭은 모릅니다. 기계 전체의 메모리가 바닥나는 경우와 유닛의 다섯 설정은 돌려 보지 못했고, 설정의 뜻은 systemd 문서에서 옮겼습니다.
+</Note>
+
+{/* 확인 필요: 보드에서 기계 전체가 바닥났을 때의 로그와 죽는 순서, sudo 로 얻은 셸에서 oom_score_adj 를 내릴 수 있는지, MemoryMax= 를 넘긴 서비스의 systemctl status 가 보여 주는 결과(oom-kill), 라즈베리파이 OS 에서 메모리 컨트롤러가 켜져 있는지 */}
+
+## 정리
+
+- `malloc`의 성공은 약속일 뿐입니다. 램이 실제로 바닥나면 커널이 점수가 가장 높은 프로세스를 SIGKILL로 죽입니다
+- 죽은 흔적은 커널 로그의 `Killed process` 줄과 종료 상태 137입니다
+- 서비스마다 `MemoryMax=`로 한도를 걸고, `OOMScoreAdjust=`로 죽는 순서를 정해 둡니다
+
+## 참고 문서
+
+- [Overcommit Accounting](https://docs.kernel.org/mm/overcommit-accounting.html): 세 모드, overcommit_ratio, CommitLimit과 Committed_AS
+- [proc_pid_oom_score_adj(5)](https://man7.org/linux/man-pages/man5/proc_pid_oom_score_adj.5.html): 값의 범위, -1000의 뜻, 점수에 더해지는 방식
+- [systemd.resource-control(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html): MemoryHigh=, MemoryMax=, 크기 적는 법
+- [systemd.exec(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html): OOMScoreAdjust=
+- [systemd.service(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html): OOMPolicy=, OOM으로 끝난 서비스와 Restart=

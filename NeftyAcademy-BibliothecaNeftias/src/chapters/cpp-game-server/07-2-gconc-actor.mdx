@@ -1,0 +1,156 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '액터로 나누기: 우편함과 한 번에 메시지 하나, 나누지 않는 상태, 두 액터에 걸친 일과 되돌리기';
+export const terms = [];
+
+스레드 하나로 모자라면 세계를 나눠야 합니다. 나누는 단위마다 잠금을 붙이는 대신, 단위마다 우편함을 주고 서로 메시지로만 말하게 하는 방법이 있습니다. 이 단위를 액터라고 부릅니다. 방 하나, 플레이어 하나, 길드 하나가 액터가 됩니다. 액터는 한 번에 메시지 하나만 처리하므로 자기 상태를 잠금 없이 고칩니다. 액터가 다르면 다른 스레드에서 동시에 돕니다.
+
+```cpp tsan
+// 액터: 저마다 우편함이 있고, 한 번에 메시지 하나만 처리한다. 상태는 나누지 않는다
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <print>
+#include <random>
+#include <thread>
+#include <utility>
+#include <vector>
+
+struct Actor;
+struct Message {
+    enum Kind { withdraw, deposit, refund, close } kind;
+    Actor* peer;
+    long amount;
+};
+
+struct Runtime {                                 // 할 일이 있는 액터들의 줄
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::deque<Actor*> ready;
+    std::atomic<long> in_flight{0}, handled{0}, overlaps{0};
+    void run(std::stop_token stop);
+};
+struct Actor {
+    Runtime& rt;
+    std::mutex mutex;                            // 우편함만 지킨다
+    std::deque<Message> mailbox;
+    bool scheduled = false;
+    std::atomic<int> running{0};
+    long balance = 1000;                         // 이 액터만 만지는 상태
+    bool closed = false;
+    explicit Actor(Runtime& r) : rt(r) {}
+
+    void send(Message m) {
+        ++rt.in_flight;
+        std::scoped_lock lock(mutex);
+        mailbox.push_back(m);
+        if (std::exchange(scheduled, true)) return;   // 이미 줄에 서 있다
+        std::scoped_lock ready_lock(rt.mutex);
+        rt.ready.push_back(this);
+        rt.wake.notify_one();
+    }
+    void handle(const Message& m) {              // 잠금 없이 자기 상태를 고친다
+        switch (m.kind) {
+        case Message::withdraw:
+            balance -= m.amount;
+            m.peer->send({Message::deposit, this, m.amount});
+            break;
+        case Message::deposit:
+            if (closed) m.peer->send({Message::refund, this, m.amount});
+            else balance += m.amount;
+            break;
+        case Message::refund: balance += m.amount; break;
+        case Message::close: closed = true; break;
+        }
+    }
+};
+void Runtime::run(std::stop_token stop) {
+    for (;;) {
+        Actor* a = nullptr;
+        {
+            std::unique_lock lock(mutex);
+            if (!wake.wait(lock, stop, [&] { return !ready.empty(); })) return;
+            a = ready.front(), ready.pop_front();
+        }
+        if (++a->running > 1) ++overlaps;        // 두 스레드에서 돌면 안 된다
+        for (;;) {
+            Message m;
+            {
+                std::scoped_lock lock(a->mutex);
+                if (a->mailbox.empty()) { a->scheduled = false; break; }
+                m = a->mailbox.front(), a->mailbox.pop_front();
+            }
+            a->handle(m);
+            ++handled, --in_flight;
+        }
+        --a->running;
+    }
+}
+
+int main() {
+    Runtime rt;
+    std::vector<std::unique_ptr<Actor>> accounts;
+    for (int i = 0; i < 8; ++i) accounts.push_back(std::make_unique<Actor>(rt));
+    accounts[7]->send({Message::close, nullptr, 0});     // 7번 계좌는 닫혀 있다
+    {
+        std::vector<std::jthread> workers;
+        for (int t = 0; t < 4; ++t)
+            workers.emplace_back([&](std::stop_token stop) { rt.run(stop); });
+        std::mt19937 rng(9);
+        for (int i = 0; i < 20'000; ++i) {       // 아무에게서 아무에게로 보낸다
+            Actor* from = accounts[rng() % 7].get();
+            Actor* to = accounts[rng() % 8].get();
+            from->send({Message::withdraw, to, long(rng() % 10)});
+        }
+        while (rt.in_flight > 0) std::this_thread::yield();
+    }
+    long total = 0;
+    for (auto& a : accounts) total += a->balance;
+    std::println("처리한 메시지 {}건, 한 액터가 겹쳐 돈 횟수 {}", rt.handled.load(),
+                 rt.overlaps.load());
+    std::println("여덟 계좌의 합 {} (처음에는 8000), 닫힌 계좌의 잔액 {}", total,
+                 accounts[7]->balance);
+}
+```
+
+```text
+처리한 메시지 42511건, 한 액터가 겹쳐 돈 횟수 0
+여덟 계좌의 합 8000 (처음에는 8000), 닫힌 계좌의 잔액 1000
+```
+
+- **상태를 고치는 코드에 잠금이 없다**: `handle`은 `balance`를 그냥 고칩니다. 잠금은 우편함에만 있습니다. 네 스레드가 4만 2천여 건을 처리하는 동안 한 액터가 두 스레드에서 겹쳐 돈 횟수가 0입니다. 줄에 서 있는 액터는 다시 줄에 세우지 않기 때문입니다
+- **남의 상태는 만지지 않고 부탁한다**: 돈을 보내는 액터는 자기 잔액을 줄이고 상대에게 "넣어 달라"는 메시지를 보냅니다. 상대의 잔액을 직접 고치지 않습니다
+- **두 액터에 걸친 일은 한순간에 끝나지 않는다**: 빼는 것과 넣는 것 사이에 그 돈은 어느 잔액에도 없습니다. 그 순간에 합을 재면 모자랍니다. 메시지가 모두 처리된 뒤에야 합이 8000으로 돌아옵니다
+- **실패는 되돌리는 메시지로 푼다**: 닫힌 7번 계좌는 받은 돈을 넣지 않고 돌려보냈습니다. 2510건이 그렇게 돌아갔고 닫힌 계좌의 잔액은 1000 그대로입니다. 잠금으로 묶은 거래라면 "넣을 수 없으면 빼지도 않는다"가 한 줄이지만, 여기서는 이미 뺀 것을 되돌리는 길을 따로 만들어야 합니다
+
+## 실제 프레임워크
+
+- **가상 액터**: 마이크로소프트의 Orleans는 액터 모델에 바탕을 둔 프레임워크입니다. 문서는 액터가 상태와 동작을 감싼 가벼운 객체이고 비동기 메시지로만 서로 말한다고 적습니다
+- **늘 있는 것처럼 다룬다**: Orleans의 액터인 그레인은 사용자가 정한 열쇠로 구별되고, 만들거나 없애는 것이 아니라 논리적으로 늘 있는 것으로 칩니다. 부르면 런타임이 메모리에 올리고 안 쓰면 내립니다. 부르는 쪽은 그 그레인이 어느 서버에 있는지 알 필요가 없습니다
+- **상태를 적어 두기**: 그레인은 이름 붙은 상태를 저장소에 둘 수 있고, 올라와 있는 동안에는 메모리에서 읽습니다
+- **쓰이는 곳**: 문서는 Azure, Xbox, Halo, PlayFab, Gears of War 같은 서비스가 이것을 쓴다고 적습니다
+
+## 정할 것
+
+- **액터의 크기**: 플레이어마다 하나로 잡으면 잘게 나뉘지만 한 방 안의 싸움이 전부 메시지가 됩니다. 방마다 하나로 잡으면 방 안은 한 스레드의 평범한 코드이고 방끼리만 메시지를 씁니다. 자주 함께 바뀌는 것을 한 액터에 넣습니다([「인스턴스와 채널」](#/read/cpp-game-server/wld-instances))
+- **묻고 기다리기**: 다른 액터에 묻고 답을 기다리는 동안 내 우편함을 막으면, 둘이 서로에게 물을 때 멈춥니다. 답도 메시지로 받고 그 사이에 다른 메시지를 처리합니다. 그러면 답이 왔을 때 내 상태가 물을 때와 다를 수 있습니다
+- **메시지의 차례**: 한 액터에서 한 액터로 가는 메시지는 보낸 차례대로 닿습니다. 서로 다른 액터가 보낸 것들 사이의 차례는 정해지지 않습니다. 차례가 중요한 일은 한 액터를 거치게 합니다
+- **우편함의 한도**: 느린 액터의 우편함은 끝없이 자랍니다. 길이를 재고, 넘치면 보내는 쪽에 알리거나 버릴 수 있는 메시지를 버립니다
+- **여러 서버로**: 메시지로만 말하므로 상대 액터가 다른 기계에 있어도 코드가 같습니다. 다만 다른 기계로 가는 메시지는 잃을 수 있고 늦습니다([「서버 사이의 통신」](#/read/cpp-game-server/scl-interserver))
+- **잃으면 안 되는 일**: 아이템 거래처럼 반쯤 된 상태가 남으면 안 되는 일은 메시지로 되돌리는 것에 기대지 않고 한곳에서 한 번에 처리합니다([「트랜잭션과 아이템 복사 막기」](#/read/cpp-game-server/pers-dupe))
+
+<Note>
+액터 코드의 시험은 액터 하나에 메시지를 차례로 넣어 보는 것으로 시작합니다. 스레드가 없으므로 결과가 매번 같습니다. 여럿이 얽힌 것은 이 예제처럼 끝에서 지켜져야 하는 값으로 봅니다. 합이 처음과 같은가, 우편함이 모두 비었는가입니다. 디버깅에는 메시지마다 번호와 보낸 이를 붙여 적어 두는 것이 가장 쓸모 있습니다. 액터 하나에 무슨 일이 어떤 차례로 왔는지를 그대로 다시 넣어 볼 수 있습니다.
+</Note>
+
+## 정리
+
+- 액터는 우편함을 가지고 한 번에 메시지 하나만 처리한다. 자기 상태는 잠금 없이 고치고 남의 상태는 메시지로 부탁한다
+- 두 액터에 걸친 일은 한순간에 끝나지 않는다. 도중의 상태가 보일 수 있고, 실패하면 되돌리는 메시지가 필요하다
+- 자주 함께 바뀌는 것을 한 액터에 넣는다. 반쯤 된 상태가 남으면 안 되는 일은 한곳에서 한 번에 처리한다
+
+## 참고 문서
+
+- [Microsoft Learn: Orleans overview(가상 액터와 그레인, 올리고 내리기, 상태 저장, 쓰이는 곳)](https://learn.microsoft.com/en-us/dotnet/orleans/overview)

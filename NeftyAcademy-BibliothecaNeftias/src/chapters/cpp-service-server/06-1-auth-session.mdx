@@ -1,0 +1,143 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '로그인한 사람 알아보기: 서버가 기억하는 번호와 서명한 표, 고친 표가 걸리는 까닭, 로그아웃의 차이';
+export const terms = ['CRYPTO_memcmp'];
+
+HTTP의 요청은 서로 이어져 있지 않습니다. 로그인에 성공한 사람이 보낸 다음 요청이 그 사람의 것임을 서버가 알려면, 요청마다 무언가를 실어 보내야 합니다. 그 무언가에 두 가지가 있습니다. 하나는 뜻이 없는 번호이고, 서버가 그 번호의 주인을 기억합니다. 다른 하나는 "이 사람은 누구이고 언제까지 유효하다"를 적고 서버가 서명한 표입니다. 서버는 서명만 확인하고 아무것도 찾아보지 않습니다. 표의 대표가 JWT입니다.
+
+```cpp pkg=openssl
+// 로그인한 사람을 알아보는 두 길: 서버가 기억하는 세션 번호와, 서명한 표(JWT).
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <algorithm>
+#include <map>
+#include <print>
+#include <string>
+#include <string_view>
+
+using uchar = unsigned char;
+const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                         "0123456789-_";
+const char kHeader[] = R"({"alg":"HS256","typ":"JWT"})";
+
+std::string b64url(std::string_view in) {        // '='를 붙이지 않는 base64url
+    std::string out;
+    for (std::size_t i = 0; i < in.size(); i += 3) {
+        unsigned v = 0;
+        std::size_t n = std::min<std::size_t>(3, in.size() - i);
+        for (std::size_t k = 0; k < 3; ++k)
+            v = v << 8 | (k < n ? uchar(in[i + k]) : 0);
+        for (std::size_t k = 0; k <= n; ++k)
+            out += kAlphabet[v >> (18 - 6 * k) & 63];
+    }
+    return out;
+}
+
+std::string hmac(std::string_view key, std::string_view data) {
+    uchar out[EVP_MAX_MD_SIZE];
+    std::size_t len = 0;
+    auto* bytes = reinterpret_cast<const uchar*>(data.data());
+    EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, key.data(), key.size(),
+              bytes, data.size(), out, sizeof out, &len);
+    return std::string(reinterpret_cast<char*>(out), len);
+}
+
+std::string make_token(std::string_view key, std::string_view claims) {
+    std::string body = b64url(kHeader) + "." + b64url(claims);
+    return body + "." + b64url(hmac(key, body));
+}
+
+// 표를 확인한다. 알고리즘은 표가 말하는 대로 고르지 않고 HS256만 받는다
+const char* verify(std::string_view key, std::string_view token, long now,
+                   long exp) {
+    std::size_t dot1 = token.find('.'), dot2 = token.rfind('.');
+    if (dot1 == std::string_view::npos || dot1 == dot2) return "꼴이 틀림";
+    if (token.substr(0, dot1) != b64url(kHeader)) return "받지 않는 알고리즘";
+    std::string want = b64url(hmac(key, token.substr(0, dot2)));
+    std::string_view got = token.substr(dot2 + 1);
+    if (want.size() != got.size() ||
+        CRYPTO_memcmp(want.data(), got.data(), got.size()) != 0)
+        return "서명이 맞지 않음";
+    return now < exp ? "통과" : "기한이 지남";     // exp는 본문에서 읽어 낸 값
+}
+
+int main() {
+    const std::string key = "서버만 아는 비밀";
+    const char* claims = R"({"sub":"garam","role":"user","exp":2000})";
+    std::string token = make_token(key, claims);
+    std::size_t dot1 = token.find('.'), dot2 = token.rfind('.');
+    std::string head = token.substr(0, dot1), sig = token.substr(dot2);
+    std::println("표의 세 조각:");
+    std::println("  {}", head);
+    std::println("  {}", token.substr(dot1 + 1, dot2 - dot1 - 1));
+    std::println("  {}", sig.substr(1));
+
+    std::println("그대로 낸 표: {}", verify(key, token, 1000, 2000));
+    std::string admin = b64url(R"({"sub":"garam","role":"admin","exp":2000})");
+    std::string forged = head + "." + admin + sig;
+    std::println("본문을 고친 표: {}", verify(key, forged, 1000, 2000));
+    std::string none = b64url(R"({"alg":"none"})") + "." + admin + ".";
+    std::println("서명이 없다고 적은 표: {}", verify(key, none, 1000, 2000));
+    std::println("기한 뒤에 낸 표: {}", verify(key, token, 2500, 2000));
+
+    std::map<std::string, std::string> sessions{{"k3J9x", "garam"}};
+    sessions.erase("k3J9x");                     // 로그아웃: 서버가 번호를 지운다
+    bool known = sessions.contains("k3J9x");
+    std::println("로그아웃한 뒤의 세션 번호: {}", known ? "통과" : "없는 번호");
+    std::println("로그아웃한 뒤의 표: {}", verify(key, token, 1500, 2000));
+}
+```
+
+```text
+표의 세 조각:
+  eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+  eyJzdWIiOiJnYXJhbSIsInJvbGUiOiJ1c2VyIiwiZXhwIjoyMDAwfQ
+  i7PJ4O2D96u1cuebx8rXlAcTv_UyjuC5toDRqNJrwZ8
+그대로 낸 표: 통과
+본문을 고친 표: 서명이 맞지 않음
+서명이 없다고 적은 표: 받지 않는 알고리즘
+기한 뒤에 낸 표: 기한이 지남
+로그아웃한 뒤의 세션 번호: 없는 번호
+로그아웃한 뒤의 표: 통과
+```
+
+- **표는 세 조각이다**: 알고리즘을 적은 머리, 누구인지와 기한을 적은 본문, 앞의 둘에 대한 서명입니다. 셋을 점으로 잇습니다
+- **가려진 것이 아니다**: 조각은 base64로 적었을 뿐이라 누구나 풀어 읽습니다. 서명은 고치지 못하게 할 뿐 숨겨 주지 않습니다. 표에 비밀을 넣지 않습니다
+- **본문을 고치면 서명이 맞지 않는다**: `role`을 `admin`으로 고친 표는 거절됐습니다. 서명은 서버만 아는 열쇠로 만들므로 고친 본문에 맞는 서명을 지어낼 수 없습니다
+- **알고리즘은 서버가 정한다**: 머리에 서명이 없다고 적은 표도 거절됐습니다. 표가 말하는 알고리즘을 그대로 따르는 서버는 이 표를 통과시킵니다
+- **견줄 때 시간을 흘리지 않는다**: 서명은 `CRYPTO_memcmp`로 견줍니다. 다른 글자를 만나는 대로 멈추는 비교는 걸린 시간으로 어디까지 맞았는지를 알려 줍니다
+- **로그아웃이 다르다**: 세션 번호는 서버가 지우는 순간 끝납니다. 표는 서버가 아무것도 기억하지 않으므로, 로그아웃한 뒤에도 기한까지 통과합니다
+- **예제의 열쇠**: 보이려고 글로 적었습니다. 실제 열쇠는 무작위로 만든 256비트입니다
+
+## 문서가 말하는 것
+
+- **표를 노리는 수법**: JWT의 쓰임을 정리한 RFC 8725는 머리의 알고리즘을 없음으로 바꾸는 것, 공개 키로 확인하던 표를 대칭 열쇠 방식으로 바꿔 그 공개 키를 열쇠로 쓰게 하는 것, 약한 열쇠를 표 하나로 오프라인에서 맞혀 보는 것을 듭니다
+- **막는 규칙**: 같은 문서는 받는 알고리즘을 부르는 쪽이 정하고 나머지는 거절하라고 합니다. 사람이 외울 수 있는 암호를 열쇠로 쓰지 말라고 하고, 누가 내준 표인지와 누구에게 쓰라고 내준 표인지를 확인하라고 합니다
+- **세션 번호의 조건**: OWASP의 정리에서 번호는 암호학적으로 안전한 난수에서 나온 64비트 이상이어야 하고, 그 자체에 뜻이 담겨 있으면 안 됩니다. 로그인하거나 권한이 바뀌면 번호를 새로 내줍니다
+- **쿠키에 붙이는 것**: 같은 문서는 HTTPS로만 보내게 하는 표시, 스크립트가 읽지 못하게 하는 표시, 다른 사이트에서 온 요청에 실리지 않게 하는 표시를 달라고 합니다
+- **기한과 로그아웃**: 쉬고 있는 시간의 기한과 처음부터 센 기한을 둘 다 서버에서 지키고, 로그아웃은 서버에서 무효로 해야 합니다. 브라우저의 쿠키를 지우는 것만으로는 모자랍니다
+
+## 정할 것
+
+- **어느 쪽을 쓰나**: 서버들이 하나의 저장소를 볼 수 있다면 세션 번호가 단순하고, 끊고 싶을 때 바로 끊습니다. 여러 서비스가 저장소 없이 확인해야 한다면 표가 맞습니다([「상태 없는 서버」](#/read/cpp-service-server/ss-stateless))
+- **표의 기한은 짧게**: 표를 끊을 수 없는 시간은 표의 기한과 같습니다. 기한을 분 단위로 짧게 두고, 새 표를 받는 데 쓰는 긴 표는 서버가 기억하게 합니다
+- **표에 넣는 것**: 권한을 표에 적으면 권한이 바뀌어도 기한까지는 옛 권한으로 통과합니다. 표에는 누구인지만 넣고 권한은 요청 때 찾는 길이 있습니다
+- **확인의 차례**: 알고리즘, 서명, 기한, 내준 곳, 받을 곳의 차례로 확인하고 하나라도 틀리면 버립니다. 이 차례를 직접 짜지 않고 라이브러리의 것을 씁니다
+- **누구인가와 해도 되는가**: 표가 진짜라는 것은 그 사람이 누구인지만 말합니다. 이 메모를 읽어도 되는지는 요청마다 따로 확인합니다([「라우팅과 미들웨어」](#/read/cpp-service-server/http-routing))
+- **열쇠를 바꾸는 길**: 서명하는 열쇠는 언젠가 바꿔야 합니다. 처음부터 바꿀 수 있게 만듭니다([「비밀 관리」](#/read/cpp-service-server/auth-secrets))
+- **연결을 쥐는 서버에서는**: 게임 서버는 접속할 때 한 번 확인하고 연결에 붙여 둡니다([「인증」](#/read/cpp-game-server/sess-auth))
+
+<Note>
+표를 확인하는 코드는 거절하는 쪽을 시험합니다. 본문을 고친 표, 서명을 뗀 표, 알고리즘을 바꾼 표, 기한이 지난 표, 다른 서비스에 쓰라고 내준 표가 모두 거절돼야 합니다. 통과하는 표 하나만 시험하면 확인을 빼먹은 코드도 통과합니다. 남의 것을 읽으려는 요청도 시험에 넣습니다. 가람의 표로 나래의 메모를 요청했을 때 거절되는지입니다.
+</Note>
+
+## 정리
+
+- 세션 번호는 서버가 주인을 기억하는 뜻 없는 값이고, 표는 서버가 서명해서 내주고 다시 찾아보지 않는 글이다
+- 표의 본문은 누구나 읽고, 서명 때문에 고치지 못한다. 서버는 받는 알고리즘을 스스로 정하고 표가 말하는 대로 따르지 않는다
+- 표는 기한까지 끊을 수 없다. 기한을 짧게 두고, 권한은 요청마다 확인한다
+
+## 참고 문서
+
+- [RFC 8725: JSON Web Token Best Current Practices(표를 노리는 수법과 막는 규칙)](https://www.rfc-editor.org/rfc/rfc8725)
+- [OWASP: Session Management Cheat Sheet(번호의 조건, 쿠키의 표시, 기한과 로그아웃)](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)

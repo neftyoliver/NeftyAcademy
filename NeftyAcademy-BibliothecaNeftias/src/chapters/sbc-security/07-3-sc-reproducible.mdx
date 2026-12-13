@@ -1,0 +1,97 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '같은 소스에서 같은 바이트가 나오게 한다. 빌드마다 달라지게 하는 것들을 하나씩 없애 본다.';
+export const terms = ['SOURCE_DATE_EPOCH'];
+
+서명은 이 꾸러미가 우리 키로 서명되었다는 것을 말해 줍니다. 이 꾸러미가 우리 소스에서 나왔다는 것은 말해 주지 않습니다. 빌드하는 기계에 누가 들어와 다른 것을 섞었다면 서명은 그것에도 붙습니다. 같은 소스를 다른 기계에서 다시 지었을 때 같은 바이트가 나온다면 둘을 견줄 수 있습니다. 그러려면 먼저, 아무도 건드리지 않아도 빌드마다 달라지는 것들을 없애야 합니다.
+
+## 달라지게 하는 것들
+
+```c nocheck
+// A program that carries the moment it was built.
+#include <stdio.h>
+
+int main(void)
+{
+    puts("built " __DATE__ " " __TIME__);
+}
+```
+
+```sh
+#!/bin/bash
+# Build the same source twice and compare. Then remove what made it differ.
+same() { cmp -s "$1" "$2" && echo "same" || echo "DIFFERENT"; }
+src=$PWD/stamp.c
+rm -rf /tmp/a /tmp/b; mkdir /tmp/a /tmp/b
+
+cc -o /tmp/a/stamp "$src"; sleep 1; cc -o /tmp/b/stamp "$src"
+echo "the clock in the binary:        $(same /tmp/a/stamp /tmp/b/stamp)"
+
+export SOURCE_DATE_EPOCH=1767225600        # the date of the release, fixed
+cc -o /tmp/a/stamp "$src"; sleep 1; cc -o /tmp/b/stamp "$src"
+echo "with SOURCE_DATE_EPOCH:         $(same /tmp/a/stamp /tmp/b/stamp)"
+
+cp "$src" /tmp/a; cp "$src" /tmp/b
+(cd /tmp/a && cc -g -o stamp stamp.c); (cd /tmp/b && cc -g -o stamp stamp.c)
+echo "debug info, two directories:    $(same /tmp/a/stamp /tmp/b/stamp)"
+(cd /tmp/a && cc -g -ffile-prefix-map=$PWD=. -o stamp stamp.c); sleep 1
+(cd /tmp/b && cc -g -ffile-prefix-map=$PWD=. -o stamp stamp.c)
+echo "with -ffile-prefix-map:         $(same /tmp/a/stamp /tmp/b/stamp)"
+
+tar -C /tmp/a -cf /tmp/a.tar .; tar -C /tmp/b -cf /tmp/b.tar .
+echo "tar of the two results:         $(same /tmp/a.tar /tmp/b.tar)"
+opts="--sort=name --mtime=@$SOURCE_DATE_EPOCH --owner=0 --group=0 --numeric-owner"
+tar -C /tmp/a $opts -cf /tmp/a.tar .; tar -C /tmp/b $opts -cf /tmp/b.tar .
+echo "tar with order and times fixed: $(same /tmp/a.tar /tmp/b.tar)"
+sha256sum /tmp/a.tar /tmp/b.tar | cut -c1-16,65-
+```
+
+```text
+the clock in the binary:        DIFFERENT
+with SOURCE_DATE_EPOCH:         same
+debug info, two directories:    DIFFERENT
+with -ffile-prefix-map:         same
+tar of the two results:         DIFFERENT
+tar with order and times fixed: same
+afc3ac1ab5843dbe  /tmp/a.tar
+afc3ac1ab5843dbe  /tmp/b.tar
+```
+
+- **시계**: `__DATE__`와 `__TIME__`은 지은 때를 실행 파일에 넣습니다. 1초 뒤에 다시 지은 것이 달랐습니다. `SOURCE_DATE_EPOCH`을 정해 주니 컴파일러가 지금 시각 대신 그 값을 써서 같아졌습니다
+- **경로**: 디버그 정보에는 지은 디렉터리가 들어갑니다. 같은 소스를 두 디렉터리에서 지었더니 달랐고, `-ffile-prefix-map`으로 그 경로를 `.`으로 바꿔 적게 하니 같아졌습니다
+- **묶음의 시각과 순서**: 실행 파일이 같아도 그것을 묶은 tar는 달랐습니다. 파일의 고친 때가 들어가기 때문입니다. 순서, 고친 때, 임자를 정해 주니 같아졌고 마지막 두 해시가 그것을 보여 줍니다
+- **이 밖에도 있다**: 지은 기계의 이름, 사용자 이름, 로캘, 한꺼번에 여러 개를 짓는 순서가 결과에 들어가는 도구들이 있습니다. 찾는 방법은 같습니다. 두 번 지어 견주고, 다른 곳을 봅니다
+
+## 값은 어디서 오나
+
+- **소스에서 온다**: `SOURCE_DATE_EPOCH`은 1970년부터 센 초입니다. 지금 시각이 아니라 소스가 마지막으로 고쳐진 때를 넣습니다. git을 쓴다면 `git log -1 --pretty=%ct`가 마지막 커밋의 때를 줍니다
+- **도구가 알아듣는다**: 문서의 목록에는 gcc 7 이상, clang 16 이상, cmake를 비롯한 여러 도구가 있습니다. 알아듣지 못하는 도구는 그 도구의 옵션으로 따로 맞춥니다
+
+## 재료를 못 박는다
+
+- **소스만 같아서는 안 된다**: 컴파일러의 판이 다르면 다른 바이트가 나옵니다. 링크되는 라이브러리의 판이 달라도 그렇습니다. 지을 때 쓴 것들의 판이 [「무엇이 들어 있는지 적어 두기: SBOM」](#/read/sbc-security/sc-sbom)의 목록처럼 적혀 있어야 합니다
+- **가장 새것을 받아 오는 빌드는 내일 다른 것을 만든다**: 판을 적지 않고 까는 패키지, 태그로만 가리킨 컨테이너 이미지가 그렇습니다. 패키지는 판까지 적고 이미지는 다이제스트로 가리킵니다([「Docker와 Podman」](#/read/sbc-linux/ctr-docker))
+- **재료를 보관한다**: 그 판의 패키지가 저장소에서 사라지면 못 박아 둔 번호도 쓸모가 없습니다. 지을 때 쓴 것들을 함께 보관합니다
+
+## 어디에 쓰나
+
+- **견주어 본다**: 서로 다른 두 기계에서 지어 해시가 같으면, 둘 다 같은 방식으로 건드려지지 않은 한 그 결과는 소스에서 나온 것입니다. 한쪽만 다르면 그 기계를 봅니다
+- **옛 판을 다시 짓는다**: 밖에 나가 있는 이 년 전의 판에 보안 수정 한 줄을 넣어 내야 하는 날이 옵니다. 그 판을 그때와 똑같이 다시 지을 수 있어야 한 줄만 바뀐 것을 낼 수 있습니다
+- **바뀐 것만 본다**: 두 판의 차이가 고친 곳에서만 난다면 검토할 것이 그만큼입니다. 빌드마다 온통 달라지면 차이를 볼 수 없습니다
+- **다 되지 않아도 얻는 것이 있다**: 이미지 전체를 한 바이트까지 같게 만드는 것은 품이 많이 듭니다. 내 프로그램부터, 달라지는 곳이 어디인지 아는 것부터 해도 됩니다
+
+<Note>
+스크립트는 x86-64 리눅스 가상 머신에서 gcc 13.3과 GNU tar로 돌렸습니다. tar의 옵션은 GNU tar의 것이어서 macOS의 tar에서는 그대로 되지 않습니다. `SOURCE_DATE_EPOCH`의 뜻과 넣을 값, 알아듣는 도구의 목록은 reproducible-builds.org의 문서에서 옮겼습니다. 재료를 못 박는 방법들과 쓰임은 돌려 본 것이 아니라 얼개를 적은 것입니다. 두 기계에서 지어 견주는 것은 해 보지 않았습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이(aarch64)의 gcc 에서 같은 결과가 나오는지, 라즈베리파이 OS 이미지를 통째로 다시 지어 같은 해시를 얻는 길, 데비안 패키지의 옛 판을 다시 받아 오는 저장소 */}
+
+## 정리
+
+- 시계, 경로, 묶음의 시각과 순서가 빌드를 매번 다르게 만듭니다. 두 번 지어 견주면 어디가 다른지 보입니다
+- `SOURCE_DATE_EPOCH`에는 소스가 마지막으로 고쳐진 때를 넣고, 컴파일러와 재료의 판을 못 박아 보관합니다
+- 다시 만들 수 있으면 빌드 기계가 건드려졌는지 견주어 볼 수 있고, 옛 판에 수정 하나만 넣어 다시 낼 수 있습니다
+
+## 참고 문서
+
+- [reproducible-builds.org: SOURCE_DATE_EPOCH](https://reproducible-builds.org/docs/source-date-epoch/): 뜻, 넣을 값, 알아듣는 도구의 목록

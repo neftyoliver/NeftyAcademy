@@ -1,0 +1,169 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '요청 하나의 길: 조각나서 오는 바이트, 본문의 길이, 한 연결의 여러 요청, 상태 코드로 답하기';
+export const terms = [];
+
+서비스 서버는 요청을 받아 응답을 돌려주는 프로그램입니다. 연결을 오래 쥐고 세계를 굴리는 게임 서버와 달리, 여기서는 요청 하나하나가 따로 끝나는 일입니다. 그 요청과 응답의 약속이 HTTP입니다. 실제 서버에서는 라이브러리가 바이트를 읽어 요청으로 만들어 줍니다. 그래도 한 번은 그 속을 직접 봐야 무엇이 잘못될 수 있는지를 압니다. 아래는 HTTP/1.1의 가장 작은 부분만 읽는 서버입니다.
+
+```cpp
+// 요청 하나의 길: 들어온 바이트에서 요청을 읽어 내고, 처리하고, 응답을 만든다.
+#include <cctype>
+#include <charconv>
+#include <cstddef>
+#include <format>
+#include <map>
+#include <print>
+#include <string>
+#include <string_view>
+
+struct Request {
+    std::string method, target, version;
+    std::map<std::string, std::string> headers;      // 이름은 소문자로 바꿔 둔다
+    std::string body;
+};
+
+enum class Parse { done, need_more, bad };
+
+// buf의 앞에서 요청 하나를 읽는다. 다 읽었으면 그만큼을 buf에서 떼어 낸다
+Parse parse(std::string& buf, Request& out) {
+    constexpr auto npos = std::string_view::npos;
+    std::size_t head_end = buf.find("\r\n\r\n");
+    if (head_end == npos) return buf.size() > 8192 ? Parse::bad : Parse::need_more;
+    std::string_view head(buf.data(), head_end);
+
+    std::size_t line_end = head.find("\r\n");
+    std::string_view line = head.substr(0, line_end);
+    std::size_t sp1 = line.find(' '), sp2 = line.rfind(' ');
+    if (sp1 == npos || sp1 == sp2) return Parse::bad;
+    out = {};
+    out.method = line.substr(0, sp1);
+    out.target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    out.version = line.substr(sp2 + 1);
+
+    std::string_view rest = line_end == npos ? "" : head.substr(line_end + 2);
+    while (!rest.empty()) {                          // 헤더: "이름: 값" 한 줄씩
+        std::size_t end = rest.find("\r\n");
+        std::string_view field = rest.substr(0, end);
+        rest = end == npos ? "" : rest.substr(end + 2);
+        std::size_t colon = field.find(':');
+        if (colon == npos || colon == 0) return Parse::bad;
+        std::string name(field.substr(0, colon));
+        for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+        std::string_view value = field.substr(colon + 1);
+        while (!value.empty() && value.front() == ' ') value.remove_prefix(1);
+        out.headers[name] = value;
+    }
+
+    std::size_t length = 0;                          // 본문의 길이는 헤더에 있다
+    if (auto it = out.headers.find("content-length"); it != out.headers.end()) {
+        const char* first = it->second.data();
+        const char* last = first + it->second.size();
+        auto [p, ec] = std::from_chars(first, last, length);
+        if (ec != std::errc{} || p != last || length > 1'000'000) return Parse::bad;
+    }
+    std::size_t total = head_end + 4 + length;
+    if (buf.size() < total) return Parse::need_more;
+    out.body = buf.substr(head_end + 4, length);
+    buf.erase(0, total);
+    return Parse::done;
+}
+
+std::string reply(int status, std::string_view reason, std::string_view body) {
+    return std::format("HTTP/1.1 {} {}\r\ncontent-length: {}\r\n\r\n{}",
+                       status, reason, body.size(), body);
+}
+
+std::string handle(const Request& r) {
+    if (r.target == "/hello")
+        return r.method == "GET" ? reply(200, "OK", "hello\n")
+                                 : reply(405, "Method Not Allowed", "");
+    if (r.target == "/echo")
+        return r.method == "POST" ? reply(200, "OK", r.body)
+                                  : reply(405, "Method Not Allowed", "");
+    return reply(404, "Not Found", "");
+}
+
+int main() {
+    const char* pieces[] = {
+        "GET /hello HTTP/1.1\r\nHost: example\r\n",            // 헤더가 덜 왔다
+        "\r\nPOST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\nab",
+        "cde",                                                   // 본문의 나머지
+        "DELETE /hello HTTP/1.1\r\n\r\nGET /nothing HTTP/1.1\r\n\r\n",
+        "garbage\r\n\r\n",
+    };
+    std::string buf;
+    int n = 0;
+    for (const char* piece : pieces) {
+        buf += piece;
+        std::println("{}번 조각을 받음", ++n);
+        for (;;) {
+            Request r;
+            Parse p = parse(buf, r);
+            if (p == Parse::need_more) { std::println("  더 기다림"); break; }
+            if (p == Parse::bad) {
+                std::println("  -> 400 Bad Request, 연결을 닫음");
+                break;
+            }
+            std::string out = handle(r);
+            std::string status = out.substr(9, out.find('\r') - 9);
+            std::println("  {} {} -> {}", r.method, r.target, status);
+            if (buf.empty()) break;
+        }
+    }
+}
+```
+
+```text
+1번 조각을 받음
+  더 기다림
+2번 조각을 받음
+  GET /hello -> 200 OK
+  더 기다림
+3번 조각을 받음
+  POST /echo -> 200 OK
+4번 조각을 받음
+  DELETE /hello -> 405 Method Not Allowed
+  GET /nothing -> 404 Not Found
+5번 조각을 받음
+  -> 400 Bad Request, 연결을 닫음
+```
+
+- **바이트는 조각나서 온다**: 1번 조각에는 헤더의 끝이 없습니다. 읽는 쪽은 아무것도 하지 않고 더 기다립니다. TCP는 보낸 쪽의 경계를 지켜 주지 않습니다([「패킷 나누기」](#/read/cpp-game-server/proto-framing))
+- **한 조각에 요청이 걸친다**: 2번 조각에서 첫 요청이 끝나고 둘째 요청이 시작됩니다. 하나를 떼어 처리하고 남은 바이트는 버퍼에 그대로 둡니다
+- **본문의 길이는 헤더에 있다**: 둘째 요청은 본문이 5바이트라고 했는데 2바이트만 왔습니다. 3번 조각이 나머지를 채우자 처리됐습니다
+- **한 연결로 여러 요청이 온다**: 4번 조각에는 요청 둘이 붙어 있습니다. 온 차례대로 하나씩 답합니다
+- **경로와 메서드는 따로 답한다**: 없는 경로는 404이고, 경로는 있는데 메서드가 맞지 않으면 405입니다
+- **읽을 수 없으면 닫는다**: 5번 조각은 요청의 꼴이 아닙니다. 400으로 답하고 연결을 닫습니다. 어디서부터가 다음 요청인지 알 수 없기 때문입니다
+- **한도가 있다**: 헤더가 8192바이트를 넘도록 끝나지 않거나 본문이 백만 바이트를 넘는다고 하면 받지 않습니다. 한도가 없는 서버는 보내는 쪽이 메모리를 정합니다
+
+## 문서가 말하는 것
+
+- **요청 줄**: HTTP/1.1의 문법을 정한 RFC 9112에서 요청의 첫 줄은 메서드, 빈칸 하나, 대상, 빈칸 하나, 버전의 차례입니다
+- **본문의 길이를 정하는 법**: 길이를 적은 헤더와 전송 방식을 적은 헤더가 함께 있으면 전송 방식 쪽이 이깁니다. 그때 서버는 요청을 거절하거나 전송 방식만으로 처리할 수 있고, 어느 쪽이든 그 연결은 닫아야 합니다. 길이의 값이 잘못됐으면 400으로 답하고 닫습니다. 둘 다 없는 요청에는 본문이 없습니다
+- **헤더 이름 뒤의 빈칸**: 이름과 쌍점 사이에 빈칸이 있는 요청은 400으로 거절해야 한다고 적습니다
+- **연결은 이어 쓴다**: HTTP/1.1의 연결은 따로 말이 없으면 이어 씁니다. `close`를 실어 보내면 그 응답을 끝으로 닫습니다
+- **답의 차례**: 한 연결에 잇달아 온 요청의 응답은 받은 차례대로 보내야 합니다
+- **길이의 권고**: 요청 줄은 적어도 8000옥텟까지 받도록 권하고, 대상이 너무 길면 414로 답하게 합니다
+
+## 정할 것
+
+- **직접 짜지 않는다**: 이 예제는 조각으로 나눠 보내는 본문, 같은 이름의 헤더가 여럿인 경우, 헤더 값의 문자 검사를 다루지 않습니다. 실제 서버는 라이브러리의 읽는 코드를 씁니다([「서버 라이브러리」](#/read/cpp-service-server/http-libraries))
+- **앞단과 같은 해석**: 서버 앞에 프록시가 있을 때 둘이 본문의 끝을 다르게 읽으면, 한 요청 안에 다른 요청을 숨겨 보낼 수 있습니다. 모호한 요청은 고쳐 읽지 않고 거절합니다([「입력 검증」](#/read/cpp-service-server/ssec-input))
+- **크기와 시간의 한도**: 헤더의 크기와 수, 본문의 크기, 요청 하나를 다 받는 데 주는 시간을 정합니다. 한 바이트씩 천천히 보내며 연결을 쥐는 상대를 기한으로 끊습니다([「타임아웃, 재시도, 서킷 브레이커」](#/read/cpp-service-server/srel-timeouts))
+- **쉬는 연결**: 이어 쓰는 연결을 얼마나 열어 둘지 정합니다. 내려가는 서버는 쉬는 연결부터 닫습니다([「우아한 종료」](#/read/cpp-service-server/srel-shutdown))
+- **메서드와 상태 코드의 쓰임**: 어떤 일에 어떤 메서드를 쓰고 어떤 코드로 답할지는 API의 약속입니다([「REST」](#/read/cpp-service-server/api-rest))
+- **바이트를 받는 일**: 소켓 여럿에서 조각을 받아 이 함수에 넣어 주는 일은 따로 있습니다([「리액터와 프로액터」](#/read/cpp-service-server/aio-models))
+
+<Note>
+읽는 코드는 같은 입력을 여러 가지로 잘라 넣어 시험합니다. 통째로 넣었을 때와 한 바이트씩 넣었을 때의 결과가 같아야 합니다. 그다음은 아무 바이트나 넣는 시험입니다. 죽지 않고, 한도를 넘는 메모리를 쓰지 않고, 끝없이 기다리지 않는지를 봅니다([「단위 테스트와 퍼징」](#/read/cpp-advanced/tool-testing)).
+</Note>
+
+## 정리
+
+- 요청은 조각나서 오고, 한 조각에 여러 요청이 걸친다. 읽는 쪽은 하나를 다 받았을 때만 떼어 처리한다
+- 본문이 어디서 끝나는지는 헤더가 정한다. 모호하거나 읽을 수 없는 요청은 400으로 답하고 연결을 닫는다
+- 헤더와 본문의 크기, 받는 시간에 한도를 둔다. 읽는 코드는 라이브러리의 것을 쓴다
+
+## 참고 문서
+
+- [RFC 9112: HTTP/1.1(요청 줄, 본문의 길이, 이어 쓰는 연결, 응답의 차례)](https://www.rfc-editor.org/rfc/rfc9112)

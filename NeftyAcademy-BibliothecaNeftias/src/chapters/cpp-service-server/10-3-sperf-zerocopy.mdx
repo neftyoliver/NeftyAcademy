@@ -1,0 +1,114 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '바이트를 덜 옮기기: 헤더와 본문을 따로 든 채 한 번에 보내기, 다 못 쓴 나머지, 커널 안에서 옮기기';
+export const terms = [];
+
+응답을 보내는 일은 바이트를 옮기는 일입니다. 캐시에서 본문을 꺼내고, 그 앞에 헤더를 붙이고, 소켓에 씁니다. 가장 쉬운 코드는 헤더와 본문을 글자열 하나로 이어 붙이는 것인데, 그러면 본문 전체를 한 번 더 복사합니다. 본문이 1MB이고 요청이 초당 천 개이면 초당 1GB를 까닭 없이 옮깁니다. 복사를 줄이는 방법의 이름이 제로 카피입니다. 그 가운데 가장 가까이 있는 것이 여러 덩어리를 한 번에 쓰는 호출입니다.
+
+```cpp
+// 헤더와 본문을 따로 든 채로 한 번에 보내기. 이어 붙여 복사하지 않는다.
+// 한 번에 다 못 쓰는 경우를 다루는 것이 이 코드의 절반이다.
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#include <cerrno>
+#include <numeric>
+#include <print>
+#include <string>
+
+int main() {
+    int fd[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, fd);
+    fcntl(fd[0], F_SETFL, O_NONBLOCK);           // 쓰는 쪽을 안 막게 한다
+
+    std::string header = "HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n";
+    std::string body(1'000'000, 'x');            // 캐시에 있던 본문이라고 치자
+    iovec parts[2] = {{header.data(), header.size()}, {body.data(), body.size()}};
+    iovec* next = parts;
+    int left = 2;
+
+    std::size_t sent = 0, received = 0;
+    long sum = 0;
+    bool partial = false;
+    char buf[65536];
+    while (left > 0 || received < sent) {
+        if (left > 0) {
+            ssize_t n = writev(fd[0], next, left);       // 두 덩어리를 한 번에
+            if (n > 0) {
+                sent += static_cast<std::size_t>(n);
+                auto done = static_cast<std::size_t>(n);
+                while (left > 0 && done >= next->iov_len) {  // 다 나간 것은 넘긴다
+                    done -= next->iov_len;
+                    ++next;
+                    --left;
+                }
+                if (left > 0) {                          // 덜 나간 것은 앞을 민다
+                    partial = true;
+                    next->iov_base = static_cast<char*>(next->iov_base) + done;
+                    next->iov_len -= done;
+                }
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                break;
+            }
+        }
+        ssize_t got = read(fd[1], buf, sizeof buf);      // 읽어 줘야 더 쓸 수 있다
+        if (got > 0) {
+            received += static_cast<std::size_t>(got);
+            sum = std::accumulate(buf, buf + got, sum);
+        }
+    }
+    long expect = std::accumulate(header.begin(), header.end(), 0L);
+    expect += 1'000'000L * 'x';
+    std::println("보낸 바이트 {}, 받은 바이트 {}", sent, received);
+    std::println("받은 것이 보낸 것과 같은가: {}", sum == expect ? "예" : "아니오");
+    std::println("한 번에 다 못 쓴 적이 있는가: {}", partial ? "예" : "아니오");
+    std::println("이어 붙였다면 복사했을 본문 {}바이트, 여기서는 0바이트",
+                 body.size());
+    close(fd[0]);
+    close(fd[1]);
+}
+```
+
+```text
+보낸 바이트 1000044, 받은 바이트 1000044
+받은 것이 보낸 것과 같은가: 예
+한 번에 다 못 쓴 적이 있는가: 예
+이어 붙였다면 복사했을 본문 1000000바이트, 여기서는 0바이트
+```
+
+- **이어 붙이지 않는다**: `writev`에는 헤더와 본문이 있는 자리를 가리키는 표만 넘깁니다. 커널이 그 차례대로 내보냅니다. 본문은 캐시에 있던 자리에서 바로 나갑니다
+- **한 번에 다 나가지 않는다**: 1MB는 소켓의 버퍼보다 커서 일부만 써졌습니다. 돌려받은 수를 보고, 다 나간 덩어리는 넘기고 덜 나간 덩어리는 시작점을 그만큼 밉니다. 이 코드가 없는 서버는 작은 응답에서는 멀쩡하다가 큰 응답에서만 깨집니다
+- **받는 쪽이 읽어야 더 쓴다**: 버퍼가 차면 더 쓸 수 없다는 답이 옵니다. 예제는 쓰기와 읽기를 번갈아 했고, 실제 서버는 쓸 수 있다는 알림을 기다립니다([「리액터와 프로액터」](#/read/cpp-service-server/aio-models))
+- **복사가 0인 것은 아니다**: 사용자 공간에서 커널의 소켓 버퍼로 가는 복사는 그대로 있습니다. 없앤 것은 그 앞의 이어 붙이는 복사입니다
+- **다 나갈 때까지 살아 있어야 한다**: 표가 가리키는 헤더와 본문은 마지막 바이트가 나갈 때까지 그 자리에 있어야 합니다. 쓰는 도중에 캐시가 그 본문을 지우면 안 됩니다
+
+## 문서가 말하는 것
+
+- **여러 덩어리를 쓰는 호출**: 리눅스의 설명서에서 `writev`는 표에 적힌 버퍼들을 배열의 차례대로 씁니다. 다른 프로세스가 쓴 것과 섞이지 않는 한 덩어리로 나갑니다. 달라고 한 것보다 적게 쓸 수 있고 그것은 오류가 아닙니다. 표의 칸 수에는 한도가 있고 요즘의 리눅스에서는 1024입니다
+- **커널 안에서 옮기는 호출**: `sendfile`은 파일 서술자 둘 사이의 복사를 커널 안에서 합니다. 읽어서 쓰는 방식은 데이터를 사용자 공간으로 가져왔다가 다시 넣으므로, 그것을 피하는 만큼 효율적이라고 적습니다. 읽는 쪽은 소켓일 수 없습니다
+- **이것도 덜 쓸 수 있다**: 같은 설명서는 달라고 한 것보다 적게 썼으면 남은 것을 다시 불러 보내야 한다고 적습니다. 파일 앞에 헤더를 먼저 보낼 때는 꾸러미의 수를 줄이는 소켓 옵션을 함께 쓰라고 권합니다
+
+## 정할 것
+
+- **읽는 쪽의 복사**: 요청을 풀 때 헤더의 값을 새 글자열로 복사하지 않고 받은 버퍼를 가리키게 할 수 있습니다. 그 버퍼가 다음 요청으로 덮이기 전까지만 쓸 수 있습니다([「요청과 응답」](#/read/cpp-service-server/ss-request), [「메모리 안전」](#/read/cpp-service-server/ssec-memory))
+- **만드는 쪽의 복사**: 응답을 중간의 객체로 만들었다가 글로 바꾸지 않고, 나갈 버퍼에 바로 적습니다([「복사 줄이기」](#/read/cpp-advanced/perf-copies))
+- **암호화가 끼면**: 서버가 TLS를 직접 하면 본문은 암호화하려고 사용자 공간을 지나갑니다. 파일을 커널 안에서 그대로 넘기는 길은 평문일 때의 이야기입니다([「TLS」](#/read/cpp-service-server/http-tls))
+- **작은 응답에는 뜻이 없다**: 수백 바이트의 응답에서 복사 한 번은 시스템 호출 하나보다 쌉니다. 본문이 클 때, 재서 확인한 뒤에 합니다([「프로파일링」](#/read/cpp-service-server/sperf-profile))
+- **수명을 누가 쥐는가**: 쓰기가 비동기이면 버퍼는 쓰기가 끝날 때까지 누군가 쥐고 있어야 합니다. 본문을 여럿이 함께 쥐는 방식이면 쓰는 쪽도 하나를 쥡니다([「Asio와 코루틴」](#/read/cpp-service-server/aio-coroutines))
+- **느린 상대와 함께**: 덜 나간 나머지를 들고 기다리는 동안 그 연결의 버퍼가 메모리를 쥡니다. 한도와 기한을 둡니다([「백프레셔」](#/read/cpp-service-server/aio-backpressure))
+
+<Note>
+덜 써지는 경우는 책상에서 잘 나오지 않습니다. 이 예제처럼 소켓의 버퍼보다 큰 것을 보내거나, 받는 쪽이 천천히 읽게 해서 일부러 만듭니다. 받은 바이트의 수와 내용의 합이 보낸 것과 같은지를 확인합니다. 덩어리의 경계에서 한 바이트가 빠지거나 겹치는 버그가 여기서 잡힙니다. 덩어리 하나가 정확히 다 나가고 끝난 경우도 따로 만들어 봅니다.
+</Note>
+
+## 정리
+
+- 헤더와 본문을 이어 붙이지 않고, 따로 든 채로 한 번의 호출에 넘긴다. 본문을 한 번 더 복사하지 않는다
+- 쓰는 호출은 달라고 한 것보다 적게 쓸 수 있다. 다 나간 덩어리와 덜 나간 덩어리를 가려 나머지를 다시 보낸다
+- 가리키기만 한 버퍼는 다 나갈 때까지 살아 있어야 한다. 본문이 클 때, 재서 확인한 뒤에 한다
+
+## 참고 문서
+
+- [readv(2), writev(2)(여러 덩어리를 한 번에 쓰기, 덜 써지는 경우)](https://man7.org/linux/man-pages/man2/readv.2.html)
+- [sendfile(2)(커널 안에서 옮기기)](https://man7.org/linux/man-pages/man2/sendfile.2.html)

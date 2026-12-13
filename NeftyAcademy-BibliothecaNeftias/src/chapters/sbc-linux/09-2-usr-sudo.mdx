@@ -1,0 +1,196 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'sudo로 통째로 돌리지 않는 길: 장치에만 그룹 주기, 명령 하나만 허락하기, 권한 버리기.';
+export const terms = ['NOPASSWD', 'visudo', 'initgroups', 'setuid'];
+
+장치를 열지 못할 때 가장 빠른 길은 `sudo ./sensor`입니다. 실제로 그렇게 하면 됩니다. 그 대신 장치 파일 하나를 열자고 프로그램 전체에 보드의 모든 것을 맡기게 됩니다. root로 도는 프로그램의 버그는 어떤 파일이든 지울 수 있고, 그 프로그램을 뚫은 사람은 보드를 통째로 얻습니다. 이 쪽은 필요한 만큼만 주는 길들을 좁은 것부터 차례로 봅니다.
+
+## 고르는 순서
+
+| 필요한 것 | 쓰는 길 |
+| --- | --- |
+| 그룹이 있는 장치 | 사용자를 그 그룹에 넣는다 |
+| 그룹이 없는 장치 | udev 규칙으로 그 장치에만 그룹을 준다 |
+| 늘 도는 프로그램 | 서비스로 만들고 `User=`와 그룹을 준다 |
+| root만 할 수 있는 명령 하나 | sudoers에서 그 명령 하나만 허락한다 |
+| root만 열 수 있는 것 하나 | root로 시작해서 열고, 곧바로 권한을 버린다 |
+| 특권 한 가지 | capability를 준다 |
+
+위의 둘은 [「gpio, i2c, spi, video 그룹」](#/read/sbc-linux/usr-groups)과 [「udev 규칙」](#/read/sbc-linux/dev-udev)에서, 마지막은 [「capabilities」](#/read/sbc-linux/usr-capabilities)에서 다룹니다. 여기서는 가운데 셋을 봅니다.
+
+## 그 장치에만 그룹 주기
+
+USB로 꽂는 계측기처럼 정해진 그룹이 없는 장치는 규칙 한 줄로 그룹을 줍니다.
+
+```text
+# /etc/udev/rules.d/60-meter.rules
+SUBSYSTEM=="usb", ATTR{idVendor}=="1234", ATTR{idProduct}=="5678", \
+    GROUP="plugdev", MODE="0660"
+```
+
+- **그 장치 하나에만 걸린다**: 제조사와 제품 번호가 맞는 장치에만 그룹이 붙습니다. 번호는 `lsusb`로 봅니다
+- **0666으로 풀지 않는다**: 누구나 열게 하면 그 보드에서 도는 어떤 프로그램이든 장치를 만질 수 있습니다
+- **다시 꽂아도 남는다**: `chmod`로 바꾼 것은 장치를 다시 꽂으면 사라집니다. 규칙은 꽂을 때마다 다시 적용됩니다
+
+## 명령 하나만 허락하기
+
+보통 사용자로 도는 프로그램이 가끔 root의 일을 하나 해야 할 때가 있습니다. 센서를 리셋하는 스크립트나 서비스 하나를 다시 띄우는 일 같은 것입니다. 그럴 때에는 그 명령 하나만 암호 없이 `sudo`로 돌릴 수 있게 합니다.
+
+```sh
+#!/bin/bash
+# Lets one user run one command as root, and nothing else.
+useradd --no-create-home ana
+useradd --no-create-home ben
+cat > /usr/local/sbin/sensor-reset <<'END'
+#!/bin/sh
+echo "sensor reset, done as $(id -un)"
+END
+chmod 0755 /usr/local/sbin/sensor-reset          # root owns it; others cannot edit
+
+echo 'ana ALL=(root) NOPASSWD: /usr/local/sbin/sensor-reset ""' \
+    > /etc/sudoers.d/50-sensor-reset
+chmod 0440 /etc/sudoers.d/50-sensor-reset
+visudo -cf /etc/sudoers.d/50-sensor-reset
+
+try() { echo "\$ $*"; runuser -u $1 -- "${@:2}" 2>&1 | grep -v "^\[sudo\]"; }
+try ana sudo -n /usr/local/sbin/sensor-reset
+try ana sudo -n /usr/local/sbin/sensor-reset --all
+try ana sudo -n /usr/bin/id -un
+try ben sudo -n /usr/local/sbin/sensor-reset
+```
+
+```text
+/etc/sudoers.d/50-sensor-reset: parsed OK
+$ ana sudo -n /usr/local/sbin/sensor-reset
+sensor reset, done as root
+$ ana sudo -n /usr/local/sbin/sensor-reset --all
+sudo: a password is required
+$ ana sudo -n /usr/bin/id -un
+sudo: a password is required
+$ ben sudo -n /usr/local/sbin/sensor-reset
+sudo: a password is required
+```
+
+- **줄의 꼴**: 누가, 어느 기계에서, 누구로, 무엇을 돌릴 수 있는지입니다. `ana ALL=(root)`는 `ana`가 어느 기계에서든 root로 돌릴 수 있다는 뜻이고, 그 뒤에 허락하는 명령이 옵니다
+- **`NOPASSWD:`**: 암호를 묻지 않습니다. 사람이 없는 자리에서 프로그램이 부를 수 있게 하려는 것입니다
+- **끝의 `""`가 인자를 막는다**: 인자 없이 돌릴 때에만 허락합니다. 둘째 시도처럼 `--all`을 붙이면 거절됩니다. 이것을 적지 않으면 어떤 인자를 붙여도 허락됩니다
+- **허락한 것만 돌았다**: 다른 명령을 돌리려던 `ana`와, 같은 명령을 돌리려던 `ben`은 모두 암호를 요구받았습니다. `-n`은 암호를 물어야 하면 묻지 않고 실패하게 하는 옵션입니다
+- **허락한 파일은 그 사용자가 고칠 수 없어야 한다**: 스크립트를 `ana`가 고칠 수 있다면 `ana`는 그 안에 무엇이든 적어서 root로 돌릴 수 있습니다. root의 것으로 두고 쓰기 권한을 주지 않습니다
+- **넓은 명령을 허락하지 않는다**: 셸이나 편집기, 인자를 막지 않은 `systemctl`을 허락하면 사실상 전부를 허락한 것입니다
+
+파일을 둘 때 지킬 것이 있습니다.
+
+- **`/etc/sudoers.d`에 따로 둔다**: 원본 `/etc/sudoers`는 건드리지 않습니다. 이 디렉터리에서 이름에 점이 들었거나 `~`로 끝나는 파일은 읽지 않습니다. `sensor.conf`라고 지으면 아무 일도 일어나지 않습니다
+- **`visudo -cf`로 확인한다**: 문법이 틀린 파일을 두면 `sudo`가 아예 돌지 않게 될 수 있습니다. 멀리 있는 보드에서 그러면 고칠 길이 없어집니다([「원격으로 되살리기」](#/read/sbc-linux/rel-recovery))
+- **`sudo -l`**: 지금 내가 `sudo`로 무엇을 할 수 있는지 보여 줍니다
+
+## root로 시작해서 버리기
+
+root만 열 수 있는 것을 하나 열어야 하는 프로그램은, root로 시작해서 그것만 열고 곧바로 보통 사용자가 됩니다. 연 파일은 그 뒤에도 쓸 수 있습니다. 권한은 열 때 한 번만 따지기 때문입니다.
+
+```c nocheck
+// Starts as root, opens the one thing that needs root, then gives root up
+// for good. The open file keeps working; nothing new can be opened as root.
+#define _DEFAULT_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv)
+{
+    const char *path = argc > 1 ? argv[1] : "/run/demo/secret";
+    const char *user = argc > 2 ? argv[2] : "nobody";
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);         // needs root
+    if (fd < 0) {
+        perror(path);
+        return 1;
+    }
+    printf("as uid %d: opened %s\n", (int)getuid(), path);
+
+    struct passwd *who = getpwnam(user);
+    if (who == NULL) {
+        fprintf(stderr, "no such user: %s\n", user);
+        return 1;
+    }
+    // The order matters: groups first, then the group ID, the user ID last.
+    // Once the user ID is gone, the other two can no longer be changed.
+    if (initgroups(who->pw_name, who->pw_gid) != 0 || setgid(who->pw_gid) != 0
+        || setuid(who->pw_uid) != 0) {
+        perror("dropping root");
+        return 1;                                      // never carry on as root
+    }
+    printf("dropped to %s (uid %d)\n", user, (int)getuid());
+
+    if (setuid(0) == 0)
+        printf("BUG: got root back\n");
+    else
+        printf("getting root back: %s\n", strerror(errno));
+
+    char text[64] = "";
+    ssize_t got = read(fd, text, sizeof text - 1);
+    if (got > 0)
+        text[strcspn(text, "\n")] = '\0';
+    printf("reading the open file: %s\n", got > 0 ? text : strerror(errno));
+
+    if (open(path, O_RDONLY | O_CLOEXEC) < 0)
+        printf("opening it again: %s\n", strerror(errno));
+    close(fd);
+    return 0;
+}
+```
+
+```sh
+#!/bin/bash
+# A file only root may read, and a program that reads it and then stops
+# being root.
+mkdir -p /run/demo
+echo "calibration=42" > /run/demo/secret
+chmod 0600 /run/demo/secret
+./dropriv /run/demo/secret nobody
+rm -r /run/demo
+```
+
+```text
+as uid 0: opened /run/demo/secret
+dropped to nobody (uid 65534)
+getting root back: Operation not permitted
+reading the open file: calibration=42
+opening it again: Permission denied
+```
+
+- **열어 둔 것은 남는다**: 권한을 버린 뒤에도 파일을 읽었습니다. 같은 파일을 다시 열려고 하자 Permission denied가 났습니다
+- **돌아갈 수 없다**: `setuid(0)`이 실패했습니다. 버린 뒤에 프로그램이 뚫려도 root는 되찾지 못합니다
+- **순서는 그룹 먼저, 사용자가 마지막**: `initgroups`로 덧붙는 그룹을 바꾸고, `setgid`, 마지막에 `setuid`입니다. 사용자 번호를 먼저 버리면 나머지 둘을 바꿀 권한이 남아 있지 않습니다
+- **실패하면 계속하지 않는다**: 셋 가운데 하나라도 실패했는데 그대로 가면 root인 채로 도는 것입니다. 반드시 끝냅니다
+- **버리기 전에 하는 일을 줄인다**: root인 동안 하는 일은 여는 것 하나뿐이어야 합니다. 설정 파일을 읽거나 네트워크에서 받은 것을 푸는 일은 버린 뒤에 합니다
+
+## 서비스라면 sudo가 필요 없다
+
+늘 도는 프로그램은 서비스로 만듭니다. 유닛을 설치하는 것은 root이지만 프로그램은 `User=`에 적힌 사용자로 돕니다. 켤 때마다 저절로 뜨므로 누가 `sudo`를 칠 일도 없습니다([「내 프로그램을 서비스로 만들기」](#/read/sbc-linux/sd-service)).
+
+- **`sudo`가 맞는 자리**: 패키지를 깔고, 유닛을 설치하고, 서비스를 다시 띄우는 것 같은 사람이 하는 관리 일입니다. 피할 것은 내 프로그램을 늘 `sudo`로 돌리는 버릇입니다
+- **root가 만든 파일이 남는다**: `sudo`로 돌린 프로그램이 만든 파일은 root의 것이 됩니다. 다음에 보통 사용자로 돌리면 그 파일에 걸립니다
+
+<Note>
+두 스크립트와 예제는 x86-64 리눅스 가상 머신에서 root로 돌렸고, 만든 사용자와 파일은 끝난 뒤에 지웠습니다. 예제는 gcc와 clang에서 같은 출력을 냈습니다. udev 규칙은 돌려 보지 못했습니다. 그 기계에는 udev가 돌고 있지 않았습니다. 규칙의 제조사와 제품 번호는 지어낸 것입니다. sudoers의 문법과 `/etc/sudoers.d`에서 건너뛰는 이름은 sudoers(5)에서 옮겼습니다. 문법이 틀린 파일이 `sudo`를 막는다는 것은 제가 아는 대로 적은 것이고 돌려서 보지는 않았습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이 OS 의 첫 사용자가 sudo -l 에서 보이는 것(암호 없이 전부인지), 위 udev 규칙을 실제 USB 장치에 적용한 결과, 보드에서 root 만 여는 장치로 dropriv 를 돌린 결과 */}
+
+## 정리
+
+- 프로그램을 `sudo`로 통째로 돌리지 않습니다. 그룹, udev 규칙, 서비스의 `User=`로 필요한 장치만 엽니다
+- root의 명령 하나가 필요하면 sudoers에서 그 명령을 인자까지 못 박아 허락합니다
+- root로 시작해야 한다면 필요한 것만 열고 곧바로 권한을 버립니다. 그룹, 그룹 번호, 사용자 번호의 순서입니다
+
+## 참고 문서
+
+- [sudoers(5)](https://man7.org/linux/man-pages/man5/sudoers.5.html): 줄의 꼴, NOPASSWD, 인자를 맞추는 규칙과 "", includedir가 건너뛰는 이름
+- [credentials(7)](https://man7.org/linux/man-pages/man7/credentials.7.html): 사용자와 그룹 번호, 바꾸는 함수들
+- [setuid(2)](https://man7.org/linux/man-pages/man2/setuid.2.html): root가 부르면 되돌릴 수 없게 바뀐다는 것
+- [initgroups(3)](https://man7.org/linux/man-pages/man3/initgroups.3.html): 그룹 목록에서 덧붙는 그룹을 읽어 붙이기

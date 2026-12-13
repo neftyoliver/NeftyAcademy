@@ -1,0 +1,145 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '격리 수준: 스냅숏을 언제 뜨는지가 가르는 것, 스냅숏으로도 못 막는 엇갈린 쓰기, 읽은 것까지 보는 검사';
+export const terms = [];
+
+격리는 켜고 끄는 것이 아니라 정도가 있습니다. 엄할수록 이상한 결과가 줄고, 기다리거나 다시 해야 하는 일이 늡니다. MVCC 위에서는 수준의 차이가 놀랄 만큼 작은 코드의 차이입니다. 스냅숏을 언제 뜨는지, 커밋할 때 무엇을 확인하는지입니다. 같은 두 트랜잭션을 수준만 바꿔 돌려 봅니다.
+
+```cpp
+// 격리 수준: 같은 두 트랜잭션을 수준만 바꿔 돌리면 보이는 것이 달라진다.
+#include <map>
+#include <print>
+#include <set>
+#include <string>
+#include <vector>
+
+enum class Level { read_committed, snapshot, serializable };
+using Ts = int;
+struct Version { int value; Ts begin; };
+
+struct Store {
+    std::map<std::string, std::vector<Version>> chains;  // 뒤가 새것
+    Ts now = 1;
+
+    int read_at(const std::string& key, Ts ts) const {
+        int value = 0;
+        for (const Version& v : chains.at(key))
+            if (v.begin <= ts) value = v.value;
+        return value;
+    }
+    Ts last_change(const std::string& key) const {
+        return chains.at(key).back().begin;
+    }
+};
+
+struct Txn {
+    Store& store;
+    Level level;
+    Ts snapshot;
+    std::set<std::string> reads;
+    std::map<std::string, int> writes;
+
+    Txn(Store& s, Level l) : store(s), level(l), snapshot(s.now) {}
+
+    int read(const std::string& key) {
+        reads.insert(key);
+        if (auto it = writes.find(key); it != writes.end()) return it->second;
+        // 커밋된 것만 읽기: 문장마다 지금의 것을 본다. 나머지: 시작한 때의 것
+        Ts ts = level == Level::read_committed ? store.now : snapshot;
+        return store.read_at(key, ts);
+    }
+    void write(const std::string& key, int value) { writes[key] = value; }
+
+    bool commit() {
+        if (level != Level::read_committed)      // 내가 쓴 것을 남이 먼저 고쳤나
+            for (const auto& [key, value] : writes)
+                if (store.last_change(key) > snapshot) return false;
+        if (level == Level::serializable)        // 내가 읽은 것을 남이 고쳤나
+            for (const std::string& key : reads)
+                if (store.last_change(key) > snapshot) return false;
+        Ts ts = ++store.now;
+        for (const auto& [key, value] : writes)
+            store.chains[key].push_back({value, ts});
+        return true;
+    }
+};
+
+const char* name(Level l) {
+    return l == Level::read_committed ? "커밋된 것만 읽기"
+           : l == Level::snapshot     ? "스냅숏"
+                                      : "직렬 가능";
+}
+
+int main() {
+    std::println("같은 값을 두 번 읽는 사이에 남이 고치고 커밋하면:");
+    for (Level level : {Level::read_committed, Level::snapshot}) {
+        Store store{{{"A", {{100, 1}}}}, 1};
+        Txn reader(store, level), writer(store, Level::snapshot);
+        int first = reader.read("A");
+        writer.write("A", 50);
+        writer.commit();
+        std::println("  {:<16}: 첫 번째 {}, 두 번째 {}", name(level), first,
+                     reader.read("A"));
+    }
+
+    std::println("당직이 둘일 때, 둘이 저마다 \"둘이니 나는 빠져도 된다\"고 하면:");
+    for (Level level : {Level::snapshot, Level::serializable}) {
+        Store store{{{"alice", {{1, 1}}}, {"bob", {{1, 1}}}}, 1};
+        Txn a(store, level), b(store, level);
+        if (a.read("alice") + a.read("bob") >= 2) a.write("alice", 0);
+        if (b.read("alice") + b.read("bob") >= 2) b.write("bob", 0);
+        bool a_ok = a.commit(), b_ok = b.commit();
+        int on_call =
+            store.read_at("alice", store.now) + store.read_at("bob", store.now);
+        std::println("  {:<10}: 커밋 {} / {}, 남은 당직 {}명", name(level),
+                     a_ok ? "됨" : "실패", b_ok ? "됨" : "실패", on_call);
+    }
+}
+```
+
+```text
+같은 값을 두 번 읽는 사이에 남이 고치고 커밋하면:
+  커밋된 것만 읽기: 첫 번째 100, 두 번째 50
+  스냅숏          : 첫 번째 100, 두 번째 100
+당직이 둘일 때, 둘이 저마다 "둘이니 나는 빠져도 된다"고 하면:
+  스냅숏    : 커밋 됨 / 됨, 남은 당직 0명
+  직렬 가능 : 커밋 됨 / 실패, 남은 당직 1명
+```
+
+- **커밋된 것만 읽기: 문장마다 새로 본다**: 읽을 때마다 그때까지 커밋된 것을 봅니다. 그래서 한 트랜잭션 안에서 같은 값을 두 번 읽어 100과 50이 나왔습니다
+- **스냅숏: 시작한 때를 끝까지 본다**: 두 번 다 100입니다. 코드의 차이는 읽는 때를 고르는 한 줄입니다
+- **스냅숏으로도 막지 못하는 것이 있다**: 당직이 둘인 것을 저마다 확인하고 자기를 뺐습니다. 둘은 서로 다른 행을 고쳤으므로 쓰기가 부딪치지 않고, 둘 다 커밋됩니다. 당직이 0명이 됐습니다
+- **그것이 왜 틀린가**: 둘을 어느 차례로 하나씩 돌려도 이 결과는 나오지 않습니다. 뒤에 도는 쪽은 당직이 하나인 것을 보고 빠지지 않았을 것입니다
+- **직렬 가능: 읽은 것도 확인한다**: 내가 읽은 값을 남이 그사이 고쳤으면 커밋에서 실패합니다. 한쪽이 실패해 당직이 한 명 남았습니다
+- **값은 다시 하기다**: 엄한 수준은 기다리게 하는 대신 실패시킵니다. 실패한 트랜잭션을 다시 돌리는 틀이 응용에 있어야 합니다
+
+## 실제 DBMS에서는
+
+- **표준이 이름 붙인 현상들**: 커밋되지 않은 것을 읽는 것, 다시 읽었더니 값이 바뀐 것, 다시 물었더니 조건에 맞는 행의 집합이 바뀐 것, 그리고 차례로 돌린 어떤 결과와도 맞지 않는 것입니다
+- **PostgreSQL의 수준**: 표준의 네 수준을 모두 청할 수 있지만 실제로는 셋입니다. 가장 낮은 수준을 청해도 "커밋된 것만 읽기"로 돕니다. 기본 수준이 그것입니다
+- **커밋된 것만 읽기의 세부**: 문장이 시작한 때의 스냅숏을 봅니다. 고치려던 행을 남이 먼저 고쳤으면 그쪽이 끝나기를 기다렸다가, 커밋됐으면 새 판에 조건을 다시 맞춰 봅니다
+- **스냅숏 수준**: PostgreSQL의 "반복 가능 읽기"가 이것입니다. 문서는 이 수준이 차례로 돌린 것과 맞지 않는 결과를 낼 수 있다고 적고, 위의 당직과 같은 꼴의 예를 듭니다. 두 트랜잭션이 서로 상대 쪽의 합을 읽어 자기 쪽에 넣는 예입니다
+- **직렬 가능 수준**: 스냅숏 수준처럼 돌면서, 읽고 쓰는 것 사이의 얽힘을 지켜봅니다. 이를 위한 표시는 아무도 막지 않고 교착도 일으키지 않습니다. 얽힘이 위험한 꼴이 되면 한쪽을 실패시키고, 응용은 다시 시도해야 합니다
+
+## 정할 것
+
+- **예제의 검사는 거칠다**: 읽은 값이 바뀌었으면 무조건 실패시킵니다. 실제로는 문제가 없는 경우까지 실패합니다. 실제 구현은 얽힘의 꼴을 더 가려서 봅니다
+- **없던 행을 못 잡는다**: 예제는 읽은 키를 기억합니다. "당직인 사람 모두"처럼 조건으로 읽은 뒤에 남이 새 행을 넣는 것은 잡지 못합니다. 읽은 조건이나 범위를 기억해야 합니다
+- **잠금으로 수준을 만드는 길**: 읽기 잠금을 문장이 끝날 때 놓으면 커밋된 것만 읽기가 되고, 끝까지 쥐면 다시 읽어도 같은 값이 됩니다. 범위까지 잠그면 직렬 가능입니다([「2단계 잠금」](#/read/cpp-dbms/txn-2pl))
+- **기본 수준을 무엇으로 두나**: 낮게 두면 대부분의 일이 빠르고, 조심할 몫이 응용에 갑니다. 높게 두면 응용은 단순해지고 다시 시도가 늡니다
+- **읽기만 하는 트랜잭션**: 고치지 않는 트랜잭션은 스냅숏만으로 늘 일관된 모습을 봅니다. 실패할 일이 없게 따로 다룹니다
+- **응용 쪽의 틀**: 실패를 받아 다시 돌리는 코드는 쓰는 쪽의 책에 있습니다([「재시도」](#/read/cpp-database/tx-retry), [「낙관적 잠금」](#/read/cpp-database/tx-optimistic))
+
+<Note>
+격리 수준은 이상한 결과마다 일정표를 하나씩 적어 시험합니다. 누가 언제 읽고 쓰고 커밋하는지를 고정한 것입니다. 그 일정표를 수준마다 돌려, 그 수준이 막아야 하는 것은 막고 허락하는 것은 일어나는지를 봅니다. 위 예제의 두 일정표가 그 꼴입니다. 무작위 시험으로는 이런 엇갈림이 드물게만 일어나 놓치기 쉽습니다.
+</Note>
+
+## 정리
+
+- MVCC 위에서 격리 수준은 스냅숏을 언제 뜨는지와 커밋할 때 무엇을 확인하는지로 갈린다
+- 스냅숏 하나를 끝까지 봐도, 서로 다른 행을 고치는 두 트랜잭션이 함께 규칙을 깨는 것은 막지 못한다
+- 직렬 가능 수준은 읽은 것까지 확인해 그것을 막는다. 그 값은 실패한 트랜잭션을 다시 돌리는 것이다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Transaction Isolation(현상, 수준, 수준마다의 동작)](https://www.postgresql.org/docs/current/transaction-iso.html)

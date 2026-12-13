@@ -1,0 +1,117 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '데이터 타입: 이어지지 않은 칸을 vector로, 구조체를 struct로, commit과 free, 범위와 크기';
+export const terms = [];
+
+`MPI_INT` 같은 기본 타입은 같은 타입의 칸이 이어진 버퍼만 나타냅니다. 행렬의 열은 칸이 떨어져 있고, 구조체는 타입이 섞여 있습니다. 이런 데이터를 보내려고 임시 버퍼에 복사해 모으는 대신, 데이터의 모양을 타입으로 만들어 MPI에게 알립니다. 모으는 일은 MPI가 합니다.
+
+```cpp mpi=2
+// 데이터 타입: 이어져 있지 않은 칸(행렬의 열)이나 여러 타입이 섞인 구조체를
+// 복사해 모으지 않고 그대로 보낸다. 모양을 타입으로 적어 MPI에게 알린다.
+// 실행: mpirun -n 2 ./a.out
+#include <mpi.h>
+#include <cstddef>
+#include <print>
+
+struct Particle {
+    int id;
+    double position[3];
+    char kind;
+};
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    // 4행 6열 행렬의 열 하나: 4개의 칸이 6칸 간격으로 떨어져 있다
+    const int rows = 4, cols = 6;
+    MPI_Datatype column;
+    MPI_Type_vector(rows, 1, cols, MPI_INT, &column);
+    MPI_Type_commit(&column);
+
+    // 구조체: 멤버의 타입과 자리(바이트)를 적고, 크기를 구조체의 크기에 맞춘다
+    int lengths[3] = {1, 3, 1};
+    MPI_Aint places[3] = {offsetof(Particle, id), offsetof(Particle, position),
+                          offsetof(Particle, kind)};
+    MPI_Datatype types[3] = {MPI_INT, MPI_DOUBLE, MPI_CHAR};
+    MPI_Datatype loose, particle_type;
+    MPI_Type_create_struct(3, lengths, places, types, &loose);
+    MPI_Type_create_resized(loose, 0, sizeof(Particle), &particle_type);
+    MPI_Type_commit(&particle_type);
+    MPI_Type_free(&loose);                    // 만든 타입은 영향을 받지 않는다
+
+    if (rank == 0) {
+        int matrix[rows][cols];
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c) matrix[r][c] = r * 10 + c;
+        MPI_Send(&matrix[0][2], 1, column, 1, 0, MPI_COMM_WORLD);   // 2열
+        Particle ps[2] = {{7, {1.5, 2.5, 3.5}, 'a'}, {8, {-1, 0, 1}, 'b'}};
+        MPI_Send(ps, 2, particle_type, 1, 1, MPI_COMM_WORLD);
+    } else {
+        int got[rows];                        // 받는 쪽은 이어진 칸으로 받는다
+        MPI_Recv(got, rows, MPI_INT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        Particle ps[2];
+        MPI_Recv(ps, 2, particle_type, 0, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        MPI_Aint lb = 0, extent = 0;
+        MPI_Type_get_extent(particle_type, &lb, &extent);
+        int bytes = 0;
+        MPI_Type_size(particle_type, &bytes);
+        std::println("받은 2열: {} {} {} {}", got[0], got[1], got[2], got[3]);
+        for (const Particle& p : ps)
+            std::println("입자 {}: ({}, {}, {}) 종류 {}", p.id, p.position[0],
+                         p.position[1], p.position[2], p.kind);
+        std::println("입자 타입: 범위 {}바이트, 실제 데이터 {}바이트", extent,
+                     bytes);
+    }
+    MPI_Type_free(&column);
+    MPI_Type_free(&particle_type);
+    MPI_Finalize();
+}
+```
+
+```text
+받은 2열: 2 12 22 32
+입자 7: (1.5, 2.5, 3.5) 종류 a
+입자 8: (-1, 0, 1) 종류 b
+입자 타입: 범위 40바이트, 실제 데이터 29바이트
+```
+
+- **열 하나**: 4행 6열 행렬의 열은 칸 넷이 6칸 간격으로 떨어져 있습니다. `MPI_Type_vector(4, 1, 6, MPI_INT, ...)`는 한 칸짜리 덩이 넷을 6칸 간격으로 놓은 모양입니다. 시작 주소로 `&matrix[0][2]`를 주어 2열을 보냅니다
+- **받는 쪽의 모양**: 받는 쪽은 그냥 `MPI_INT` 네 개로 받았습니다. 양쪽의 타입이 달라도 칸의 타입 차례가 같으면 됩니다
+- **구조체**: 멤버마다 타입, 개수, 바이트 자리를 적습니다. 자리는 `offsetof`로 얻어 컴파일러가 넣은 빈 칸을 그대로 따릅니다
+- **크기를 맞추기**: 구조체 끝의 빈 칸까지 크기에 넣어야 배열의 다음 원소로 넘어갑니다. `MPI_Type_create_resized`로 범위를 `sizeof(Particle)`에 맞췄습니다. 범위는 40바이트이고, 실제로 옮기는 데이터는 29바이트입니다
+- **commit과 free**: 만든 타입은 `commit`한 뒤에 통신에 씁니다. 다 쓰면 `free`합니다. 중간 단계의 타입을 먼저 풀어도 그것으로 만든 타입은 그대로입니다
+- **기계가 다를 때**: 타입을 알려 주면 바이트 차례가 다른 기계 사이에서도 MPI가 바꿔 줄 수 있습니다. 바이트 덩어리로 보내면 그럴 수 없습니다
+
+## 문서가 말하는 것
+
+- **왜 있나**: MPI 명세는 파생 데이터 타입이 여러 타입을 한 메시지에 섞거나 이어지지 않은 데이터를 묶고 푸는 일 없이 나타내게 해 준다고 적습니다. 묶을지 바로 모을지는 구현이 정합니다
+- **타입 맵**: 일반 데이터 타입은 기본 타입의 차례와 바이트 자리의 차례입니다. 자리를 빼고 타입만 늘어놓은 것을 타입 서명이라 합니다
+- **범위**: 범위는 첫 바이트부터 마지막 바이트까지를 맞춤에 맞게 올린 것입니다. 명세의 예는 자리 0의 double과 자리 8의 char로 범위가 16입니다. 구조체의 배열에는 `MPI_TYPE_CREATE_RESIZED`를 권합니다
+- **만드는 함수**: `contiguous`는 이어 붙이고, `vector`는 같은 간격의 덩이를 원소 단위의 간격으로, `hvector`는 바이트 단위의 간격으로 놓습니다. `indexed`는 덩이마다 길이와 자리가 다르고, `create_struct`는 덩이마다 타입도 다릅니다
+- **commit**: 파생 타입은 통신에 쓰기 전에 `commit`해야 합니다. 데이터가 아니라 모양을 적은 것이라 다른 버퍼에 다시 쓸 수 있습니다
+- **free**: 타입을 풀어도 그 타입을 쓰는 통신은 그대로 끝나고, 그 타입으로 만든 다른 타입도 영향을 받지 않습니다
+
+## 정할 것
+
+- **타입인가 복사인가**: 한 번만 보내는 작은 데이터라면 복사해 모으는 편이 단순합니다. 같은 모양을 자주 보내면 타입을 한 번 만들어 둡니다
+- **구조체의 변화**: 멤버를 더하면 타입도 고쳐야 합니다. 타입을 만드는 코드를 구조체 곁에 둡니다
+- **부분 배열**: 2차원 격자의 한 블록은 `MPI_Type_create_subarray`가 맞습니다([「영역 분할」](#/read/cpp-openmp-mpi/mpi-decomp))
+- **파일에도 쓰기**: 같은 타입이 병렬 입출력에서 파일의 어느 칸을 읽을지를 나타냅니다([「병렬 입출력과 원격 메모리 접근」](#/read/cpp-openmp-mpi/mpi-io))
+
+<Note>
+`MPI_Type_create_resized` 줄을 빼고 `loose`를 그대로 commit해 보내 봅니다. 범위가 구조체의 크기와 다르면 둘째 입자부터 어긋나 엉뚱한 값을 받습니다. 그 판은 이 기계에서 범위가 어떻게 잡히는지에 따라 맞을 수도 있어서, 맞게 나와도 안심할 수 없습니다. `MPI_Type_size`와 `MPI_Type_get_extent`로 늘 확인합니다.
+</Note>
+
+## 정리
+
+- 파생 타입은 데이터의 모양을 MPI에게 알려 복사 없이 보내게 한다
+- 구조체의 타입은 `offsetof`로 자리를 적고 범위를 구조체의 크기에 맞춘다
+- 만든 타입은 `commit`한 뒤 쓰고 `free`로 푼다
+
+## 참고 문서
+
+- [MPI 5.0 명세: Derived Datatypes(왜 있나, 타입 맵, 범위)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node98.htm)
+- [MPI 5.0 명세: Datatype Constructors(contiguous, vector, indexed, struct)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node100.htm)
+- [MPI 5.0 명세: Commit and Free](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node107.htm)

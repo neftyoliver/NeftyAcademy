@@ -1,0 +1,193 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '멈춘 보드를 리셋하는 하드웨어 워치독: /dev/watchdog, 먹이를 주는 자리, systemd에 맡기기.';
+export const terms = ['WDIOC_KEEPALIVE', 'WDIOC_SETTIMEOUT', 'RuntimeWatchdogSec', 'wdctl'];
+
+내 프로그램이 죽으면 systemd가 다시 띄웁니다([「죽으면 다시 띄우기」](#/read/sbc-linux/sd-restart)). 그런데 커널이 멈추거나 systemd까지 멈추면 다시 띄워 줄 것이 남아 있지 않습니다. 사람이 가서 전원을 뽑았다 꽂아야 합니다. 하드웨어 워치독은 그 일을 대신하는 SoC 안의 타이머입니다. 정해진 시간 안에 살아 있다는 신호가 오지 않으면 보드를 리셋합니다. 지붕 위나 남의 건물에 둔 보드라면 켜 두어야 하는 장치입니다.
+
+## 장치 파일과 규칙
+
+워치독은 `/dev/watchdog`이라는 장치 파일로 나옵니다. 규칙은 셋입니다.
+
+- **열면 장전된다**: 파일을 여는 순간부터 타이머가 돕니다
+- **시간 안에 먹이를 준다**: 타임아웃 안에 파일에 무엇이든 쓰거나 `WDIOC_KEEPALIVE`를 부르면 타이머가 처음으로 돌아갑니다. 늦으면 보드가 리셋됩니다
+- **닫는다고 꼭 풀리지는 않는다**: 닫기 직전에 글자 `V`를 써야만 풀어 주는 드라이버가 있습니다. 프로그램이 죽어서 파일이 닫힌 것과 일부러 닫은 것을 가리려는 것입니다. 한번 장전하면 풀 수 없게 빌드된 커널도 있습니다
+
+| ioctl | 하는 일 |
+| --- | --- |
+| `WDIOC_GETSUPPORT` | 장치의 이름과 할 수 있는 일을 읽는다 |
+| `WDIOC_SETTIMEOUT` | 타임아웃을 초 단위로 정한다. 실제로 정해진 값이 돌아온다 |
+| `WDIOC_KEEPALIVE` | 먹이를 준다 |
+| `WDIOC_GETTIMELEFT` | 리셋까지 남은 초를 읽는다 |
+| `WDIOC_GETBOOTSTATUS` | 지난번 리셋이 워치독 때문이었는지 읽는다 |
+
+```c nocheck
+// Feeds the hardware watchdog for one minute, then disarms it and leaves.
+// If this program hangs or is killed while armed, the board resets.
+#define _DEFAULT_SOURCE
+#include <fcntl.h>
+#include <linux/watchdog.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+int main(void)
+{
+    int fd = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);   // opening arms it
+    if (fd < 0) {
+        perror("open /dev/watchdog");
+        return 1;
+    }
+
+    struct watchdog_info info;
+    if (ioctl(fd, WDIOC_GETSUPPORT, &info) == 0)
+        printf("device: %s, options 0x%x\n", (const char *)info.identity,
+               info.options);
+
+    int timeout = 15;                                  // seconds
+    if (ioctl(fd, WDIOC_SETTIMEOUT, &timeout) != 0)
+        perror("WDIOC_SETTIMEOUT");
+    printf("timeout: %d s\n", timeout);                // what the driver chose
+
+    int boot_status = 0;
+    if (ioctl(fd, WDIOC_GETBOOTSTATUS, &boot_status) == 0)
+        printf("last reset by watchdog: %s\n",
+               boot_status & WDIOF_CARDRESET ? "yes" : "no");
+
+    for (int i = 0; i < 12; ++i) {
+        // ... one round of the real work goes here ...
+        if (ioctl(fd, WDIOC_KEEPALIVE, 0) != 0)        // feed
+            perror("WDIOC_KEEPALIVE");
+        sleep(5);
+    }
+
+    if (write(fd, "V", 1) != 1)                        // magic close: disarm
+        perror("write V");
+    close(fd);
+    return 0;
+}
+```
+
+- **타임아웃은 드라이버가 고친다**: 하드웨어가 낼 수 있는 값이 정해져 있어서, 15초를 청해도 다른 값이 정해질 수 있습니다. 그래서 `ioctl` 뒤의 값을 찍습니다
+- **먹이는 일이 끝난 자리에서 준다**: 루프의 주석 자리에 실제 일이 들어갑니다. 왜 그 자리인지는 바로 아래에서 봅니다
+- **`V`를 쓰고 닫는다**: 일부러 끝낼 때에만 그렇게 합니다. 이 줄에 닿기 전에 죽으면 장전된 채로 남아서 보드가 리셋됩니다. 그것이 바라는 동작입니다
+- **장치는 한 번에 하나만 연다**: 다른 프로그램이나 systemd가 이미 열고 있으면 `open`이 실패합니다
+- **상태만 보려면 `wdctl`**: `sudo wdctl`이 장치의 이름과 타임아웃, 깃발을 보여 줍니다
+
+이 쪽을 쓴 기계에는 워치독이 없어서 이 프로그램은 `open /dev/watchdog: No such file or directory`를 찍고 끝났습니다.
+
+## 누가 먹이를 줘야 하나
+
+워치독이 아는 것은 먹이가 왔는지뿐입니다. 먹이를 주는 코드가 돈다는 것과 일이 제대로 되고 있다는 것은 같은 말이 아닙니다. 일하는 쪽이 20초에 멈추는 상황을 두 가지 짜임으로 흉내 내 봅니다.
+
+```c
+// Who should feed the watchdog? A simulation, one step per second.
+// The worker gets stuck at second 20. The watchdog resets the system when
+// nobody has fed it for 10 seconds.
+#include <stdbool.h>
+#include <stdio.h>
+
+enum { TIMEOUT = 10, STUCK_AT = 20, END = 60 };
+
+// feed_from_worker: true  = the worker feeds it after each finished job
+//                   false = a separate helper feeds it every 5 seconds
+static void run(const char *design, bool feed_from_worker)
+{
+    int last_fed = 0;
+    printf("%s\n", design);
+    for (int t = 1; t <= END; ++t) {
+        bool worker_alive = t < STUCK_AT;
+        if (t == STUCK_AT)
+            printf("  t=%2d  worker stuck\n", t);
+        if (feed_from_worker && worker_alive && t % 2 == 0)
+            last_fed = t;                    // a job finished: feed
+        if (!feed_from_worker && t % 5 == 0)
+            last_fed = t;                    // the helper never looks at the worker
+        if (t - last_fed >= TIMEOUT) {
+            printf("  t=%2d  watchdog reset (last fed at t=%d)\n", t, last_fed);
+            return;
+        }
+    }
+    printf("  t=%2d  no reset: still fed at t=%d, the worker is still stuck\n",
+           END, last_fed);
+}
+
+int main(void)
+{
+    run("helper feeds on a timer", false);
+    run("worker feeds after each job", true);
+    return 0;
+}
+```
+
+```text
+helper feeds on a timer
+  t=20  worker stuck
+  t=60  no reset: still fed at t=60, the worker is still stuck
+worker feeds after each job
+  t=20  worker stuck
+  t=28  watchdog reset (last fed at t=18)
+```
+
+- **따로 도는 도우미는 소용이 없다**: 타이머나 다른 스레드가 먹이를 주면, 일하는 쪽이 멈춰도 먹이는 계속 갑니다. 60초가 지나도록 리셋되지 않았고 보드는 멈춘 채로 살아 있습니다
+- **일이 끝난 자리에서 준다**: 일을 한 바퀴 마칠 때마다 먹이를 주면, 일이 멈춘 뒤 타임아웃만큼 지나서 리셋됩니다. 마지막 먹이가 18초였고 28초에 리셋되었습니다
+- **무엇이 끝나야 한 바퀴인지를 정한다**: 센서를 읽고 값을 저장한 것까지를 한 바퀴로 잡으면, 센서가 응답하지 않을 때에도 워치독이 알아챕니다
+- **타임아웃은 가장 긴 한 바퀴보다 길게**: 한 바퀴가 가끔 8초 걸리는데 타임아웃이 10초면 멀쩡할 때 리셋될 수 있습니다
+
+## systemd에 맡기기
+
+내 프로그램이 `/dev/watchdog`을 직접 여는 일은 드뭅니다. 보통은 systemd가 하드웨어 워치독을 맡고, 내 프로그램은 systemd에게 살아 있다고 알립니다.
+
+```ini
+# /etc/systemd/system.conf.d/60-watchdog.conf
+[Manager]
+RuntimeWatchdogSec=15
+RebootWatchdogSec=2min
+```
+
+- **`RuntimeWatchdogSec=`**: systemd가 장치를 열고, 적은 시간의 절반마다 먹이를 줍니다. 기본값은 0이고 꺼져 있다는 뜻입니다. 하드웨어가 받지 못하는 값이면 가장 가까운 값이 쓰입니다
+- **`RebootWatchdogSec=`**: 재부팅하다가 멈췄을 때를 맡습니다. 기본값은 10분입니다
+- **고친 뒤에는**: 보드를 다시 켜서 적용합니다
+
+이렇게 하면 지켜보는 눈이 층층이 놓입니다.
+
+| 멈춘 것 | 알아채는 것 | 일어나는 일 |
+| --- | --- | --- |
+| 내 프로그램의 루프 | systemd, 유닛의 `WatchdogSec=` | 서비스를 죽이고 다시 띄운다 |
+| 띄워도 계속 죽는 서비스 | 유닛의 `StartLimitAction=reboot` | 보드를 다시 켠다 |
+| systemd나 커널 | 하드웨어 워치독 | 보드를 리셋한다 |
+
+- **서비스의 워치독은 앞에서 봤다**: 프로그램이 `sd_notify`로 `WATCHDOG=1`을 보내는 방식은 [「죽으면 다시 띄우기」](#/read/sbc-linux/sd-restart)에 있습니다. 먹이를 주는 자리에 대한 위의 이야기는 거기에도 그대로 들어맞습니다
+- **`StartLimitAction=`**: 다시 띄우기를 정해진 횟수만큼 해도 안 될 때 할 일입니다. 기본값은 `none`이고 `reboot`을 적으면 평소처럼 차례로 끄고 다시 켭니다
+
+## 라즈베리파이에서
+
+- **장치는 기본으로 켜져 있다**: 펌웨어의 문서는 `dtparam=watchdog`의 기본값이 `on`이고, 끄려면 `off`를 적으라고 합니다. 장치가 있다는 것과 장전되어 있다는 것은 다릅니다. 누군가 열기 전에는 아무 일도 하지 않습니다
+- **타임아웃의 범위를 먼저 본다**: 워치독이 받는 타임아웃에는 위아래 한계가 있고 보드마다 다릅니다. `sudo wdctl`로 확인하고 그 안에서 고릅니다
+
+## 리셋된 뒤에
+
+- **까닭을 남긴다**: 부팅할 때 `WDIOC_GETBOOTSTATUS`나 `wdctl`로 지난 리셋이 워치독 때문이었는지를 읽어 로그에 적어 둡니다. 드라이버에 따라서는 알려 주지 않습니다
+- **지난 부팅의 로그를 본다**: 로그를 디스크에 남기도록 해 두었다면 `journalctl -b -1 -e`가 리셋 직전의 줄들을 보여 줍니다([「journald로 로그 보기」](#/read/sbc-linux/sd-journal))
+- **리셋은 전원을 뽑는 것과 같다**: 파일을 쓰던 중이었다면 반쯤 쓴 파일이 남습니다([「갑자기 꺼져도 안 깨지게」](#/read/sbc-linux/sto-power-loss))
+- **끝없이 다시 켜지는 것을 조심한다**: 부팅하자마자 멈추는 잘못이 있으면 워치독이 보드를 계속 리셋합니다. 접속해서 고칠 틈이 없어집니다([「원격으로 되살리기」](#/read/sbc-linux/rel-recovery))
+
+<Note>
+흉내 예제는 x86-64 리눅스 가상 머신과 macOS에서 같은 출력을 냈습니다. 장치를 여는 프로그램은 두 컴파일러로 빌드만 확인했고, 워치독이 없는 가상 머신에서 여는 데 실패하는 것까지만 보았습니다. 장전, 먹이 주기, `V`로 풀기, 리셋은 한 번도 돌려 보지 못했습니다. 장치의 규칙과 ioctl은 커널 문서와 헤더에서, systemd의 설정은 systemd-system.conf(5)와 systemd.unit(5)에서 옮겼습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이 4 와 5 에서 wdctl 이 보여 주는 장치 이름과 타임아웃의 최댓값, V 를 쓰지 않고 닫았을 때의 동작, WDIOC_GETBOOTSTATUS 가 워치독 리셋을 알려 주는지, RuntimeWatchdogSec=15 를 넣고 커널을 멈췄을 때 리셋까지 걸리는 시간 */}
+
+## 정리
+
+- 하드웨어 워치독은 시간 안에 먹이가 오지 않으면 보드를 리셋합니다. `/dev/watchdog`을 열면 장전됩니다
+- 먹이는 일이 한 바퀴 끝난 자리에서 줍니다. 따로 도는 타이머가 주면 멈춘 것을 알아채지 못합니다
+- 보통은 `RuntimeWatchdogSec=`로 systemd에 맡기고, 내 프로그램은 유닛의 `WatchdogSec=`로 systemd에게 알립니다
+
+## 참고 문서
+
+- [The Linux Watchdog driver API](https://docs.kernel.org/watchdog/watchdog-api.html): 여는 순간의 장전, Magic Close, ioctl들
+- [systemd-system.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd-system.conf.html): RuntimeWatchdogSec=, RebootWatchdogSec=, 드롭인 파일의 자리
+- [systemd.unit(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html): StartLimitAction=
+- [wdctl(8)](https://man7.org/linux/man-pages/man8/wdctl.8.html): 상태 보기
+- [펌웨어의 overlays/README](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README): dtparam=watchdog

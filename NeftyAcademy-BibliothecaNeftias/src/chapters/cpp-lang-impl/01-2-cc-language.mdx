@@ -1,0 +1,169 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '만들 언어와 범위: 나무를 걷는 인터프리터로 뜻 적기, 넣는 것과 빼는 것, 답을 견줄 기준';
+export const terms = [];
+
+컴파일러를 만들려면 무엇을 컴파일할지가 먼저 정해져야 합니다. 이 책의 언어는 작습니다. 정수, 변수, `if`와 `while`, 함수와 재귀가 전부이고, 뒤에서 조금씩 넓힙니다. 언어의 뜻은 말로 길게 적는 대신 가장 곧은 프로그램으로 적습니다. 나무를 그대로 걸으며 셈하는 인터프리터입니다. 읽으면 규칙이 보이고, 나중에 컴파일러가 낸 답을 견줄 기준이 됩니다.
+
+```cpp
+// 만들 언어의 뜻을 가장 곧은 방법으로 적는다: 나무를 그대로 걸으며 셈하는
+// 인터프리터. 느리지만 읽으면 뜻이 보이고, 뒤에서 컴파일러의 답을 견줄 기준이 된다.
+#include <map>
+#include <print>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct Expr {
+    enum Kind { number, variable, binary, call } kind;
+    long value = 0;
+    std::string name;                            // 변수나 함수의 이름, 연산자
+    std::vector<Expr> args;
+};
+struct Stmt {
+    enum Kind { let, assign, if_, while_, return_ } kind;
+    std::string name;
+    Expr value;
+    std::vector<Stmt> body, otherwise;
+};
+struct Function { std::vector<std::string> params; std::vector<Stmt> body; };
+
+Expr num(long v) { return {Expr::number, v, "", {}}; }
+Expr var(std::string n) { return {Expr::variable, 0, std::move(n), {}}; }
+Expr bin(std::string op, Expr a, Expr b) { return {Expr::binary, 0, op, {a, b}}; }
+Expr call(std::string f, std::vector<Expr> a) { return {Expr::call, 0, f, a}; }
+using Block = std::vector<Stmt>;
+Stmt let(std::string n, Expr e) { return {Stmt::let, n, e, {}, {}}; }
+Stmt set(std::string n, Expr e) { return {Stmt::assign, n, e, {}, {}}; }
+Stmt ret(Expr e) { return {Stmt::return_, "", e, {}, {}}; }
+Stmt if_(Expr c, Block then) { return {Stmt::if_, "", c, then, {}}; }
+Stmt while_(Expr c, Block body) { return {Stmt::while_, "", c, body, {}}; }
+
+struct Interpreter {
+    std::map<std::string, Function> functions;
+    using Env = std::map<std::string, long>;     // 부를 때마다 새 환경
+    struct Return { long value; };               // return은 예외로 빠져나온다
+
+    long eval(const Expr& e, Env& env) {
+        switch (e.kind) {
+        case Expr::number: return e.value;
+        case Expr::variable:
+            if (!env.contains(e.name))
+                throw std::runtime_error("없는 변수: " + e.name);
+            return env[e.name];
+        case Expr::call: {
+            const Function& f = functions.at(e.name);
+            Env inner;                           // 인자는 값으로 넘어간다
+            for (std::size_t i = 0; i < f.params.size(); ++i)
+                inner[f.params[i]] = eval(e.args[i], env);
+            try {
+                run(f.body, inner);
+            } catch (const Return& r) {
+                return r.value;
+            }
+            throw std::runtime_error("값을 돌려주지 않고 끝남: " + e.name);
+        }
+        case Expr::binary: break;
+        }
+        long a = eval(e.args[0], env), b = eval(e.args[1], env);
+        if (e.name == "+") return a + b;
+        if (e.name == "-") return a - b;
+        if (e.name == "*") return a * b;
+        if (e.name == "<") return a < b;
+        if (b == 0) throw std::runtime_error("0으로 나눔");
+        return a / b;
+    }
+    void run(const std::vector<Stmt>& body, Env& env) {
+        for (const Stmt& s : body) {
+            switch (s.kind) {
+            case Stmt::let:
+            case Stmt::assign: env[s.name] = eval(s.value, env); break;
+            case Stmt::if_:
+                run(eval(s.value, env) ? s.body : s.otherwise, env);
+                break;
+            case Stmt::while_:
+                while (eval(s.value, env)) run(s.body, env);
+                break;
+            case Stmt::return_: throw Return{eval(s.value, env)};
+            }
+        }
+    }
+};
+
+int main() {
+    Interpreter in;
+    // fn fib(n) { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }
+    auto n_minus = [](long k) { return bin("-", var("n"), num(k)); };
+    in.functions["fib"] = {
+        {"n"},
+        {if_(bin("<", var("n"), num(2)), {ret(var("n"))}),
+         ret(bin("+", call("fib", {n_minus(1)}), call("fib", {n_minus(2)})))}};
+    // fn sum(n) {
+    //     let s = 0; let i = 1;
+    //     while i < n + 1 { s = s + i; i = i + 1; }
+    //     return s;
+    // }
+    in.functions["sum"] = {
+        {"n"},
+        {let("s", num(0)), let("i", num(1)),
+         while_(bin("<", var("i"), bin("+", var("n"), num(1))),
+                {set("s", bin("+", var("s"), var("i"))),
+                 set("i", bin("+", var("i"), num(1)))}),
+         ret(var("s"))}};
+    in.functions["bad"] = {{}, {ret(bin("/", num(1), num(0)))}};
+
+    Interpreter::Env top;
+    std::println("fib(10) = {}", in.eval(call("fib", {num(10)}), top));
+    std::println("sum(100) = {}", in.eval(call("sum", {num(100)}), top));
+    try {
+        in.eval(call("bad", {}), top);
+    } catch (const std::runtime_error& e) {
+        std::println("bad() -> 실행 중 오류: {}", e.what());
+    }
+}
+```
+
+```text
+fib(10) = 55
+sum(100) = 5050
+bad() -> 실행 중 오류: 0으로 나눔
+```
+
+- **언어에 든 것이 나무의 종류다**: 식은 수, 변수, 두 값의 연산, 함수 부르기의 넷이고, 문장은 `let`, 대입, `if`, `while`, `return`의 다섯입니다
+- **뜻은 함수 둘에 다 있다**: `eval`은 식의 값을 내고 `run`은 문장을 차례로 돌립니다. 이 둘을 읽으면 언어의 규칙을 다 읽은 것입니다
+- **부를 때마다 새 환경이 생긴다**: 함수 안에서는 인자와 자기가 만든 변수만 보입니다. 인자는 값으로 넘어갑니다
+- **return은 깊은 곳에서 빠져나온다**: `while` 안의 `if` 안에서도 함수 전체를 끝내야 합니다. 여기서는 예외로 했습니다
+- **틀린 프로그램의 뜻도 정한다**: 0으로 나누면 실행 중의 오류입니다. 없는 변수를 쓰는 것도 지금은 실행할 때 걸리지만, 뒤에서 컴파일할 때 걸러 내게 됩니다
+- **느리다**: 변수를 읽을 때마다 이름으로 표를 뒤집니다. 그래도 답은 맞고, 그것이 이 프로그램의 쓸모입니다
+
+## 실제 컴파일러에서는
+
+- **나무를 걷는 인터프리터**: 언어 구현을 다룬 책은 이것을 지름길 가운데 하나로 듭니다. 단순하지만 대개 느리다고 적습니다
+- **컴파일러와 인터프리터는 둘로 갈리지 않는다**: 같은 책은 많은 구현이 둘 다라고 적습니다. 안에서 바이트코드로 컴파일한 뒤 그것을 가상 기계로 돌리는 구현이 그런 예입니다
+- **컴파일러 안의 인터프리터**: Rust 컴파일러의 중간 표현 가운데 하나는 최적화뿐 아니라 상수를 컴파일할 때 미리 셈하는 데에도 쓰입니다. 컴파일러 안에 그 표현을 돌리는 인터프리터가 있는 셈입니다
+- **뜻까지만 보는 옵션**: Clang에는 파싱과 의미 분석까지만 하고 멈추는 옵션이 있습니다. 코드를 내지 않고 프로그램이 맞는지만 봅니다
+
+## 정할 것
+
+- **타입**: 정수와 참·거짓에서 시작합니다. 위 인터프리터는 참·거짓을 1과 0으로 둡니다. 타입 검사를 만들 때 둘을 가릅니다([「타입 검사」](#/read/cpp-lang-impl/sem-types))
+- **정수의 폭과 넘침**: 64비트로 두고, 넘치면 어떻게 되는지를 정합니다. 정하지 않으면 인터프리터와 컴파일된 코드가 서로 다른 답을 내고, 어느 쪽이 맞는지 말할 수 없습니다
+- **셈하는 차례**: 인자를 왼쪽부터 셈한다고 정합니다. 인자에 함수 부르기가 있으면 차례가 결과를 바꿉니다
+- **나중에 넣는 것**: 문자열과 배열, 구조체, 함수를 값으로 쓰기, 제네릭은 뒤의 장에서 넓힙니다([「힙, 문자열, 배열」](#/read/cpp-lang-impl/rt-heap), [「구조체와 메모리 배치」](#/read/cpp-lang-impl/feat-struct))
+- **넣지 않는 것**: 전처리기, 포인터의 셈, 예외는 만들지 않습니다. 작은 언어를 끝까지 컴파일하는 것이 큰 언어를 반만 하는 것보다 배울 것이 많습니다
+- **겉모습**: 중괄호로 묶고 `n: int`처럼 이름 뒤에 타입을 적습니다. 문법은 따로 한 쪽에 적어 둡니다([「문법 적기」](#/read/cpp-lang-impl/parse-grammar))
+
+<Note>
+이 인터프리터는 책의 끝까지 시험의 기준으로 남습니다. 같은 프로그램을 인터프리터로 돌린 답과 컴파일해서 돌린 답이 같아야 합니다([「차등 시험과 퍼징」](#/read/cpp-lang-impl/cct-fuzz)). 그러려면 인터프리터가 빠를 필요는 없고, 틀릴 데가 없을 만큼 단순해야 합니다. 여기에 최적화를 넣고 싶어지면 넣지 않습니다. 기준이 복잡해지면 기준이 아니게 됩니다.
+</Note>
+
+## 정리
+
+- 만들 언어는 정수, 변수, 조건과 되풀이, 함수로 시작한다. 작게 잡아 끝까지 컴파일한다
+- 언어의 뜻은 나무를 걷는 인터프리터로 적는다. 틀린 프로그램에서 무슨 일이 일어나는지도 뜻의 일부다
+- 인터프리터는 느려도 된다. 컴파일러가 낸 답을 견주는 기준으로 끝까지 쓴다
+
+## 참고 문서
+
+- [Crafting Interpreters: A Map of the Territory(나무를 걷는 인터프리터, 컴파일러와 인터프리터)](https://craftinginterpreters.com/a-map-of-the-territory.html)
+- [Rust Compiler Development Guide: Overview(중간 표현의 쓰임)](https://rustc-dev-guide.rust-lang.org/overview.html)
+- [Clang 문서: clang 명령(의미 분석까지만 하기)](https://clang.llvm.org/docs/CommandGuide/clang.html)

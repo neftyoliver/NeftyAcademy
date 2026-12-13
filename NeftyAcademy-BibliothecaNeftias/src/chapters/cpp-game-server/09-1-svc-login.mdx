@@ -1,0 +1,117 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '판에 들어가기까지: 로그인 서버의 일, 실력을 맞추는 매치메이킹, 기다린 만큼 넓히는 범위';
+export const terms = [];
+
+플레이어가 판에 들어가기까지는 게임 서버가 아닌 서버들을 거칩니다. 로그인 서버가 누구인지를 확인하고, 로비가 친구와 일행을 보여 주고, 매치메이커가 함께할 사람을 모으고, 마지막에 게임 서버 한 대가 배정됩니다. 이들은 박자가 있는 판이 아니라 요청과 응답으로 일합니다. 그 가운데 설계가 가장 까다로운 것이 매치메이킹입니다. 실력이 비슷한 사람을 모으는 것과 빨리 모으는 것은 서로를 깎습니다.
+
+```cpp
+// 매치메이킹: 실력이 비슷한 넷을 모은다. 오래 기다린 사람에게는 범위를 넓혀 준다
+#include <algorithm>
+#include <cmath>
+#include <print>
+#include <vector>
+
+struct Ticket { int player, rating, joined; };   // 줄에 선 사람
+struct Match { int at; std::vector<Ticket> who; };
+
+// 기다린 시간에 따라 받아들이는 실력 차: 처음 50점, 1초마다 15점씩 넓어진다
+int window(const Ticket& t, int now) { return 50 + 15 * (now - t.joined); }
+// 실력 점수의 차로 어림한 이길 가능성(Elo의 식)
+double win_chance(double mine, double theirs) {
+    return 1 / (1 + std::pow(10.0, (theirs - mine) / 400));
+}
+
+struct Matchmaker {
+    std::vector<Ticket> queue;
+    std::vector<Match> made;
+
+    void tick(int now) {
+        std::ranges::sort(queue, {}, &Ticket::rating);
+        for (std::size_t i = 0; i + 4 <= queue.size();) {
+            // 실력순으로 이웃한 넷. 넷 모두가 이 폭을 받아들여야 한다
+            int spread = queue[i + 3].rating - queue[i].rating;
+            bool ok = true;
+            for (std::size_t k = i; k < i + 4; ++k)
+                ok &= spread <= window(queue[k], now);
+            if (!ok) { ++i; continue; }
+            auto first = queue.begin() + long(i);
+            made.push_back({now, {first, first + 4}});
+            queue.erase(first, first + 4);
+        }
+    }
+};
+
+int main() {
+    // (들어온 때, 실력). 고수 한 사람이 섞여 있다
+    const int arrivals[][2] = {
+        {0, 1500}, {0, 1520}, {0, 1480}, {1, 1530}, {1, 1900}, {2, 1210}, {2, 1650},
+        {3, 1700}, {4, 1250}, {4, 1680}, {5, 1190}, {6, 1260}, {6, 1750}};
+    Matchmaker mm;
+    int next_player = 1;
+    for (int now = 0; now <= 20; ++now) {
+        for (auto& [when, rating] : arrivals)
+            if (when == now) mm.queue.push_back({next_player++, rating, now});
+        mm.tick(now);
+    }
+    for (const Match& m : mm.made) {
+        // 넷을 실력순으로 1·4번과 2·3번으로 갈라 두 편의 합을 맞춘다
+        int a = m.who[0].rating + m.who[3].rating;
+        int b = m.who[1].rating + m.who[2].rating;
+        int waited = 0;
+        for (const Ticket& t : m.who) waited = std::max(waited, m.at - t.joined);
+        std::println("{:>2}초: 실력 {} {} {} {}, 가장 오래 기다린 사람 {}초", m.at,
+                     m.who[0].rating, m.who[1].rating, m.who[2].rating,
+                     m.who[3].rating, waited);
+        std::println("      편의 합 {} 대 {}, 앞 편이 이길 가능성 {:.0f}%", a, b,
+                     win_chance(a / 2.0, b / 2.0) * 100);
+    }
+    std::println("끝까지 짝을 못 찾은 사람 {}명", mm.queue.size());
+}
+```
+
+```text
+ 1초: 실력 1480 1500 1520 1530, 가장 오래 기다린 사람 1초
+      편의 합 3010 대 3020, 앞 편이 이길 가능성 49%
+ 8초: 실력 1190 1210 1250 1260, 가장 오래 기다린 사람 6초
+      편의 합 2450 대 2460, 앞 편이 이길 가능성 49%
+10초: 실력 1650 1680 1700 1750, 가장 오래 기다린 사람 8초
+      편의 합 3400 대 3380, 앞 편이 이길 가능성 51%
+끝까지 짝을 못 찾은 사람 1명
+```
+
+- **처음에는 좁게 찾는다**: 줄에 선 사람을 실력순으로 세우고 이웃한 넷을 봅니다. 넷의 실력 차가 50점 안이어야 묶습니다. 첫 판은 1초 만에 1480에서 1530 사이의 넷으로 찼습니다
+- **기다린 만큼 넓힌다**: 받아들이는 차는 1초에 15점씩 넓어집니다. 1190에서 1260 사이의 넷은 차가 70점이라 처음에는 묶이지 않다가 8초에 묶였습니다. 넷 모두가 그 폭을 받아들일 만큼 기다려야 합니다. 방금 들어온 사람을 오래 기다린 사람의 넓은 범위에 끌어넣지 않습니다
+- **편을 가를 때 합을 맞춘다**: 넷을 실력순으로 놓고 첫째와 넷째, 둘째와 셋째를 한 편으로 묶었습니다. 두 편의 합이 10점에서 20점 차이이고, 실력 점수의 식으로 어림한 이길 가능성은 49%에서 51%입니다
+- **외톨이는 남는다**: 1900점인 한 사람은 20초가 지나도 짝이 없습니다. 범위가 넓어져도 상대 셋이 함께 넓어져야 하기 때문입니다. 고수와 초보, 한산한 시간과 한산한 지역에서 늘 생기는 일입니다
+
+## 실제 서비스
+
+- **규칙을 데이터로 적는다**: Amazon GameLift의 FlexMatch는 매치의 편 구성과 크기, 사람을 고르는 규칙을 규칙 묶음에 적게 합니다. 문서는 묶음의 구성 요소로 플레이어의 속성, 편의 정의, 고르는 규칙, 그리고 시간이 지나면 조건을 풀어 주는 것을 듭니다. 지연에 대한 조건과 일행을 다루는 방법도 따로 적습니다
+- **표로 들여보낸다**: Steam에서는 클라이언트가 세션 표를 서버에 내고 서버가 그것을 확인합니다. 매치메이커가 배정한 서버에 들어갈 때에도 같은 표가 쓰입니다([「인증」](#/read/cpp-game-server/sess-auth))
+- **복사본을 고르는 것도 같은 문제다**: 길드워 2의 메가서버는 지도에 들어설 때 복사본마다 점수를 매겨 일행, 길드, 언어가 맞는 곳으로 보냅니다. 판이 없는 게임에서의 매치메이킹입니다([「인스턴스와 채널」](#/read/cpp-game-server/wld-instances))
+
+## 정할 것
+
+- **무엇을 맞추나**: 실력만이 아닙니다. 지역과 지연, 일행의 크기, 고른 역할, 기종을 함께 봅니다. 조건을 늘릴수록 줄이 잘게 갈라져 기다림이 깁니다. 지연이 나쁜 판은 실력이 맞아도 나쁜 판입니다([「전용 서버, P2P, 릴레이」](#/read/cpp-game-server/gs-topology))
+- **넓히는 끝**: 범위에 끝을 두지 않으면 고수가 초보 판에 들어갑니다. 끝을 두면 영영 기다리는 사람이 생깁니다. 끝에 닿으면 봇을 넣을지, 기다리게 할지, 그대로 넣고 알릴지를 정합니다
+- **일행**: 함께 들어온 사람들은 한 편에 넣어야 합니다. 일행의 실력을 평균으로 볼지 가장 높은 사람으로 볼지에 따라 판이 달라집니다. 서로 말을 맞춘 일행은 따로 모인 넷보다 강합니다
+- **실력 점수**: 이기면 오르고 지면 내리되, 이길 것으로 본 판을 이기면 조금만 오릅니다. 새로 온 사람의 점수는 믿을 수 없으므로 처음 몇 판은 크게 움직이게 합니다. 일부러 져서 점수를 낮추는 사람을 어떻게 볼지도 정합니다
+- **로그인 서버가 지는 짐**: 점검이 끝난 순간 모두가 한꺼번에 들어옵니다. 줄을 세우고 차례를 알려 주는 대기열을 둡니다. 암호를 확인하는 일은 일부러 느린 계산이라 가장 먼저 밀립니다([「DDoS」](#/read/cpp-game-server/gsec-ddos))
+- **배정과 입장 사이**: 매치가 차면 게임 서버를 하나 잡고, 넷에게 주소와 표를 줍니다. 한 사람이 끝내 들어오지 않을 때 나머지를 어떻게 할지, 잡아 둔 서버를 언제 놓을지를 정합니다([「오케스트레이션」](#/read/cpp-game-server/scl-orchestrate))
+
+<Note>
+매치메이커는 진짜 사람 없이 시험합니다. 실력의 분포와 들어오는 박자를 정해 가짜 줄을 만들고, 이 예제처럼 가짜 시계로 하루를 몇 초에 돌립니다. 볼 것은 기다린 시간의 분포와 판마다의 실력 차의 분포입니다. 평균이 아니라 가장 오래 기다린 사람과 가장 기운 판을 봅니다. 규칙을 고칠 때마다 같은 줄로 다시 돌려 두 분포가 어떻게 바뀌는지를 견줍니다.
+</Note>
+
+## 정리
+
+- 로그인, 로비, 매치메이킹은 게임 서버 밖에서 요청과 응답으로 일하고, 마지막에 게임 서버와 표를 내준다
+- 매치메이킹은 비슷한 실력과 짧은 기다림 사이의 저울질이다. 처음에는 좁게 찾고 기다린 만큼 범위를 넓힌다
+- 넓히는 끝, 일행, 지연을 함께 정한다. 평균이 아니라 가장 오래 기다린 사람과 가장 기운 판으로 본다
+
+## 참고 문서
+
+- [Amazon GameLift FlexMatch: Design a rule set(규칙 묶음의 구성 요소, 시간이 지나면 조건 풀기)](https://docs.aws.amazon.com/gamelift/latest/flexmatchguide/match-design-ruleset.html)
+- [Steamworks: User Authentication and Ownership(서버에 들어갈 때의 세션 표)](https://partner.steamgames.com/doc/features/auth)
+- [Guild Wars 2: Introducing the Megaserver System(점수를 매겨 복사본에 넣기)](https://www.guildwars2.com/en/news/introducing-the-megaserver-system/)

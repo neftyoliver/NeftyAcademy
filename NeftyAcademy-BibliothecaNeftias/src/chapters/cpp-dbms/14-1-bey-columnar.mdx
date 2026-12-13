@@ -1,0 +1,137 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '열 지향 저장: 한 열만 쓰는 질의가 읽는 바이트, 행 하나를 꺼낼 때의 값, 사전과 줄 길이로 줄이기';
+export const terms = [];
+
+이 책이 만든 것은 행 단위 저장입니다. 한 행의 모든 열이 디스크에서 붙어 있습니다. 주문 하나를 찾아 고치는 일에는 이것이 맞습니다. "지난달 매출의 합"처럼 수많은 행에서 열 하나만 쓰는 질의에는 맞지 않습니다. 쓰지 않는 열까지 모두 읽기 때문입니다. 열 단위 저장은 표를 세로로 잘라 열마다 따로 둡니다.
+
+```cpp
+// 열 지향 저장: 같은 표를 행 단위로 둘 때와 열 단위로 둘 때, 질의가 건드리는
+// 바이트의 수를 견준다. 열로 두면 값이 닮아서 줄이기도 쉽다.
+#include <cstdint>
+#include <map>
+#include <print>
+#include <random>
+#include <string>
+#include <vector>
+
+struct Row {                                     // 행 단위: 모든 열이 붙어 있다
+    std::int32_t id, day, price, qty;
+    char city[16];
+};
+
+struct Columns {                                 // 열 단위: 열마다 배열 하나
+    std::vector<std::int32_t> id, day, price, qty;
+    std::vector<std::string> city;
+};
+
+// 사전: 값을 번호로 바꾸고, 번호만 줄지어 둔다
+std::size_t dictionary_bytes(const std::vector<std::string>& values) {
+    std::map<std::string, int> codes;
+    std::size_t dictionary = 0;
+    for (const std::string& v : values) {
+        bool fresh = codes.try_emplace(v, int(codes.size())).second;
+        if (fresh) dictionary += v.size() + 1;
+    }
+    std::size_t code_width = codes.size() <= 256 ? 1 : 2;
+    return dictionary + values.size() * code_width;
+}
+
+// 줄 길이: 같은 값이 이어지면 (값, 몇 번)으로 적는다
+std::size_t run_length_bytes(const std::vector<std::int32_t>& values) {
+    std::size_t runs = 0;
+    for (std::size_t i = 0; i < values.size(); ++i)
+        if (i == 0 || values[i] != values[i - 1]) ++runs;
+    return runs * 8;                             // 값 4바이트 + 횟수 4바이트
+}
+
+int main() {
+    constexpr std::size_t kRows = 1'000'000;
+    const char* cities[] = {"seoul", "busan", "daejeon", "gwangju", "jeju"};
+    std::mt19937 rng(7);
+    std::vector<Row> rows(kRows);
+    Columns cols;
+    for (std::size_t i = 0; i < kRows; ++i) {
+        Row& r = rows[i];
+        r = {std::int32_t(i), std::int32_t(i / 2740), std::int32_t(rng() % 1000),
+             std::int32_t(rng() % 10), {}};      // 날짜 차례로, 하루 2740건쯤
+        std::string city = cities[rng() % 5];
+        city.copy(r.city, 15);
+        cols.id.push_back(r.id);
+        cols.day.push_back(r.day);
+        cols.price.push_back(r.price);
+        cols.qty.push_back(r.qty);
+        cols.city.push_back(city);
+    }
+
+    long long sum_rows = 0, sum_cols = 0;        // SELECT SUM(price)
+    for (const Row& r : rows) sum_rows += r.price;
+    for (std::int32_t p : cols.price) sum_cols += p;
+    std::println("SELECT SUM(price): 두 쪽의 답 {} / {}", sum_rows, sum_cols);
+    std::println("  행 단위로 읽은 바이트 {:>9} (행마다 {}바이트를 모두)",
+                 kRows * sizeof(Row), sizeof(Row));
+    std::println("  열 단위로 읽은 바이트 {:>9} (price 열만)", kRows * 4);
+
+    std::println("행 하나를 통째로 꺼내기: 행 단위는 1곳, 열 단위는 5곳을 읽는다");
+
+    std::println("열마다 줄이기 (원래 크기 -> 줄인 크기):");
+    std::println("  city  {:>9} -> {:>8} (사전: 다섯 가지 값을 1바이트 번호로)",
+                 kRows * 16, dictionary_bytes(cols.city));
+    std::println("  day   {:>9} -> {:>8} (줄 길이: 같은 날짜가 길게 이어진다)",
+                 kRows * 4, run_length_bytes(cols.day));
+    std::println("  price {:>9} -> {:>8} (줄 길이: 이어지는 값이 없어 커진다)",
+                 kRows * 4, run_length_bytes(cols.price));
+}
+```
+
+```text
+SELECT SUM(price): 두 쪽의 답 499647337 / 499647337
+  행 단위로 읽은 바이트  32000000 (행마다 32바이트를 모두)
+  열 단위로 읽은 바이트   4000000 (price 열만)
+행 하나를 통째로 꺼내기: 행 단위는 1곳, 열 단위는 5곳을 읽는다
+열마다 줄이기 (원래 크기 -> 줄인 크기):
+  city   16000000 ->  1000033 (사전: 다섯 가지 값을 1바이트 번호로)
+  day     4000000 ->     2920 (줄 길이: 같은 날짜가 길게 이어진다)
+  price   4000000 ->  7991792 (줄 길이: 이어지는 값이 없어 커진다)
+```
+
+- **한 열만 쓰는 질의는 그 열만 읽는다**: 가격의 합을 내는 데 행 단위는 3200만 바이트를 지나갔고 열 단위는 400만 바이트를 읽었습니다. 답은 같습니다
+- **행 하나를 꺼내는 일은 반대다**: 행 단위는 한곳에서 다 나오고, 열 단위는 열의 수만큼 여기저기를 읽어야 합니다
+- **같은 열의 값은 서로 닮았다**: 한 열에는 같은 타입의 비슷한 값이 모여 있어서 줄이기 좋습니다. 행 단위에서는 정수 옆에 글자열이 있어 그러기 어렵습니다
+- **가짓수가 적으면 사전으로**: 도시는 다섯 가지뿐입니다. 값을 번호로 바꾸자 1600만 바이트가 100만 바이트가 됐습니다
+- **이어지는 값은 줄 길이로**: 날짜 차례로 들어온 표에서 날짜 열은 같은 값이 수천 번씩 이어집니다. 값과 횟수로 적자 400만 바이트가 2920바이트가 됐습니다
+- **맞지 않는 방법은 오히려 키운다**: 이어지는 값이 없는 가격 열에 같은 방법을 쓰면 두 배가 됩니다. 열마다 그 열의 모습에 맞는 방법을 골라야 합니다
+
+## 실제 DBMS에서는
+
+- **Parquet의 짜임**: 널리 쓰이는 열 단위 파일 형식의 문서에 따르면, 파일은 행 묶음 여럿으로 이루어지고, 행 묶음은 열마다 열 조각 하나를 가지며, 열 조각은 페이지들로 나뉩니다. 페이지는 압축과 인코딩에서 더 쪼갤 수 없는 단위입니다
+- **열 조각은 이어져 있다**: 한 열 조각은 파일 안에서 끊기지 않고 이어져 있습니다. 열 하나를 읽는 일이 차례로 읽는 일이 되는 까닭입니다
+- **Parquet의 사전**: 열 조각마다 서로 다른 값들의 사전을 사전 페이지에 적고, 데이터 페이지에는 그 번호를 적습니다. 사전이 너무 커지면 그냥 적는 방식으로 돌아갑니다
+- **번호도 다시 줄인다**: 사전의 번호는 줄 길이와 비트 묶기를 섞은 방식으로 적습니다. 위 예제의 두 방법을 겹쳐 쓰는 것입니다
+- **그 밖의 방법들**: 이웃한 값의 차이를 적는 것은 정수에, 앞 글자열과 같은 앞부분의 길이를 적는 것은 글자열에 씁니다
+- **실행하는 동안에도**: DuckDB의 벡터에는 값 하나가 되풀이되는 꼴과 사전으로 된 꼴이 있습니다. 줄여 둔 모습을 풀지 않고 셈하는 길입니다
+
+## 정할 것
+
+- **행을 얼마씩 묶나**: 표 전체를 열 하나의 긴 배열로 두지 않고 행 수만 개씩 묶습니다. 묶음마다 열의 가장 작은 값과 큰 값을 적어 두면, 조건에 맞을 리 없는 묶음을 읽지 않고 건너뜁니다
+- **무엇으로 정렬해 둘까**: 줄 길이가 듣는지는 정렬에 달렸습니다. 가장 자주 거르는 열로 정렬해 두면 그 열이 가장 잘 줄고, 건너뛰기도 가장 잘 됩니다
+- **고치기는 어렵다**: 행 하나를 고치려면 열마다의 줄여 둔 덩어리를 풀어 다시 써야 합니다. 그래서 고친 것을 따로 덧붙여 두었다가 나중에 합칩니다([「LSM 트리」](#/read/cpp-dbms/idx-lsm))
+- **실행기도 열 단위로**: 저장이 열 단위면 실행도 묶음으로 해야 짝이 맞습니다([「벡터화 실행」](#/read/cpp-dbms/exec-vectorized))
+- **둘을 함께 두는 길**: 거래는 행 단위에서 하고, 분석을 위한 열 단위의 사본을 따로 두는 설계가 있습니다. 사본이 얼마나 늦는지가 새로 정할 것입니다([「분산과 복제」](#/read/cpp-dbms/bey-distributed))
+- **쓰는 쪽에서 고를 때**: 시간에 따라 쌓이는 측정값은 이런 저장이 잘 맞는 데이터입니다([「시계열 데이터베이스」](#/read/cpp-database/nosql-timeseries))
+
+<Note>
+줄이는 방법은 줄였다 풀어 같은지로 시험합니다. 빈 열, 값이 하나뿐인 열, 모든 값이 같은 열, 모든 값이 다른 열, 없는 값이 섞인 열을 넣습니다. 그리고 크기를 함께 봅니다. 위 예제의 가격 열처럼 줄인 것이 원래보다 크면, 그 열은 그 방법을 쓰지 않아야 합니다. 방법을 고르는 코드가 그 경우에 그냥 적기로 돌아가는지를 확인합니다.
+</Note>
+
+## 정리
+
+- 열 단위로 두면 열 몇 개만 쓰는 질의가 그 열만 읽는다. 행 하나를 통째로 다루는 일은 오히려 비싸진다
+- 한 열의 값은 서로 닮아서 잘 줄어든다. 가짓수가 적으면 사전이, 이어지는 값이 많으면 줄 길이가 듣는다
+- 열마다 맞는 방법이 다르다. 틀린 방법은 데이터를 키운다
+
+## 참고 문서
+
+- [Apache Parquet 문서: Concepts(행 묶음, 열 조각, 페이지)](https://parquet.apache.org/docs/concepts/)
+- [Apache Parquet 문서: Encodings(사전, 줄 길이와 비트 묶기, 차이)](https://parquet.apache.org/docs/file-format/data-pages/encodings/)
+- [DuckDB 문서: Execution Format(벡터의 꼴)](https://duckdb.org/docs/stable/internals/vector.html)

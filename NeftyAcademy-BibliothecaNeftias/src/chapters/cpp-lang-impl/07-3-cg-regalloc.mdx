@@ -1,0 +1,179 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '레지스터 할당: 값이 살아 있는 구간, 겹치지 않는 값끼리 같은 레지스터, 모자라면 스택으로';
+export const terms = [];
+
+중간 표현의 값은 얼마든지 많고 레지스터는 열 몇 개입니다. 모든 값을 스택의 칸에 두면 맞는 코드가 나오지만, 명령마다 메모리를 읽고 씁니다. 값마다 살아 있는 구간을 구해서, 구간이 겹치지 않는 값끼리 같은 레지스터를 쓰게 합니다. 예제는 구간을 시작하는 차례로 한 번 훑는 방법을 씁니다.
+
+```cpp
+// 레지스터 할당: 값은 얼마든지 많고 레지스터는 몇 개뿐이다. 값마다 "살아 있는
+// 구간"을 구하고, 구간이 겹치지 않는 값끼리 같은 레지스터를 쓰게 한다.
+#include <algorithm>
+#include <cctype>
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Instr { std::string op, dst; std::vector<std::string> args; };
+struct Interval {
+    std::string name;
+    int start, end;                              // 만든 자리, 마지막으로 쓴 자리
+    std::string place;                           // 레지스터 이름이나 스택의 칸
+};
+
+std::vector<Interval> intervals(const std::vector<Instr>& code) {
+    std::vector<Interval> out;
+    std::map<std::string, std::size_t> index;
+    for (int i = 0; i < int(code.size()); ++i) {
+        for (const std::string& a : code[i].args)
+            if (index.contains(a)) out[index[a]].end = i;    // 쓰일 때마다 늘인다
+        if (!code[i].dst.empty()) {
+            index[code[i].dst] = out.size();
+            out.push_back({code[i].dst, i, i, ""});
+        }
+    }
+    return out;                                  // 만든 차례 = 시작이 이른 차례
+}
+
+// 구간을 시작하는 차례로 훑는다. 끝난 구간의 레지스터는 돌려받아 다시 쓴다
+int linear_scan(std::vector<Interval>& all, std::vector<std::string> free) {
+    std::vector<Interval*> active;               // 지금 레지스터를 쥔 구간들
+    int spills = 0;
+    for (Interval& now : all) {
+        std::erase_if(active, [&](Interval* old) {
+            if (old->end > now.start) return false;
+            free.push_back(old->place);          // 끝났다: 레지스터를 돌려준다
+            return true;
+        });
+        if (!free.empty()) {
+            now.place = free.back();
+            free.pop_back();
+            active.push_back(&now);
+            continue;
+        }
+        // 남은 레지스터가 없다. 가장 늦게 끝나는 구간을 스택으로 보낸다
+        auto furthest = std::ranges::max_element(
+            active, {}, [](Interval* i) { return i->end; });
+        std::string slot = "칸" + std::to_string(++spills);
+        if ((*furthest)->end > now.end) {        // 쥐고 있던 쪽이 더 오래 산다
+            now.place = (*furthest)->place;
+            (*furthest)->place = slot;
+            *furthest = &now;
+        } else {
+            now.place = slot;
+        }
+    }
+    return spills;
+}
+
+void show(const std::vector<Instr>& code, std::vector<Interval> all,
+          const std::vector<std::string>& registers) {
+    int spills = linear_scan(all, registers);
+    std::println("레지스터 {}개: 스택으로 간 값 {}개", registers.size(), spills);
+    for (const Interval& v : all) {
+        std::string bar;
+        for (int i = 0; i < int(code.size()); ++i)
+            bar += i < v.start ? "  " : i <= v.end ? "# " : "  ";
+        std::println("  {} {} {}", v.name, bar, v.place);
+    }
+}
+
+int main() {
+    std::vector<Instr> code{
+        {"copy", "a", {"x"}},     {"copy", "b", {"y"}},
+        {"add", "c", {"a", "b"}}, {"mul", "d", {"a", "2"}},
+        {"add", "e", {"c", "d"}}, {"mul", "f", {"b", "e"}},
+        {"add", "g", {"e", "f"}}, {"add", "h", {"g", "a"}},
+        {"ret", "", {"h"}},
+    };
+    std::print("    ");
+    for (std::size_t i = 0; i < code.size(); ++i) std::print("{} ", i);
+    std::println(" <- 명령의 번호");
+    std::vector<Interval> all = intervals(code);
+    show(code, all, {"rdx", "rcx", "rax"});
+    show(code, all, {"rcx", "rax"});
+
+    linear_scan(all, {"rdx", "rcx", "rax"});     // 이름을 자리로 바꿔 찍는다
+    std::map<std::string, std::string> place;
+    for (const Interval& v : all) place[v.name] = v.place;
+    auto at = [&](const std::string& s) {
+        return place.contains(s) ? place[s] : s;
+    };
+    for (const Instr& in : code) {
+        std::print("  {}{}", in.dst.empty() ? "" : at(in.dst) + " = ", in.op);
+        for (std::size_t i = 0; i < in.args.size(); ++i)
+            std::print("{}{}", i ? ", " : " ", at(in.args[i]));
+        std::println("");
+    }
+}
+```
+
+```text
+    0 1 2 3 4 5 6 7 8  <- 명령의 번호
+레지스터 3개: 스택으로 간 값 1개
+  a # # # # # # # #    칸1
+  b   # # # # #        rcx
+  c     # # #          rdx
+  d       # #          rax
+  e         # # #      rdx
+  f           # #      rcx
+  g             # #    rcx
+  h               # #  rcx
+레지스터 2개: 스택으로 간 값 2개
+  a # # # # # # # #    칸1
+  b   # # # # #        칸2
+  c     # # #          rax
+  d       # #          rcx
+  e         # # #      rcx
+  f           # #      rax
+  g             # #    rax
+  h               # #  rax
+  칸1 = copy x
+  rcx = copy y
+  rdx = add 칸1, rcx
+  rax = mul 칸1, 2
+  rdx = add rdx, rax
+  rcx = mul rcx, rdx
+  rcx = add rdx, rcx
+  rcx = add rcx, 칸1
+  ret rcx
+```
+
+- **살아 있는 구간**: 값을 만든 명령에서 마지막으로 쓰는 명령까지입니다. `a`는 0번에서 7번까지, `d`는 3번과 4번뿐입니다
+- **끝난 구간의 레지스터를 돌려받는다**: `c`는 4번에서 끝나고 `e`는 4번에서 시작합니다. 둘은 `rdx`를 이어 씁니다
+- **한 명령 안에서 이어받는다**: 4번 명령은 `rdx = add rdx, rax`가 됩니다. 인자를 마지막으로 쓰는 명령에서 결과가 그 레지스터를 받습니다
+- **모자라면 가장 늦게 끝나는 값을 보낸다**: 3번에서 `a`, `b`, `c`가 셋을 다 쥐고 있는데 `d`가 옵니다. 넷 가운데 `a`가 가장 오래 살므로 `a`를 스택의 칸으로 보내고 그 레지스터를 `d`에 줍니다
+- **레지스터가 둘이면 둘이 간다**: `a`와 `b`입니다. 나머지 여섯 값은 레지스터 둘을 번갈아 씁니다
+- **스택으로 간 값도 레지스터가 필요하다**: 0번 명령은 칸에 값을 넣습니다. 넣을 값도 메모리에 있다면 한 명령으로는 옮길 수 없습니다. 이런 때를 위해 레지스터 하나는 나눠 주지 않고 남겨 둡니다
+
+## 실제 컴파일러에서는
+
+- **가상 레지스터를 진짜 레지스터로**: LLVM에서 이 단계에 들어오는 코드는 수에 한도가 없는 가상 레지스터를 씁니다. 할당은 그것을 기계의 레지스터에 맞추고, 맞지 않는 것은 메모리로 보냅니다
+- **그 앞에 하는 일**: LLVM은 할당하기 전에 phi를 복사로 바꾸고, 인자 둘에 결과 하나인 명령을 결과가 인자 하나와 같은 자리를 쓰는 꼴로 바꿉니다
+- **차례로 훑는 방법의 자리**: 구간을 차례로 방문하며 지금 살아 있는 구간의 목록으로 겹침을 보는 방법은 2004년부터 LLVM의 기본이었습니다. 레지스터가 다 막히면 구간을 쪼개 보지 않고 곧바로 메모리로 보냈다고 LLVM의 글은 적습니다
+- **바뀐 기본**: LLVM 3.0에서 기본이 된 방법은 큰 구간부터 나눠 줍니다. 무게가 낮은 구간을 쫓아내고 다시 줄을 세우며, 자리를 못 얻은 구간은 바로 보내지 않고 쪼갭니다. 바쁜 루프의 둘레에서 쪼개는 것이 중요하다고 적습니다. 결과는 코드가 1에서 2퍼센트 작고 최대 10퍼센트 빠르다고 합니다
+- **무게**: 그 글에서 구간의 무게는 쓰임의 밀도입니다. 짧은 구간일수록 무게가 높아지기 쉽습니다
+
+## 정할 것
+
+- **분기와 루프**: 예제의 코드는 한 줄입니다. 블록이 여럿이면 값이 어느 블록의 끝에서 살아 있는지를 먼저 구해야 합니다. 루프 안에서 쓰는 값은 루프가 끝날 때까지 살아 있습니다([「제어 흐름 그래프와 지배 관계」](#/read/cpp-lang-impl/ir-cfg))
+- **부르기를 넘어 사는 값**: 불린 쪽이 지키는 레지스터에 두거나 스택으로 보냅니다([「명령어 집합과 호출 규약」](#/read/cpp-lang-impl/cg-target))
+- **정해진 레지스터를 쓰는 명령**: 나누기, 함수의 인자, 돌려주는 값은 레지스터가 정해져 있습니다. 그 구간에는 그 레지스터를 먼저 줍니다
+- **무엇을 보낼지**: 가장 늦게 끝나는 값이 늘 좋은 답은 아닙니다. 루프 안에서 자주 쓰는 값은 구간이 길어도 레지스터에 남기는 편이 낫습니다
+- **phi를 없애는 자리**: 들어오는 블록의 끝에 복사를 둡니다. 두 값이 같은 레지스터를 받으면 그 복사는 사라집니다([「SSA 만들기」](#/read/cpp-lang-impl/ir-ssa))
+
+<Note>
+할당의 결과를 따로 검사하는 함수를 둡니다. 같은 레지스터를 받은 두 구간이 겹치지 않는지만 봅니다. 할당하는 코드와 다른 사람이 쓴 것처럼 단순하게 씁니다. 그리고 쓸 수 있는 레지스터의 수를 하나에서 열여섯까지 바꿔 가며 같은 프로그램을 컴파일해 답을 견줍니다. 수가 적을수록 스택으로 보내는 길을 많이 지나갑니다.
+</Note>
+
+## 정리
+
+- 값이 살아 있는 구간이 겹치지 않으면 같은 레지스터를 쓸 수 있다
+- 구간을 시작하는 차례로 훑으며 끝난 구간의 레지스터를 돌려받는다. 모자라면 가장 늦게 끝나는 값을 스택으로 보낸다
+- 스택으로 간 값을 다루려면 나눠 주지 않고 남겨 둔 레지스터가 있어야 한다
+
+## 참고 문서
+
+- [LLVM 문서: The LLVM Target-Independent Code Generator(가상 레지스터, 겹침, 할당 앞의 일)](https://llvm.org/docs/CodeGenerator.html)
+- [LLVM Project Blog: Greedy Register Allocation in LLVM 3.0(차례로 훑는 방법과 그 뒤의 방법)](https://blog.llvm.org/2011/09/greedy-register-allocation-in-llvm-30.html)

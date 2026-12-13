@@ -1,0 +1,158 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '벡터화 실행: 행 하나가 아니라 묶음을 넘기기, 열마다의 배열과 촘촘한 고리, 살아남은 행의 번호 목록';
+export const terms = ['STANDARD_VECTOR_SIZE'];
+
+볼케이노 모델의 값은 행마다 연산자마다 함수를 부르는 것이었습니다. 행 백만 개를 훑어 합을 내는 질의에서는 그 부름이 일의 대부분입니다. 벡터화 실행은 틀은 그대로 두고 단위만 바꿉니다. 한 번 부를 때 행 하나가 아니라 천 개쯤의 묶음을 넘기고, 묶음은 열마다의 배열로 듭니다.
+
+```cpp
+// 벡터화 실행: 행을 하나씩 넘기지 않고 묶음으로 넘긴다.
+// 같은 질의를 두 방식으로 돌려 함수를 부른 횟수를 견준다.
+//   SELECT SUM(price * qty) FROM items WHERE qty > 5
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <print>
+#include <random>
+#include <vector>
+
+long g_calls = 0;                                // 연산자를 부른 횟수
+
+// ---- 한 행씩 ----
+struct Row { int price, qty; };
+struct RowOp {
+    virtual ~RowOp() = default;
+    virtual std::optional<Row> next() = 0;
+};
+struct RowScan : RowOp {
+    const std::vector<Row>& rows;
+    std::size_t at = 0;
+    explicit RowScan(const std::vector<Row>& r) : rows(r) {}
+    std::optional<Row> next() override {
+        ++g_calls;
+        return at < rows.size() ? std::optional(rows[at++]) : std::nullopt;
+    }
+};
+struct RowFilter : RowOp {
+    RowOp& child;
+    explicit RowFilter(RowOp& c) : child(c) {}
+    std::optional<Row> next() override {
+        ++g_calls;
+        while (auto row = child.next())
+            if (row->qty > 5) return row;
+        return {};
+    }
+};
+
+// ---- 묶음으로: 열마다 배열 하나, 한 번에 1024행 ----
+constexpr std::size_t kBatch = 1024;
+struct Columns { std::vector<int> price, qty; };
+struct Batch {
+    const int* price;
+    const int* qty;
+    std::size_t size = 0;
+    std::vector<std::uint16_t> selected;         // 살아남은 행의 번호
+};
+struct BatchScan {
+    const Columns& table;
+    std::size_t at = 0;
+    bool next(Batch& out) {
+        ++g_calls;
+        if (at == table.price.size()) return false;
+        out.price = table.price.data() + at;     // 복사하지 않고 가리키기만 한다
+        out.qty = table.qty.data() + at;
+        out.size = std::min(kBatch, table.price.size() - at);
+        at += out.size;
+        return true;
+    }
+};
+struct BatchFilter {
+    BatchScan& child;
+    bool next(Batch& out) {
+        ++g_calls;
+        if (!child.next(out)) return false;
+        out.selected.clear();
+        for (std::size_t i = 0; i < out.size; ++i)       // 갈래 없는 촘촘한 고리
+            if (out.qty[i] > 5) out.selected.push_back(std::uint16_t(i));
+        return true;
+    }
+};
+
+int main() {
+    constexpr int kRows = 1'000'000;
+    std::mt19937 rng(7);
+    std::vector<Row> rows;
+    Columns columns;
+    for (int i = 0; i < kRows; ++i) {
+        Row r{int(rng() % 1000), int(rng() % 10)};
+        rows.push_back(r);
+        columns.price.push_back(r.price);
+        columns.qty.push_back(r.qty);
+    }
+
+    RowScan scan(rows);
+    RowFilter filter(scan);
+    long long sum = 0;
+    while (auto row = filter.next()) sum += 1LL * row->price * row->qty;
+    std::println("한 행씩:   합 {}, 연산자를 부른 횟수 {}", sum, g_calls);
+
+    g_calls = 0;
+    BatchScan batch_scan{columns};
+    BatchFilter batch_filter{batch_scan};
+    Batch batch;
+    long long batch_sum = 0;
+    while (batch_filter.next(batch))
+        for (std::uint16_t i : batch.selected)
+            batch_sum += 1LL * batch.price[i] * batch.qty[i];
+    std::println("묶음으로:  합 {}, 연산자를 부른 횟수 {}", batch_sum, g_calls);
+    std::println("행 {}개, 묶음 하나에 {}행", kRows, kBatch);
+}
+```
+
+```text
+한 행씩:   합 1499769791, 연산자를 부른 횟수 1400123
+묶음으로:  합 1499769791, 연산자를 부른 횟수 1956
+행 1000000개, 묶음 하나에 1024행
+```
+
+- **결과는 같고 부르는 횟수가 다르다**: 한 행씩 할 때는 연산자를 140만 번 불렀고, 묶음으로 할 때는 1956번 불렀습니다. 합은 같습니다
+- **묶음 안에서는 촘촘한 고리가 돈다**: 함수를 부르지 않고 배열을 처음부터 끝까지 돕니다. 컴파일러가 가장 잘 다루는 꼴의 코드입니다
+- **열마다 배열을 따로 둔다**: 수량만 보는 조건은 값의 배열을 건드리지 않습니다. 캐시에는 지금 필요한 열만 올라옵니다
+- **거른 결과는 번호의 목록이다**: 조건을 지난 행을 새 묶음으로 복사하지 않고, 살아남은 행의 번호만 적습니다. 위의 연산자는 그 번호만 따라갑니다
+- **묶음은 가리키기만 한다**: 훑는 연산자는 표의 배열에서 지금 묶음이 시작하는 곳을 가리킬 뿐 복사하지 않습니다
+- **묶음의 크기에는 까닭이 있다**: 너무 작으면 부르는 값이 다시 커지고, 너무 크면 묶음이 캐시에 들어가지 않습니다
+
+## 실제 DBMS에서는
+
+- **DuckDB의 벡터**: 문서는 벡터를 실행하는 동안 메모리의 데이터를 담는 그릇이라고 적습니다. 한 타입의 값들의 배열입니다. 벡터 여럿을 묶은 것이 연산자 사이를 오갑니다
+- **묶음의 크기**: 연산자가 한 번에 다루는 크기는 `STANDARD_VECTOR_SIZE`이고 기본값은 2048입니다
+- **벡터의 여러 꼴**: 이어진 배열 그대로인 것, 값 하나를 한 번만 적어 되풀이를 나타내는 것, 사전과 그 안을 가리키는 번호들로 된 것, 시작 값과 늘어나는 폭만 적은 것이 있습니다
+- **꼴마다 코드를 따로 두지 않는다**: 어떤 꼴의 벡터든 같은 눈으로 보게 해 주는 통일된 형식을 두어, 함수가 꼴의 조합마다 따로 짜이지 않게 합니다
+- **글자열**: 12바이트 이하의 글자열은 구조체 안에 그대로 둡니다. 더 긴 것은 길이와 앞 4바이트와 포인터를 두며, 앞 4바이트는 견줄 때 먼저 봅니다
+- **PostgreSQL은 한 행씩이다**: 앞에서 본 대로 계획 노드가 불릴 때마다 행 하나를 냅니다. 두 설계는 겨냥하는 일이 다릅니다
+
+## 정할 것
+
+- **언제 이로운가**: 많은 행을 훑어 세고 더하는 질의에서 큽니다. 키로 행 하나를 찾아 고치는 일에는 얻는 것이 없습니다
+- **저장도 열 단위여야 짝이 맞는다**: 디스크에 행 단위로 있으면 읽을 때마다 열의 배열로 풀어야 합니다([「열 지향 저장」](#/read/cpp-dbms/bey-columnar))
+- **없는 값**: 값의 배열 옆에 있고 없음을 적은 비트의 배열을 둡니다. 셈하는 고리는 값이 없는 칸도 그냥 셈하고, 결과의 비트만 따로 맞춥니다
+- **번호 목록인가 다시 채우기인가**: 살아남은 행이 아주 적으면 번호를 따라가는 것보다 촘촘한 새 묶음으로 옮겨 담는 쪽이 낫습니다
+- **식마다 타입마다 함수**: 정수 배열 둘을 더해 배열 하나를 내는 함수 같은 것을 연산과 타입마다 둡니다. 템플릿이 이 일에 맞습니다
+- **컴파일러가 하는 일**: 촘촘한 고리가 어떻게 여러 값을 한 번에 셈하는 명령으로 바뀌는지는 다른 책에 있습니다([「SIMD」](#/read/cpp-advanced/perf-simd), [「분기 예측」](#/read/cpp-advanced/perf-branch))
+- **재서 정한다**: 묶음의 크기와 번호 목록을 쓸지는 재 봐야 압니다([「벤치마크」](#/read/cpp-dbms/dtest-bench))
+
+<Note>
+묶음으로 도는 연산자는 묶음의 경계에서 틀립니다. 행의 수가 묶음 크기의 배수일 때와 하나 많을 때와 하나 적을 때, 묶음 하나에서 살아남은 행이 하나도 없을 때, 모두 살아남을 때를 넣습니다. 정답은 한 행씩 도는 구현이 줍니다. 위 예제처럼 같은 질의를 두 방식으로 돌려 결과를 견줍니다.
+</Note>
+
+## 정리
+
+- 벡터화 실행은 한 번 부를 때 행 하나가 아니라 묶음을 넘긴다. 부르는 횟수가 묶음의 크기만큼 준다
+- 묶음은 열마다의 배열이다. 연산자 안에서는 배열을 도는 촘촘한 고리가 일을 한다
+- 많은 행을 훑는 질의에 맞는 설계다. 행 하나를 찾아 고치는 일에는 한 행씩이 모자라지 않는다
+
+## 참고 문서
+
+- [DuckDB 문서: Execution Format(벡터, 묶음의 크기, 벡터의 꼴, 글자열)](https://duckdb.org/docs/stable/internals/vector.html)
+- [PostgreSQL 문서: Executor(한 행씩 내는 실행기)](https://www.postgresql.org/docs/current/executor.html)

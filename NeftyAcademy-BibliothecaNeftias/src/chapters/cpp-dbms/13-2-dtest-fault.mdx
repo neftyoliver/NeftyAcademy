@@ -1,0 +1,147 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장애 주입: 쓰는 자리마다 한 번씩 죽여 보기, 되살린 뒤의 모습 검사, 그냥 고치기와 로그의 차이';
+export const terms = [];
+
+DBMS가 다른 프로그램과 다른 점은 아무 때나 죽어도 된다는 약속입니다. 그 약속은 평소의 시험으로는 확인되지 않습니다. 죽는 순간이 시험에 없기 때문입니다. 장애 주입은 그 순간을 일부러 만듭니다. 운에 맡겨 가끔 죽이는 것이 아니라, 디스크에 쓰는 자리마다 한 번씩 죽여 보고 다시 띄운 뒤의 모습을 검사합니다.
+
+```cpp
+// 장애 주입: 디스크에 쓰는 자리마다 한 번씩 죽여 보고, 다시 띄운 뒤의 모습이
+// 말이 되는지를 검사한다. 죽는 자리를 운에 맡기지 않고 모두 해 본다.
+#include <map>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Crash {};
+
+struct Disk {
+    std::map<std::string, int> cells{{"A", 100}, {"B", 100}, {"C", 100}};
+    int writes = 0, crash_at = -1;
+    void write(const std::string& key, int value) {
+        if (writes++ == crash_at) throw Crash{};         // 이 쓰기 직전에 죽는다
+        cells[key] = value;
+    }
+};
+
+struct Transfer { const char* from; const char* to; int amount; };
+const std::vector<Transfer> kWork{{"A", "B", 10}, {"B", "C", 20}, {"C", "A", 5}};
+
+// 방법 1: 두 계좌를 차례로 그냥 고친다
+void naive(Disk& d, const Transfer& t) {
+    d.write(t.from, d.cells[t.from] - t.amount);
+    d.write(t.to, d.cells[t.to] + t.amount);
+}
+void naive_recover(Disk&) {}                     // 되살릴 근거가 없다
+
+// 방법 2: 새 값을 로그 칸에 먼저 적고, 커밋 표시를 한 뒤에 고친다
+void logged(Disk& d, const Transfer& t) {
+    int from = d.cells[t.from] - t.amount, to = d.cells[t.to] + t.amount;
+    d.write("log.from", t.from[0]);
+    d.write("log.from.value", from);
+    d.write("log.to", t.to[0]);
+    d.write("log.to.value", to);
+    d.write("log.committed", 1);                 // 이 쓰기가 커밋이다
+    d.write(t.from, from);
+    d.write(t.to, to);
+    d.write("log.committed", 0);
+}
+void logged_recover(Disk& d) {
+    if (d.cells["log.committed"] != 1) return;   // 커밋 전에 죽었다: 없던 일
+    d.cells[std::string(1, char(d.cells["log.from"]))] = d.cells["log.from.value"];
+    d.cells[std::string(1, char(d.cells["log.to"]))] = d.cells["log.to.value"];
+    d.cells["log.committed"] = 0;
+}
+
+// 이체를 n개 마친 뒤의 올바른 모습
+std::map<std::string, int> expected_after(std::size_t n) {
+    std::map<std::string, int> s{{"A", 100}, {"B", 100}, {"C", 100}};
+    for (std::size_t i = 0; i < n; ++i) {
+        s[kWork[i].from] -= kWork[i].amount;
+        s[kWork[i].to] += kWork[i].amount;
+    }
+    return s;
+}
+
+template <class Do, class Recover>
+void test(const char* name, Do run, Recover recover) {
+    Disk probe;
+    for (const Transfer& t : kWork) run(probe, t);
+    int total = probe.writes, broken = 0;
+    for (int at = 0; at < total; ++at) {         // 쓰기마다 한 번씩 죽여 본다
+        Disk d;
+        d.crash_at = at;
+        std::size_t done = 0;                    // 끝났다고 답한 이체의 수
+        try {
+            for (const Transfer& t : kWork) {
+                run(d, t);
+                ++done;
+            }
+        } catch (const Crash&) {
+        }
+        recover(d);
+        std::map<std::string, int> now{
+            {"A", d.cells["A"]}, {"B", d.cells["B"]}, {"C", d.cells["C"]}};
+        // 답한 것까지만 됐거나, 하던 것 하나가 더 됐거나. 그 사이의 모습은 안 된다
+        bool ok = now == expected_after(done) ||
+                  (done < kWork.size() && now == expected_after(done + 1));
+        if (ok) continue;
+        ++broken;
+        std::println("  {}번째 쓰기에서 죽으면: A {} B {} C {} (합 {})", at + 1,
+                     now["A"], now["B"], now["C"],
+                     now["A"] + now["B"] + now["C"]);
+    }
+    std::println("{}: 죽는 자리 {}곳 가운데 {}곳에서 틀림", name, total, broken);
+}
+
+int main() {
+    test("그냥 고치기", naive, naive_recover);
+    test("로그를 먼저 쓰기", logged, logged_recover);
+}
+```
+
+```text
+  2번째 쓰기에서 죽으면: A 90 B 100 C 100 (합 290)
+  4번째 쓰기에서 죽으면: A 90 B 90 C 100 (합 280)
+  6번째 쓰기에서 죽으면: A 90 B 90 C 115 (합 295)
+그냥 고치기: 죽는 자리 6곳 가운데 3곳에서 틀림
+로그를 먼저 쓰기: 죽는 자리 24곳 가운데 0곳에서 틀림
+```
+
+- **디스크를 끼워 넣는다**: 엔진은 가짜 디스크의 `write`만 부릅니다. 가짜 디스크는 정해 둔 번째의 쓰기에서 죽습니다
+- **죽는 자리를 모두 해 본다**: 먼저 끝까지 돌려 쓰기가 몇 번인지 세고, 0번째부터 마지막까지 한 번씩 죽입니다. 버그가 사는 자리를 운 좋게 밟기를 기다리지 않습니다
+- **검사는 "말이 되는 모습인가"다**: 되살린 뒤의 모습은 끝났다고 답한 이체까지만 반영됐거나, 하던 이체 하나가 더 반영된 것이어야 합니다. 그 사이의 모습은 틀린 것입니다
+- **그냥 고치면 절반의 자리에서 틀린다**: 두 계좌를 차례로 고치는 방법은 여섯 자리 가운데 셋에서 돈이 사라졌습니다. 빼기와 넣기 사이의 자리들입니다
+- **로그를 먼저 쓰면 스물네 자리가 모두 맞는다**: 커밋 표시를 쓰는 한 번의 쓰기가 경계입니다. 그 앞에서 죽으면 없던 일이고, 그 뒤에서 죽으면 로그로 마저 합니다
+- **되살리기도 시험 받는다**: 검사는 `recover`를 부른 뒤에 합니다. 되살리는 코드의 버그도 여기서 드러납니다
+
+## 실제 DBMS에서는
+
+- **SQLite의 입출력 오류 시험**: 정해 둔 횟수의 입출력 뒤에 실패하는 파일 계층을 끼웁니다. 그 횟수를 하나씩 늘려 가며, 연산이 오류 없이 끝날 때까지 되풀이합니다. 끝난 뒤에는 데이터베이스가 상하지 않았는지를 검사합니다
+- **메모리 부족도 같은 식으로**: 정해 둔 번째의 할당에서 실패하는 할당자를 끼우고, 그 번호를 늘려 갑니다
+- **죽는 시험**: 쓰는 도중에 자식 프로세스를 죽이고, 특별한 파일 계층이 아직 동기화되지 않은 쓰기들의 차례를 바꾸고 망가뜨립니다. 그 뒤에 트랜잭션마다 다 됐거나 다 되돌려졌는지를 확인합니다
+- **전원이 나간 것을 흉내 내기**: 메모리 안의 파일 계층이 어느 입출력 시점의 모습을 떠 두었다가, 그 모습으로 돌아가 전원이 나갔을 때와 같은 무작위 손상을 입힙니다
+- **고장을 겹친다**: 되살리는 도중에 입출력 오류가 나는 것처럼 고장 둘을 겹친 시험도 있습니다
+
+## 정할 것
+
+- **죽는 것과 전원이 나가는 것은 다르다**: 프로세스만 죽으면 운영체제에 넘긴 쓰기는 디스크로 갑니다. 전원이 나가면 동기화하지 않은 쓰기가 사라지거나 일부만 남습니다. 가짜 디스크가 동기화 전의 쓰기를 따로 들고 있다가, 죽을 때 그 일부만 반영하게 합니다([「정전 시험」](#/read/sqlite/du-power))
+- **쓰기 하나의 가운데**: 위 예제의 쓰기는 다 되거나 안 됩니다. 페이지의 앞쪽만 쓰인 경우를 따로 만듭니다([「페이지 파일」](#/read/cpp-dbms/stor-file))
+- **죽지 않고 실패하는 쓰기**: 디스크가 가득 차면 쓰기는 오류를 돌려줍니다. 그 뒤에 엔진이 그 트랜잭션을 되돌리고 계속 도는지를 봅니다
+- **자리가 너무 많으면**: 긴 작업은 죽는 자리가 수백만입니다. 고루 뽑거나, 커밋 앞뒤처럼 의심 가는 곳을 촘촘히 봅니다
+- **검사기를 여러 겹으로**: 합처럼 지켜져야 하는 수, 답한 것이 남아 있는지, 그리고 구조의 검사입니다. B+트리의 불변식과 주인 없는 페이지를 셉니다([「삭제와 병합」](#/read/cpp-dbms/bt-delete))
+- **시험 받는 코드**: 이 시험이 겨누는 것은 로그와 되살리기입니다([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal), [「ARIES: 분석, 재실행, 취소」](#/read/cpp-dbms/rec-aries))
+
+<Note>
+이 시험이 일하고 있는지는 버그를 넣어 확인합니다. 커밋 표시를 쓰는 차례를 페이지를 고친 뒤로 옮기거나, 되살리는 함수를 비워 봅니다. 그때 틀린 자리가 찍히지 않으면 검사가 너무 무른 것입니다. 위 예제에서 합만 견줬다면, 답한 이체가 통째로 사라진 경우를 놓칩니다. 그래서 답한 수까지 함께 봅니다.
+</Note>
+
+## 정리
+
+- 죽는 자리를 운에 맡기지 않는다. 가짜 디스크를 끼워 쓰는 자리마다 한 번씩 죽여 본다
+- 되살린 뒤의 모습은 답한 데까지이거나 하나 더 된 것이어야 한다. 그 사이의 모습이 나오면 원자성이 깨진 것이다
+- 로그 없이 고치는 방법은 이 시험을 통과하지 못한다. 되살리는 코드도 함께 시험 받는다
+
+## 참고 문서
+
+- [SQLite: How SQLite Is Tested(입출력 오류, 메모리 부족, 죽는 시험, 겹친 고장)](https://www.sqlite.org/testing.html)

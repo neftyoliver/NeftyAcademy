@@ -1,0 +1,179 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '타입 검사: 아래에서 위로 올라가는 타입, 바라는 타입과 견주기, 번지지 않게 하는 오류 타입';
+export const terms = [];
+
+식마다 타입을 구하고, 그 식이 놓인 자리가 바라는 타입과 견줍니다. 맞는 프로그램에서는 쉬운 일입니다. 어려운 것은 틀린 프로그램에서 오류를 한 번만 말하는 것입니다. 예제는 틀린 식에 오류 타입을 주어 그렇게 합니다.
+
+```cpp
+// 타입 검사: 식마다 타입을 구해 올라가며, 문맥이 바라는 타입과 견준다.
+// 틀린 식에는 "오류 타입"을 주어, 오류 하나가 여럿으로 번지지 않게 한다.
+#include <map>
+#include <memory>
+#include <print>
+#include <string>
+#include <vector>
+
+enum class Type { integer, boolean, error };
+const char* name(Type t) {
+    return t == Type::integer ? "int" : t == Type::boolean ? "bool" : "(오류)";
+}
+
+struct Expr {
+    enum Kind { number, truth, variable, binary, call } kind;
+    std::string text;                            // 이름이나 연산자
+    std::vector<std::unique_ptr<Expr>> kids;
+};
+using Ptr = std::unique_ptr<Expr>;
+Ptr leaf(Expr::Kind kind, std::string text) {
+    return std::make_unique<Expr>(kind, std::move(text));
+}
+Ptr node(Expr::Kind kind, std::string text, Ptr a, Ptr b = nullptr) {
+    Ptr e = leaf(kind, std::move(text));
+    e->kids.push_back(std::move(a));
+    if (b) e->kids.push_back(std::move(b));
+    return e;
+}
+
+struct Signature { std::vector<Type> params; Type result; };
+
+struct Checker {
+    std::map<std::string, Type> variables;
+    std::map<std::string, Signature> functions;
+    int errors = 0;
+
+    Type fail(const std::string& what) {
+        ++errors;
+        std::println("    오류: {}", what);
+        return Type::error;
+    }
+    // 바라는 타입과 다르면 오류. 이미 오류인 식에는 다시 말하지 않는다
+    bool expect(Type got, Type want, const std::string& where) {
+        if (got == want || got == Type::error) return true;
+        fail(where + ": " + name(want) + " 자리에 " + name(got));
+        return false;
+    }
+    Type check(const Expr& e) {
+        switch (e.kind) {
+        case Expr::number: return Type::integer;
+        case Expr::truth: return Type::boolean;
+        case Expr::variable: {
+            auto it = variables.find(e.text);
+            return it != variables.end() ? it->second : fail("없는 변수 " + e.text);
+        }
+        case Expr::binary: {
+            Type left = check(*e.kids[0]), right = check(*e.kids[1]);
+            bool logic = e.text == "&&";
+            Type operand = logic ? Type::boolean : Type::integer;
+            bool ok = expect(left, operand, e.text + " 의 왼쪽");
+            ok &= expect(right, operand, e.text + " 의 오른쪽");
+            if (!ok) return Type::error;
+            return e.text == "<" || logic ? Type::boolean : Type::integer;
+        }
+        case Expr::call: {
+            auto it = functions.find(e.text);
+            if (it == functions.end()) return fail("없는 함수 " + e.text);
+            const Signature& sig = it->second;
+            if (e.kids.size() != sig.params.size())
+                return fail(e.text + ": 인자 " + std::to_string(sig.params.size()) +
+                            "개 자리에 " + std::to_string(e.kids.size()) + "개");
+            for (std::size_t i = 0; i < e.kids.size(); ++i)
+                expect(check(*e.kids[i]), sig.params[i],
+                       e.text + " 의 " + std::to_string(i + 1) + "번째 인자");
+            return sig.result;                   // 인자가 틀려도 결과 타입은 안다
+        }
+        }
+        return Type::error;
+    }
+};
+
+int main() {
+    using enum Expr::Kind;
+    Checker c;
+    c.variables = {{"n", Type::integer}, {"done", Type::boolean}};
+    c.functions = {{"fib", {{Type::integer}, Type::integer}}};
+    auto num = [](const char* s) { return leaf(number, s); };
+    auto var = [](const char* s) { return leaf(variable, s); };
+
+    std::pair<const char*, Ptr> cases[] = {
+        {"n + 1", node(binary, "+", var("n"), num("1"))},
+        {"n < 2 && done", node(binary, "&&", node(binary, "<", var("n"), num("2")),
+                               var("done"))},
+        {"fib(n - 1) + fib(n - 2)",
+         node(binary, "+", node(call, "fib", node(binary, "-", var("n"), num("1"))),
+              node(call, "fib", node(binary, "-", var("n"), num("2"))))},
+        {"n + done", node(binary, "+", var("n"), var("done"))},
+        {"(m + 1) * 2 < n",
+         node(binary, "<",
+              node(binary, "*", node(binary, "+", var("m"), num("1")), num("2")),
+              var("n"))},
+        {"fib(done) + fib(1, 2)",
+         node(binary, "+", node(call, "fib", var("done")),
+              node(call, "fib", num("1"), num("2")))},
+    };
+    for (auto& [source, tree] : cases) {
+        std::println("  {}", source);
+        Type t = c.check(*tree);
+        std::println("    -> {}", name(t));
+    }
+    std::println("오류 {}개", c.errors);
+}
+```
+
+```text
+  n + 1
+    -> int
+  n < 2 && done
+    -> bool
+  fib(n - 1) + fib(n - 2)
+    -> int
+  n + done
+    오류: + 의 오른쪽: int 자리에 bool
+    -> (오류)
+  (m + 1) * 2 < n
+    오류: 없는 변수 m
+    -> bool
+  fib(done) + fib(1, 2)
+    오류: fib 의 1번째 인자: int 자리에 bool
+    오류: fib: 인자 1개 자리에 2개
+    -> int
+오류 4개
+```
+
+- **타입은 잎에서 올라온다**: 수는 `int`, 변수는 표에 적힌 타입입니다. 연산자는 두 자식의 타입을 보고 자기의 타입을 냅니다
+- **자리가 바라는 타입과 견준다**: 더하기의 양쪽은 `int`여야 하고 `&&`의 양쪽은 `bool`이어야 합니다. 견주기는 `int` 둘을 받아 `bool`을 냅니다
+- **오류 타입은 무엇과도 맞는다**: 다섯째 식에서 `m`이 없다는 오류는 한 번만 나옵니다. 오류 타입을 받은 더하기는 불평하지 않습니다. 이것이 없으면 더하기, 곱하기, 견주기가 차례로 한 번씩 더 말합니다
+- **결과 타입을 알면 그것으로 계속 간다**: 여섯째 식의 `fib`는 두 번 다 틀리게 불렸습니다. 그래도 `fib`가 `int`를 낸다는 것은 알므로 바깥의 더하기는 조용합니다
+- **인자의 수와 타입**: 부르는 곳을 함수의 시그니처와 견줍니다. 수가 다르면 타입은 견주지 않습니다
+- **시그니처는 먼저 있어야 한다**: 예제는 `fib`의 시그니처를 미리 표에 넣어 두었습니다. 몸통을 보기 전에 모든 함수의 시그니처를 모아야 함수가 자신과 서로를 부를 수 있습니다
+
+## 실제 컴파일러에서는
+
+- **모으기와 몸통 검사를 나눈다**: rustc의 타입 검사는 두 부분입니다. 하나는 사용자가 적은 타입을 컴파일러 안의 표현으로 바꾸고 함수의 타입과 시그니처를 구합니다. 이 부분은 함수의 몸통을 보지 않습니다. 몸통은 다른 부분이 검사합니다
+- **달리 적어도 같은 타입**: 같은 타입을 `Foo`와 `self::Foo`로 달리 적으면 나무의 노드는 따로이지만 안의 표현에서는 같은 타입 하나가 됩니다
+- **리터럴의 타입은 문맥이 정한다**: rustc에는 정수 리터럴에서 나오는 추론 변수가 따로 있습니다. 리터럴 `22`가 어느 정수 타입인지는 쓰인 자리가 정합니다
+- **같은 문제에 오류 하나**: rustc의 진단 지침은 한 가지 문제에 오류를 여러 번 내지 말라고 적습니다
+
+## 정할 것
+
+- **저절로 바꿔 주는 것을 둘지**: `if n`처럼 정수를 조건에 쓰게 할지 정합니다. 이 책의 언어는 바꿔 주지 않습니다. 조건은 `bool`이어야 합니다
+- **문장의 검사**: `if`와 `while`의 조건, 대입의 양쪽, `return`의 식과 함수의 결과 타입을 견줍니다. 함수의 모든 길이 `return`으로 끝나는지도 여기서 봅니다
+- **타입을 둘 곳**: 식마다 구한 타입을 버리지 않고 옆 표에 적습니다. 코드를 낼 때 다시 씁니다([「구문 트리의 설계」](#/read/cpp-lang-impl/parse-ast))
+- **타입의 표현**: 지금은 열거형 하나로 됩니다. 함수 타입과 구조체가 들어오면 타입도 나무가 됩니다([「구조체와 메모리 배치」](#/read/cpp-lang-impl/feat-struct))
+- **적지 않은 타입**: `let`에서 타입을 생략하게 할지 정합니다([「타입 추론」](#/read/cpp-lang-impl/sem-infer))
+
+<Note>
+맞는 식에는 타입을, 틀린 식에는 오류의 수와 글을 기대한 값으로 적습니다. 번지는지를 보는 시험을 따로 둡니다. 맞는 프로그램에 틀린 곳을 하나만 심고 오류가 꼭 하나 나오는지를 봅니다. 심는 자리를 식의 깊은 곳으로 옮겨 가며 되풀이합니다.
+</Note>
+
+## 정리
+
+- 타입은 잎에서 뿌리로 올라가며 구하고, 자리마다 바라는 타입과 견준다
+- 틀린 식에 오류 타입을 주고 그것을 무엇과도 맞는 것으로 치면 오류가 번지지 않는다
+- 함수의 시그니처를 먼저 모은 뒤에 몸통을 검사한다
+
+## 참고 문서
+
+- [Rust Compiler Development Guide: Type checking(모으기와 몸통 검사)](https://rustc-dev-guide.rust-lang.org/hir-typeck/summary.html)
+- [Rust Compiler Development Guide: Type inference(정수 리터럴의 추론 변수)](https://rustc-dev-guide.rust-lang.org/type-inference.html)
+- [Rust Compiler Development Guide: Errors and lints(같은 문제에 오류 하나)](https://rustc-dev-guide.rust-lang.org/diagnostics.html)

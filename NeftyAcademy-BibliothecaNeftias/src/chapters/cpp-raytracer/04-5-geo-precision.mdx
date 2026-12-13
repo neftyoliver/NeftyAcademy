@@ -1,0 +1,163 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '부동소수 오차와 자기 교차: 표면 안쪽에 놓이는 교차점, float의 간격, 고정된 띄움과 크기에 맞춘 띄움';
+export const terms = [];
+
+셈한 교차점은 표면 위에 정확히 놓이지 않습니다. 실수의 셈이 반올림되기 때문입니다. 점이 살짝 안쪽에 놓이면, 거기서 쏜 다음 광선이 방금 그 표면에 다시 부딪힙니다. 그림에서는 밝아야 할 면에 점점이 박힌 그림자로 나타납니다. 이번 예제만 `float`으로 셈해서 이 일이 잘 보이게 했습니다.
+
+```cpp
+// 부동소수 오차와 자기 교차: 셈한 교차점은 표면 위에 정확히 놓이지 않는다.
+// 살짝 안쪽에 놓인 점에서 다음 광선을 쏘면 방금 그 표면에 다시 부딪힌다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Vec3 {
+    float x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
+};
+float dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    float uniform() { return float(next() >> 8) * (1.0f / 16777216.0f); }
+};
+
+struct Sphere { Vec3 center; float radius; };
+// 가장 가까운 교차의 거리. t_min보다 가까운 것은 치지 않는다. 없으면 음수
+float intersect(const Sphere& s, Vec3 origin, Vec3 direction, float t_min) {
+    Vec3 oc = origin - s.center;
+    float b = dot(oc, direction), c = dot(oc, oc) - s.radius * s.radius;
+    float disc = b * b - c;
+    if (disc < 0) return -1;
+    float root = std::sqrt(disc);
+    if (-b - root > t_min) return -b - root;
+    if (-b + root > t_min) return -b + root;
+    return -1;
+}
+
+struct Counts { int below = 0, self_hit = 0; };
+
+// 눈에서 공을 보고, 만난 점마다 위쪽의 빛으로 그림자 광선을 쏜다.
+// scale은 공의 크기와 거리를 함께 키운다
+Counts run(float scale, float t_min, float offset, bool relative) {
+    Sphere ball{{0, 0, -5 * scale}, scale};
+    Vec3 light = normalize({0.3f, 1, 0.2f});
+    Rng rng(11);
+    Counts counts;
+    for (int i = 0; i < 20000; ++i) {
+        float sx = rng.uniform();
+        float sy = rng.uniform();
+        Vec3 d = normalize({(sx - 0.5f) * 0.4f, (sy - 0.5f) * 0.4f, -1});
+        float t = intersect(ball, {}, d, 0);
+        if (t < 0) continue;
+        Vec3 p = d * t, n = (p - ball.center) * (1 / ball.radius);
+        if (dot(n, light) <= 0.05f) continue;    // 빛을 등진 쪽은 세지 않는다
+        // 셈한 점이 표면의 안쪽인지를 배정밀도로 다시 잰다
+        double dx = p.x, dy = p.y, dz = double(p.z) - ball.center.z;
+        counts.below += std::sqrt(dx * dx + dy * dy + dz * dz) < ball.radius;
+        float size = std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)});
+        Vec3 start = p + n * (relative ? offset * size : offset);
+        counts.self_hit += intersect(ball, start, light, t_min) > 0;
+    }
+    return counts;
+}
+
+// 표면에서 0.0003 떨어진 작은 가림막을 그림자 광선이 찾는가
+bool finds_near(float t_min, float offset) {
+    Sphere lid{{0, 1.0005f, 0}, 0.0002f};
+    Vec3 p{0, 1, 0}, n{0, 1, 0};
+    return intersect(lid, p + n * offset, n, t_min) > 0;
+}
+
+const char* word(int count) { return count ? "있음" : "없음"; }
+
+int main() {
+    std::println("    크기  float의 간격  안쪽의 점  그대로  t_min  띄움  "
+                 "맞춰 띄움");
+    for (int k : {1, 1000, 100000}) {
+        float scale = float(k), far = 4 * scale; // far: 눈에서 공의 앞까지
+        float gap = std::nextafter(far, 2 * far) - far;
+        Counts plain = run(scale, 0, 0, false);
+        std::println("{:>8}  {:>12.1e}  {}       {}    {}   {}  {}", k, gap,
+                     word(plain.below), word(plain.self_hit),
+                     word(run(scale, 1e-3f, 0, false).self_hit),
+                     word(run(scale, 0, 1e-3f, false).self_hit),
+                     word(run(scale, 0, 1e-5f, true).self_hit));
+    }
+    auto found = [](bool yes) { return yes ? "찾음" : "놓침"; };
+    std::println("0.0003 앞의 가림막: t_min {}, 띄움 {}, 맞춰 띄움 {}",
+                 found(finds_near(1e-3f, 0)), found(finds_near(0, 1e-3f)),
+                 found(finds_near(0, 1e-5f)));
+}
+```
+
+```text
+    크기  float의 간격  안쪽의 점  그대로  t_min  띄움  맞춰 띄움
+       1       4.8e-07  있음       있음    없음   없음  없음
+    1000       2.4e-04  있음       있음    있음   있음  없음
+  100000       3.1e-02  있음       있음    있음   있음  없음
+0.0003 앞의 가림막: t_min 놓침, 띄움 놓침, 맞춰 띄움 찾음
+```
+
+- **장면**: 눈에서 공을 보고, 만난 점마다 위쪽의 빛으로 그림자 광선을 쏩니다. 가리는 것이 없으니 그림자 광선은 아무것도 만나지 않아야 합니다. `scale`로 공의 크기와 거리를 함께 키웁니다
+- **셈한 점은 표면 위에 없다**: 셈한 점을 배정밀도로 다시 재면 세 크기 모두에서 표면 안쪽에 놓인 점이 있습니다
+- **자기 교차**: 고치지 않으면 세 크기 모두에서 그림자 광선이 자기 표면에 부딪힙니다
+- **float의 간격**: 이웃한 두 `float` 사이의 간격은 값이 클수록 넓습니다. 크기 1의 장면에서 4.8e-07이던 것이 100000에서는 3.1e-02입니다. 교차점의 오차도 함께 커집니다
+- **t_min 0.001**: 거리가 0.001보다 가까운 교차를 버립니다. 크기 1에서는 자기 교차가 사라지지만 1000부터는 남습니다. 오차가 이미 그 값만큼 크기 때문입니다
+- **고정된 값만큼 띄우기**: 시작점을 법선 쪽으로 0.001 띄워도 같은 곳에서 실패합니다
+- **크기에 맞춰 띄우기**: 좌표의 가장 큰 성분에 비례해 띄우면 세 크기 모두에서 사라집니다
+- **큰 값의 값**: 표면에서 0.0003 떨어진 가림막을 고정된 0.001은 둘 다 놓칩니다. `t_min`은 그보다 가까운 교차를 버리고, 띄우기는 가림막을 건너뜁니다. 맞닿은 물체 사이로 빛이 새는 까닭입니다
+- **있음과 없음만 찍는 까닭**: 자기 교차의 개수는 찍지 않았습니다. 컴파일러가 곱셈과 덧셈을 한 연산으로 합치느냐에 따라 개수가 조금씩 달라지기 때문입니다
+
+## 실제 렌더러에서는
+
+- **입문서의 고침**: 광선 추적 입문서는 거리가 0.001보다 가까운 교차를 무시하는 것으로 이 문제를 넘깁니다
+- **고정된 값의 문제**: 물리 기반 렌더링 책은 고정된 값을 쓰면 비스듬한 광선 때문에 값을 크게 잡아야 하고, 그러면 가까운 교차를 놓쳐 그림자와 반사의 잔 무늬를 잃는다고 적습니다. 점이 표면 위로 너무 뜨면 그림자와 반사가 물체에서 떨어져 보입니다
+- **float의 얼개**: 그 책의 설명으로 32비트 실수는 부호 1비트, 지수 8비트, 가수 23비트입니다. 1과 2 사이의 간격은 1.19e-7쯤입니다
+- **오차가 생기는 곳**: 광선의 식에 거리를 넣어 구한 점은 뺄셈에서 자릿수를 잃어 오차가 간격의 몇 배보다 훨씬 클 수 있습니다. 점을 표면으로 다시 당기면 오차의 한계가 작아집니다. 구에서는 좌표마다 간격의 2.5배쯤입니다
+- **오차 상자 밖으로**: 그 책은 교차점의 오차 한계를 작은 상자로 보고, 다음 광선의 시작점을 법선 쪽으로 그 상자를 벗어날 때까지 밉니다. 나가는 방향이 법선과 반대이면 반대쪽으로 밉니다. 민 뒤에 좌표마다 한 눈금씩 더 밀어냅니다
+- **빛 쪽의 끝**: 그림자 광선은 빛의 표면에 닿기 바로 앞에서 멈추게 거리의 위 끝을 1보다 조금 작게 둡니다
+- **값**: 그 책은 이 방법이 예전의 임시방편보다 전체 렌더 시간을 20%쯤 늘렸다고 밝힙니다. 배정밀도로 바꾸면 30%쯤이라고 적습니다
+- **색의 셈**: 색과 빛의 셈에서는 반올림 오차가 문제 되는 일이 드물다고 적습니다. 표본의 잡음이 훨씬 크기 때문입니다
+
+## 정할 것
+
+- **실수의 크기**: 이 책의 다른 예제는 `double`이라 이 문제가 잘 드러나지 않습니다. 사라진 것은 아닙니다. `float`으로 바꿀 때 다시 봅니다([「광선 묶음과 SIMD」](#/read/cpp-raytracer/perf-simd))
+- **띄우는 방법**: 고정된 값, 좌표의 크기에 비례한 값, 셈마다 오차 한계를 따라가는 방법 가운데 고릅니다. 뒤로 갈수록 든든하고 일이 많습니다
+- **어느 법선으로**: 띄울 때는 면의 법선을 씁니다. 섞은 법선으로 띄우면 표면 안으로 들어갈 수 있습니다([「삼각형」](#/read/cpp-raytracer/geo-triangle))
+- **뚫고 나가는 광선**: 유리를 지나가는 광선은 법선의 반대쪽으로 띄웁니다([「거울과 유리」](#/read/cpp-raytracer/mat-specular))
+- **장면의 자리**: 좌표가 큰 곳일수록 오차가 큽니다. 장면을 원점 가까이에 둡니다
+- **같은 그림이 나오게**: 곱셈과 덧셈을 합치는 최적화를 켜고 끄면 그림이 달라질 수 있습니다. 기준 그림과 견줄 때 얼마까지를 같다고 볼지 정합니다([「기준 그림과 견주기」](#/read/cpp-raytracer/ptt-reference))
+
+<Note>
+가리는 것이 없는 장면에서 그림자 광선이 만난 횟수를 셉니다. 0이어야 합니다. 같은 장면을 원점에서 멀리 옮겨 놓고 다시 셉니다. 맞닿은 두 물체와, 종이 한 장 두께만큼 떨어진 두 면을 넣어 빛이 새지 않는지 봅니다. `float`으로 그린 그림과 `double`로 그린 그림을 견주면 오차가 그림에 닿는 곳을 찾을 수 있습니다.
+</Note>
+
+## 정리
+
+- 셈한 교차점은 표면에서 조금 벗어나 있다. 안쪽에 놓인 점에서 쏜 광선은 자기 표면에 다시 부딪힌다
+- 오차는 좌표의 크기에 비례한다. 고정된 값으로 피하면 큰 장면에서는 모자라고 작은 틈에서는 지나치다
+- 시작점을 법선 쪽으로, 좌표의 크기나 오차의 한계에 맞춰 띄운다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Managing Rounding Error(float의 얼개, 오차 한계, 시작점 띄우기, 비용)](https://pbr-book.org/4ed/Shapes/Managing_Rounding_Error.html)
+- [Ray Tracing in One Weekend(가까운 교차 무시하기)](https://raytracing.github.io/books/RayTracingInOneWeekend.html)

@@ -1,0 +1,157 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장치 파일은 종류 하나와 숫자 둘로 된 이름표다. 번호의 뜻과, /dev를 누가 채우는지.';
+export const terms = ['mknod', 'makedev', 'devtmpfs', 'nodev'];
+
+이 책장의 다른 책들은 `/dev/gpiochip0`이나 `/dev/i2c-1` 같은 파일을 열어 장치를 다뤘습니다. 이 파일들은 디스크에 내용이 있는 보통 파일이 아닙니다. 커널 안의 드라이버로 통하는 문에 붙인 이름표입니다. 이 쪽은 그 이름표가 무엇으로 되어 있는지 봅니다.
+
+## 종류 하나와 숫자 둘
+
+아래 예제는 장치 파일 몇 개의 종류와 번호를 적고, 같은 번호로 이름만 다른 파일을 하나 만들어 써 봅니다.
+
+```c nocheck
+// A device file is a name that carries a type and two numbers. The kernel
+// picks the driver by the numbers, not by the name.
+#define _DEFAULT_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+static void show(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        printf("%-13s (not here)\n", path);
+        return;
+    }
+    char kind = S_ISCHR(st.st_mode) ? 'c' : S_ISBLK(st.st_mode) ? 'b' : '-';
+    printf("%-13s %c %3u:%u\n", path, kind, major(st.st_rdev),
+           minor(st.st_rdev));
+}
+
+int main(void)
+{
+    const char *paths[] = {"/dev/null", "/dev/zero", "/dev/full",
+                           "/dev/urandom", "/dev/tty", "/dev/console"};
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i)
+        show(paths[i]);
+
+    // Make a second name for character device 1:3 and use it.
+    const char *mine = "./mynull";
+    if (mknod(mine, S_IFCHR | 0600, makedev(1, 3)) != 0) {
+        perror("mknod");   // only root may create device files
+        return 1;
+    }
+    show(mine);
+    int fd = open(mine, O_RDWR);
+    if (fd < 0) {
+        perror("open");    // a filesystem mounted "nodev" refuses here
+        unlink(mine);
+        return 1;
+    }
+    char buffer[8];
+    long wrote = write(fd, "hello", 5);
+    long got = read(fd, buffer, sizeof buffer);
+    printf("wrote %ld bytes, read back %ld\n", wrote, got);
+    close(fd);
+    unlink(mine);
+    return 0;
+}
+```
+
+루트로 돌린 출력입니다.
+
+```text
+/dev/null     c   1:3
+/dev/zero     c   1:5
+/dev/full     c   1:7
+/dev/urandom  c   1:9
+/dev/tty      c   5:0
+/dev/console  c   5:1
+./mynull      c   1:3
+wrote 5 bytes, read back 0
+```
+
+- **종류**: `c`는 문자 장치이고 `b`는 블록 장치입니다. 문자 장치는 바이트가 차례로 흐르는 것이고, 블록 장치는 저장 장치처럼 정해진 크기의 덩어리를 아무 자리에서나 읽고 쓰는 것입니다
+- **앞의 숫자(major)**: 어느 드라이버인지 가리킵니다. 1은 메모리 장치들, 4와 5는 터미널입니다
+- **뒤의 숫자(minor)**: 그 드라이버가 맡은 것 가운데 몇 번째인지 가리킵니다. 같은 1번 드라이버 안에서 3이 `null`, 5가 `zero`, 9가 `urandom`입니다
+- **이름은 상관없다**: `mynull`은 이름이 다르지만 번호가 1:3이므로 `/dev/null`과 똑같이 움직입니다. 다섯 바이트를 받아 삼키고, 읽으면 아무것도 주지 않습니다
+- **번호는 커널이 정해 둔 것이다**: 위의 번호들은 커널 문서의 표에 적힌 값이라 어느 리눅스 기계에서나 같습니다
+
+## 아무나 만들 수 없다
+
+같은 프로그램을 보통 사용자로 돌리면 파일을 만드는 데서 막힙니다.
+
+```text
+mknod: Operation not permitted
+```
+
+장치 파일을 마음대로 만들 수 있다면 디스크의 번호로 파일을 하나 만들어 디스크를 통째로 읽을 수 있기 때문입니다. 루트가 만든 파일도 파일 시스템이 `nodev`로 붙어 있으면 열리지 않습니다.
+
+```sh
+#!/bin/bash
+# A filesystem mounted with "nodev" keeps device files from working.
+mkdir -p /tmp/nd
+mount -t tmpfs -o nodev none /tmp/nd
+mknod /tmp/nd/mynull c 1 3
+stat -c '%A %t:%T %n' /tmp/nd/mynull
+echo hello > /tmp/nd/mynull
+umount /tmp/nd
+```
+
+```text
+crw-r--r-- 1:3 /tmp/nd/mynull
+nodev.sh: line 7: /tmp/nd/mynull: Permission denied
+```
+
+- **`nodev`가 있는 까닭**: USB 메모리 같은 바깥 저장 장치에 누가 미리 만들어 둔 장치 파일이 통하지 않게 하려는 것입니다. 꽂아 쓰는 저장 장치는 이 옵션으로 붙이는 것이 보통입니다([「파티션과 파일 시스템」](#/read/sbc-linux/sto-partitions))
+
+## /dev는 누가 채우나
+
+- **커널이 만든다**: `/dev`에는 `devtmpfs`라는 파일 시스템이 붙어 있습니다. 드라이버가 장치를 등록하면 커널이 여기에 파일을 만들고, 장치가 사라지면 지웁니다. 손으로 `mknod`를 부를 일은 없습니다
+- **확인**: `findmnt /dev`의 종류 칸에 `devtmpfs`가 나옵니다
+- **udev가 다듬는다**: 커널이 만든 파일은 대개 루트만 쓸 수 있습니다. 그룹과 권한을 고치고 알아보기 쉬운 이름을 덧붙이는 것은 udev의 일입니다([「udev 규칙」](#/read/sbc-linux/dev-udev))
+- **램에 있다**: 다시 켜면 처음부터 새로 만들어집니다. `/dev` 안에서 손으로 바꾼 권한도 남지 않습니다
+
+## 번호에서 드라이버를 찾기
+
+```sh
+cat /proc/devices          # major 번호와 그것을 맡은 드라이버
+ls -l /sys/dev/char/1:3    # 번호로 장치의 자리를 찾는다
+```
+
+- **`/proc/devices`**: 문자 장치와 블록 장치로 나눠 번호와 이름을 한 줄씩 적습니다. 이 쪽을 쓴 기계에서는 `1 mem`, `4 tty`, `10 misc`, `13 input` 같은 줄이 나왔습니다
+- **`/sys/dev/char`**: `번호:번호` 꼴의 링크가 장치마다 있습니다. `1:3`은 `devices/virtual/mem/null`을 가리켰습니다([「sysfs」](#/read/sbc-linux/dev-sysfs))
+- **정해진 번호와 그때그때 받는 번호**: 오래된 드라이버는 표에 번호가 있고, 새 드라이버는 켜질 때 빈 번호를 받습니다. 프로그램에 번호를 적어 두지 않고 이름으로 여는 까닭입니다
+
+## 다른 책에서 연 파일들
+
+| 파일 | 종류와 major | 연 곳 |
+| --- | --- | --- |
+| `/dev/gpiochip0` | 문자, 그때그때 | [「칩 열기」](#/read/libgpiod/ch-open) |
+| `/dev/i2c-1` | 문자, 89 | [「/dev/i2c-N 열기」](#/read/i2c-dev/ap-open) |
+| `/dev/spidev0.0` | 문자, 153 | [「/dev/spidevB.C 열기」](#/read/spidev/ap-open) |
+| `/dev/ttyAMA0` | 문자, 204 | [「open과 O_NOCTTY」](#/read/termios/tm-open) |
+| `/dev/mmcblk0` | 블록, 179 | [「파티션과 파일 시스템」](#/read/sbc-linux/sto-partitions) |
+
+- **minor에 담긴 것**: I2C는 버스 번호가 그대로 minor입니다. SD카드는 카드 하나가 minor 여덟 개를 차지해 0이 카드 전체, 1이 첫 파티션, 8이 둘째 카드입니다
+- **권한**: `ls -l /dev/i2c-1`의 그룹 칸이 누가 열 수 있는지 말합니다([「gpio, i2c, spi, video 그룹」](#/read/sbc-linux/usr-groups))
+
+<Note>
+예제와 스크립트는 x86-64 리눅스 가상 머신(커널 6.18)에서 루트로 돌렸고, 막히는 모습은 `nobody` 사용자로 돌려 얻었습니다. `/dev/null`에서 `/dev/console`까지의 번호는 커널이 정해 둔 것이라 보드에서도 같습니다. 마지막 표의 번호는 커널 문서의 장치 번호 표에서 옮겼고, 보드에서 `ls -l`로 확인하지는 못했습니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이에서 ls -l /dev/gpiochip0 /dev/i2c-1 /dev/spidev0.0 /dev/ttyAMA0 /dev/mmcblk0 의 번호와 그룹 */}
+
+## 정리
+
+- 장치 파일은 종류(문자·블록)와 major, minor 번호를 담은 이름표이고, 커널은 이름이 아니라 번호로 드라이버를 고릅니다
+- `/dev`의 파일은 커널이 `devtmpfs`에 만들고 udev가 권한과 이름을 다듬습니다. 다시 켜면 새로 만들어집니다
+- 장치 파일은 루트만 만들 수 있고, `nodev`로 붙인 파일 시스템에서는 만들어도 열리지 않습니다
+
+## 참고 문서
+
+- [Linux allocated devices](https://www.kernel.org/doc/Documentation/admin-guide/devices.txt): major 1, 4, 5, 89, 153, 179, 204의 번호 표
+- [sysfs: The filesystem for exporting kernel objects](https://docs.kernel.org/filesystems/sysfs.html): Top Level Directory Layout의 dev/

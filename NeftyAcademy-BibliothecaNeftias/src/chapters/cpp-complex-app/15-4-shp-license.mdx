@@ -1,0 +1,144 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '남의 코드와 함께 내보내기: 라이선스마다의 조건, 연결 방식이 바꾸는 판정, 빌드에서 거르기, 고지문';
+export const terms = ['SPDX'];
+
+큰 프로그램에는 남이 만든 라이브러리가 수십 개 들어 있습니다. 저마다 라이선스가 있고, 프로그램을 내보내는 순간 그 조건을 모두 지켜야 합니다. 출시를 앞두고 처음 세어 보면 맞지 않는 것을 갈아 끼울 시간이 없습니다. 그래서 의존을 넣는 날에 빌드가 거르게 합니다. 아래의 판정은 거르는 그물의 예이고 법률 조언이 아닙니다. 그물에 걸린 것을 어떻게 할지는 법무 검토가 정합니다.
+
+```cpp
+// 의존 목록의 라이선스를 배포 방침과 견주고, 고지문에 실을 것을 센다
+#include <format>
+#include <print>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Dep {
+    std::string name, license;                   // 라이선스는 SPDX 식별자로 적는다
+    bool linked_static = false;
+    bool modified = false;
+};
+enum class Verdict { notice, conditions, blocked };
+struct Finding { Verdict verdict; std::string todo; };
+
+// 방침: 소스를 공개하지 않고 파는 프로그램. 법의 판단이 아니라 거르는 그물이다
+Finding judge(const Dep& d) {
+    static const std::set<std::string> simple = {"MIT", "BSD-3-Clause", "Zlib",
+                                                 "Apache-2.0"};
+    if (d.license.empty()) return {Verdict::blocked, "라이선스를 모름"};
+    if (simple.contains(d.license)) {
+        bool mark = d.modified && d.license != "MIT" && d.license != "BSD-3-Clause";
+        return {Verdict::notice, mark ? "고지문, 고친 곳 표시" : "고지문"};
+    }
+    if (d.license == "MPL-2.0")
+        return {Verdict::conditions, d.modified ? "고지문, 고친 파일의 소스 공개"
+                                                : "고지문, 소스 얻는 곳 안내"};
+    if (d.license.starts_with("LGPL-")) {
+        if (d.linked_static)
+            return {Verdict::blocked, "정적 링크: 동적으로 바꾸거나 목적 파일도"};
+        return {Verdict::conditions, "고지문, 라이브러리 소스, 바꿔 끼울 수 있게"};
+    }
+    if (d.license.starts_with("GPL-") || d.license.starts_with("AGPL-"))
+        return {Verdict::blocked, "소스를 공개하지 않는 배포와 맞지 않음"};
+    return {Verdict::blocked, "방침에 없는 라이선스: 사람이 검토"};
+}
+
+bool audit(const char* when, const std::vector<Dep>& deps) {
+    int count[3] = {};
+    std::set<std::string> texts;                 // 고지문에 실을 라이선스 글
+    std::vector<std::string> lines;
+    for (const Dep& d : deps) {
+        Finding f = judge(d);
+        ++count[int(f.verdict)];
+        if (f.verdict != Verdict::blocked) texts.insert(d.license);
+        if (f.verdict == Verdict::notice) continue;
+        const char* kind = f.verdict == Verdict::blocked ? "막힘" : "조건";
+        lines.push_back(std::format("  {:<9}{:<14}{}: {}", d.name,
+                                    d.license.empty() ? "(없음)" : d.license,
+                                    kind, f.todo));
+    }
+    std::println("{}: 의존 {}개 가운데 고지만 {}, 조건 있음 {}, 막힘 {}", when,
+                 deps.size(), count[0], count[1], count[2]);
+    for (const std::string& line : lines) std::println("{}", line);
+    if (count[2] == 0)
+        std::println("  고지문에 {}개, 라이선스 글 {}가지", deps.size(),
+                     texts.size());
+    return count[2] == 0;
+}
+
+int main() {
+    std::vector<Dep> deps = {
+        {"pixelcore", "MIT", true},       {"fontshape", "MIT", true},
+        {"zpack", "Zlib", true, true},    {"netkit", "Apache-2.0", true},
+        {"colorlab", "BSD-3-Clause", true},
+        {"uikit", "LGPL-3.0-only", false},
+        {"mathkit", "LGPL-2.1-only", true},
+        {"gridview", "MPL-2.0", true, true},
+        {"fastdiff", "GPL-3.0-only", true},
+        {"tinyjson", "", true},           // 블로그에서 복사해 온 파일 하나
+    };
+    std::println("배포할 수 있나: {}", audit("처음", deps) ? "예" : "아니오");
+
+    deps[6].linked_static = false;        // mathkit: 동적 라이브러리로 바꿨다
+    deps[8] = {"slimdiff", "MIT", true};  // fastdiff를 다른 구현으로 갈았다
+    deps[9].license = "MIT";              // tinyjson: 저자에게 물어 확인했다
+    std::println("배포할 수 있나: {}", audit("고친 뒤", deps) ? "예" : "아니오");
+}
+```
+
+```text
+처음: 의존 10개 가운데 고지만 5, 조건 있음 2, 막힘 3
+  uikit    LGPL-3.0-only 조건: 고지문, 라이브러리 소스, 바꿔 끼울 수 있게
+  mathkit  LGPL-2.1-only 막힘: 정적 링크: 동적으로 바꾸거나 목적 파일도
+  gridview MPL-2.0       조건: 고지문, 고친 파일의 소스 공개
+  fastdiff GPL-3.0-only  막힘: 소스를 공개하지 않는 배포와 맞지 않음
+  tinyjson (없음)        막힘: 라이선스를 모름
+배포할 수 있나: 아니오
+고친 뒤: 의존 10개 가운데 고지만 7, 조건 있음 3, 막힘 0
+  uikit    LGPL-3.0-only 조건: 고지문, 라이브러리 소스, 바꿔 끼울 수 있게
+  mathkit  LGPL-2.1-only 조건: 고지문, 라이브러리 소스, 바꿔 끼울 수 있게
+  gridview MPL-2.0       조건: 고지문, 고친 파일의 소스 공개
+  고지문에 10개, 라이선스 글 7가지
+배포할 수 있나: 예
+```
+
+- **식별자로 적는다**: 의존마다 라이선스를 SPDX 식별자로 적었습니다. 글로 적은 "LGPL"은 어느 판인지를 말하지 않습니다. `LGPL-3.0-only`의 `only`는 그 판만이라는 뜻입니다
+- **고지만 하면 되는 것**: MIT, BSD-3-Clause, Zlib, Apache-2.0은 라이선스 글과 저작권 표시를 함께 내보내면 됩니다. 다섯 개가 여기에 들었습니다. 뒤의 둘은 고친 것을 밝히라는 조건이 더 있어, 고쳐 쓴 경우를 `mark`가 따로 표시합니다
+- **연결 방식이 판정을 바꾼다**: 같은 LGPL인데 동적으로 연결한 `uikit`은 조건이 붙었고 정적으로 연결한 `mathkit`은 막혔습니다. LGPL은 사용자가 그 라이브러리를 고친 것으로 바꿔 끼울 수 있기를 요구합니다. 공유 라이브러리면 그대로 되지만, 정적으로 묶었다면 다시 링크할 재료를 내줘야 합니다
+- **파일 단위의 조건**: MPL-2.0인 `gridview`는 고친 파일의 소스를 공개하면 됩니다. 새로 쓴 내 파일에는 미치지 않습니다
+- **맞지 않는 것은 갈아 끼운다**: GPL인 `fastdiff`는 소스를 공개하지 않는 배포와 맞지 않아 다른 구현으로 바꿨습니다
+- **모르는 것이 가장 위험하다**: 블로그에서 복사해 온 파일에는 라이선스가 없었습니다. 라이선스가 없다는 것은 마음대로 써도 된다는 뜻이 아니라 허락이 없다는 뜻입니다. 저자에게 물어 확인한 뒤에야 막힘이 풀렸습니다
+
+## 문서가 말하는 것
+
+- **조건의 네 가지**: choosealicense의 표는 조건을 라이선스와 저작권 표시, 고친 것 밝히기, 소스 공개, 같은 라이선스로 나눕니다. MIT와 BSD는 첫째만, Apache와 Zlib은 둘째까지, MPL과 LGPL과 GPL은 소스 공개와 같은 라이선스가 붙습니다
+- **LGPL의 둘 중 하나**: LGPL 3.0의 4절은 라이브러리를 쓴다는 눈에 띄는 고지와 라이선스 글의 사본을 요구하고, 사용자가 다시 링크할 수 있는 꼴로 내주거나 공유 라이브러리 방식을 쓰라고 합니다
+- **Qt의 안내**: Qt는 LGPL로 쓸 때 고치지 않았더라도 Qt의 소스를 내주거나 얻을 길을 적어 주어야 한다고 적습니다. 사용자가 바꾼 것을 돌릴 수 없는 닫힌 기기는 허용되지 않고, 일부 모듈은 GPL로만 나와 있습니다. 목록이 전부가 아니니 법률 자문을 받으라고도 적습니다([「Qt의 구성과 라이선스」](#/read/cpp-qt/start-what))
+- **MPL**: Mozilla의 FAQ는 고치지 않고 쓸 때에는 소스를 얻을 곳을 알리면 되고, 닫힌 프로그램에 정적으로 묶는 것도 허용한다고 적습니다
+- **라이선스가 없는 코드**: choosealicense는 라이선스가 없으면 저작권이 그대로 적용되어 남이 복사하거나 고치거나 나눠 줄 수 없다고 적고, 관리자에게 라이선스를 넣어 달라고 하거나 쓰지 말라고 합니다
+
+## 정할 것
+
+- **목록은 빌드가 만든다**: 사람이 적는 목록은 낡습니다. 패키지 관리자의 기록에서 뽑고, 의존의 의존까지 넣습니다([「vcpkg와 Conan」](#/read/cpp-advanced/tool-packages), [「무엇이 들어 있는지 적어 두기: SBOM」](#/read/sbc-security/sc-sbom))
+- **고지문**: 같은 목록에서 고지문을 만들어 프로그램의 정보 화면과 설치 폴더에 둡니다. 손으로 만든 고지문은 의존이 바뀌어도 그대로입니다
+- **소스를 내주는 길**: 소스 공개가 조건인 것은 내보낸 판 그대로의 소스를 보관하고 얻을 곳을 적습니다. 판이 올라가도 옛 판의 소스를 지우지 않습니다
+- **코드가 아닌 것**: 글꼴, 아이콘, 맞춤법 사전, 색 프로파일에도 라이선스가 있습니다. 같은 목록에 넣습니다
+- **내 프로그램의 허가**: 판과 기간과 기능을 정하는 허가는 서명한 파일로 내주고 프로그램 안의 공개 열쇠로 확인합니다. 허가를 확인하지 못해도 사용자의 문서는 열리고 다른 형식으로 내보낼 수 있어야 합니다([「코드 서명」](#/read/cpp-complex-app/shp-signing), [「가져오기와 내보내기」](#/read/cpp-complex-app/file-convert))
+
+<Note>
+그물은 빌드 안에 둡니다. 막힘이 하나라도 나오면 빌드가 실패하게 하면, 새 의존을 넣는 사람이 그날 압니다. 예외는 파일에 사유와 허락한 사람을 적어 둡니다. 그물이 보는 것은 적힌 식별자뿐입니다. 저장소의 라이선스 글이 식별자와 맞는지, 파일마다 머리에 다른 표시가 없는지는 의존을 처음 넣을 때 사람이 한 번 봅니다.
+</Note>
+
+## 정리
+
+- 의존마다 라이선스를 식별자로 적고, 배포 방침과 견주는 일을 빌드가 한다. 모르는 라이선스는 막는다
+- 같은 라이선스도 연결 방식과 고쳤는지에 따라 할 일이 달라진다. LGPL은 사용자가 라이브러리를 바꿔 끼울 수 있어야 한다
+- 고지문과 소스를 내주는 길은 같은 목록에서 만든다. 그물에 걸린 것의 판단은 법무 검토의 몫이다
+
+## 참고 문서
+
+- [Choose a License: Appendix(라이선스마다의 허락, 조건, 제한의 표와 낱말의 뜻)](https://choosealicense.com/appendix/)
+- [Choose a License: No License(라이선스가 없는 코드에 적용되는 것, 쓰려는 사람이 할 일)](https://choosealicense.com/no-permission/)
+- [SPDX: GNU Lesser General Public License v3.0 only(식별자, 4절 Combined Works의 조건)](https://spdx.org/licenses/LGPL-3.0-only.html)
+- [Qt: Obligations of the GPL and LGPL(LGPL로 쓸 때의 의무, 정적 링크, GPL로만 나온 모듈)](https://www.qt.io/licensing/open-source-lgpl-obligations)
+- [MPL 2.0 FAQ(파일 단위의 조건, 고치지 않았을 때와 고쳤을 때, 닫힌 프로그램과 묶기)](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)

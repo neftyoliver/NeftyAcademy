@@ -1,0 +1,130 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '같은 곳의 복사본 여럿: 채널에 사람을 넣는 규칙, 아는 사람과 같은 채널, 일행만의 인스턴스를 열고 닫기';
+export const terms = [];
+
+마을 하나에 만 명이 서 있을 수는 없습니다. 서버가 못 버티기 전에 화면이 먼저 못 버팁니다. 가장 오래된 답은 같은 지도를 여러 벌 띄우는 것입니다. 모두가 같은 마을에 있지만 서로 다른 복사본에 있습니다. 이것을 채널이라고 부릅니다. 던전처럼 일행끼리만 들어가는 곳은 일행마다 한 벌을 따로 엽니다. 이것은 인스턴스입니다. 둘 다 세계를 서로 영향을 주지 않는 조각으로 나누는 일이고, 어려운 것은 누구를 어느 조각에 넣느냐입니다.
+
+```cpp
+// 같은 지도의 복사본 여럿(채널)과 일행만의 복사본(인스턴스)에 사람을 넣는다
+#include <algorithm>
+#include <map>
+#include <print>
+#include <vector>
+
+struct Channel { int players = 0; };
+constexpr int kSoft = 80, kHard = 100;           // 80명부터는 새로 넣지 않는다
+
+struct Town {
+    std::vector<Channel> channels;
+    std::map<int, int> channel_of;               // 사람 -> 채널 번호
+
+    int join(int player, int friend_id = -1) {
+        int pick = -1;
+        // 아는 사람이 있으면 그 채널로. 꽉 차기 전까지는 넣어 준다
+        if (auto it = channel_of.find(friend_id); it != channel_of.end())
+            if (channels[std::size_t(it->second)].players < kHard)
+                pick = it->second;
+        // 아니면 덜 찬 채널 가운데 가장 붐비는 곳으로: 사람을 한데 모은다
+        for (int c = 0; pick < 0 && c < int(channels.size()); ++c)
+            if (channels[std::size_t(c)].players < kSoft) pick = c;
+        if (pick < 0) channels.emplace_back(), pick = int(channels.size()) - 1;
+        ++channels[std::size_t(pick)].players;
+        return channel_of[player] = pick;
+    }
+    void leave(int player) {
+        --channels[std::size_t(channel_of.at(player))].players;
+        channel_of.erase(player);
+    }
+    void show(const char* when) const {
+        std::print("{}:", when);
+        for (const Channel& c : channels) std::print(" {}", c.players);
+        std::println("");
+    }
+};
+
+struct Dungeons {                                // 일행마다 따로 여는 던전
+    std::map<int, int> members;                  // 인스턴스 번호 -> 사람 수
+    std::map<int, int> empty_since;              // 비게 된 때
+    int next = 1;
+    int open(int party_size) { return members[next] = party_size, next++; }
+    void leave(int id, int now) {
+        if (--members[id] == 0) empty_since[id] = now;
+    }
+    int sweep(int now) {                         // 빈 지 60초가 지난 것을 닫는다
+        return int(std::erase_if(empty_since, [&](auto& e) {
+            bool old = now - e.second >= 60;
+            if (old) members.erase(e.first);
+            return old;
+        }));
+    }
+};
+
+int main() {
+    Town town;
+    for (int p = 0; p < 250; ++p) town.join(p);
+    town.show("250명이 들어옴");
+    for (int p = 0; p < 80; p += 2) town.leave(p);   // 첫 채널에서 절반이 나갔다
+    town.show("40명이 나감");
+    for (int p = 250; p < 290; ++p) town.join(p);
+    town.show("40명이 더 들어옴");
+    std::println("79번의 친구가 들어옴: 채널 {}", town.join(300, 79));
+    std::println("249번의 친구가 들어옴: 채널 {}", town.join(301, 249));
+
+    Dungeons dungeons;
+    int a = dungeons.open(4), b = dungeons.open(3);
+    std::println("던전 인스턴스 {}번과 {}번을 엶", a, b);
+    for (int i = 0; i < 4; ++i) dungeons.leave(a, 100);
+    int early = dungeons.sweep(130), late = dungeons.sweep(160);
+    std::println("{}번이 빔. 30초 뒤에 닫은 것 {}개, 60초 뒤에 닫은 것 {}개", a,
+                 early, late);
+    std::println("열려 있는 인스턴스 {}개", dungeons.members.size());
+}
+```
+
+```text
+250명이 들어옴: 80 80 80 10
+40명이 나감: 40 80 80 10
+40명이 더 들어옴: 80 80 80 10
+79번의 친구가 들어옴: 채널 0
+249번의 친구가 들어옴: 채널 3
+던전 인스턴스 1번과 2번을 엶
+1번이 빔. 30초 뒤에 닫은 것 0개, 60초 뒤에 닫은 것 1개
+열려 있는 인스턴스 1개
+```
+
+- **덜 찬 곳 가운데 앞에서부터 채운다**: 250명이 80, 80, 80, 10으로 들어갔습니다. 고르게 나누면 채널마다 62명이 되지만 그렇게 하지 않았습니다. 사람은 사람이 있는 곳을 좋아하고, 반쯤 빈 채널 넷보다 찬 채널 셋이 서버도 덜 씁니다
+- **빈자리는 다시 채워진다**: 첫 채널에서 40명이 나간 뒤에 들어온 40명은 새 채널이 아니라 그 빈자리로 갔습니다. 마지막 채널은 계속 10명이고, 그 10명이 나가면 닫을 수 있습니다
+- **넣지 않는 선과 못 넣는 선**: 80명부터는 새로 넣지 않지만 100명까지는 들어갈 수 있습니다. 그 사이의 20자리는 아는 사람을 따라오는 이의 것입니다. 79번의 친구가 80명이 찬 채널 0에 들어갔습니다
+- **아는 사람과 같은 곳으로**: 249번의 친구는 덜 찬 채널 0이 아니라 249번이 있는 채널 3으로 갔습니다. 같이 놀려고 들어온 사람들이 서로를 못 보는 것이 채널의 가장 큰 불만입니다
+- **인스턴스는 비고 나서 조금 뒤에 닫는다**: 일행이 모두 나간 던전은 바로 닫지 않고 60초를 기다렸습니다. 튕겨 나간 사람이 돌아올 틈입니다([「재접속」](#/read/cpp-game-server/sess-reconnect))
+
+## 실제 게임
+
+- **점수를 매겨 넣는다**: 길드워 2의 메가서버는 지도에 들어설 때 열려 있는 복사본마다 점수를 매깁니다. 재료는 일행, 길드, 언어, 고향 서버, 친구들이 있는 곳입니다. 가장 점수가 높은 복사본으로 보냅니다
+- **가득 찼을 때**: 일행이나 친구가 있는 복사본이 가득 차 있지 않으면 그쪽으로 넣어 주고, 가득 찼으면 친구를 골라 그 복사본으로 건너갈 수 있게 했습니다
+- **왜 만들었나**: 사람이 적은 서버와 한산한 시간에 지도가 텅 비는 문제를 풀려는 것이었습니다. 고향 서버마다 복사본을 따로 두는 대신 한데 모아 지도를 채웁니다
+- **필요한 만큼만 연다**: 알맞은 수의 복사본을 늘 열어 두고 필요해지면 새로 연다고 적습니다
+
+## 정할 것
+
+- **채널을 사용자가 고르게 할 것인가**: 목록에서 고르게 하면 단순하고, 사람들이 1번 채널에만 몰립니다. 서버가 정해 주면 고르게 차지만 친구를 따라갈 길을 따로 내줘야 합니다
+- **채널 사이에 함께 보는 것**: 채팅, 경매, 길드, 우편은 채널을 가로지릅니다. 세계에 하나뿐인 우두머리 몬스터를 채널마다 둘지도 정해야 합니다([「채팅」](#/read/cpp-game-server/svc-chat))
+- **채널을 닫을 때**: 한산해지면 채널을 줄여야 서버가 남습니다. 새로 넣지 않다가 비면 닫거나, 남은 사람을 다른 채널로 옮깁니다. 옮기는 일은 싸우는 도중에 일어나면 안 됩니다
+- **인스턴스를 어디에 띄우나**: 프로세스 하나가 인스턴스 여럿을 품을 수도 있고 인스턴스마다 프로세스를 띄울 수도 있습니다. 앞쪽은 싸고, 하나가 죽으면 함께 죽습니다([「오케스트레이션」](#/read/cpp-game-server/scl-orchestrate))
+- **인스턴스의 주인**: 누가 들어올 수 있는지, 주인이 나가면 어떻게 되는지, 진행 상황을 언제까지 지니는지를 정합니다. 같은 인스턴스를 다시 여는 것으로 보상을 거듭 받는 길이 없는지도 봅니다([「트랜잭션과 아이템 복사 막기」](#/read/cpp-game-server/pers-dupe))
+- **한 사람은 한 곳에만**: 채널을 옮기는 순간 캐릭터가 두 채널에 함께 있으면 안 됩니다. 떠난 쪽이 저장을 마친 뒤에 받는 쪽이 읽습니다([「서버 사이의 통신」](#/read/cpp-game-server/scl-interserver))
+
+<Note>
+넣는 규칙은 사람이 드나드는 흐름을 흉내 내어 시험합니다. 아침에 들어오고 밤에 나가는 하루를 빠르게 돌리고, 채널의 수와 채널마다의 사람 수를 시간에 따라 적습니다. 볼 것은 반쯤 빈 채널이 오래 남지 않는지, 일행이 갈라지는 비율이 얼마인지입니다. 점검 뒤에 모두가 한꺼번에 들어오는 순간은 따로 시험합니다. 그때는 넣는 규칙이 가장 바쁘고 채널을 여는 일이 가장 밀립니다.
+</Note>
+
+## 정리
+
+- 채널은 같은 지도의 복사본 여럿이고 인스턴스는 일행만의 복사본이다. 둘 다 세계를 서로 영향을 주지 않는 조각으로 나눈다
+- 사람은 덜 찬 곳 가운데 한데 모이도록 넣고, 아는 사람이 있으면 그곳으로 보낸다. 그럴 자리를 한도 아래에 남겨 둔다
+- 복사본은 필요할 때 열고, 비면 조금 기다렸다가 닫는다
+
+## 참고 문서
+
+- [Guild Wars 2: Introducing the Megaserver System(복사본마다 점수를 매겨 넣기, 만든 까닭, 필요한 만큼 열기)](https://www.guildwars2.com/en/news/introducing-the-megaserver-system/)

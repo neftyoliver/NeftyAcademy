@@ -1,0 +1,120 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '분산과 복제: 로그를 다른 서버로 보내기, 커밋의 답을 언제 보내느냐로 갈리는 것, 복제본의 옛 값';
+export const terms = ['synchronous_standby_names'];
+
+한 대의 DBMS는 그 기계가 죽으면 멈춥니다. 디스크까지 망가지면 데이터도 없습니다. 다른 기계에 같은 데이터를 두려면 무엇을 보내야 할까요. 이미 답이 있습니다. 로그입니다. 주 서버가 쓰는 로그를 다른 서버가 받아 그대로 다시 하면 같은 데이터가 됩니다. 남는 물음은 커밋했다는 답을 언제 보내느냐입니다.
+
+```cpp
+// 복제: 주 서버의 로그를 다른 서버들이 받아 그대로 다시 한다.
+// 커밋의 답을 언제 보내느냐에 따라, 주 서버가 죽을 때 잃는 것이 달라진다.
+#include <algorithm>
+#include <print>
+#include <vector>
+
+struct Replica { int delay_ms; };                // 기록이 닿기까지 걸리는 시간
+
+enum class Mode { async, wait_one, wait_all };
+
+struct Outcome { int acked = 0, survived = 0, lost = 0; double latency = 0; };
+
+// 1ms마다 커밋 하나. crash_ms에 주 서버가 죽고, 가장 앞선 복제본이 뒤를 잇는다
+Outcome run(Mode mode, std::vector<Replica> replicas, int crash_ms) {
+    std::ranges::sort(replicas, {}, &Replica::delay_ms);
+    int fastest = replicas.front().delay_ms, slowest = replicas.back().delay_ms;
+    // 커밋 하나의 답이 늦어지는 만큼: 복제본의 "받았다"가 돌아오기까지(왕복)
+    int wait = 0;
+    if (mode == Mode::wait_one) wait = 2 * fastest;
+    if (mode == Mode::wait_all) wait = 2 * slowest;
+
+    Outcome out;
+    for (int commit_ms = 0; commit_ms < crash_ms; ++commit_ms) {
+        bool acked = commit_ms + wait < crash_ms;        // 죽기 전에 답이 나갔나
+        bool on_new_primary = commit_ms + fastest < crash_ms;    // 닿았나
+        out.acked += acked;
+        out.survived += on_new_primary;
+        out.lost += acked && !on_new_primary;    // 됐다고 했는데 사라진 것
+    }
+    out.latency = 1 + wait;                      // 주 서버 자신의 동기화가 1ms
+    return out;
+}
+
+int main() {
+    std::vector<Replica> replicas{{4}, {40}};    // 가까운 곳과 먼 곳
+    std::println("커밋이 1ms마다 하나. 1000ms에 주 서버가 죽는다");
+    std::println("복제본 둘: 기록이 닿는 데 4ms, 40ms");
+    const char* names[] = {"기다리지 않고 답하기", "하나가 받으면 답하기",
+                           "모두가 받으면 답하기"};
+    for (Mode mode : {Mode::async, Mode::wait_one, Mode::wait_all}) {
+        Outcome o = run(mode, replicas, 1000);
+        std::println("  {:<22} 답한 커밋 {:>4}, 사라진 것 {:>2}, 지연 {:>2.0f}ms",
+                     names[int(mode)], o.acked, o.lost, o.latency);
+    }
+
+    // 복제본에서 읽기: 방금 쓴 것이 아직 닿지 않았을 수 있다
+    int stale = 0, reads = 0;
+    for (int write_ms = 0; write_ms < 1000; write_ms += 10) {
+        for (const Replica& r : replicas) {
+            ++reads;
+            int read_ms = write_ms + 10;         // 쓰고 10ms 뒤에 읽는다
+            stale += read_ms < write_ms + r.delay_ms;
+        }
+    }
+    std::println("쓰고 10ms 뒤에 복제본에서 읽기 {}번 가운데 옛 값을 본 것 {}번",
+                 reads, stale);
+
+    Outcome down = run(Mode::wait_all, {{4}, {1'000'000}}, 1000);
+    std::println("먼 복제본이 멈춘 채 \"모두가 받으면\"으로 돌리면: 답한 커밋 {}",
+                 down.acked);
+}
+```
+
+```text
+커밋이 1ms마다 하나. 1000ms에 주 서버가 죽는다
+복제본 둘: 기록이 닿는 데 4ms, 40ms
+  기다리지 않고 답하기   답한 커밋 1000, 사라진 것  4, 지연  1ms
+  하나가 받으면 답하기   답한 커밋  992, 사라진 것  0, 지연  9ms
+  모두가 받으면 답하기   답한 커밋  920, 사라진 것  0, 지연 81ms
+쓰고 10ms 뒤에 복제본에서 읽기 200번 가운데 옛 값을 본 것 100번
+먼 복제본이 멈춘 채 "모두가 받으면"으로 돌리면: 답한 커밋 0
+```
+
+- **복제는 되살리기를 남의 기계에서 계속하는 것이다**: 복제본은 주 서버의 로그를 받아 다시 합니다. 죽은 뒤에 한 번 하던 일을 끝없이 하는 것입니다
+- **기다리지 않고 답하면 잃는다**: 주 서버가 죽을 때, 됐다고 답한 커밋 가운데 넷이 어느 복제본에도 닿지 않았습니다. 뒤를 이은 서버에는 그 넷이 없습니다. 지속성의 약속이 깨진 것입니다
+- **하나가 받을 때까지 기다리면 잃지 않는다**: 대신 커밋의 지연이 1ms에서 9ms가 됐습니다. 가까운 복제본까지 갔다 오는 시간입니다
+- **모두를 기다리면 가장 느린 쪽에 묶인다**: 지연이 81ms이고, 먼 복제본이 멈추자 커밋이 하나도 끝나지 않았습니다. 더 안전하게 하려다 한 대의 고장으로 전체가 멈추게 됐습니다
+- **복제본에서 읽으면 옛 값을 볼 수 있다**: 쓰고 10ms 뒤에 읽었을 때, 먼 복제본에서는 늘 옛 값이 나왔습니다
+- **셋을 다 가질 수는 없다**: 잃지 않는 것, 빠른 것, 한 대가 죽어도 도는 것 사이에서 고릅니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 대기 서버**: 대기 서버는 끝없이 되살리는 상태로 떠서 주 서버의 로그를 적용합니다
+- **보내는 두 길**: 로그를 16MB의 조각 파일째로 보내는 길과, 기록이 생기는 대로 흘려보내는 길이 있습니다. 문서는 뒤의 것이 잃을 수 있는 폭이 훨씬 작다고 적습니다
+- **기본은 기다리지 않는다**: 흘려보내는 복제는 기본으로 비동기입니다. 주 서버가 크게 고장 나면 커밋했지만 아직 보내지 못한 트랜잭션을 잃는다고 문서는 적습니다
+- **기다리는 복제**: 커밋이 대기 서버의 확인을 받을 때까지 기다립니다. 그러면 데이터를 잃으려면 주 서버와 대기 서버가 함께 죽어야 합니다. 기다림은 적어도 둘 사이를 갔다 오는 시간입니다
+- **여럿 가운데 몇을 기다릴지**: `synchronous_standby_names`에 차례대로 앞의 몇을 기다릴지, 또는 아무나 몇이 받으면 될지를 적습니다
+- **얼마나 깊이 기다릴지**: 받아서 운영체제에 넘긴 것까지, 디스크에 내린 것까지, 다시 해서 질의에 보이는 것까지의 세 단계가 있습니다
+- **기다리던 상대가 죽으면**: 문서는 그 커밋들이 영영 끝나지 않을 수 있다고 적고, 후보를 여럿 두라고 권합니다. 위 예제의 마지막 줄입니다
+
+## 정할 것
+
+- **무엇을 보낼까**: 페이지를 어떻게 고쳤는지를 적은 로그를 그대로 보내면 복제본은 바이트까지 같아집니다. 어떤 행을 어떻게 바꿨는지를 보내면 판이 다른 DBMS 사이에서도 되지만, 따로 만들어야 합니다([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal))
+- **누가 주 서버인가**: 주 서버가 죽은 것인지 잠깐 연결이 끊긴 것인지는 밖에서 구별되지 않습니다. 둘이 서로 자기가 주 서버라고 하면 데이터가 갈라집니다. 과반의 동의로만 주 서버가 되게 합니다
+- **방금 쓴 것을 읽을 때**: 쓴 직후의 읽기는 주 서버로 보내거나, 복제본이 그 기록까지 따라왔는지를 확인하고 읽습니다([「복제」](#/read/cpp-database/dbops-replica))
+- **늦는 정도를 내놓는다**: 복제본이 주 서버보다 얼마나 뒤처졌는지를 지표로 내놓습니다. 그 값이 주 서버가 죽을 때 잃는 양입니다
+- **데이터를 여러 대에 나누면**: 한 대에 다 들어가지 않아 나눠 두면, 여러 대에 걸친 트랜잭션이라는 다른 문제가 옵니다([「일관성」](#/read/cpp-service-server/sarch-consistency))
+- **복제는 백업이 아니다**: 잘못 지운 것도 그대로 복제됩니다. 지난 시점으로 돌아갈 길은 따로 둡니다([「백업」](#/read/cpp-database/dbops-backup))
+
+<Note>
+복제의 시험은 주 서버를 아무 때나 죽이고 복제본을 올린 뒤, 답을 받은 커밋이 모두 있는지를 봅니다. 기다리는 설정에서는 하나도 빠지면 안 되고, 기다리지 않는 설정에서는 얼마나 빠지는지를 잽니다. 네트워크를 끊었다 잇는 시험도 필요합니다. 끊긴 동안 양쪽이 모두 쓰기를 받았다면 주 서버를 정하는 장치가 틀린 것입니다.
+</Note>
+
+## 정리
+
+- 복제는 주 서버의 로그를 다른 서버가 받아 다시 하는 것이다. 되살리기의 코드가 그대로 쓰인다
+- 복제본이 받기 전에 답하면 주 서버가 죽을 때 답한 커밋을 잃는다. 기다리면 잃지 않고, 지연과 멈춤의 위험을 얻는다
+- 복제본에서 읽는 값은 늦을 수 있다. 얼마나 늦는지를 재고, 방금 쓴 것을 읽는 길을 따로 정한다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Log-Shipping Standby Servers(보내는 길, 기다리는 복제, 기다림의 깊이)](https://www.postgresql.org/docs/current/warm-standby.html)

@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '공통 부분식과 값 번호: 같은 식 한 번만 셈하기, 이름이 아닌 값 번호로 견주기, 메모리 읽기의 조건';
+export const terms = [];
+
+같은 연산을 같은 값에 두 번 하면 한 번만 합니다. 사람이 그렇게 쓰는 일은 드물지만, 배열의 자리를 셈하는 코드나 넣은 함수의 몸통에서 저절로 생깁니다. 같은 식인지를 알아보려면 인자의 이름이 아닌 인자의 값을 견줘야 합니다. 예제는 값마다 번호를 붙여 그렇게 합니다.
+
+```cpp
+// 공통 부분식과 값 번호: 같은 연산을 같은 값에 두 번 하면 한 번만 한다.
+// "같은 값"인지는 이름이 아닌 값 번호로 본다. 메모리 읽기는 따로 조심한다.
+#include <cctype>
+#include <map>
+#include <print>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+struct Instr { std::string op, dst; std::vector<std::string> args; };
+struct Block { std::string name; std::vector<Instr> code; };
+using Function = std::vector<Block>;
+
+bool number(const std::string& s) {
+    return std::isdigit(static_cast<unsigned char>(s[0])) || s[0] == '-';
+}
+void print(const Function& f) {
+    for (const Block& b : f) {
+        std::println("{}:", b.name);
+        for (const Instr& in : b.code) {
+            std::print("  {}{}", in.dst.empty() ? "" : in.dst + " = ", in.op);
+            for (std::size_t i = 0; i < in.args.size(); ++i)
+                std::print("{}{}", i ? ", " : " ", in.args[i]);
+            std::println("");
+        }
+    }
+}
+
+int number_values(Block& block) {
+    std::map<std::string, int> number_of;        // 이름 -> 값 번호
+    std::map<std::tuple<std::string, int, int>, std::string> seen;   // 식 -> 이름
+    std::map<std::string, std::string> same;     // 지운 이름 -> 대신 쓸 이름
+    int next = 0, memory_version = 0, replaced = 0;
+    auto value = [&](const std::string& name) {
+        if (!number_of.contains(name)) number_of[name] = next++;
+        return number_of[name];
+    };
+    std::vector<Instr> out;
+    for (Instr in : block.code) {
+        for (std::string& a : in.args)
+            if (same.contains(a)) a = same[a];
+        if (in.op == "store") {                  // 쓰기 뒤의 읽기는 다른 값이다
+            ++memory_version;
+            out.push_back(in);
+            continue;
+        }
+        if (in.dst.empty() || in.op == "call") {
+            if (in.op == "call") ++memory_version;           // 무엇을 고칠지 모른다
+            out.push_back(in);
+            continue;
+        }
+        int a = value(in.args[0]);
+        int b = in.args.size() > 1 ? value(in.args[1]) : -1;
+        bool commutes = in.op == "add" || in.op == "mul";
+        if (commutes && a > b) std::swap(a, b);  // a + b 와 b + a 는 같은 식
+        if (in.op == "load") b = memory_version; // 읽기는 "언제의 메모리"인지도
+        auto [it, fresh] = seen.try_emplace({in.op, a, b}, in.dst);
+        if (fresh) {
+            value(in.dst);
+            out.push_back(in);
+        } else {                                 // 이미 셈한 값: 명령을 지운다
+            std::println("  {} -> {} (같은 값)", in.dst, it->second);
+            same[in.dst] = it->second;
+            ++replaced;
+        }
+    }
+    block.code = out;
+    return replaced;
+}
+
+int main() {
+    Function f{{"body", {
+        {"mul", "t1", {"a", "b"}},
+        {"mul", "t2", {"b", "a"}},
+        {"add", "t3", {"t1", "c"}},
+        {"add", "t4", {"t2", "c"}},
+        {"sub", "t5", {"a", "b"}},
+        {"sub", "t6", {"b", "a"}},
+        {"load", "m1", {"p"}},
+        {"load", "m2", {"p"}},
+        {"store", "", {"p", "t3"}},
+        {"load", "m3", {"p"}},
+        {"add", "r1", {"t4", "m2"}},
+        {"add", "r2", {"r1", "m3"}},
+        {"add", "r3", {"r2", "t5"}},
+        {"add", "r4", {"r3", "t6"}},
+        {"ret", "", {"r4"}},
+    }}};
+    std::size_t before = f[0].code.size();
+    int replaced = number_values(f[0]);
+    std::println("명령 {}개 -> {}개 (지운 것 {}개)", before, f[0].code.size(),
+                 replaced);
+    print(f);
+}
+```
+
+```text
+  t2 -> t1 (같은 값)
+  t4 -> t3 (같은 값)
+  m2 -> m1 (같은 값)
+명령 15개 -> 12개 (지운 것 3개)
+body:
+  t1 = mul a, b
+  t3 = add t1, c
+  t5 = sub a, b
+  t6 = sub b, a
+  m1 = load p
+  store p, t3
+  m3 = load p
+  r1 = add t3, m1
+  r2 = add r1, m3
+  r3 = add r2, t5
+  r4 = add r3, t6
+  ret r4
+```
+
+- **식을 열쇠로 찾는다**: 연산과 두 인자의 값 번호를 묶어 표에서 찾습니다. 이미 있으면 그 명령을 지우고, 뒤에서 그 이름을 쓰는 곳을 먼저 셈한 이름으로 바꿉니다
+- **이름이 달라도 같은 식**: `t4`는 `t2`와 `c`를 더합니다. `t2`가 `t1`로 바뀌고 나면 `t3`과 같은 식입니다. 앞에서 찾은 것이 뒤의 것을 드러냅니다
+- **차례를 바꿔도 되는 연산**: `mul b, a`는 `mul a, b`와 같습니다. 번호가 작은 쪽을 앞에 놓으면 같은 열쇠가 됩니다. 빼기는 그렇지 않아서 `t5`와 `t6`은 둘 다 남습니다
+- **메모리 읽기에는 때가 붙는다**: `m2`는 `m1`과 같은 값입니다. 사이에 쓰기가 없었습니다. 쓰기 뒤의 `m3`은 같은 주소를 읽지만 다른 값입니다. 쓰기가 있을 때마다 올라가는 번호를 읽기의 열쇠에 넣어 가립니다
+- **부르기도 메모리를 고칠 수 있다**: 부른 함수가 무엇을 고치는지 모르므로 부르기에서도 그 번호를 올립니다
+- **블록 하나의 범위**: 예제는 블록 안에서만 봅니다. 표가 블록의 처음부터 차례로 쌓이므로 먼저 셈한 값이 늘 앞에 있습니다
+
+## 실제 컴파일러에서는
+
+- **함수 전체에서 하는 값 번호**: LLVM의 한 패스는 값 번호를 함수 전체에 걸쳐 매겨, 다시 셈할 필요가 없는 명령을 지웁니다. 일부 길에서만 겹치는 것과 겹치는 메모리 읽기도 다룹니다
+- **GCC에서는 전파와 한 묶음**: GCC의 전역 공통 부분식 지우기는 상수와 복사의 전파도 함께 하고, `-O2`부터 켜집니다
+- **모양을 맞춰 주는 패스**: 같은 값인 두 식도 묶인 차례가 다르면 다른 식으로 보입니다. LLVM에는 차례를 바꿔도 되는 식을 한 가지 꼴로 다시 짜는 패스가 있고, 이 패스를 돕는다고 문서에 적혀 있습니다
+
+## 정할 것
+
+- **블록을 넘어서 쓸 때**: 다른 블록에서 셈한 값은 그 블록이 지금 블록을 지배할 때에만 다시 쓸 수 있습니다. 지배 나무를 따라 내려가며 표를 물려줍니다([「제어 흐름 그래프와 지배 관계」](#/read/cpp-lang-impl/ir-cfg))
+- **메모리를 얼마나 잘게 볼지**: 예제는 어떤 쓰기든 모든 읽기를 낡게 한다고 봅니다. 가장 거칠고 늘 안전한 답입니다. 두 주소가 다른 곳임을 알 수 있으면 더 많이 지울 수 있습니다
+- **지우는 것이 손해일 때**: 값을 다시 쓰려면 그동안 어딘가에 들고 있어야 합니다. 레지스터가 모자라면 다시 셈하는 쪽이 쌀 수 있습니다([「레지스터 할당」](#/read/cpp-lang-impl/cg-regalloc))
+- **표의 자료구조**: 예제는 정렬된 표를 씁니다. 명령이 많으면 해시 표로 바꿉니다
+
+<Note>
+지우기 전과 뒤를 돌려 답을 견줍니다. 남아야 하는 것을 따로 확인합니다. 쓰기 뒤의 읽기, 부르기 뒤의 읽기, 인자의 차례가 다른 빼기입니다. 메모리를 다루는 시험에서는 쓰기와 읽기가 같은 주소인 것과 다른 주소인 것을 모두 넣습니다. 거친 규칙은 둘을 똑같이 다루지만, 규칙을 잘게 고칠 때 이 시험이 틀린 것을 잡습니다.
+</Note>
+
+## 정리
+
+- 같은 연산을 같은 값에 하는 명령은 처음 것만 남긴다
+- 같은 값인지는 이름이 아닌 값 번호로 본다. 차례를 바꿔도 되는 연산은 인자를 정렬해 견준다
+- 메모리 읽기는 사이에 쓰기나 부르기가 없을 때에만 같은 값이다
+
+## 참고 문서
+
+- [LLVM's Analysis and Transform Passes(전역 값 번호, 식을 다시 짜는 패스)](https://llvm.org/docs/Passes.html)
+- [GCC 문서: Optimize Options(전역 공통 부분식 지우기)](https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html)

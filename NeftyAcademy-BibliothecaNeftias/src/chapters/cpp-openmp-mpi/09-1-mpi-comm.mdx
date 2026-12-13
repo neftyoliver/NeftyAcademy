@@ -1,0 +1,113 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '커뮤니케이터 나누기: Comm_split의 색과 키, 행과 열의 묶음, MPI_UNDEFINED, 라이브러리를 위한 Comm_dup';
+export const terms = [];
+
+`MPI_COMM_WORLD`는 모든 프로세스의 묶음입니다. 계산이 커지면 일부끼리만 통신하는 일이 생깁니다. 격자의 한 행끼리 합을 구하거나, 일을 맡은 무리와 입출력을 맡은 무리를 나누는 경우입니다. `MPI_Comm_split`은 프로세스마다 색을 받아 같은 색끼리 새 커뮤니케이터로 묶습니다. 새 묶음 안에서는 번호를 다시 받고, 집합 통신도 그 묶음의 프로세스만 참여합니다.
+
+```cpp mpi=6
+// 커뮤니케이터 나누기: 전체를 색으로 나눠 작은 묶음을 만들고, 그 안에서
+// 번호를 다시 받는다. 묶음 안의 집합 통신은 묶음의 프로세스만 참여한다.
+// 실행: mpirun -n 6 ./a.out
+#include <mpi.h>
+#include <print>
+#include <vector>
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // 짝수와 홀수로 나눈다. key를 -rank로 주어 묶음 안의 번호를 거꾸로 매긴다
+    MPI_Comm parity;
+    MPI_Comm_split(MPI_COMM_WORLD, rank % 2, -rank, &parity);
+    int parity_rank = 0, parity_size = 0;
+    MPI_Comm_rank(parity, &parity_rank);
+    MPI_Comm_size(parity, &parity_size);
+    int parity_sum = 0;                         // 묶음 안에서만 더한다
+    MPI_Allreduce(&rank, &parity_sum, 1, MPI_INT, MPI_SUM, parity);
+
+    // 2행 3열로 놓고 행끼리, 열끼리 묶는다
+    const int cols = 3;
+    MPI_Comm row, col;
+    MPI_Comm_split(MPI_COMM_WORLD, rank / cols, rank, &row);
+    MPI_Comm_split(MPI_COMM_WORLD, rank % cols, rank, &col);
+    int row_sum = 0, col_sum = 0;
+    MPI_Allreduce(&rank, &row_sum, 1, MPI_INT, MPI_SUM, row);
+    MPI_Allreduce(&rank, &col_sum, 1, MPI_INT, MPI_SUM, col);
+
+    // 어디에도 들지 않기: MPI_UNDEFINED를 주면 MPI_COMM_NULL을 받는다
+    MPI_Comm first_two;
+    MPI_Comm_split(MPI_COMM_WORLD, rank < 2 ? 0 : MPI_UNDEFINED, rank,
+                   &first_two);
+    int in_first_two = first_two != MPI_COMM_NULL;
+
+    int mine[6] = {rank, parity_rank, parity_size, parity_sum, row_sum, col_sum};
+    std::vector<int> all(6 * size);
+    MPI_Gather(mine, 6, MPI_INT, all.data(), 6, MPI_INT, 0, MPI_COMM_WORLD);
+    int members = 0;
+    MPI_Reduce(&in_first_two, &members, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    if (rank == 0) {
+        std::println("전체  짝홀 안의 번호  짝홀의 합  행의 합  열의 합");
+        for (int r = 0; r < size; ++r) {
+            const int* m = &all[6 * r];
+            std::println("{:>4}  {:>6} / {}  {:>9}  {:>7}  {:>7}", m[0], m[1],
+                         m[2], m[3], m[4], m[5]);
+        }
+        std::println("앞의 둘만 든 커뮤니케이터의 구성원: {}명", members);
+    }
+    if (first_two != MPI_COMM_NULL) MPI_Comm_free(&first_two);
+    MPI_Comm_free(&row);
+    MPI_Comm_free(&col);
+    MPI_Comm_free(&parity);
+    MPI_Finalize();
+}
+```
+
+```text
+전체  짝홀 안의 번호  짝홀의 합  행의 합  열의 합
+   0       2 / 3          6        3        3
+   1       2 / 3          9        3        5
+   2       1 / 3          6        3        7
+   3       1 / 3          9       12        3
+   4       0 / 3          6       12        5
+   5       0 / 3          9       12        7
+앞의 둘만 든 커뮤니케이터의 구성원: 2명
+```
+
+- **색**: 짝수 랭크와 홀수 랭크가 저마다 셋짜리 묶음이 되었습니다. 짝수 묶음의 합은 0+2+4, 홀수 묶음은 1+3+5입니다. 같은 `MPI_Allreduce`를 불렀지만 묶음 밖의 값은 섞이지 않았습니다
+- **키**: 묶음 안의 번호는 키가 작은 차례로 매깁니다. 키를 `-rank`로 주었더니 전체 랭크 4가 짝수 묶음의 0번이 되었습니다. 키가 같으면 원래 랭크의 차례를 따릅니다
+- **행과 열**: 여섯을 2행 3열로 놓고, 행 번호를 색으로 한 번, 열 번호를 색으로 한 번 나눴습니다. 한 프로세스가 커뮤니케이터 여럿에 동시에 들 수 있습니다
+- **빠지기**: `MPI_UNDEFINED`를 색으로 준 프로세스는 어느 묶음에도 들지 않고 `MPI_COMM_NULL`을 받습니다. 그래도 `MPI_Comm_split`은 모두가 불러야 합니다
+- **치우기**: 만든 커뮤니케이터는 `MPI_Comm_free`로 풉니다. `MPI_COMM_NULL`은 풀지 않습니다
+
+## 문서가 말하는 것
+
+- **split**: MPI 명세는 `MPI_COMM_SPLIT`이 그룹을 색마다 서로 겹치지 않는 묶음으로 나누고, 묶음 안의 번호는 키의 차례로, 키가 같으면 원래 랭크의 차례로 정한다고 적습니다
+- **색의 조건**: 색은 음이 아닌 정수이거나 `MPI_UNDEFINED`입니다. `MPI_UNDEFINED`를 준 프로세스는 `MPI_COMM_NULL`을 받습니다
+- **집합 호출**: 모두가 부르는 집합 호출이지만, 색과 키는 프로세스마다 다르게 줄 수 있습니다
+- **dup**: `MPI_COMM_DUP`은 같은 그룹을 가진 새 커뮤니케이터를 만들되 통신의 맥락이 새것입니다. 병렬 라이브러리가 부른 쪽의 메시지와 섞이지 않는 통신 공간을 얻는 데 씁니다
+- **맥락**: 메시지는 보낸 커뮤니케이터의 맥락 안에서만 받히고, 맥락끼리는 서로 끼어들지 않습니다
+
+## 정할 것
+
+- **누구끼리 묶을지**: 자주 함께 통신하는 프로세스를 묶습니다. 격자라면 행과 열, 일이라면 맡은 역할입니다
+- **라이브러리를 쓸 때**: 내 코드를 라이브러리로 내놓는다면 받은 커뮤니케이터를 `MPI_Comm_dup`으로 복제해 씁니다. 부른 쪽의 꼬리표와 겹쳐도 메시지가 섞이지 않습니다
+- **격자는 토폴로지로**: 격자 꼴로 나눌 때는 색을 직접 계산하기보다 데카르트 토폴로지를 만듭니다. 이웃과 좌표를 MPI가 계산해 줍니다([「영역 분할」](#/read/cpp-openmp-mpi/mpi-decomp))
+- **노드끼리 묶기**: 같은 기계의 프로세스끼리 묶는 `MPI_Comm_split_type`도 있습니다. 노드 안과 노드 사이를 나눠 통신할 때 씁니다([「MPI와 OpenMP 함께 쓰기」](#/read/cpp-openmp-mpi/hybrid))
+
+<Note>
+`mpirun -n 4`로 돌려 봅니다. 행과 열의 수가 3을 기준으로 정해져 있어 행 하나는 셋, 다른 행은 하나만 남습니다. 표의 합이 그에 맞게 바뀌어야 합니다. `MPI_Comm_free(&row)` 줄을 지워도 결과는 같지만, 오래 도는 프로그램에서 커뮤니케이터를 계속 만들고 풀지 않으면 자원이 바닥납니다.
+</Note>
+
+## 정리
+
+- `MPI_Comm_split`은 같은 색끼리 새 커뮤니케이터로 묶고, 키의 차례로 번호를 다시 매긴다
+- 새 커뮤니케이터의 집합 통신은 그 묶음만 참여한다
+- 라이브러리는 받은 커뮤니케이터를 `MPI_Comm_dup`으로 복제해 메시지가 섞이지 않게 한다
+
+## 참고 문서
+
+- [MPI 5.0 명세: Communicator Constructors(MPI_COMM_SPLIT, MPI_COMM_DUP)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node190.htm)
+- [MPI 5.0 명세: Message Envelope(맥락)](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node60.htm)

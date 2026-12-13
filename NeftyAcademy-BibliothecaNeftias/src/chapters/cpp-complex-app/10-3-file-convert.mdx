@@ -1,0 +1,149 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '내용으로 형식 가리기, 문서 모델을 거치는 변환, 잃는 것을 미리 알리기, 저장과 내보내기의 구분';
+export const terms = [];
+
+사용자의 일은 내 프로그램 안에서만 일어나지 않습니다. 남이 준 파일을 열어야 하고, 내 문서를 남이 열 수 있는 꼴로 보내야 합니다. 이 두 길에서 생기는 문제는 대개 둘입니다. 파일이 이름과 다른 것일 때, 그리고 상대 형식이 내 문서의 일부를 담지 못할 때입니다. 형식들을 표 하나에 올려 두고, 내용으로 형식을 가리는 것과 잃는 것을 쓰기 전에 알리는 것을 봅니다.
+
+```cpp
+// 가져오기와 내보내기: 내용을 보고 형식을 고르고, 잃는 것을 미리 알린다
+#include <algorithm>
+#include <format>
+#include <functional>
+#include <print>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct Layer {
+    std::string name, text;
+    bool bold = false, visible = true;
+    bool operator==(const Layer&) const = default;
+};
+using Doc = std::vector<Layer>;
+using Losses = std::vector<std::string>;
+
+struct Format {
+    std::string name;
+    std::function<bool(std::string_view)> sniff;     // 이름 말고 내용의 앞을 본다
+    std::function<Losses(const Doc&)> losses;        // 이 형식이 담지 못하는 것
+    std::function<std::string(const Doc&)> write;
+    std::function<Doc(std::string_view)> read;
+};
+
+std::string write_native(const Doc& doc) {
+    std::string out = "NFD1\n";
+    for (const Layer& l : doc)
+        out += std::format("{}|{}|{}|{}\n", l.name, int(l.bold), int(l.visible),
+                           l.text);
+    return out;
+}
+Doc read_native(std::string_view in) {
+    Doc doc;
+    for (auto line : in.substr(5) | std::views::split('\n')) {
+        std::vector<std::string> part;
+        for (auto p : line | std::views::split('|'))
+            part.emplace_back(p.begin(), p.end());
+        if (part.size() == 4)
+            doc.push_back({part[0], part[3], part[1] == "1", part[2] == "1"});
+    }
+    return doc;
+}
+Losses plain_losses(const Doc& doc) {
+    Losses lost;
+    auto hidden = std::ranges::count(doc, false, &Layer::visible);
+    auto bold = std::ranges::count(doc, true, &Layer::bold);
+    if (doc.size() > 1)
+        lost.push_back(std::format("레이어 {}개가 한 덩이가 된다", doc.size()));
+    if (hidden) lost.push_back(std::format("숨긴 레이어 {}개는 빠진다", hidden));
+    if (bold) lost.push_back(std::format("굵은 글 {}곳이 보통 글이 된다", bold));
+    return lost;
+}
+std::string write_plain(const Doc& doc) {
+    std::string out;
+    for (const Layer& l : doc)
+        if (l.visible) out += l.text;
+    return out;
+}
+
+const std::vector<Format> kFormats = {
+    {"자체 형식", [](std::string_view in) { return in.starts_with("NFD1\n"); },
+     [](const Doc&) { return Losses{}; }, write_native, read_native},
+    {"글만", [](std::string_view) { return true; },   // 맨 끝에 묻는다. 다 받는다
+     plain_losses, write_plain,
+     [](std::string_view in) { return Doc{{"가져온 글", std::string(in)}}; }},
+};
+const Format& detect(std::string_view content) {
+    auto fits = [&](const Format& f) { return f.sniff(content); };
+    return *std::ranges::find_if(kFormats, fits);
+}
+
+int main() {
+    Doc doc{{"본문", "값은 42입니다.", true},
+            {"메모", " (확인할 것)", false, false}};
+    for (const Format& f : kFormats) {
+        std::println("[{}] 내보내기", f.name);
+        for (const std::string& loss : f.losses(doc))
+            std::println("  잃는 것: {}", loss);
+        std::string file = f.write(doc);
+        bool same = detect(file).read(file) == doc;
+        std::println("  {}바이트. 다시 가져오면 처음과 {}", file.size(),
+                     same ? "같다" : "다르다");
+    }
+    std::string misnamed = kFormats[0].write(doc);   // 이름이 notes.txt로 바뀌었다
+    std::println("notes.txt의 내용을 보면: {}", detect(misnamed).name);
+    Doc by_name = kFormats[1].read(misnamed);        // 확장자만 믿고 글로 읽으면
+    std::println("이름만 믿으면: 레이어 {}개, 글 {}바이트", by_name.size(),
+                 by_name[0].text.size());
+}
+```
+
+```text
+[자체 형식] 내보내기
+  64바이트. 다시 가져오면 처음과 같다
+[글만] 내보내기
+  잃는 것: 레이어 2개가 한 덩이가 된다
+  잃는 것: 숨긴 레이어 1개는 빠진다
+  잃는 것: 굵은 글 1곳이 보통 글이 된다
+  19바이트. 다시 가져오면 처음과 다르다
+notes.txt의 내용을 보면: 자체 형식
+이름만 믿으면: 레이어 1개, 글 64바이트
+```
+
+- **모든 형식이 문서 모델을 거친다**: 읽기는 바이트를 `Doc`으로, 쓰기는 `Doc`을 바이트로 바꿉니다. 형식끼리 직접 바꾸는 코드는 없습니다. 형식이 열 개여도 읽기 열 개와 쓰기 열 개면 되고, 새 형식을 더할 때 다른 형식의 코드를 건드리지 않습니다
+- **자체 형식은 돌아온다**: 쓰고 다시 읽은 것이 처음과 같습니다. 잃는 것의 목록이 빈 형식은 이 왕복이 늘 같아야 하고, 그것이 저장에 쓸 수 있는 형식의 조건입니다
+- **잃는 것을 쓰기 전에 말한다**: `losses`는 형식이 못 담는 것을 모두 늘어놓지 않고, 이 문서에서 실제로 사라질 것만 셉니다. 굵은 글이 없는 문서라면 그 줄은 나오지 않습니다. 해당 없는 경고를 매번 보이면 사용자는 읽지 않고 넘기게 됩니다
+- **내용을 보고 가린다**: 이름이 `notes.txt`로 바뀐 자체 형식 파일을 내용의 앞머리로 알아보았습니다. 이름만 믿고 글로 읽으면 형식의 기호까지 통째로 든 64바이트짜리 글 한 덩이가 됩니다
+- **묻는 차례가 있다**: 무엇이든 받는 형식은 맨 끝에 묻습니다. 앞에 두면 모든 파일이 글로 읽힙니다
+
+## 실제 프로그램들
+
+- **pandoc**: 문서 변환기의 구조가 이 틀입니다. 읽는 쪽이 입력을 가운데 표현으로 바꾸고 쓰는 쪽이 그것을 출력 형식으로 바꿉니다. 형식을 더하는 일은 읽는 쪽 하나나 쓰는 쪽 하나를 더하는 일입니다. 설명서는 가운데 표현이 여러 형식보다 덜 풍부해서 변환이 완전하지 않다고 밝힙니다. 구조는 지키지만 여백 크기 같은 꾸밈의 세부는 버리고, 복잡한 표는 맞지 않을 수 있습니다. 입력 형식은 옵션으로 받고, 없으면 확장자로 짐작합니다
+- **GIMP**: 저장은 XCF로만 합니다. 설명서는 XCF가 실행 취소 기록만 빼고 그림의 모든 것을 담는 유일한 형식이기 때문이라고 적습니다. JPG나 PNG로 보내는 것은 내보내기이고, 내보내도 열려 있는 그림은 바뀌지 않습니다. JPG를 열면 그 파일을 고치는 것이 아니라 새 XCF 작업으로 가져오며, 제목 줄의 별표가 저장하지 않은 변경을 알립니다
+- **file 명령**: 파일의 종류를 이름이 아니라 내용으로 가리는 도구입니다. 검사를 세 무리로 나눠 차례로 하는데, 파일시스템이 말해 주는 것, 앞쪽 정해진 자리의 값(매직), 글의 낱말을 보는 검사의 순서입니다. 마지막 것은 덜 믿을 만해서 맨 뒤에 둡니다. 어느 것에도 맞지 않으면 data라고 답합니다
+- **묶음 안의 사본**: Krita는 `.kra` 안에 합친 그림을 PNG로 함께 넣어 둡니다. 내보낸 사본을 문서에 넣어 다니는 셈이어서 다른 프로그램이 변환 없이 그림을 봅니다([「자체 형식 설계」](#/read/cpp-complex-app/file-design))
+
+## 정할 것
+
+- **저장과 내보내기를 가른다**: 저장은 잃는 것이 없고, 저장한 뒤에는 문서가 그 파일과 같은 상태입니다. 내보내기는 사본을 만들 뿐이어서 문서의 이름도 고쳤다는 표시도 그대로입니다. 레이어가 든 그림을 JPG로 내보내고 닫을 때 저장하겠느냐고 묻지 않으면 레이어를 잃습니다([「실행 취소 스택」](#/read/cpp-complex-app/cmd-stack))
+- **가져온 것은 새 문서다**: 남의 형식을 열어 고친 뒤 저장을 누르면 어디에 쓸지가 문제입니다. 원본을 그 형식으로 덮어쓰면 내 프로그램에서 더한 것이 사라집니다. 가져온 문서는 이름 없는 새 문서로 두고, 처음 저장할 때 자체 형식의 이름을 묻습니다
+- **어떻게 잃을지를 고르게 한다**: 레이어를 합칠 때 숨긴 것을 넣을지, 투명한 곳을 무슨 색으로 채울지는 형식이 정해 주지 않습니다. 내보내기 창이 묻고, 고른 값을 문서나 설정에 기억합니다
+- **가져오기는 믿지 못할 입력을 읽는다**: 남의 형식을 읽는 코드는 복잡하고, 조작된 파일이 가장 먼저 노리는 곳입니다. 본체와 다른 프로세스에서 돌리면 그 코드의 버그가 문서를 가진 프로세스를 죽이지 못합니다([「프로세스와 모듈」](#/read/cpp-complex-app/ana-modules), [「샌드박스」](#/read/cpp-complex-app/plg-sandbox))
+- **옛 판으로 쓰는 것도 내보내기다**: 자기 형식의 옛 판으로 적는 것은 새 기능을 잃는 변환입니다. 같은 표에 형식 하나로 올리고 잃는 것을 같은 방법으로 알립니다([「버전과 호환」](#/read/cpp-complex-app/file-versions))
+
+<Note>
+형식마다 견본 문서를 내보내고 다시 가져와 처음과 견주는 시험을 둡니다. 잃는 것의 목록이 빈 형식은 결과가 같아야 하고, 그렇지 않은 형식은 목록에 적힌 것만 달라야 합니다. 목록에 없는 것이 달라졌다면 쓰는 코드나 읽는 코드의 버그이거나, 알리지 않고 잃는 것이 있는 것입니다. 예제의 "다시 가져오면 처음과 같다, 다르다"가 그 시험의 뼈대입니다.
+</Note>
+
+## 정리
+
+- 읽기와 쓰기는 모두 문서 모델을 거친다. 형식은 이름이 아니라 내용의 앞머리로 가리고, 무엇이든 받는 형식은 맨 끝에 묻는다
+- 형식이 담지 못해 이 문서에서 실제로 사라질 것을 쓰기 전에 알린다. 잃는 것이 없는 형식만 저장에 쓰고 나머지는 내보내기다
+- 가져온 것은 새 문서로 두고, 남의 형식을 읽는 코드는 본체와 떼어 돌린다. 왕복 시험이 알리지 않고 잃는 것을 잡는다
+
+## 참고 문서
+
+- [Pandoc User's Guide(Description: 읽는 쪽과 가운데 표현과 쓰는 쪽, 변환에서 잃는 것, 입력 형식을 정하는 법)](https://pandoc.org/MANUAL.html)
+- [GIMP 설명서: Saving and Exporting Images(저장은 XCF로만, 내보내기는 열린 그림을 바꾸지 않음, 가져온 파일과 별표)](https://docs.gimp.org/3.0/en/gimp-images-out.html)
+- [file(1) 매뉴얼(세 무리의 검사와 차례, 매직 검사, 맞는 것이 없을 때의 data)](https://man7.org/linux/man-pages/man1/file.1.html)

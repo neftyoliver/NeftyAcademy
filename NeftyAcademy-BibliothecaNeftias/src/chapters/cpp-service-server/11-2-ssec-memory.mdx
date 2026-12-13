@@ -1,0 +1,128 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'C++ 서버가 지는 짐: 믿은 길이, 넘친 곱셈, 음수인 크기, 사라진 객체. 막는 쓰기와 켜 두는 검사';
+export const terms = [];
+
+C++로 서버를 짜면 빠른 대신 짐을 하나 집니다. 배열의 끝을 넘어 읽고 쓰는 것, 놓아 버린 메모리를 만지는 것을 언어가 막아 주지 않습니다. 다른 언어에서는 예외로 끝날 버그가 여기서는 남의 데이터를 내주거나 서버를 넘겨주는 구멍이 됩니다. 구멍의 꼴은 몇 가지로 되풀이됩니다. 바깥이 말한 길이를 믿은 것, 크기의 셈이 넘친 것, 객체가 사라진 뒤에 불린 것입니다. 네 가지를 막는 쓰기로 적어 봅니다.
+
+```cpp
+// 서버를 뚫는 메모리 버그의 흔한 꼴 넷과, 그것을 막는 쓰기.
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <print>
+#include <span>
+#include <string>
+#include <vector>
+
+// 1) 꾸러미가 스스로 말한 길이를 믿지 않는다
+using Bytes = std::span<const std::uint8_t>;
+std::optional<Bytes> read_field(Bytes packet) {
+    if (packet.size() < 2) return {};
+    std::size_t claimed = std::size_t(packet[0]) << 8 | packet[1];
+    if (claimed > packet.size() - 2) return {};          // 실제로 온 것보다 길다
+    return packet.subspan(2, claimed);
+}
+
+// 2) 곱해서 크기를 낼 때 넘치는지 본다
+std::optional<std::uint32_t> array_bytes(std::uint32_t count, std::uint32_t each) {
+    constexpr std::uint32_t kMax = std::numeric_limits<std::uint32_t>::max();
+    if (each != 0 && count > kMax / each) return {};
+    return count * each;
+}
+
+// 3) 음수가 크기로 둔갑하지 않게 한다
+std::optional<std::size_t> as_size(long long n, std::size_t limit) {
+    if (n < 0 || static_cast<unsigned long long>(n) > limit) return {};
+    return static_cast<std::size_t>(n);
+}
+
+// 4) 나중에 불릴 함수가 이미 없어진 객체를 만지지 않게 한다
+struct Session : std::enable_shared_from_this<Session> {
+    std::string user = "garam";
+    std::function<void()> on_reply() {           // 답이 오면 불릴 함수
+        return [weak = weak_from_this()] {
+            if (auto self = weak.lock())
+                std::println("  답을 받음: {}에게 전함", self->user);
+            else
+                std::println("  답을 받음: 세션이 이미 없어 버림");
+        };
+    }
+};
+
+int main() {
+    const std::uint8_t honest[] = {0, 3, 'a', 'b', 'c'};
+    const std::uint8_t lying[] = {0xff, 0xff, 'a', 'b', 'c'};    // 65535라고 우긴다
+    std::println("길이 3이라는 꾸러미: {}", read_field(honest) ? "읽음" : "거절");
+    std::println("길이 65535라는 5바이트짜리 꾸러미: {}",
+                 read_field(lying) ? "읽음" : "거절");
+
+    std::uint32_t wrapped = 0x4000'0001u * 4u;   // 32비트에서 넘쳐 4가 된다
+    std::println("0x40000001개 x 4바이트를 그냥 곱하면 {}바이트", wrapped);
+    std::println("넘치는지 보고 곱하면: {}",
+                 array_bytes(0x4000'0001u, 4) ? "통과" : "거절");
+
+    auto huge = static_cast<std::uint64_t>(-1LL);
+    std::println("길이 -1을 그대로 크기로 바꾸면 {}", huge);
+    std::println("확인하고 바꾸면: {}", as_size(-1, 1'000'000) ? "통과" : "거절");
+
+    std::println("세션이 살아 있을 때와 없어진 뒤:");
+    auto session = std::make_shared<Session>();
+    std::function<void()> callback = session->on_reply();
+    callback();
+    session.reset();                             // 클라이언트가 끊어 세션을 지웠다
+    callback();                                  // 그 뒤에 뒤쪽의 답이 도착했다
+}
+```
+
+```text
+길이 3이라는 꾸러미: 읽음
+길이 65535라는 5바이트짜리 꾸러미: 거절
+0x40000001개 x 4바이트를 그냥 곱하면 4바이트
+넘치는지 보고 곱하면: 거절
+길이 -1을 그대로 크기로 바꾸면 18446744073709551615
+확인하고 바꾸면: 거절
+세션이 살아 있을 때와 없어진 뒤:
+  답을 받음: garam에게 전함
+  답을 받음: 세션이 이미 없어 버림
+```
+
+- **꾸러미가 말한 길이를 믿지 않는다**: 5바이트짜리 꾸러미가 내용이 65535바이트라고 적었습니다. 그대로 읽으면 꾸러미 뒤의 메모리를 읽어 답에 실어 보내게 됩니다. 남은 바이트보다 긴 길이는 거절합니다
+- **곱셈은 넘친다**: 0x40000001개에 4바이트를 곱하면 32비트에서 4가 됩니다. 4바이트만 잡고 10억 개를 쓰려 합니다. 곱하기 전에 넘치는지를 봅니다
+- **음수는 아주 큰 크기가 된다**: -1을 부호 없는 크기로 바꾸면 담을 수 있는 가장 큰 수가 됩니다. 부호 있는 타입으로 읽어 범위를 확인한 뒤에 바꿉니다
+- **나중에 불릴 함수는 약하게 잡는다**: 세션이 없어진 뒤에 뒤쪽의 답이 도착했습니다. 콜백이 세션을 약한 포인터로 잡고 있어서, 없어진 것을 알아채고 버렸습니다. `this`를 그대로 잡았다면 놓아 버린 메모리를 만집니다
+- **넷은 같은 실수다**: 바깥이 준 수를 믿었거나, 지금 있는 것이 나중에도 있으리라고 믿었습니다
+
+## 문서가 말하는 것
+
+- **표준 라이브러리의 검사**: libc++의 문서는 검사의 세기를 네 단계로 나눕니다. `fast`는 보안에 중요한 검사만 적은 값으로 넣은 것으로, 운영에 쓰라고 만든 단계이고 대부분의 프로젝트에 권합니다. `debug`는 시험과 개발에만 씁니다
+- **걸리면 멈춘다**: 같은 문서에서 `fast`와 `extensive`는 검사에 걸리면 프로그램을 그 자리에서 멈춥니다. 컨테이너의 범위 밖을 만지는 것이 `fast`가 보는 것입니다
+- **컴파일 옵션의 권고**: OpenSSF의 안내는 운영 빌드에 켤 옵션을 모아 두었습니다. libc의 위험한 호출을 확인하는 `_FORTIFY_SOURCE`, libstdc++의 호출 조건을 확인하는 `_GLIBCXX_ASSERTIONS`, 스택이 넘친 것을 알아채는 `-fstack-protector-strong`, 주소를 흩어 놓을 수 있게 하는 `-fPIE -pie`가 거기에 있습니다
+- **새니타이저는 시험용이다**: 같은 안내는 `_FORTIFY_SOURCE`가 새니타이저와 맞지 않아 틀린 결과를 낼 수 있다고 적고, 새니타이저를 넣은 시험 빌드에서는 그것을 끄라고 합니다
+
+## 정할 것
+
+- **빌드를 둘로 둔다**: 시험 빌드에는 새니타이저를 켜고 퍼저를 돌립니다. 운영 빌드에는 표준 라이브러리의 검사와 위의 옵션을 켭니다. 운영 쪽의 값은 재서 받아들입니다([「새니타이저」](#/read/cpp-advanced/tool-sanitizers))
+- **포인터와 길이를 따로 들고 다니지 않는다**: 둘을 묶은 `span`과 `string_view`로 넘기고, 잘라 낼 때는 그것의 함수로 자릅니다. 손으로 더한 포인터가 버그의 자리입니다
+- **가리키기만 하는 것은 저장하지 않는다**: 받은 버퍼를 가리키는 `string_view`를 멤버에 넣어 두면 버퍼가 다음 요청으로 덮인 뒤에도 남습니다. 요청보다 오래 살 것은 복사합니다([「제로 카피」](#/read/cpp-service-server/sperf-zerocopy))
+- **비동기 코드가 잡는 것**: 콜백과 코루틴은 값으로 잡거나, 함께 쥐는 포인터로 잡습니다. 참조와 `this`는 불릴 때 살아 있다는 보장을 따로 세운 경우에만 씁니다([「Asio와 코루틴」](#/read/cpp-service-server/aio-coroutines))
+- **죽는 편이 낫다**: 검사에 걸려 멈추면 서버 하나가 죽고 다시 뜹니다. 검사 없이 계속 돌면 뚫립니다. 멈춘 것은 반드시 알림이 가게 합니다([「충돌 보고」](#/read/cpp-game-engine/ship-crash))
+- **뚫렸을 때의 넓이를 줄인다**: 서버가 가진 권한과 볼 수 있는 비밀을 필요한 만큼으로 좁힙니다([「컨테이너」](#/read/cpp-service-server/sdep-container), [「비밀 관리」](#/read/cpp-service-server/auth-secrets))
+- **바이트를 읽는 코드는 남의 것으로**: HTTP, JSON, 압축을 푸는 코드를 직접 짜지 않습니다. 오래 시험된 라이브러리를 쓰고 판을 올립니다([「의존성 관리」](#/read/cpp-service-server/ssec-deps))
+
+<Note>
+이 버그들은 평범한 시험에 걸리지 않습니다. 정직한 입력은 길이를 속이지 않기 때문입니다. 길이의 칸에 가장 큰 값, 0, 실제보다 하나 큰 값을 넣는 시험을 필드마다 둡니다. 수명 쪽은 차례를 뒤집어 시험합니다. 답이 오기 전에 연결을 끊고, 기한이 지난 뒤에 답을 도착시킵니다. 이것을 주소 새니타이저를 켠 빌드에서 돌립니다.
+</Note>
+
+## 정리
+
+- 서버를 뚫는 메모리 버그는 꼴이 되풀이된다. 바깥이 말한 길이, 넘친 셈, 음수인 크기, 사라진 객체다
+- 길이는 남은 바이트와 견주고, 셈은 넘치는지 본 뒤에 하고, 나중에 불릴 함수는 객체를 약하게 잡는다
+- 시험 빌드에는 새니타이저를, 운영 빌드에는 표준 라이브러리의 검사와 굳히는 옵션을 켠다. 걸리면 멈추게 둔다
+
+## 참고 문서
+
+- [libc++: Hardening Modes(검사의 단계와 걸렸을 때)](https://libcxx.llvm.org/Hardening.html)
+- [OpenSSF: Compiler Options Hardening Guide for C and C++(운영 빌드에 켤 옵션)](https://best.openssf.org/Compiler-Hardening-Guides/Compiler-Options-Hardening-Guide-for-C-and-C++.html)

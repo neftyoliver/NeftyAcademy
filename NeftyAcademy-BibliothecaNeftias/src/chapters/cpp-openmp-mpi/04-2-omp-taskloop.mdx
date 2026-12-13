@@ -1,0 +1,108 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'taskloop: 반복을 태스크로 나누기, num_tasks와 grainsize, strict, 끝의 기다림, 태스크의 reduction';
+export const terms = [];
+
+`taskloop`는 반복문을 태스크 여럿으로 나눕니다. `for`처럼 반복을 나누지만, 팀 전체가 함께 만나는 대신 한 스레드가 만난 자리에서 태스크를 만듭니다. 그래서 `single` 안이나 다른 태스크 안에서도 반복을 나눌 수 있습니다. 태스크 하나에 반복을 몇 개씩 넣을지를 절로 정합니다.
+
+```cpp flags=-fopenmp
+// taskloop: 반복을 태스크 여럿으로 나눈다. 몇 개로 나눌지를 절로 정한다.
+#include <omp.h>
+#include <print>
+#include <vector>
+
+const int kN = 10;
+
+// 태스크마다 0에서 시작하는 사본 pos를 세어, 태스크가 시작하는 반복을 찾는다
+std::vector<int> starts_of(const std::vector<int>& pos) {
+    std::vector<int> starts;
+    for (int i = 0; i < kN; ++i)
+        if (pos[i] == 0) starts.push_back(i);
+    return starts;
+}
+
+void show(const char* what, const std::vector<int>& pos) {
+    std::vector<int> s = starts_of(pos);
+    std::print("{:<22} 태스크 {}개, 시작하는 반복:", what, s.size());
+    for (int i : s) std::print(" {}", i);
+    std::println("");
+}
+
+int main() {
+    omp_set_dynamic(0);
+    std::vector<int> a(kN), b(kN), c(kN);
+    long sum = 0;
+#pragma omp parallel num_threads(4)
+#pragma omp single
+    {
+        int pos = 0;
+#pragma omp taskloop num_tasks(strict : 4) firstprivate(pos)
+        for (int i = 0; i < kN; ++i) a[i] = pos++;
+#pragma omp taskloop grainsize(strict : 4) firstprivate(pos)
+        for (int i = 0; i < kN; ++i) b[i] = pos++;
+#pragma omp taskloop grainsize(4) firstprivate(pos)
+        for (int i = 0; i < kN; ++i) c[i] = pos++;
+#pragma omp taskloop reduction(+ : sum)
+        for (int i = 1; i <= 1000; ++i) sum += i;
+    }   // 위의 taskloop들은 저마다 끝에서 자기 태스크를 기다렸다
+    std::println("반복 {}개를 나눈 결과", kN);
+    show("num_tasks(strict: 4)", a);
+    show("grainsize(strict: 4)", b);
+
+    // strict가 없는 grainsize(4): 태스크마다 4개 이상 8개 미만이면 된다
+    std::vector<int> s = starts_of(c);
+    s.push_back(kN);
+    bool fits = true;
+    for (size_t k = 0; k + 1 < s.size(); ++k) {
+        int size = s[k + 1] - s[k];
+        fits = fits && size >= 4 && size < 8;
+    }
+    std::println("{:<22} 태스크마다 4개 이상 8개 미만인가: {}", "grainsize(4)",
+                 fits ? "예" : "아니오");
+    std::println("taskloop reduction으로 1부터 1000까지: {}", sum);
+}
+```
+
+```text
+반복 10개를 나눈 결과
+num_tasks(strict: 4)   태스크 4개, 시작하는 반복: 0 3 6 8
+grainsize(strict: 4)   태스크 3개, 시작하는 반복: 0 4 8
+grainsize(4)           태스크마다 4개 이상 8개 미만인가: 예
+taskloop reduction으로 1부터 1000까지: 500500
+```
+
+- **태스크를 세는 법**: `firstprivate(pos)`는 태스크마다 0에서 시작하는 사본을 줍니다. 태스크 안에서 반복마다 하나씩 늘리므로, 0을 적은 반복이 그 태스크의 첫 반복입니다
+- **num_tasks(strict: 4)**: 반복 열 개를 태스크 넷으로 되도록 고르게 나눴습니다. 3, 3, 2, 2개입니다
+- **grainsize(strict: 4)**: 태스크마다 네 개씩이고, 마지막 태스크만 남은 두 개입니다
+- **strict가 없으면**: `grainsize(4)`는 태스크마다 4개 이상 8개 미만이면 됩니다. 정확한 나눔은 구현이 고르므로 예제는 그 범위만 확인합니다
+- **끝의 기다림**: 각 `taskloop`는 자기가 만든 태스크가 끝날 때까지 기다린 뒤 다음 줄로 갑니다. 그래서 `pos`를 다시 0에서 시작하는 다음 `taskloop`가 앞의 것과 섞이지 않습니다
+- **reduction**: 태스크마다 사본에 더하고 끝에서 합칩니다. `for`의 `reduction`과 같은 꼴로 씁니다
+
+## 문서가 말하는 것
+
+- **무엇을 하나**: 명세는 `taskloop`가 반복을 태스크 여럿으로 나누고, 태스크를 만드는 차례는 정해져 있지 않다고 적습니다. 반복의 특정한 차례에 기대는 프로그램은 명세를 어긴 것입니다
+- **grainsize**: 태스크마다 반복이 적어도 grain-size와 전체 반복 수 가운데 작은 것만큼이고, grain-size의 두 배보다 적습니다. `strict`가 붙으면 정확히 grain-size이고, 마지막 반복을 가진 태스크만 적을 수 있습니다
+- **num_tasks**: num-tasks와 반복 수 가운데 작은 만큼 태스크를 만듭니다. `strict`가 붙으면 되도록 고르게 나눠 차례대로 태스크에 줍니다
+- **둘 다 없으면**: 태스크의 수와 크기는 구현이 정합니다
+- **숨은 taskgroup**: 기본으로 `taskloop` 전체가 `taskgroup`에 싸인 것처럼 굴어서 끝에서 자기 태스크를 기다립니다. `nogroup` 절로 없앨 수 있지만 `reduction`과 함께 쓸 수는 없습니다
+
+## 정할 것
+
+- **크기를 정할지**: 반복마다 일이 작으면 `grainsize`로 태스크 하나에 충분한 일을 넣습니다. 태스크를 만들고 나누는 값이 일보다 커지면 느려집니다
+- **for인가 taskloop인가**: 팀 전체가 같은 반복문을 만나는 자리라면 `for`가 쌉니다. 재귀 안이나 태스크 안에서 반복을 나눌 때 `taskloop`를 씁니다([「task와 taskwait」](#/read/cpp-openmp-mpi/omp-task))
+- **기다리지 않기**: 뒤에 오는 일이 결과를 쓰지 않으면 `nogroup`으로 기다리지 않고 넘어갑니다. 결과가 필요한 곳에서는 따로 기다립니다
+- **결과가 나눔에 기대지 않게**: `strict`가 없는 나눔은 구현마다 다릅니다. 태스크의 경계에 따라 답이 바뀌는 코드는 쓰지 않습니다([「재현성」](#/read/cpp-openmp-mpi/hdbg-repro))
+
+<Note>
+`num_tasks(strict : 4)`를 3과 7로 바꿔 시작하는 반복이 어떻게 바뀌는지 봅니다. 7이면 열 개를 3, 1, 1…이 아니라 되도록 고르게 나눠야 합니다. `strict`가 없는 `grainsize(4)`의 시작하는 반복을 출력해 GCC와 Clang의 런타임에서 견줘 보면, 둘이 다르게 나눌 수도 있습니다.
+</Note>
+
+## 정리
+
+- `taskloop`는 반복을 태스크로 나눠 한 스레드가 만난 자리에서 던진다
+- `num_tasks`는 태스크의 수를, `grainsize`는 태스크 하나의 크기를 정하고, `strict`가 붙으면 정확히 그렇게 나눈다
+- 기본으로 끝에서 자기 태스크를 모두 기다린다
+
+## 참고 문서
+
+- [OpenMP 5.1 명세: taskloop Construct(나눔, grainsize, num_tasks, 숨은 taskgroup, reduction)](https://www.openmp.org/spec-html/5.1/openmpsu55.html)

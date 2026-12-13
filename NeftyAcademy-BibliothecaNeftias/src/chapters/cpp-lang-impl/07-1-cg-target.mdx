@@ -1,0 +1,152 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '명령어 집합과 호출 규약: 레지스터 열여섯의 역할, 지키는 쪽, 인자 여섯은 레지스터로, 16바이트 정렬';
+export const terms = [];
+
+뒷단은 기계의 사정을 알아야 합니다. 레지스터가 몇 개이고 저마다 무슨 일을 맡는지, 함수를 부를 때 값을 어디에 두는지입니다. 뒤의 것은 컴파일러가 정하는 것이 아닙니다. 그 운영체제의 다른 코드와 맺은 약속입니다. 예제는 리눅스와 맥의 x86-64가 쓰는 약속을 표로 적고, 그 표로 함수를 부르는 코드를 냅니다.
+
+```cpp
+// 명령어 집합과 호출 규약: 뒷단이 알아야 할 기계의 사정을 표로 적는다.
+// 어느 레지스터가 무슨 일을 맡는지, 함수를 부를 때 값을 어디에 두는지.
+#include <print>
+#include <string>
+#include <vector>
+
+struct Register {
+    const char* name;                            // 64비트 이름
+    const char* low32;                           // 아래 32비트의 이름
+    bool callee_saved;                           // 불린 쪽이 지켜 주는가
+    const char* role;
+};
+// 리눅스와 맥의 x86-64가 쓰는 규약(System V)
+const std::vector<Register> kRegisters{
+    {"rax", "eax", false, "돌려주는 값"},
+    {"rdi", "edi", false, "1번째 인자"},      {"rsi", "esi", false, "2번째 인자"},
+    {"rdx", "edx", false, "3번째 인자"},      {"rcx", "ecx", false, "4번째 인자"},
+    {"r8", "r8d", false, "5번째 인자"},       {"r9", "r9d", false, "6번째 인자"},
+    {"r10", "r10d", false, "임시"},           {"r11", "r11d", false, "임시"},
+    {"rbx", "ebx", true, "지켜지는 값"},      {"r12", "r12d", true, "지켜지는 값"},
+    {"r13", "r13d", true, "지켜지는 값"},     {"r14", "r14d", true, "지켜지는 값"},
+    {"r15", "r15d", true, "지켜지는 값"},     {"rbp", "ebp", true, "프레임의 바닥"},
+    {"rsp", "esp", true, "스택의 꼭대기"},
+};
+const char* kArgument[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+
+// 정수 인자를 받는 함수를 부르는 코드를 낸다. 일곱째부터는 스택으로 간다
+std::vector<std::string> call(const std::string& name,
+                              const std::vector<long>& args) {
+    std::vector<std::string> out;
+    std::size_t on_stack = args.size() > 6 ? args.size() - 6 : 0;
+    bool pad = on_stack % 2 == 1;                // call 직전의 rsp는 16의 배수
+    if (pad) out.push_back("subq $8, %rsp");
+    for (std::size_t i = args.size(); i > 6; --i)        // 스택 인자는 뒤에서부터
+        out.push_back("pushq $" + std::to_string(args[i - 1]));
+    for (std::size_t i = 0; i < args.size() && i < 6; ++i)
+        out.push_back("movq $" + std::to_string(args[i]) + ", %" + kArgument[i]);
+    out.push_back("call " + name);
+    if (std::size_t bytes = 8 * (on_stack + pad))        // 민 것은 부른 쪽이 치운다
+        out.push_back("addq $" + std::to_string(bytes) + ", %rsp");
+    return out;
+}
+
+int main() {
+    std::println("{:<5} {:<5} {:<12} {}", "64", "32", "지키는 쪽", "맡은 일");
+    int saved = 0;
+    for (const Register& r : kRegisters) {
+        std::println("{:<5} {:<5} {:<12} {}", r.name, r.low32,
+                     r.callee_saved ? "불린 쪽" : "부른 쪽", r.role);
+        saved += r.callee_saved;
+    }
+    std::println("레지스터 {}개 가운데 불린 쪽이 지키는 것 {}개", kRegisters.size(),
+                 saved);
+
+    std::println("\n    .globl main\nmain:\n    pushq %rbp\n    movq %rsp, %rbp");
+    for (const std::string& line : call("show", {1, 2, 3, 4, 5, 6, 7, 8, 9}))
+        std::println("    {}", line);
+    for (const std::string& line : call("pair", {10, 20}))
+        std::println("    {}", line);
+    std::println("    movl $0, %eax\n    popq %rbp\n    ret");
+}
+```
+
+```text
+64    32    지키는 쪽    맡은 일
+rax   eax   부른 쪽      돌려주는 값
+rdi   edi   부른 쪽      1번째 인자
+rsi   esi   부른 쪽      2번째 인자
+rdx   edx   부른 쪽      3번째 인자
+rcx   ecx   부른 쪽      4번째 인자
+r8    r8d   부른 쪽      5번째 인자
+r9    r9d   부른 쪽      6번째 인자
+r10   r10d  부른 쪽      임시
+r11   r11d  부른 쪽      임시
+rbx   ebx   불린 쪽      지켜지는 값
+r12   r12d  불린 쪽      지켜지는 값
+r13   r13d  불린 쪽      지켜지는 값
+r14   r14d  불린 쪽      지켜지는 값
+r15   r15d  불린 쪽      지켜지는 값
+rbp   ebp   불린 쪽      프레임의 바닥
+rsp   esp   불린 쪽      스택의 꼭대기
+레지스터 16개 가운데 불린 쪽이 지키는 것 7개
+
+    .globl main
+main:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $8, %rsp
+    pushq $9
+    pushq $8
+    pushq $7
+    movq $1, %rdi
+    movq $2, %rsi
+    movq $3, %rdx
+    movq $4, %rcx
+    movq $5, %r8
+    movq $6, %r9
+    call show
+    addq $32, %rsp
+    movq $10, %rdi
+    movq $20, %rsi
+    call pair
+    movl $0, %eax
+    popq %rbp
+    ret
+```
+
+- **부른 쪽이 지키는 레지스터**: 함수를 부르고 나면 값이 남아 있다고 믿을 수 없습니다. 부르기를 넘어 써야 하는 값은 부르기 전에 다른 곳으로 옮겨 둡니다
+- **불린 쪽이 지키는 레지스터**: 함수가 이것을 쓰려면 먼저 스택에 넣어 두었다가 돌아가기 전에 되돌려야 합니다. 그 대신 부른 쪽은 값이 그대로라고 믿어도 됩니다
+- **인자 여섯은 레지스터로**: `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`의 차례입니다
+- **일곱째부터는 스택으로**: 뒤의 인자부터 밉니다. 그래야 일곱째가 스택의 꼭대기에 놓입니다
+- **call 직전에 rsp는 16의 배수**: 스택으로 가는 인자가 셋이면 24바이트입니다. 8바이트를 먼저 빼서 맞춥니다. 인자가 둘뿐인 둘째 부르기에서는 뺄 것이 없습니다
+- **민 것은 부른 쪽이 치운다**: 부르기가 끝나면 `addq $32, %rsp`로 스택을 되돌립니다
+- **확인**: 찍힌 코드를 리눅스에서 어셈블해 C로 쓴 `show`와 `pair`에 링크하면 아홉 수와 두 수가 차례대로 찍힙니다
+
+## 실제 컴파일러에서는
+
+- **약속이 적힌 문서**: 이 약속은 System V ABI의 AMD64 보충 문서에 있습니다. 불린 쪽이 지키는 것은 `rbx`, `rbp`, `rsp`와 `r12`에서 `r15`까지입니다. 정수 결과는 `rax`로 돌려주고, 여덟 바이트가 더 필요하면 `rdx`를 함께 씁니다
+- **정렬을 적은 꼴**: 같은 문서는 인자 구역의 끝이 16바이트에 맞는다고 적습니다. 그래서 함수에 막 들어선 때에는 `rsp`에 8을 더한 값이 16의 배수입니다. `call`이 돌아갈 주소를 밀어 넣었기 때문입니다
+- **rsp 아래 128바이트**: 같은 문서에 따르면 `rsp` 아래 128바이트는 신호 처리기가 건드리지 않습니다. 다른 함수를 부르지 않는 함수는 `rsp`를 옮기지 않고 그곳을 임시로 쓸 수 있습니다
+- **인자의 수가 열린 함수**: `printf`처럼 인자의 수가 정해지지 않은 함수를 부를 때에는 `al`에 벡터 레지스터를 몇 개 썼는지를 넣습니다. 정확한 수가 아닌 상한이면 됩니다
+- **같은 CPU, 다른 약속**: 윈도의 x64 약속은 다릅니다. 정수 인자 넷이 `RCX`, `RDX`, `R8`, `R9`로 가고, 부른 쪽이 그 넷을 위한 자리를 스택에 잡아 줍니다. `RDI`와 `RSI`는 불린 쪽이 지키는 레지스터입니다
+
+## 정할 것
+
+- **자기 함수끼리의 약속**: 밖에서 부를 수 없는 함수는 약속을 달리해도 됩니다. 밖에 보이는 함수와 남의 함수를 부르는 자리는 지켜야 합니다([「C ABI로 내놓기」](#/read/cpp-advanced/iop-c-abi))
+- **표를 자료로 둘지**: 레지스터의 이름이 뒷단의 코드 곳곳에 흩어지면 다른 기계로 옮기기 어렵습니다. 예제처럼 표 하나에 모읍니다([「AArch64」](#/read/cpp-lang-impl/be-arm64))
+- **정수가 아닌 인자**: 실수는 다른 레지스터로 가고, 구조체는 크기와 내용에 따라 갈립니다([「구조체와 메모리 배치」](#/read/cpp-lang-impl/feat-struct))
+- **부르기를 넘는 값을 둘 곳**: 불린 쪽이 지키는 레지스터에 둘지 스택에 둘지는 레지스터 할당이 정합니다([「레지스터 할당」](#/read/cpp-lang-impl/cg-regalloc))
+
+<Note>
+C로 쓴 함수와 양쪽으로 불러 봅니다. 낸 코드가 C 함수를 부르고, C가 낸 함수를 부릅니다. 인자가 없을 때, 여섯일 때, 일곱일 때, 아홉일 때를 넣습니다. 정렬이 틀리면 대개 조용히 지나가다가 정렬된 주소를 요구하는 명령을 쓰는 라이브러리 함수 안에서 죽습니다. 그래서 스택 인자의 수가 홀수인 부르기와 짝수인 부르기를 모두 넣습니다.
+</Note>
+
+## 정리
+
+- 레지스터는 부른 쪽이 지키는 것과 불린 쪽이 지키는 것으로 나뉜다. 어느 쪽인지는 운영체제의 약속이 정한다
+- 리눅스와 맥의 x86-64에서 정수 인자 여섯은 레지스터로, 나머지는 스택으로 간다. 결과는 rax로 온다
+- call 직전에 rsp는 16의 배수여야 한다. 스택에 민 인자는 부른 쪽이 치운다
+
+## 참고 문서
+
+- [System V ABI: AMD64 Architecture Processor Supplement(레지스터의 역할, 인자 넘기기, 정렬)](https://gitlab.com/x86-psABIs/x86-64-ABI)
+- [Microsoft Learn: x64 calling convention(윈도의 약속)](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)

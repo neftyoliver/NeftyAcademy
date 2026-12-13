@@ -1,0 +1,139 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '인증서에는 끝나는 날이 있다. 남은 날 재기, 멈추지 않고 바꾸기, 잃어버린 보드 폐기하기.';
+export const terms = ['checkend', 'crlfile'];
+
+인증서에는 끝나는 날이 있고, 그날이 지나면 [「TLS와 인증서 확인」](#/read/sbc-security/com-tls)에서 본 오류로 모두가 끊깁니다. 장치는 몇 해를 돌고 인증서는 그보다 짧게 만드는 것이 보통이므로, 바꾸는 일은 언젠가 한 번이 아니라 되풀이되는 일입니다. 이 쪽은 세 가지를 돌려 봅니다. 남은 날을 재는 것, 브로커를 멈추지 않고 인증서를 바꾸는 것, 끝나는 날이 오기 전에 무효로 하는 것입니다.
+
+## 남은 날을 재고 바꾸기
+
+브로커의 인증서를 20일짜리로 다시 만들어 띄워 둔 뒤에 돌렸습니다.
+
+```sh
+#!/bin/bash
+# The broker's certificate has 20 days left. Notice, renew, swap, reload.
+shown() {   # the end date of the certificate the broker presents right now
+    echo | openssl s_client -connect 127.0.0.1:8883 -CAfile ca.crt 2> /dev/null |
+        openssl x509 -noout -enddate
+}
+
+openssl x509 -in server.crt -noout -enddate
+if openssl x509 -in server.crt -noout -checkend $((30 * 86400)) > /dev/null; then
+    echo "more than 30 days left"
+else
+    echo "under 30 days left: renew"
+fi
+
+# Same key, new request, new certificate. Written beside the old one first.
+openssl req -new -key server.key -out server.csr -subj "/CN=server.test"
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+    -days 90 -extfile <(echo "subjectAltName=DNS:server.test,IP:127.0.0.1") \
+    -out server.crt.new 2> /dev/null
+openssl verify -CAfile ca.crt server.crt.new
+mv server.crt.new server.crt
+
+echo "swapped, not told:  $(shown)"
+kill -HUP "$(pidof mosquitto)"
+sleep 0.5
+echo "after the reload:   $(shown)"
+```
+
+```text
+notAfter=Dec 31 08:20:56 2026 GMT
+under 30 days left: renew
+server.crt.new: OK
+swapped, not told:  notAfter=Dec 31 08:20:56 2026 GMT
+after the reload:   notAfter=Mar 11 08:20:57 2027 GMT
+```
+
+- **`-checkend`**: 지금부터 그 초가 지났을 때 인증서가 끝나 있으면 0이 아닌 값을 돌려줍니다. 타이머로 날마다 돌려 두면 사람이 달력을 보지 않아도 됩니다([「타이머」](#/read/sbc-linux/sd-timers))
+- **옆에 쓰고, 확인하고, 바꾼다**: 새 인증서를 `.new`에 쓰고 `openssl verify`로 본 뒤에 `mv`로 바꿉니다. 반쯤 쓰인 파일이나 틀린 파일이 제자리에 놓이지 않습니다([「갑자기 꺼져도 안 깨지게」](#/read/sbc-linux/sto-power-loss))
+- **파일만 바꾸면 그대로다**: 브로커는 띄울 때 읽은 것을 들고 있습니다. SIGHUP을 받은 뒤에야 새 날짜가 나왔습니다. 매뉴얼도 `certfile`과 `keyfile`을 SIGHUP에 다시 읽는다고 적습니다
+- **틀린 파일을 주면**: 실험하다 빈 파일로 바꾸고 SIGHUP을 보낸 적이 있습니다. 브로커는 다시 읽지 못했다는 오류를 로그에 남기고 들고 있던 인증서로 계속 받았습니다. 그래도 다시 띄우는 날에는 서지 못하므로 확인하는 줄이 필요합니다
+- **키는 그대로 두었다**: 같은 키로 요청만 새로 만들었습니다. 키도 바꾸려면 새 키로 요청을 만듭니다
+
+## 보드의 인증서
+
+- **끝나기 전에 스스로 바꾼다**: 보드가 남은 날을 재고, 새 요청을 만들어 지금의 인증서로 맺은 연결로 보내고, 새 인증서를 받습니다. 지금 것이 살아 있는 동안에만 되는 일입니다
+- **끝나 버리면 사람이 간다**: 인증서가 끝난 보드는 자기가 누구인지 증명할 길이 없습니다. 오래 꺼 두었다 켠 보드가 이렇게 됩니다. 그런 보드를 어떻게 다시 받아들일지를 미리 정해 둡니다
+- **얼마나 길게**: 짧으면 새어 나간 키가 쓸모 있는 동안이 짧고, 갱신이 실패할 기회는 잦습니다. 갱신이 자동으로 되고 있을 때에만 짧게 잡습니다
+- **시계가 맞아야 한다**: 기한은 보드의 시계로 잽니다([「시간 맞추기: NTP와 RTC」](#/read/sbc-linux/net-time))
+
+## 폐기
+
+`greenhouse-02`를 잃어버렸다고 치고, 그 인증서를 끝나는 날 전에 무효로 합니다. 브로커의 설정에 `crlfile ca.crl`을 넣고 빈 목록으로 띄워 둔 뒤에 돌렸습니다.
+
+```text
+[ca]
+default_ca = greenhouse
+
+[greenhouse]
+certificate = ca.crt
+private_key = ca.key
+database = index.txt
+crlnumber = crlnumber
+default_md = sha256
+default_crl_days = 30
+```
+
+```sh
+#!/bin/bash
+# greenhouse-02 has gone missing. Put its certificate on the revocation
+# list, hand the list to the broker, and try both boards.
+MQ="-h 127.0.0.1 -p 8883 --cafile ca.crt"
+try() {
+    printf '%-15s' "$1:"
+    mosquitto_pub $MQ --cert $1.crt --key $1.key -t devices/$1/temp -m 20 2>&1 &&
+        echo "sent"
+}
+echo "before"; try greenhouse-01; try greenhouse-02
+
+openssl ca -config ca.cnf -revoke greenhouse-02.crt 2> /dev/null
+openssl ca -config ca.cnf -gencrl -out ca.crl 2> /dev/null
+openssl crl -in ca.crl -noout -text |
+    grep -E "Next Update|Serial Number" | sed 's/^ *//'
+
+kill -HUP "$(pidof mosquitto)"
+sleep 0.5
+echo "after"; try greenhouse-01; try greenhouse-02
+```
+
+```text
+before
+greenhouse-01: sent
+greenhouse-02: sent
+Next Update: Jan 10 08:20:58 2027 GMT
+Serial Number: 35BB8F8A796C9BB0BAC420C0F5E3A2BBBBF9E23A
+after
+greenhouse-01: sent
+greenhouse-02: Error: The connection was lost.
+```
+
+- **폐기 목록(CRL)**: 무효로 한 인증서의 일련번호를 적고 CA가 서명한 목록입니다. `index.txt`는 CA가 무엇을 폐기했는지 적어 두는 장부이고 목록은 거기서 만듭니다
+- **다시 읽힌 뒤부터 끊겼다**: `greenhouse-01`은 그대로 되고 `greenhouse-02`는 연결에서 거절되었습니다. 매뉴얼에는 `crlfile`을 SIGHUP에 다시 읽는다는 말이 없지만 이 판에서는 다시 읽었습니다
+- **목록에도 끝나는 날이 있다**: 출력의 Next Update가 그것입니다. 일부러 그날이 이미 지난 목록을 주어 보았더니 멀쩡한 `greenhouse-01`까지 거절되었습니다. 목록은 폐기할 것이 없어도 그날 전에 다시 만들어 넣어야 합니다
+- **`openssl ca`는 본보기다**: 문서는 이 명령이 예로 만든 것이고, 장부를 잠그지 않아 한 번에 한 사람만 써야 한다고 적습니다. 보드가 많아지면 CA 노릇을 하는 전용 도구로 옮깁니다
+
+## CA를 바꿀 때
+
+- **둘을 함께 믿는 동안을 둔다**: CA의 인증서 둘을 한 파일에 이어 붙여 `cafile`로 주었더니 어느 쪽이 서명한 보드든 받았습니다. 새 CA를 먼저 더하고, 보드들을 새 인증서로 옮기고, 옛 CA를 뺍니다
+- **보드 쪽도 같은 순서다**: 보드의 `ca.crt`에 새 CA를 먼저 더한 뒤에 서버의 인증서를 바꿉니다. 순서가 거꾸로면 보드가 서버를 거절합니다
+- **보드의 `ca.crt`를 바꾸는 것은 업데이트다**: 그래서 CA는 길게 잡고, 바꿀 길은 6장의 업데이트로 마련합니다([「업데이트가 없으면 생기는 일」](#/read/sbc-security/upd-why))
+
+<Note>
+스크립트는 x86-64 리눅스 가상 머신에서 OpenSSL 3.0.13과 mosquitto 2.0.18로, 앞 쪽과 같은 임시 디렉터리에서 돌렸습니다. `revoke.sh`를 돌리기 전에 `index.txt`를 빈 파일로, `crlnumber`를 01로 만들어 두었습니다. 지난 날짜의 목록은 `openssl ca -gencrl`에 `-crl_nextupdate`를 주어 만들었고, 두 CA를 함께 믿는 것은 둘째 CA와 그 CA가 서명한 인증서를 따로 만들어 확인했습니다. 이 둘과 빈 파일로 바꾼 경우는 스크립트로 싣지 않았습니다. 보드가 스스로 인증서를 바꾸는 절차는 돌려 본 것이 아니라 얼개를 적은 것입니다. SIGHUP을 받을 때 이미 맺어져 있던 연결이 어떻게 되는지는 보지 않았습니다.
+</Note>
+
+{/* 확인 필요: 폐기된 인증서로 이미 맺어져 있던 연결이 목록을 다시 읽은 뒤에도 살아 있는지, mosquitto 의 다른 판에서 crlfile 을 SIGHUP 에 다시 읽는지, 보드 쪽 갱신을 자동으로 하는 도구(EST 나 ACME 계열)를 쓰는 길 */}
+
+## 정리
+
+- `openssl x509 -checkend`로 남은 날을 재고, 새 인증서는 옆에 써서 확인한 뒤 바꾸고, 서버에 다시 읽으라고 알립니다
+- 폐기 목록으로 끝나는 날 전에 인증서를 끊습니다. 목록에도 끝나는 날이 있어서 제때 다시 만들지 않으면 모두가 끊깁니다
+- CA를 바꿀 때에는 옛것과 새것을 함께 믿는 동안을 두고, 더하는 것을 먼저 합니다
+
+## 참고 문서
+
+- [openssl-x509(1)](https://docs.openssl.org/3.0/man1/openssl-x509/): -checkend, -enddate
+- [openssl-ca(1)](https://docs.openssl.org/3.0/man1/openssl-ca/): -revoke, -gencrl, -crl_nextupdate, index.txt와 crlnumber, WARNINGS
+- [mosquitto.conf(5)](https://mosquitto.org/man/mosquitto-conf-5.html): certfile과 keyfile을 SIGHUP에 다시 읽는 것, crlfile, cafile

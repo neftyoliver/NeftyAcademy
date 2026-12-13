@@ -1,0 +1,140 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '가변 길이와 넘침: 칸보다 큰 값의 앞부분만 남기고 나머지를 넘침 칸의 사슬에 싣기, 지운 칸 다시 쓰기';
+export const terms = ['TOAST_TUPLE_THRESHOLD'];
+
+레코드가 페이지 한 칸보다 크면 어떻게 할까요. 긴 글이나 그림이 든 열이 그렇습니다. 칸을 키울 수는 없으므로, 앞부분만 원래 자리에 두고 나머지는 다른 칸들에 나눠 싣습니다. 그 칸들을 넘침 페이지라고 부르고, 저마다 다음 칸의 번호를 적어 사슬로 잇습니다.
+
+```cpp
+// 칸 하나보다 큰 값: 앞부분만 본문에 두고 나머지는 넘침 칸의 사슬에 싣는다.
+#include <algorithm>
+#include <cstdint>
+#include <print>
+#include <string>
+#include <vector>
+
+constexpr std::size_t kPayload = 60;             // 넘침 칸 하나가 싣는 바이트
+constexpr std::size_t kInline = 20;              // 본문 칸에 남기는 앞부분
+constexpr std::uint32_t kNone = 0;
+
+struct OverflowPage { std::uint32_t next = kNone; std::string data; };
+struct Stored {
+    std::string head;                            // 본문 칸에 남은 앞부분
+    std::uint32_t first = kNone;                 // 첫 넘침 칸
+    std::size_t total = 0;
+};
+
+struct Store {
+    std::vector<OverflowPage> pages{1};          // 0번은 "없음"으로 쓴다
+    std::vector<std::uint32_t> free_list;        // 지워서 남은 칸들
+
+    std::uint32_t take() {
+        if (!free_list.empty()) {
+            std::uint32_t id = free_list.back();
+            free_list.pop_back();
+            return id;
+        }
+        pages.emplace_back();
+        return std::uint32_t(pages.size() - 1);
+    }
+    Stored put(const std::string& value) {
+        Stored s{value.substr(0, kInline), kNone, value.size()};
+        std::uint32_t prev = kNone;
+        for (std::size_t pos = kInline; pos < value.size(); pos += kPayload) {
+            std::uint32_t id = take();           // 벡터가 자랄 수 있다
+            pages[id] = {kNone, value.substr(pos, kPayload)};
+            if (prev == kNone) s.first = id;     // 그래서 포인터가 아니라
+            else pages[prev].next = id;          // 번호로 앞 칸을 가리킨다
+            prev = id;
+        }
+        return s;
+    }
+    std::string get(const Stored& s, int& pages_read) {
+        std::string value = s.head;
+        for (std::uint32_t id = s.first; id != kNone; id = pages[id].next) {
+            value += pages[id].data;
+            ++pages_read;
+        }
+        return value;
+    }
+    void erase(const Stored& s) {
+        for (std::uint32_t id = s.first; id != kNone;) {
+            std::uint32_t next = pages[id].next;
+            free_list.push_back(id);
+            id = next;
+        }
+    }
+};
+
+int main() {
+    Store store;
+    std::string small(15, 'a'), big(150, 'b');
+
+    Stored s1 = store.put(small), s2 = store.put(big);
+    std::println("15바이트: 본문에 {}바이트, 넘침 칸 {}", s1.head.size(),
+                 s1.first == kNone ? "없음" : "있음");
+    std::print("150바이트: 본문에 {}바이트, 넘침 칸", s2.head.size());
+    for (std::uint32_t id = s2.first; id != kNone; id = store.pages[id].next)
+        std::print(" {}", id);
+    std::println("");
+
+    int read = 0;
+    bool same = store.get(s2, read) == big;
+    std::println("다시 읽음: 내용이 같은가 {}, 더 읽은 칸 {}",
+                 same ? "예" : "아니오", read);
+
+    store.erase(s2);
+    Stored s3 = store.put(std::string(100, 'c'));
+    std::print("지운 뒤 100바이트를 넣으면 넘침 칸");
+    for (std::uint32_t id = s3.first; id != kNone; id = store.pages[id].next)
+        std::print(" {}", id);
+    std::println(" (지운 칸을 다시 씀), 칸은 모두 {}개", store.pages.size() - 1);
+}
+```
+
+```text
+15바이트: 본문에 15바이트, 넘침 칸 없음
+150바이트: 본문에 20바이트, 넘침 칸 1 2 3
+다시 읽음: 내용이 같은가 예, 더 읽은 칸 3
+지운 뒤 100바이트를 넣으면 넘침 칸 3 2 (지운 칸을 다시 씀), 칸은 모두 3개
+```
+
+- **작은 값은 그대로 둔다**: 15바이트는 본문에 다 들어가고 넘침 칸을 쓰지 않습니다. 대부분의 값이 이 길로 갑니다
+- **큰 값은 앞부분만 남긴다**: 150바이트 가운데 20바이트가 본문에 남고, 나머지 130바이트가 60바이트짜리 칸 셋에 실렸습니다
+- **칸마다 다음 칸의 번호를 적는다**: 본문에는 첫 칸의 번호만 있습니다. 0은 사슬의 끝입니다
+- **읽는 값이 는다**: 값 하나를 읽으려고 칸 셋을 더 읽었습니다. 그 열을 쓰지 않는 질의는 넘침 칸을 건드리지 않습니다
+- **지운 칸은 목록으로 간다**: 지운 사슬의 칸들을 빈 칸 목록에 넣어 두었다가 다음에 다시 씁니다. 100바이트를 넣는 데 새 칸을 받지 않았고, 칸은 여전히 셋입니다
+- **포인터가 아니라 번호로 잇는다**: 코드에서 앞 칸을 포인터로 쥐고 있으면, 새 칸을 받느라 벡터가 자랄 때 그 포인터가 죽습니다. 번호는 죽지 않습니다. 디스크에는 애초에 번호밖에 없습니다
+
+## 실제 DBMS에서는
+
+- **SQLite의 넘침 페이지**: 셀의 내용이 문턱을 넘으면 넘는 부분이 넘침 페이지의 연결 목록으로 갑니다. 넘침 페이지는 4바이트의 다음 페이지 번호로 시작하고, 마지막 페이지에서는 그 값이 0입니다
+- **SQLite의 문턱**: 쓸 수 있는 페이지 크기 U로 셈합니다. 표의 잎 페이지에서는 내용이 U-35바이트까지면 모두 페이지 안에 둡니다
+- **PostgreSQL의 길**: 행이 페이지 여럿에 걸칠 수 없으므로, 큰 필드 값을 압축하거나 여러 개의 물리적인 행으로 쪼개 따로 둔 표에 저장합니다. TOAST라고 부릅니다. 쓰는 쪽에는 보이지 않습니다
+- **언제 움직이나**: 행이 `TOAST_TUPLE_THRESHOLD`보다 넓을 때만 움직이며, 그 값은 보통 2 kB입니다. 조각 하나는 약 2000바이트로, 넷이 한 페이지에 들어가도록 고른 크기입니다. 값 하나는 1 GB까지입니다
+- **열마다의 전략**: 넷이 있습니다. 압축도 밖으로 빼기도 하지 않는 것, 압축을 먼저 하고 그래도 크면 밖으로 빼는 것, 압축 없이 밖으로 빼는 것, 압축은 하되 밖으로 빼기는 마지막에만 하는 것입니다
+
+## 정할 것
+
+- **문턱**: 얼마부터 밖으로 뺄지를 정합니다. 한 페이지에 레코드가 적어도 몇 개는 들어가게 잡습니다. B+트리의 노드에서는 키가 길어 가지 수가 줄지 않게 하는 것이 기준입니다([「노드의 구조」](#/read/cpp-dbms/bt-node))
+- **앞부분을 얼마나 남기나**: 견주기와 정렬은 앞부분만으로 끝나는 일이 많습니다. 남긴 앞부분이 그 일을 넘침 칸 없이 하게 해 줍니다
+- **사슬인가 표인가**: 사슬은 값의 가운데를 읽으려면 앞의 칸을 다 지나야 합니다. 조각에 번호를 붙여 따로 저장하면 가운데로 바로 갑니다
+- **밖으로 빼기 전에 줄인다**: 압축해서 문턱 아래로 들어오면 넘침 칸이 필요 없습니다. 압축에 드는 일과 읽는 칸의 수를 맞바꿉니다
+- **지우기는 두 곳을 고친다**: 레코드를 지우는 일과 그 칸들을 빈 목록에 돌려주는 일이 함께 되어야 합니다. 사이에서 죽으면 주인 없는 칸이 남거나 한 칸에 주인이 둘이 됩니다([「미리 쓰기 로그」](#/read/cpp-dbms/rec-wal))
+- **칸의 수가 파일의 크기다**: 빈 목록이 있어도 파일은 줄지 않습니다. 끝의 빈 칸을 잘라 내는 일은 따로 합니다([「오래된 것 지우기」](#/read/sqlite/ts-retention))
+- **붙잡는 칸이 는다**: 긴 값을 읽는 동안 칸 여럿을 메모리에 붙잡습니다([「핀과 래치」](#/read/cpp-dbms/bp-pin))
+
+<Note>
+길이의 경계에서 시험합니다. 0바이트, 문턱보다 하나 작은 것, 문턱, 하나 큰 것, 넘침 칸의 크기의 배수와 그 앞뒤입니다. 그리고 넣고 지우기를 오래 되풀이한 뒤 칸의 수가 늘지 않는지를 봅니다. 마지막으로 검사기를 하나 짭니다. 모든 레코드의 사슬과 빈 목록을 따라가며 칸마다 주인을 세어, 주인이 없거나 둘인 칸을 찾습니다.
+</Note>
+
+## 정리
+
+- 칸보다 큰 값은 앞부분만 본문에 두고 나머지를 넘침 칸의 사슬에 싣는다. 작은 값은 손대지 않는다
+- 넘침은 읽는 칸의 수를 늘린다. 문턱, 남기는 앞부분, 압축으로 그 값을 조절한다
+- 지운 칸은 빈 목록에 넣어 다시 쓴다. 모든 칸의 주인이 정확히 하나인지를 검사기로 센다
+
+## 참고 문서
+
+- [SQLite: Database File Format(넘침 페이지와 문턱)](https://www.sqlite.org/fileformat2.html)
+- [PostgreSQL 문서: TOAST(큰 값을 쪼개 따로 두기, 문턱, 전략 넷)](https://www.postgresql.org/docs/current/storage-toast.html)

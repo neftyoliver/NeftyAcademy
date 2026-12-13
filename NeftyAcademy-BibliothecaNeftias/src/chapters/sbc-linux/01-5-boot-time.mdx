@@ -1,0 +1,128 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '부팅 시간을 고리마다 나눠 재는 법과, 부트로더·커널·서비스 쪽에서 줄일 수 있는 것들.';
+export const terms = ['initcall_debug', 'loglevel'];
+
+전원을 넣고 내 프로그램이 일을 시작할 때까지의 시간은 장치를 쓰는 사람이 맨 먼저 겪는 것입니다. 줄이려면 먼저 어느 고리가 시간을 쓰는지 나눠 재야 합니다. 재 보기 전의 짐작은 대개 틀립니다.
+
+## 고리마다 재기
+
+```sh
+systemd-analyze                   # 커널, initrd, 사용자 공간으로 나눈 시간
+systemd-analyze blame             # 유닛마다 걸린 시간, 긴 것부터
+systemd-analyze critical-chain    # 목표에 닿기까지 기다림이 이어진 줄
+systemd-analyze plot > boot.svg   # 유닛마다 언제 시작해 얼마나 걸렸는지 그림으로
+```
+
+첫 명령은 한 줄을 냅니다. 아래 예제는 systemd-analyze(1)에 실린 보기 줄을 읽어 고리마다의 몫을 셈합니다.
+
+```c
+// Reads the line that `systemd-analyze time` prints and shows the share of
+// each stage. The sample is the one in the systemd-analyze manual page.
+#include <stdio.h>
+#include <string.h>
+
+// "2.584s" -> 2.584, "1min 9.608s" -> 69.608, "296ms" -> 0.296
+static double seconds(const char *text)
+{
+    double total = 0, number = 0;
+    char unit[8];
+    int used = 0;
+    while (sscanf(text, " %lf%7[a-z]%n", &number, unit, &used) == 2) {
+        if (strcmp(unit, "min") == 0)
+            total += number * 60;
+        else if (strcmp(unit, "ms") == 0)
+            total += number / 1000;
+        else
+            total += number;
+        text += used;
+    }
+    return total;
+}
+
+int main(void)
+{
+    const char *line = "Startup finished in 2.584s (kernel) + 19.176s (initrd)"
+                       " + 47.847s (userspace) = 1min 9.608s";
+    char copy[256], amount[32], stage[32];
+    snprintf(copy, sizeof copy, "%s", strstr(line, " in ") + 4);
+    char *sum = strstr(copy, " = ");
+    double total = seconds(sum + 3);
+    *sum = '\0';
+    printf("total %.3f s\n", total);
+    for (char *part = strtok(copy, "+"); part; part = strtok(NULL, "+")) {
+        if (sscanf(part, " %31[^(](%31[^)])", amount, stage) != 2)
+            continue;
+        double took = seconds(amount);
+        printf("%-10s %7.3f s  %4.1f %%\n", stage, took, took / total * 100);
+    }
+    return 0;
+}
+```
+
+```text
+total 69.608 s
+kernel       2.584 s   3.7 %
+initrd      19.176 s  27.5 %
+userspace   47.847 s  68.7 %
+```
+
+- **보기의 기계는 커널이 문제가 아니다**: 커널은 전체의 4%도 쓰지 않았습니다. 이런 기계에서 커널 옵션을 만지는 것은 헛일입니다. 몫이 큰 고리부터 봅니다
+- **`blame`**: 유닛을 걸린 시간이 긴 것부터 늘어놓습니다. 같은 문서의 보기에서는 네트워크가 올라오기를 기다리는 유닛이 20초를 넘게 씁니다
+- **`critical-chain`**: 목표에 닿는 시각을 정한 유닛들을 줄로 보여 줍니다. `@` 뒤는 그 유닛이 뜬 시각이고 `+` 뒤는 뜨는 데 걸린 시간입니다
+- **유닛 이름을 주면**: `systemd-analyze critical-chain 내서비스.service`는 내 서비스가 무엇을 기다렸다가 언제 떴는지 보여 줍니다
+
+## 재는 값이 빼먹는 것
+
+- **부트로더의 시간**: 커널의 시계는 커널이 시작할 때 0입니다. 그 앞에서 ROM과 부트로더가 쓴 시간은 이 보드들에서 어느 숫자에도 들어 있지 않습니다. 전원부터 재려면 보드 밖에서 재야 합니다. 내 프로그램이 뜨자마자 GPIO 하나를 올리게 하고, 전원선과 그 핀을 함께 재는 것이 확실합니다
+- **끝의 뜻**: 문서는 이 시간이 모든 서비스를 띄운 때까지이지, 서비스들이 준비를 마친 때나 디스크가 조용해진 때까지가 아니라고 적습니다
+- **`blame`의 함정**: 오래 걸린 유닛이 느린 것이 아니라 다른 유닛을 기다린 것일 수 있습니다. `Type=simple`인 서비스는 띄우는 즉시 뜬 것으로 치므로 목록에 나오지 않습니다
+- **나란히 뜬다**: 유닛들은 동시에 뜹니다. `blame`의 숫자를 더해도 전체 시간이 되지 않습니다. 전체를 붙잡는 것은 `critical-chain`에 나온 줄뿐입니다
+
+## 커널 쪽
+
+- **글을 줄인다**: 커널이 시리얼 콘솔에 글을 찍는 데는 시간이 듭니다. 115200bps는 1초에 11,520바이트입니다. 이 쪽을 쓴 가상 머신의 커널 로그는 26,829바이트였는데, 이만큼을 그 속도로 내보내면 2.3초입니다. 명령줄의 `quiet`는 콘솔의 단계를 경고로 낮춰, 그보다 심각한 글만 내보내게 합니다
+- **`loglevel=`**: `quiet`보다 잘게 고릅니다. 0부터 7까지이고, 준 숫자보다 낮은 단계의 글만 콘솔에 나옵니다. 3이 오류, 4가 경고, 7이 디버그입니다
+- **콘솔에 안 나와도 남는다**: 콘솔에 찍지 않은 글도 커널의 버퍼에는 남습니다. 켜진 뒤 `dmesg`로 모두 볼 수 있습니다
+- **`initcall_debug`**: 커널이 드라이버를 하나씩 깨울 때마다 무엇을 불렀는지 적게 합니다. 커널 문서는 커널이 켜지다 어디서 멈추는지 찾는 데 쓴다고 적습니다. 글이 매우 많아지므로 잴 때만 넣습니다
+- **줄 앞의 숫자**: `dmesg`의 줄마다 붙은 초를 따라 내려가며 숫자가 크게 뛰는 곳을 찾습니다. 거기가 커널이 무언가를 기다린 곳입니다
+- **initramfs**: 첫 명령의 `initrd` 칸이 크면 initramfs 안에서 시간을 쓰는 것입니다. 루트를 찾는 데 오래 걸리는지 봅니다([「커널과 initramfs」](#/read/sbc-linux/boot-kernel))
+
+## 부트로더 쪽
+
+- **기다리는 초**: U-Boot는 `bootdelay`만큼, `extlinux.conf`의 메뉴는 `timeout`만큼 그냥 기다립니다. 다 만든 장치에서는 0으로 둡니다([「U-Boot를 쓰는 보드들」](#/read/sbc-linux/boot-uboot))
+- **부팅할 곳의 차례**: 부트로더는 차례의 앞자리에서 못 찾아야 다음 자리로 갑니다. 실제로 켜는 장치를 맨 앞에 둡니다. 라즈베리파이에서는 `BOOT_ORDER`의 오른쪽 끝자리입니다([「부트로더 EEPROM과 부팅 순서」](#/read/sbc-start/cfg-eeprom))
+- **0으로 못 줄인다**: 메모리를 깨우고 커널 파일을 읽는 시간은 남습니다. 커널 파일이 작을수록, 저장 장치가 빠를수록 짧습니다
+
+## 사용자 공간 쪽
+
+대개 가장 큰 몫이 여기 있고, 줄이기도 가장 쉽습니다.
+
+```sh
+sudo systemctl set-default multi-user.target   # 그래픽 화면을 띄우지 않는다
+sudo systemctl disable --now 이름.service      # 안 쓰는 서비스를 끈다
+```
+
+- **목표를 낮춘다**: 화면이 없는 장치에 데스크톱은 필요 없습니다. 목표를 `multi-user.target`으로 바꾸면 그래픽에 딸린 유닛들이 뜨지 않습니다
+- **안 쓰는 서비스**: `blame`의 위쪽에서 이 장치가 쓰지 않는 것을 골라 끕니다. 무엇인지 모르는 유닛은 끄기 전에 `systemctl status`로 누가 왜 부르는지 봅니다
+- **네트워크를 기다리지 않는다**: 네트워크가 올라올 때까지 기다리는 유닛이 흔히 가장 깁니다. 내 서비스가 켜지는 순간 네트워크가 꼭 있어야 하는 것이 아니라면, 서비스가 네트워크를 기다리게 하지 말고 프로그램이 연결을 다시 시도하게 짭니다
+- **내 서비스의 자리**: 서비스가 무엇 뒤에 뜨는지는 유닛 파일이 정합니다. 필요한 것만 기다리게 적으면 다른 유닛들이 아직 뜨는 동안 먼저 일을 시작합니다([「내 프로그램을 서비스로 만들기」](#/read/sbc-linux/sd-service))
+
+<Note>
+보드에서 잰 값은 이 쪽에 없습니다. 예제가 읽는 줄은 systemd-analyze(1)에 실린 보기이고, 예제는 맥과 리눅스에서 같은 출력을 냈습니다. 이 쪽을 쓴 가상 머신은 PID 1이 systemd가 아니어서 `systemd-analyze`를 돌리지 못했습니다. 커널 로그의 크기 26,829바이트는 그 가상 머신에서 켠 지 15분쯤 뒤에 `dmesg | wc -c`로 잰 것이고, 2.3초는 거기서 셈한 값이지 잰 값이 아닙니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이에서 systemd-analyze 와 blame 의 실제 값, quiet 를 넣고 뺐을 때의 차이, multi-user.target 으로 바꿨을 때 줄어드는 시간, 부트로더가 쓰는 시간 */}
+
+## 정리
+
+- `systemd-analyze`가 커널, initrd, 사용자 공간으로 나눠 주고, `critical-chain`이 전체를 붙잡은 유닛들을 보여 줍니다. 부트로더의 시간은 보드 밖에서 잽니다
+- 커널 쪽에서는 콘솔에 찍는 글을 줄이고, 부트로더 쪽에서는 기다리는 초를 없애고 켜는 장치를 맨 앞에 둡니다
+- 가장 큰 몫은 대개 서비스들입니다. 목표를 낮추고, 안 쓰는 서비스를 끄고, 네트워크를 기다리지 않게 합니다
+
+## 참고 문서
+
+- [systemd-analyze(1)](https://www.man7.org/linux/man-pages/man1/systemd-analyze.1.html): time, blame, critical-chain, plot과 보기 출력
+- [bootup(7)](https://www.man7.org/linux/man-pages/man7/bootup.7.html): default.target, multi-user.target, graphical.target
+- [The kernel's command-line parameters](https://docs.kernel.org/admin-guide/kernel-parameters.html): loglevel, initcall_debug
+- [Raspberry Pi configuration](https://www.raspberrypi.com/documentation/computers/configuration.html): Configure the kernel command line의 quiet

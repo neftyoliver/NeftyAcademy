@@ -1,0 +1,141 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '새 판을 한꺼번에 내보내지 않는다. 보드를 몫으로 나눠 단계마다 넓히고 멈출 기준을 둔다.';
+export const terms = [];
+
+A/B와 서명이 있어도 막지 못하는 것이 하나 남습니다. 서명도 옳고 켜지기도 하는데 틀린 업데이트입니다. 센서 값을 잘못 읽거나, 하루 뒤에 메모리가 차거나, 특정 공유기 뒤에서만 서버에 닿지 못하는 판입니다. 이런 것은 책상 위에서 다 잡히지 않습니다. 그래서 새 판은 모든 보드에 한 번에 내보내지 않고, 조금 내보내고 지켜본 뒤에 넓힙니다.
+
+## 몫 나누기
+
+어느 보드가 먼저 받을지를 서버가 목록으로 들고 있을 수도 있지만, 보드가 스스로 정하게 할 수도 있습니다. 보드마다 제 이름과 판의 이름을 해시해서 0부터 99까지의 칸 하나에 들어가고, 서버는 지금 몇 퍼센트까지인지만 알립니다.
+
+```c
+// Staged rollout. Every board hashes its own ID together with the release
+// name into a bucket from 0 to 99, and takes the update once the percentage
+// the server announces is above its bucket.
+#include <stdint.h>
+#include <stdio.h>
+
+enum { FLEET = 1000 };
+
+static uint32_t fnv1a(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+// salt 0 gives a board one bucket for the whole release. Any other salt
+// gives it a fresh bucket, which is the mistake shown at the end.
+static int bucket(int board, const char *release, int salt)
+{
+    char key[64];
+    snprintf(key, sizeof key, "%s/%d/greenhouse-%04d", release, salt, board);
+    return (int)(fnv1a(key) % 100);
+}
+
+static void stages(const char *release)
+{
+    static const int percent[] = { 1, 10, 50, 100 };
+    printf("release %s\n", release);
+    for (int p = 0; p < 4; p++) {
+        int in = 0;
+        for (int board = 1; board <= FLEET; board++)
+            in += bucket(board, release, 0) < percent[p];
+        printf("  at %3d %%: %4d of %d boards\n", percent[p], in, FLEET);
+    }
+    printf("  first in:");
+    for (int board = 1, shown = 0; board <= FLEET && shown < 5; board++)
+        if (bucket(board, release, 0) == 0) {
+            printf(" %04d", board);
+            shown++;
+        }
+    printf("\n");
+}
+
+int main(void)
+{
+    stages("2.4.0");
+    stages("2.5.0");
+
+    // A board that was in at 1 % must still be in at 10 %, or it is told to
+    // go back. Drawing a fresh bucket at every stage does exactly that.
+    const char *r = "2.4.0";
+    int stable = 0, redrawn = 0;
+    for (int board = 1; board <= FLEET; board++) {
+        stable += bucket(board, r, 0) < 1 && bucket(board, r, 0) >= 10;
+        redrawn += bucket(board, r, 1) < 1 && bucket(board, r, 10) >= 10;
+    }
+    printf("in at 1 %% but out at 10 %%: one bucket %d, fresh buckets %d\n",
+           stable, redrawn);
+}
+```
+
+```text
+release 2.4.0
+  at   1 %:    9 of 1000 boards
+  at  10 %:  102 of 1000 boards
+  at  50 %:  492 of 1000 boards
+  at 100 %: 1000 of 1000 boards
+  first in: 0007 0263 0278 0498 0616
+release 2.5.0
+  at   1 %:    8 of 1000 boards
+  at  10 %:   99 of 1000 boards
+  at  50 %:  495 of 1000 boards
+  at 100 %: 1000 of 1000 boards
+  first in: 0028 0055 0136 0161 0381
+in at 1 % but out at 10 %: one bucket 0, fresh buckets 4
+```
+
+- **퍼센트만큼 받았다**: 천 대 가운데 1%에서 아홉 대, 10%에서 백두 대였습니다. 해시가 고르게 흩어 주므로 대략 그 비율이 됩니다
+- **넓혀도 빠지는 보드가 없다**: 보드의 칸은 그 판 내내 같습니다. 1%에 들었던 보드는 10%에도 들어 있습니다
+- **단계마다 새로 뽑으면 안 된다**: 마지막 줄이 그 실수입니다. 단계마다 칸을 새로 뽑았더니 1%에서 받은 보드 넷이 10%에서는 대상이 아니게 되었습니다. 서버가 대상이 아닌 보드를 옛 판으로 돌리게 짜여 있다면 그 넷은 올라갔다 내려옵니다
+- **판마다 먼저 받는 보드가 다르다**: 판의 이름을 함께 해시했기 때문입니다. 늘 같은 보드가 먼저 맞지 않습니다
+- **서버는 숫자 하나만 낸다**: 보드의 목록을 서버가 들고 있지 않아도 됩니다. 그 숫자도 서명 아래에 둡니다. 남이 100으로 고칠 수 있으면 단계가 뜻이 없습니다([「업데이트에 서명하기」](#/read/sbc-security/upd-signing))
+
+## 해시보다 먼저 받는 보드
+
+- **책상 위의 보드**: 가장 먼저 받는 것은 손이 닿는 보드입니다. 밖에 있는 것과 같은 기종, 같은 설정으로 둡니다
+- **고른 보드 몇 대**: 그다음은 밖에 있지만 가기 쉬운 곳의 보드, 문제가 생겨도 덜 아픈 곳의 보드입니다. 이 목록은 사람이 정합니다
+- **그 뒤가 해시다**: 나머지에 1%, 10%, 50%, 100%를 겁니다
+- **기종이 여럿이면 기종마다 든다**: 1%가 모두 같은 기종에서 뽑히면 다른 기종은 100% 단계에서 처음 시험되는 것입니다
+
+## 단계 사이에 볼 것
+
+- **보드가 판을 알려 온다**: 보드마다 지금 도는 판을 서버에 알리게 합니다. 이것이 없으면 내보낸 것이 깔렸는지조차 모릅니다
+- **되돌아온 보드**: 새 판을 받았는데 옛 판을 알려 오는 보드는 [「A/B 파티션과 되돌리기」](#/read/sbc-security/upd-ab)의 되돌리기가 일한 것입니다. 한 대라도 있으면 까닭을 본 뒤에 넓힙니다
+- **조용해진 보드**: 가장 나쁜 신호는 오류가 아니라 침묵입니다. 받은 뒤로 소식이 없는 보드는 켜지지 않았거나 서버에 닿지 못하는 것입니다. 받기 전에도 조용했던 보드와 가려내려면 평소의 소식이 있어야 합니다([「유언」](#/read/mosquitto/mq-will))
+- **하는 일이 그대로인가**: 켜져 있고 판도 맞지만 센서 값이 오지 않는 보드가 있습니다. 평소 오던 것이 오는지를 함께 봅니다([「상태 지켜보기」](#/read/sbc-linux/rel-monitor))
+- **기다리는 시간**: 하루 뒤에 드러나는 문제는 한 시간 지켜봐서는 보이지 않습니다. 단계 사이를 얼마나 둘지를 판이 바꾸는 것의 크기에 맞춥니다
+
+## 멈출 기준
+
+- **내보내기 전에 적어 둔다**: 되돌아온 보드가 몇 대면, 조용해진 보드가 몇 대면 멈출지를 미리 정합니다. 내보낸 뒤에 정하면 조금 더 지켜보자는 쪽으로 기웁니다
+- **멈추는 것은 숫자를 그대로 두는 것이다**: 퍼센트를 올리지 않으면 더 퍼지지 않습니다. 이미 받은 보드를 어떻게 할지는 따로 정합니다
+- **고친 판은 새 번호로**: 문제를 고쳤으면 새 번호로 내고 다시 1%부터 합니다. 급한 보안 수정이라도 단계를 건너뛰지 않고 단계 사이의 시간을 줄입니다
+
+## 한꺼번에 받지 않게
+
+- **때를 흩뜨린다**: 모든 보드가 같은 시각에 서버를 찾으면 서버가 버티지 못하고, 같은 건물의 보드들이 한꺼번에 받으면 그 망이 막힙니다. 타이머의 `RandomizedDelaySec`이 그 일을 합니다([「타이머」](#/read/sbc-linux/sd-timers))
+- **다시 켜는 때도 흩뜨린다**: 한 곳의 보드가 동시에 다시 켜지면 그 사이에 그곳을 보는 눈이 없습니다
+- **바쁜 때를 피한다**: 다시 켜도 되는 시각을 보드가 하는 일에 맞춰 정합니다
+
+<Note>
+프로그램은 리눅스(gcc 14, clang 18)와 macOS(clang)에서 같은 출력을 냈습니다. 보드 천 대는 이름만 지어낸 것이고, 해시는 FNV-1a에 100으로 나눈 나머지를 썼습니다. 암호에 쓰는 해시가 아니어서 고르게 나누는 데에만 씁니다. 실제 서버와 보드로 내보내 본 것은 아닙니다. 단계의 퍼센트와 볼 것들의 목록은 어느 문서의 것이 아니라 제가 정리한 것이고, Mender의 문서에는 서버가 보드의 판을 알고 내보낼 때를 잡는다는 것까지만 적혀 있었습니다.
+</Note>
+
+{/* 확인 필요: hawkBit 과 Mender 서버가 단계별 내보내기를 어떻게 설정하게 하는지, 그 서버들이 보드를 고르는 방식(목록인지 비율인지), 실제 함대에서 단계 사이를 얼마나 두는지에 대한 근거 */}
+
+## 정리
+
+- 서명도 옳고 켜지기도 하는 틀린 판은 조금 내보내서 지켜보는 것으로만 잡습니다
+- 보드의 칸은 판 내내 같아야 하고, 책상 위의 보드와 사람이 고른 보드가 해시보다 먼저 받습니다
+- 단계 사이에는 판 보고, 되돌아온 보드, 조용해진 보드를 봅니다. 멈출 기준은 내보내기 전에 적어 둡니다
+
+## 참고 문서
+
+- [Mender: Introduction](https://docs.mender.io/overview/introduction): 서버가 보드의 판을 알고 배포를 잡는다는 것, 켜진 뒤의 commit과 되돌리기
+- [systemd.timer(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html): RandomizedDelaySec=

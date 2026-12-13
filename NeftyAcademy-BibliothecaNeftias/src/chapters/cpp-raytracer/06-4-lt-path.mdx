@@ -1,0 +1,196 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '경로 추적: 닿은 면에서 방향을 뽑아 잇는 반복문, 곱해 가는 몫, 저절로 생기는 그림자, 깊이와 밝기';
+export const terms = [];
+
+지금까지의 토막을 하나로 잇습니다. 눈에서 쏜 광선이 면에 닿으면 방향을 하나 뽑아 다시 쏩니다. 전등에 닿을 때까지 지나온 면들의 되돌리는 몫을 곱해 두었다가 전등의 빛에 곱합니다. 이것을 픽셀마다 여러 번 되풀이해 평균하면 그림이 됩니다. 반복문 하나가 렌더링 방정식을 푸는 전부입니다.
+
+```cpp
+// 경로 추적: 눈에서 쏜 광선이 면에 닿으면 방향을 하나 뽑아 다시 쏜다. 전등에
+// 닿을 때까지 지나온 면들의 되돌리는 몫을 곱해 두었다가, 전등의 빛에 곱한다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <string>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+
+struct Sphere { Vec3 center; double radius, albedo, light; };
+const Sphere kScene[] = {
+    {{0, -1000, 0}, 1000, 0.6, 0},               // 바닥
+    {{-1.2, 1, 0}, 1, 0.7, 0},                   // 공
+    {{1.4, 0.6, 1}, 0.6, 0.3, 0},                // 어두운 작은 공
+    {{6, 10, 4}, 6, 0, 4},                       // 전등. 화면 밖 오른쪽 위
+};
+const double kSky = 0.01;
+
+// 가장 가까운 공과 그 거리. 없으면 nullptr
+const Sphere* closest(Vec3 origin, Vec3 direction, double& t_hit) {
+    const Sphere* found = nullptr;
+    t_hit = 1e30;
+    for (const Sphere& s : kScene) {
+        Vec3 oc = origin - s.center;
+        double b = dot(oc, direction);
+        double disc = b * b - dot(oc, oc) + s.radius * s.radius;
+        if (disc < 0) continue;
+        double t = -b - std::sqrt(disc);
+        if (t > 1e-6 && t < t_hit) t_hit = t, found = &s;
+    }
+    return found;
+}
+
+// 법선 n의 둘레로, 코사인에 비례하게 뽑은 방향
+Vec3 scatter(Vec3 n, Rng& rng) {
+    Vec3 helper = std::abs(n.x) < 0.6 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    Vec3 t = normalize(cross(helper, n)), s = cross(n, t);
+    double u = rng.uniform();
+    double phi = 2 * kPi * rng.uniform(), r = std::sqrt(u);
+    return t * (r * std::cos(phi)) + s * (r * std::sin(phi)) + n * std::sqrt(1 - u);
+}
+
+double radiance(Vec3 origin, Vec3 direction, int max_depth, Rng& rng) {
+    double total = 0, weight = 1;                // weight: 지나온 면들의 몫의 곱
+    for (int depth = 0; depth < max_depth; ++depth) {
+        double t;
+        const Sphere* s = closest(origin, direction, t);
+        if (!s) return total + weight * kSky;    // 하늘로 빠져나갔다
+        total += weight * s->light;              // 전등이면 그 빛을 더한다
+        if (s->albedo == 0) return total;
+        weight *= s->albedo;                     // (몫/pi) * cos / (cos/pi)
+        origin = origin + direction * t;
+        direction = scatter((origin - s->center) * (1 / s->radius), rng);
+    }
+    return total;
+}
+
+double render(int max_depth, int samples, bool draw) {
+    const int width = 60, height = 20;
+    Rng rng(1);
+    double sum = 0;
+    for (int j = 0; j < height; ++j) {
+        std::string row;
+        for (int i = 0; i < width; ++i) {
+            double pixel = 0;
+            for (int k = 0; k < samples; ++k) {
+                double sx = (i + rng.uniform()) / width;
+                double sy = (j + rng.uniform()) / height;
+                Vec3 d{(2 * sx - 1) * 1.2, (1 - 2 * sy) * 0.8 - 0.35, -2};
+                pixel += radiance({0, 1.6, 7}, normalize(d), max_depth, rng);
+            }
+            pixel /= samples;
+            sum += pixel;
+            double shade = std::sqrt(pixel / (1 + pixel));   // 눌러 넣고 굽힌다
+            row += ".,:-=+*#%@"[std::min(9, int(shade * 10))];
+        }
+        if (draw) std::println("{}", row);
+    }
+    return sum / (width * height);
+}
+
+int main() {
+    render(8, 256, true);
+    for (int depth : {1, 2, 3, 5, 8})
+        std::println("광선을 {}번까지 이으면 평균 밝기 {:.3f}", depth,
+                     render(depth, 32, false));
+}
+```
+
+```text
+............................................................
+............................................................
+............................................................
+............................................................
+.................-==+**+=-..................................
+...............:-=++*******-................................
+..............:-===+++******-...............................
+,,,..:,,,:::,::--===++******=::::-::::-:====-:-:-:-::::---::
+--:-----:----=--=====+++*++*+========---==+=++=-============
+-=-----=-======---==++=+++++===+=+++=:::--==+=+++++=++=+++++
+====-======----::========++++*+++++++-:---=-===**+++**+*+***
+========-=---::::,::-====++++++++++=+=:------=**********+++*
+==+=+===+====+++++++++++++++**+++++==------==++*************
+=+++=+=+++++++++=+++++++++++++*++***+++*++******************
++++=+++++++++++++++++*++++++*+*+*++*++***+*********+********
++++++++++++++++++++++*++++*++*******+*+*+*********+*********
+++=+++++++++++++++++++++**+*++**++*++**+****+***************
++++++++*++++++++++++++++++**++*+**+*+*******+***************
++++++++++*+++++*+++++++**+*+*********+**+**++****+**********
+++++++++++++*+++++++*++**+*++*****+****++**+*++**++*****+***
+광선을 1번까지 이으면 평균 밝기 0.003
+광선을 2번까지 이으면 평균 밝기 0.282
+광선을 3번까지 이으면 평균 밝기 0.300
+광선을 5번까지 이으면 평균 밝기 0.298
+광선을 8번까지 이으면 평균 밝기 0.301
+```
+
+- **장면**: 바닥 노릇을 하는 아주 큰 공, 그 위의 공 둘, 화면 밖 오른쪽 위의 큰 전등입니다. 하늘은 거의 검습니다
+- **경로 하나**: `radiance`의 반복문이 경로입니다. 가장 가까운 공을 찾습니다. 전등이면 지금까지 곱해진 몫을 그 빛에 곱해 더합니다. 아니면 몫에 그 면의 되돌리는 몫을 곱하고, 법선 둘레로 방향을 뽑아 다시 쏩니다
+- **몫만 곱하는 까닭**: 방향을 코사인에 비례하게 뽑으면 반사의 세기, cos, 밀도가 서로 지워지고 되돌리는 몫만 남습니다([「난반사」](#/read/cpp-raytracer/mat-diffuse))
+- **저절로 생기는 그림자**: 공의 오른쪽 위가 밝고 왼쪽 바닥이 어둡습니다. 그림자를 그리는 코드는 없습니다. 전등에 닿는 경로가 드문 자리가 어두울 뿐입니다. 전등이 넓어서 그림자의 가장자리도 저절로 흐립니다
+- **깊이**: 광선을 한 번만 쏘면 눈에 바로 보이는 것뿐이어서 평균이 0.003입니다. 두 번까지 이으면 전등에서 바로 온 빛이 들어와 0.282가 됩니다. 그 뒤로는 면끼리 주고받은 빛이 더해져 0.30 언저리입니다
+- **얼룩**: 픽셀마다 256번을 쏘았는데도 바닥의 글자가 고르지 않습니다. 뽑은 방향이 전등을 맞히는 일이 드물어서, 맞힌 횟수가 픽셀마다 들쭉날쭉하기 때문입니다
+
+## 실제 렌더러에서는
+
+- **처음 나온 곳**: 물리 기반 렌더링 책에 따르면 경로 추적은 1986년 카지야가 빛의 수송 방정식을 처음 적은 바로 그 논문에서 소개했습니다. 그래픽스에서 쓰인 첫 범용의, 치우치지 않은 몬테카를로 방법이라고 적습니다
+- **경로를 만드는 차례**: 그 책에서도 경로는 카메라에서 시작해 되튐을 하나씩 이어 붙여 만듭니다. 길이가 하나 더 긴 경로가 앞의 꼭짓점들을 그대로 다시 씁니다. 항들 사이에 상관이 생기지만 치우치지는 않고, 아낀 광선이 그 값을 한다고 적습니다
+- **방향으로 뽑는 까닭**: 다음 꼭짓점을 면 위에서 고르게 뽑으면 대부분이 벽에 가려 쓸모가 없습니다. 반사 분포에서 방향을 뽑고 광선을 쏘아 다음 꼭짓점을 찾으면, 가려졌는지는 광선이 알아서 처리합니다
+- **단순한 판**: 그 책의 단순한 경로 추적기도 예제와 같은 꼴입니다. 광선을 쏘고, 깊이의 한도에서 끝내고, 방향을 뽑고, 곱해 온 몫을 고칩니다
+- **전등을 겨누면**: 그 판은 여기에 전등 쪽으로 직접 쏘는 일을 더합니다. 표본 64개에서 아무 방향으로만 걷는 판보다 평균 제곱 오차가 101배 줄었고, 시간은 7.8배 걸려, 효율이 12.8배였다고 적습니다
+- **두 번 세지 않기**: 전등을 직접 겨누는 판에서는 되튀다가 우연히 전등에 닿았을 때 그 빛을 더하지 않습니다. 눈에서 바로 보이는 전등과 거울에 비친 전등만 더합니다
+- **입문서의 한도**: 광선 추적 입문서의 마지막 장면은 깊이의 한도 50, 픽셀마다 표본 500개입니다
+
+## 정할 것
+
+- **끊는 법**: 예제는 정한 깊이에서 끊습니다. 평균을 지키는 방법으로 바꿉니다([「러시안 룰렛」](#/read/cpp-raytracer/lt-roulette))
+- **전등 겨누기**: 얼룩을 줄이는 가장 큰 한 걸음입니다([「광원을 직접 겨누기」](#/read/cpp-raytracer/smp-light))
+- **재질**: 예제의 면은 모두 난반사입니다. 재질마다 방향을 뽑는 함수와 곱할 몫을 돌려주게 합니다([「거울과 유리」](#/read/cpp-raytracer/mat-specular))
+- **색**: 예제의 밝기는 수 하나입니다. 빨강, 초록, 파랑 셋으로 늘립니다
+- **도형이 많을 때**: 광선마다 모든 도형을 보는 `closest`가 먼저 느려집니다([「BVH 짓기」](#/read/cpp-raytracer/acc-bvh))
+- **코어 여럿**: 픽셀마다의 셈은 서로 기대지 않습니다([「타일과 스레드」](#/read/cpp-raytracer/perf-threads))
+
+<Note>
+전등을 없애고 하늘을 고르게 밝히면, 되돌리는 몫이 1인 면은 하늘과 같은 밝기여야 합니다([「에너지 보존 확인」](#/read/cpp-raytracer/ptt-furnace)). 깊이의 한도를 1로 두면 눈에 바로 보이는 전등과 하늘만 남아야 합니다. 한도를 늘릴 때 평균 밝기는 잡음의 범위 안에서 늘기만 해야 합니다. 그림은 글자로 찍어 기대 출력으로 둡니다. 씨앗과 표본 수가 같으면 늘 같은 글자가 나옵니다.
+</Note>
+
+## 정리
+
+- 경로 추적은 닿은 면에서 방향을 뽑아 다시 쏘는 반복문이다. 지나온 면의 몫을 곱해 두었다가 전등의 빛에 곱한다
+- 그림자, 흐린 가장자리, 면끼리 주고받는 빛이 따로 코드 없이 나온다
+- 전등을 맞히는 경로가 드물면 얼룩이 심하다. 깊이를 일찍 끊으면 어둡다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Path Tracing(처음 나온 곳, 경로를 만드는 차례, 방향으로 뽑는 까닭)](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/Path_Tracing.html)
+- [Physically Based Rendering 4판: A Simple Path Tracer(단순한 판, 전등을 겨눈 효과)](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/A_Simple_Path_Tracer.html)
+- [Ray Tracing in One Weekend(깊이의 한도, 마지막 장면의 설정)](https://raytracing.github.io/books/RayTracingInOneWeekend.html)

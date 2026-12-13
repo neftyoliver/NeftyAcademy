@@ -1,0 +1,203 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '파면 방식: 모든 경로를 한 걸음씩 함께 옮기기, 같은 일끼리 세우는 줄, 걸음마다 줄어드는 경로';
+export const terms = [];
+
+지금까지의 경로 추적은 경로 하나를 끝까지 따라갔습니다. 걸음마다 할 일이 경로마다 다릅니다. 어떤 것은 하늘로 빠져나가고, 어떤 것은 거울에, 어떤 것은 거친 면에 닿습니다. GPU는 수많은 스레드가 같은 코드를 나란히 돌릴 때 빠릅니다. 그래서 모든 경로를 한 걸음씩 함께 옮기고, 같은 일을 할 것끼리 줄을 세워 한 번에 처리합니다.
+
+```cpp
+// 파면 방식: 경로 하나를 끝까지 따라가는 대신, 모든 경로를 한 걸음씩 함께 옮긴다.
+// 같은 일을 할 것끼리 줄을 세워 한 번에 처리한다. 결과는 같고 일의 차례만 다르다.
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <vector>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+
+struct Sphere { Vec3 center; double radius; bool mirror; double albedo; };
+const Sphere kScene[] = {{{0, -1000, 0}, 1000, false, 0.6},
+                         {{-1.1, 1, 0}, 1, true, 0.9},
+                         {{1.1, 1, 0}, 1, false, 0.7}};
+const double kSky = 1.0;
+const int kWidth = 48, kHeight = 24, kDepth = 6;
+
+// 경로 하나의 상태. 광선, 지금까지의 몫, 모인 빛, 자기만의 난수
+struct Path {
+    Vec3 origin, direction;
+    double weight = 1, light = 0;
+    Rng rng{0};
+    const Sphere* hit = nullptr;
+};
+Path start(int pixel) {
+    Path p;
+    p.rng = Rng(std::uint64_t(pixel));
+    double x = ((pixel % kWidth + p.rng.uniform()) / kWidth - 0.5) * 1.6;
+    double y = (0.5 - (pixel / kWidth + p.rng.uniform()) / kHeight) * 0.8 + 0.1;
+    p.origin = {0, 1.2, 6}, p.direction = normalize({x, y, -1.5});
+    return p;
+}
+// 세 가지 일. 경로 하나를 한 걸음 옮기는 토막들이다
+void intersect(Path& p) {
+    double best = 1e30;
+    p.hit = nullptr;
+    for (const Sphere& s : kScene) {
+        Vec3 oc = p.origin - s.center;
+        double b = dot(oc, p.direction);
+        double disc = b * b - dot(oc, oc) + s.radius * s.radius;
+        if (disc < 0) continue;
+        double t = -b - std::sqrt(disc);
+        if (t > 1e-6 && t < best) best = t, p.hit = &s;
+    }
+    if (p.hit) p.origin = p.origin + p.direction * best;
+}
+void shade_mirror(Path& p) {
+    Vec3 n = (p.origin - p.hit->center) * (1 / p.hit->radius);
+    p.weight *= p.hit->albedo;
+    p.direction = p.direction - n * (2 * dot(p.direction, n));
+}
+void shade_diffuse(Path& p) {
+    Vec3 n = (p.origin - p.hit->center) * (1 / p.hit->radius);
+    Vec3 helper = std::abs(n.x) < 0.6 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    Vec3 t = normalize(cross(helper, n)), s = cross(n, t);
+    double u = p.rng.uniform();
+    double phi = 2 * kPi * p.rng.uniform(), r = std::sqrt(u);
+    p.weight *= p.hit->albedo;
+    p.direction = t * (r * std::cos(phi)) + s * (r * std::sin(phi)) +
+                  n * std::sqrt(1 - u);
+}
+
+int main() {
+    const int count = kWidth * kHeight;
+    // 한 경로씩 끝까지
+    std::vector<double> one_by_one;
+    for (int pixel = 0; pixel < count; ++pixel) {
+        Path p = start(pixel);
+        for (int depth = 0; depth < kDepth; ++depth) {
+            intersect(p);
+            if (!p.hit) {
+                p.light += p.weight * kSky;
+                break;
+            }
+            if (p.hit->mirror) shade_mirror(p);
+            else shade_diffuse(p);
+        }
+        one_by_one.push_back(p.light);
+    }
+
+    // 모두 함께 한 걸음씩. 줄에는 경로의 번호만 담는다
+    std::vector<Path> paths;
+    std::vector<int> current, next, escaped, mirror, diffuse;
+    for (int pixel = 0; pixel < count; ++pixel) {
+        paths.push_back(start(pixel));
+        current.push_back(pixel);
+    }
+    auto at = [&](int i) -> Path& { return paths[std::size_t(i)]; };
+    std::println("걸음   광선   빠져나감   거울   난반사");
+    for (int depth = 0; depth < kDepth && !current.empty(); ++depth) {
+        escaped.clear(), mirror.clear(), diffuse.clear(), next.clear();
+        for (int i : current) {                  // 교차: 결과에 따라 줄을 가른다
+            intersect(at(i));
+            const Sphere* hit = at(i).hit;
+            (!hit ? escaped : hit->mirror ? mirror : diffuse).push_back(i);
+        }
+        for (int i : escaped) at(i).light += at(i).weight * kSky;
+        for (int i : mirror) shade_mirror(at(i)), next.push_back(i);
+        for (int i : diffuse) shade_diffuse(at(i)), next.push_back(i);
+        std::println("  {}    {:>4}     {:>4}     {:>4}    {:>4}", depth,
+                     current.size(), escaped.size(), mirror.size(), diffuse.size());
+        current.swap(next);
+    }
+
+    int same = 0;
+    double sum = 0;
+    for (int pixel = 0; pixel < count; ++pixel) {
+        same += paths[std::size_t(pixel)].light == one_by_one[std::size_t(pixel)];
+        sum += one_by_one[std::size_t(pixel)];
+    }
+    std::println("두 방식의 값이 같은 픽셀 {} / {}, 평균 밝기 {:.3f}", same, count,
+                 sum / count);
+}
+```
+
+```text
+걸음   광선   빠져나감   거울   난반사
+  0    1152      620      183     349
+  1     532      326       18     188
+  2     206      140       26      40
+  3      66       18        9      39
+  4      48       22        7      19
+  5      26        4        6      16
+두 방식의 값이 같은 픽셀 1152 / 1152, 평균 밝기 0.810
+```
+
+- **토막 셋**: 경로를 한 걸음 옮기는 일을 `intersect`, `shade_mirror`, `shade_diffuse`로 나눴습니다. 경로의 상태는 `Path`에 다 들어 있습니다
+- **한 경로씩**: `main`의 앞쪽은 지금까지 해 온 방식입니다. 경로 하나를 잡고, 걸음마다 닿은 것에 따라 갈래를 타며 끝까지 갑니다
+- **모두 함께**: 뒤쪽은 모든 경로의 교차를 먼저 풉니다. 결과에 따라 경로의 번호를 빠져나간 줄, 거울의 줄, 난반사의 줄에 나눠 담습니다. 그다음에 줄마다 한 가지 일만 합니다
+- **줄에는 번호만**: 경로의 상태는 배열 하나에 그대로 두고 줄에는 번호만 담습니다
+- **줄어드는 파면**: 걸음마다 살아 있는 광선이 1152, 532, 206, 66으로 줍니다. 빠져나간 경로가 걸음마다 빠지기 때문입니다. 줄에 담긴 수를 더하면 그 걸음의 광선 수이고, 거울과 난반사의 합이 다음 걸음의 광선 수입니다
+- **같은 값**: 픽셀 1152개 모두에서 두 방식의 값이 끝자리까지 같습니다. 경로마다 자기 난수를 갖고 있고, 경로 하나가 겪는 셈의 차례가 같기 때문입니다. 바뀐 것은 경로들 사이의 차례뿐입니다
+
+## 실제 렌더러에서는
+
+- **GPU의 성질**: 물리 기반 렌더링 책은 CPU가 스레드 하나의 일을 빨리 끝내도록 만들어졌고, GPU는 수만 개의 스레드로 전체의 처리량을 높이도록 만들어졌다고 설명합니다. 경로 추적에는 서로 기대지 않는 셈이 수백만 개 있어서 GPU에 잘 맞습니다
+- **갈래의 값**: GPU의 스레드는 32개씩 묶여 함께 돕니다. 묶음 안에서 갈래가 갈리면 양쪽을 다 돌면서 일부 스레드를 쉬게 합니다. 가장 나쁠 때는 32배의 헛일이 됩니다
+- **큰 커널 하나**: 광선 하나의 모든 일을 큰 커널 하나에 담는 방식도 있습니다. 재질과 텍스처가 제각각이면 갈래가 심하게 갈립니다. 실시간 광선 추적기에서는 이쪽이 가장 흔하다고 적습니다
+- **파면 방식**: 일을 여러 커널로 쪼개고, 커널마다 수많은 표본을 한꺼번에 돌립니다. 커널이 다음 커널이 할 일을 줄에 넣습니다. 교차의 결과는 빠져나간 광선, 빛을 내는 면, 재질의 종류마다의 줄로 갈립니다
+- **값**: 걸음 사이에 자료가 칩 안에 머물지 못하고 메모리를 오가야 합니다. 그 책은 이 방식이 메모리가 자료를 나르는 빠르기에 묶일 위험이 있다고 적습니다
+- **한 번에 올리는 양**: 그 책의 렌더러는 픽셀 표본을 100만 개쯤씩 한꺼번에 올립니다. 살아 있는 표본 하나에 1,000바이트쯤 든다고 어림합니다
+- **줄 둘을 번갈아**: 광선의 줄은 둘을 두고, 한 걸음마다 읽는 줄과 쓰는 줄을 바꿉니다. 예제의 `current`와 `next`가 그것입니다
+- **CPU에서도 같은 코드**: 그 책의 구현은 같은 코드를 CPU의 여러 코어에서도 돌립니다. 걸음의 반복문은 CPU가 돌리고 커널을 GPU에 띄웁니다
+
+## 정할 것
+
+- **어느 방식**: 재질이 몇 안 되면 큰 커널 하나가 간단합니다. 재질이 많고 제각각일수록 줄을 세우는 쪽이 이롭습니다
+- **줄의 종류**: 재질의 종류마다 줄을 둘지, 싼 것과 비싼 것 둘로만 나눌지 정합니다
+- **빈자리 메우기**: 끝난 경로의 자리가 비면 걸음이 깊어질수록 일하는 스레드가 줍니다. 빈자리에 새 표본을 바로 넣을 수 있습니다
+- **상태의 배치**: 경로의 상태를 성분별 배열로 놓으면 커널이 쓰는 성분만 읽습니다([「광선 묶음과 SIMD」](#/read/cpp-raytracer/perf-simd))
+- **그림자 광선**: 전등을 겨누는 광선은 따로 줄을 세워 가림만 묻는 교차로 한꺼번에 풉니다([「광원을 직접 겨누기」](#/read/cpp-raytracer/smp-light))
+- **깊이의 한도와 룰렛**: 걸음마다 끊을지를 정하는 난수도 경로의 상태에 든 난수에서 뽑습니다([「러시안 룰렛」](#/read/cpp-raytracer/lt-roulette))
+
+<Note>
+한 경로씩 따라가는 판을 기준으로 두고, 함께 옮기는 판의 값이 픽셀마다 끝자리까지 같은지 견줍니다. 다르면 경로가 난수를 나눠 쓰고 있거나 어느 줄에서 경로를 빠뜨린 것입니다. 걸음마다 줄에 담긴 수를 더해 그 걸음의 광선 수와 같은지 봅니다. 예제의 첫 걸음에서 620과 183과 349를 더하면 1152입니다.
+</Note>
+
+## 정리
+
+- 경로 하나를 끝까지 따라가는 대신 모든 경로를 한 걸음씩 함께 옮긴다
+- 교차의 결과에 따라 경로를 줄에 나눠 담고, 줄마다 한 가지 일만 한다. 갈래가 사라진다
+- 경로마다 자기 상태와 난수를 가지면 결과는 한 경로씩 따라간 것과 같다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: Mapping Path Tracing to the GPU(GPU의 성질, 갈래의 값, 두 방식)](https://pbr-book.org/4ed/Wavefront_Rendering_on_GPUs/Mapping_Path_Tracing_to_the_GPU.html)
+- [Physically Based Rendering 4판: Path Tracer Implementation(줄, 한 번에 올리는 양, CPU에서도 같은 코드)](https://pbr-book.org/4ed/Wavefront_Rendering_on_GPUs/Path_Tracer_Implementation.html)

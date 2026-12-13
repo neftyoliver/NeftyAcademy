@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '에너지 보존 확인: 흰 방 안의 흰 물체, 일부러 넣은 버그 셋, 한 시험이 잡는 것과 못 잡는 것';
+export const terms = [];
+
+렌더러가 그린 그림이 맞는지는 눈으로 알기 어렵습니다. 조금 어둡거나 조금 밝은 그림도 그럴듯해 보입니다. 답을 아는 장면에 렌더러를 넣어 봅니다. 어디나 같은 밝기인 흰 방 안에 받은 빛을 모두 되돌리는 물체를 두면, 그 물체는 보이지 않아야 합니다. 보이면 어딘가에서 빛이 생기거나 사라진 것입니다.
+
+```cpp
+// 에너지 보존 확인: 답을 아는 장면에 렌더러를 넣어 본다. 어디나 같은 밝기인 흰
+// 방 안의 흰 물체는 보이지 않아야 한다. 보이면 빛이 생기거나 사라진 것이다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+
+struct Rng {
+    std::uint64_t state = 0, inc;
+    explicit Rng(std::uint64_t seed, std::uint64_t stream = 54)
+        : inc(stream * 2 + 1) {
+        next();
+        state += seed;
+        next();
+    }
+    std::uint32_t next() {
+        std::uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        std::uint32_t shifted = std::uint32_t(((old >> 18) ^ old) >> 27);
+        std::uint32_t rotate = std::uint32_t(old >> 59);
+        return (shifted >> rotate) | (shifted << ((32 - rotate) & 31));
+    }
+    double uniform() { return next() * (1.0 / 4294967296.0); }
+};
+const double kPi = std::acos(-1.0);
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    Vec3 operator+(Vec3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(Vec3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+};
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Vec3 normalize(Vec3 a) { return a * (1 / std::sqrt(dot(a, a))); }
+
+enum Bug { kNone, kCutShort, kCosineTwice, kForgotCosine };
+struct Sphere { Vec3 center; double radius; };
+const Sphere kFloor{{0, -1000, 0}, 1000}, kBall{{0, 1, 0}, 1};
+
+// 되돌리는 몫이 1인 난반사 면들 사이를 되튀는 경로 하나.
+// gradient가 참이면 하늘이 머리 위로 갈수록 밝다(0.2 + 1.6 * 높이)
+double radiance(Vec3 o, Vec3 d, bool ball, bool gradient, Bug bug, Rng& rng) {
+    double weight = 1;
+    for (int depth = 0; depth < (bug == kCutShort ? 3 : 200); ++depth) {
+        const Sphere* hit = nullptr;
+        double best = 1e30;
+        for (const Sphere* s : {&kFloor, &kBall}) {
+            if (s == &kBall && !ball) continue;
+            Vec3 oc = o - s->center;
+            double b = dot(oc, d);
+            double disc = b * b - dot(oc, oc) + s->radius * s->radius;
+            if (disc < 0) continue;
+            double t = -b - std::sqrt(disc);
+            if (t > 1e-6 && t < best) best = t, hit = s;
+        }
+        if (!hit) return weight * (gradient ? 0.2 + 1.6 * std::max(0.0, d.y) : 1.0);
+        o = o + d * best;
+        Vec3 n = (o - hit->center) * (1 / hit->radius);
+        Vec3 helper = std::abs(n.x) < 0.6 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+        Vec3 t = normalize(cross(helper, n)), s = cross(n, t);
+        double u = rng.uniform();
+        double phi = 2 * kPi * rng.uniform();
+        // 옳은 판은 코사인에 비례하게 뽑아서 몫 1만 곱하면 된다
+        double z = bug == kForgotCosine ? u : std::sqrt(1 - u);  // 고르게 뽑고는
+        double r = std::sqrt(1 - z * z);                         // 2 * cos을 잊음
+        if (bug == kCosineTwice) weight *= z;    // 이미 지워진 cos을 또 곱함
+        d = t * (r * std::cos(phi)) + s * (r * std::sin(phi)) + n * z;
+    }
+    return 0;                                    // 끊긴 경로의 빛은 사라진다
+}
+
+int main() {
+    const char* names[4] = {"옳은 판             ", "되튐을 3번에서 끊음 ",
+                            "cos을 두 번 곱함    ", "cos 몫을 잊음       "};
+    std::println("                      흰 방의 공과 바닥 (답 1)    "
+                 "밝은 하늘 아래 바닥");
+    std::println("                      가장 작은  평균    가장 큰   "
+                 "평균 (답 1.267)");
+    for (Bug bug : {kNone, kCutShort, kCosineTwice, kForgotCosine}) {
+        Rng rng(47);
+        double lowest = 1e30, highest = 0, sum = 0;
+        const int width = 24, height = 12, samples = 64;
+        for (int j = 0; j < height; ++j)
+            for (int i = 0; i < width; ++i) {
+                double pixel = 0;
+                for (int k = 0; k < samples; ++k) {
+                    double x = ((i + rng.uniform()) / width - 0.5) * 1.2;
+                    double y = (0.5 - (j + rng.uniform()) / height) * 0.6 - 0.1;
+                    Vec3 d = normalize({x, y, -1});
+                    pixel += radiance({0, 1.5, 6}, d, true, false, bug, rng);
+                }
+                pixel /= samples;
+                lowest = std::min(lowest, pixel);
+                highest = std::max(highest, pixel);
+                sum += pixel / (width * height);
+            }
+        double floor_only = 0;
+        for (int k = 0; k < 40000; ++k)
+            floor_only += radiance({0, 1, 0}, {0, -1, 0}, false, true, bug, rng);
+        std::println("  {}  {:>7.3f}  {:>7.3f}  {:>7.3f}    {:.3f}", names[bug],
+                     lowest, sum, highest, floor_only / 40000);
+    }
+}
+```
+
+```text
+                      흰 방의 공과 바닥 (답 1)    밝은 하늘 아래 바닥
+                      가장 작은  평균    가장 큰   평균 (답 1.267)
+  옳은 판                 1.000    1.000    1.000    1.268
+  되튐을 3번에서 끊음     0.391    0.963    1.000    1.267
+  cos을 두 번 곱함        0.327    0.764    1.000    0.934
+  cos 몫을 잊음           1.000    1.000    1.000    0.999
+```
+
+- **흰 방**: 하늘은 어느 쪽이나 밝기 1이고, 공과 바닥은 받은 빛을 모두 되돌립니다. 옳은 판에서는 모든 픽셀이 1.000입니다. 공도 바닥도 하늘과 가려낼 수 없습니다
+- **왜 1인가**: 되돌리는 몫이 1이면 경로가 들고 가는 몫이 늘 1입니다. 어떤 길로 되튀든 결국 하늘로 나가 1을 읽습니다
+- **되튐을 끊으면**: 3번에서 끊은 판은 가장 어두운 픽셀이 0.391입니다. 공과 바닥이 맞닿은 틈입니다. 거기서는 여러 번 되튀어야 하늘로 나가는데, 끊긴 경로의 빛이 사라집니다
+- **cos을 두 번 곱하면**: 코사인에 비례하게 뽑았다면 cos은 이미 밀도와 지워졌습니다. 그것을 또 곱한 판은 평균이 0.764로 어둡습니다
+- **못 잡는 버그**: 방향을 고르게 뽑아 놓고 그에 맞는 무게를 빠뜨린 판은 흰 방에서 1.000입니다. 몫이 1이기만 하면 방향을 어떻게 뽑든 1이 나오기 때문입니다. 흰 방은 빛의 양만 재고, 방향을 맞게 뽑는지는 재지 못합니다
+- **둘째 시험**: 머리 위로 갈수록 밝은 하늘 아래에 바닥만 둡니다. 답은 1.267입니다. 흰 방을 지나친 그 버그가 여기서는 0.999로 드러납니다. 거꾸로 되튐을 끊는 버그는 이 시험에서 드러나지 않습니다. 한 번만 되튀면 끝나는 장면이기 때문입니다
+
+## 실제 렌더러에서는
+
+- **답이 있는 방**: 물리 기반 렌더링 책은 고르게 빛을 내는 난반사 공의 안쪽을 식으로 풀리는 드문 경우로 들고, 렌더러가 맞는지 확인하는 데 쓸모가 있다고 적습니다([「렌더링 방정식」](#/read/cpp-raytracer/lt-equation))
+- **재질이 지켜야 할 것**: 그 책은 반사 분포에 cos을 곱해 반구에서 적분한 값이 1을 넘지 않아야 한다고 적습니다. 재질 하나를 흰 방에 넣는 것이 이 조건을 재는 일입니다
+- **재질이 잃는 빛**: 거친 면의 미세면 모델은 한 번 되튄 빛만 세어서 받은 빛을 다 돌려주지 못합니다. 흰 방에 넣으면 그만큼 어둡게 보입니다([「미세면 모델」](#/read/cpp-raytracer/mat-microfacet))
+- **뽑기의 확인**: 그 책의 단순한 경로 추적기는 반사 분포를 따라 뽑을 수도, 고르게 뽑을 수도 있습니다. 표본을 충분히 쓰면 둘이 같은 값에 다가가야 하고, 그래서 뽑는 코드를 확인하는 데 쓸모가 있다고 적습니다. 예제의 둘째 시험과 같은 생각입니다
+- **렌더러의 시험**: 그 렌더러의 저장소는 여러 운영체제에서 빌드와 시험을 자동으로 돌립니다
+
+## 정할 것
+
+- **시험 장면의 목록**: 흰 방, 한쪽이 밝은 하늘, 전등이 있는 닫힌 방을 둡니다. 재질마다, 전등의 꼴마다 하나씩 넣어 봅니다
+- **얼마까지를 같다고 볼지**: 옳은 판의 값도 잡음만큼은 흔들립니다. 흰 방처럼 정확히 1이 나오는 시험과, 오차의 범위 안에서 견줘야 하는 시험을 가릅니다([「기준 그림과 견주기」](#/read/cpp-raytracer/ptt-reference))
+- **끊는 법을 켠 채로**: 깊이의 한도와 룰렛을 실제로 쓰는 설정 그대로 시험합니다. 룰렛은 평균을 지켜야 합니다([「러시안 룰렛」](#/read/cpp-raytracer/lt-roulette))
+- **자동으로 돌리기**: 고칠 때마다 돌아가게 합니다([「지속적 통합」](#/read/cpp-advanced/tool-ci))
+
+<Note>
+시험이 쓸모 있는지는 일부러 버그를 넣어 봐야 압니다. 예제가 한 일이 그것입니다. 버그를 넣었는데도 통과하는 시험은 그 버그를 지키지 못합니다. 시험마다 어떤 버그를 잡고 어떤 버그를 놓치는지 적어 둡니다. 물체가 맞닿은 틈, 오목한 곳, 거울과 유리가 겹친 곳을 흰 방에 넣으면 경로가 길어져 끊는 법의 탈이 잘 드러납니다.
+</Note>
+
+## 정리
+
+- 고르게 밝은 흰 방 안에서, 받은 빛을 모두 되돌리는 물체는 보이지 않아야 한다
+- 이 시험은 빛이 사라지거나 생기는 버그를 잡는다. 방향을 잘못 뽑는 버그는 잡지 못한다
+- 답을 아는 장면을 여럿 두고, 일부러 버그를 넣어 시험이 잡는지 확인한다
+
+## 참고 문서
+
+- [Physically Based Rendering 4판: The Light Transport Equation(답이 있는 방)](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/The_Light_Transport_Equation.html)
+- [Physically Based Rendering 4판: Surface Reflection(재질이 지켜야 할 것)](https://pbr-book.org/4ed/Radiometry,_Spectra,_and_Color/Surface_Reflection.html)
+- [Physically Based Rendering 4판: Roughness Using Microfacet Theory(재질이 잃는 빛)](https://pbr-book.org/4ed/Reflection_Models/Roughness_Using_Microfacet_Theory.html)
+- [Physically Based Rendering 4판: A Simple Path Tracer(뽑기의 확인)](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/A_Simple_Path_Tracer.html)
+- [pbrt-v4 저장소(자동으로 도는 빌드와 시험)](https://github.com/mmp/pbrt-v4)

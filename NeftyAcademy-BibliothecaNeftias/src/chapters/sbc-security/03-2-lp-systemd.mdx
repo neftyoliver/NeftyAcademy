@@ -1,0 +1,157 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '파일 시스템과 커널로 가는 길을 유닛의 옵션으로 닫고, 닿는 범위와 노출 점수로 확인한다.';
+export const terms = ['RestrictAddressFamilies', 'RestrictNamespaces', 'LockPersonality'];
+
+전용 사용자로 돌려도 그 프로세스는 여전히 보드의 파일 시스템 전체를 보고, `/tmp`를 다른 프로그램과 함께 쓰고, 커널의 온갖 기능을 부를 수 있습니다. systemd는 유닛에 적는 옵션으로 그 프로세스가 보는 세상 자체를 줄여 줍니다. 옵션 하나하나가 무엇을 하는지는 [「서비스 가두기: 권한 줄이는 옵션들」](#/read/sbc-linux/sd-sandbox)에서 하나씩 돌려 보았습니다. 여기서는 밖으로 문을 연 서비스에 붙일 묶음을 정하고, 그것이 정말 닫았는지를 확인하는 법을 봅니다.
+
+## 묶음
+
+```ini
+[Unit]
+Description=Sensor daemon
+
+[Service]
+User=sensor
+ExecStart=/usr/local/bin/sensor-daemon
+StateDirectory=sensor
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
+```
+
+| 옵션 | 닫는 것 |
+| --- | --- |
+| `NoNewPrivileges=` | setuid 프로그램을 띄워 권한을 얻는 길 |
+| `ProtectSystem=strict` | 파일 시스템 전체에 쓰기. `StateDirectory=`만 남긴다 |
+| `ProtectHome=` | `/home`과 `/root`를 보는 것 |
+| `PrivateTmp=` | 다른 프로그램과 `/tmp`를 함께 쓰는 것 |
+| `PrivateDevices=` | `/dev`의 장치들. `null`, `random` 같은 것만 남긴다 |
+| `ProtectKernelTunables=` 등 셋 | `/proc/sys`에 쓰기, 모듈 싣기, cgroup 고치기 |
+| `RestrictAddressFamilies=` | 적은 종류 말고 다른 소켓 만들기 |
+| `RestrictNamespaces=`, `LockPersonality=` | 이름 공간 만들기와 실행 방식 바꾸기 |
+| `CapabilityBoundingSet=` | 비워 두면 capability를 하나도 갖지 못한다 |
+
+- **장치를 쓰는 서비스는 한 줄이 다르다**: `PrivateDevices=`는 I2C나 GPIO의 장치 파일도 가립니다. 그런 서비스는 이것을 빼고 `DeviceAllow=`로 쓸 장치만 적습니다
+- **`RestrictAddressFamilies=`**: 인터넷으로 말하는 서비스는 `AF_INET`, `AF_INET6`에 저널과 말하는 데 쓰는 `AF_UNIX`면 됩니다. 블루투스나 CAN을 쓰는 서비스는 그것을 더합니다
+
+## 닿는 범위를 다시 잰다
+
+앞 쪽의 프로그램을 이 옵션들 아래에서 돌리면 되는 것이 하나만 남아야 합니다. 이 쪽을 쓴 기계에서는 `User=`가 든 유닛을 돌릴 수 없어서, 옵션들이 하는 일을 손으로 한 번 흉내 내어 돌렸습니다.
+
+```sh
+#!/bin/bash
+# What the unit options do, done by hand for one run: a private view of the
+# file system with / read-only, /home hidden and the state directory left
+# writable; then no capabilities, no way to gain any, and the service user.
+unshare --mount sh -c '
+    mount --make-rprivate /
+    mount --bind /var/lib/sensor /var/lib/sensor
+    mount -o remount,bind,ro /
+    mount -t tmpfs -o mode=000 tmpfs /home
+    exec setpriv --reuid=sensor --regid=sensor --init-groups \
+        --bounding-set=-all --no-new-privs /usr/local/bin/reach'
+```
+
+```text
+read /etc/shadow               Permission denied
+read another service's key     Permission denied
+look into /home                Permission denied
+replace programs in /usr       Read-only file system
+change files in /etc           Read-only file system
+write its own state            yes
+open a raw socket              Operation not permitted
+rename the machine             Operation not permitted
+become root                    Operation not permitted
+```
+
+- **남은 것은 제 상태에 쓰는 것 하나다**: `/home`이 닫혔고, `/usr`와 `/etc`는 권한 이전에 읽기 전용이라서 막혔습니다
+- **옵션이 하는 일이 이것이다**: 유닛의 옵션은 프로세스에게 따로 꾸민 파일 시스템을 보여 주고, capability를 덜어 내고, 새로 얻지 못하게 표시해 둡니다. 위의 스크립트가 손으로 한 그 세 가지입니다
+
+옵션만 주고 `User=`를 빼면 어떻게 되는지도 보았습니다. 이것은 systemd의 유닛으로 그대로 돌린 것입니다.
+
+```text
+read /etc/shadow               yes
+read another service's key     yes
+look into /home                Permission denied
+replace programs in /usr       Read-only file system
+change files in /etc           Read-only file system
+write its own state            Permission denied
+open a raw socket              Operation not permitted
+rename the machine             Operation not permitted
+become root                    yes
+```
+
+- **root는 가둬도 root의 파일을 읽는다**: 쓰기는 막혔지만 암호 파일과 다른 서비스의 키가 읽혔습니다. 그 파일들의 임자가 root이기 때문입니다. 옵션은 `User=`를 대신하지 못하고, 둘을 함께 씁니다
+- **제 상태에는 쓰지 못했다**: capability를 다 뺀 root는 남의 디렉터리에 쓸 힘이 없습니다. 상태 디렉터리의 임자는 `sensor`입니다
+
+## 점수로 본다
+
+```sh
+#!/bin/bash
+# How exposed systemd considers three versions of the same unit.
+for unit in plain useronly sensor; do
+    systemd-analyze security --offline=yes --no-pager $unit.service | tail -n 1
+done
+```
+
+```text
+→ Overall exposure level for plain.service: 9.4 UNSAFE :-{
+→ Overall exposure level for useronly.service: 9.0 UNSAFE :-{
+→ Overall exposure level for sensor.service: 3.8 OK :-)
+```
+
+- **9.4에서 3.8로**: 아무 옵션이 없는 유닛, `User=`만 준 유닛, 위의 묶음을 준 유닛입니다. 숫자가 작을수록 덜 열려 있습니다
+- **옵션마다의 표를 본다**: `tail`을 떼면 옵션 하나하나에 대해 켜져 있는지와 왜 필요한지를 표로 보여 줍니다. 무엇을 더 닫을 수 있는지를 거기서 찾습니다
+- **0이 목표는 아니다**: 네트워크 서비스는 네트워크를 닫을 수 없고, 장치를 쓰는 서비스는 장치를 닫을 수 없습니다. 점수는 빠뜨린 것을 찾는 데에 쓰고, 판단은 닿는 범위로 합니다
+- **돌고 있는 유닛도 본다**: 파일 대신 유닛 이름을 주면(`systemd-analyze security sensor.service`) 지금 실제로 걸린 값으로 셈합니다
+
+## 네트워크도 좁힌다
+
+밖으로 말하는 서비스라도 말할 상대는 정해져 있는 경우가 많습니다.
+
+```ini
+[Service]
+IPAddressDeny=any
+IPAddressAllow=192.168.0.10
+```
+
+- **상대를 적는다**: 이 서비스의 프로세스는 적힌 주소와만 주고받습니다. 뚫린 서비스가 같은 망의 다른 기기를 훑는 것을 막습니다([「실제로 뚫린 장치들」](#/read/sbc-security/thr-cases))
+- **방화벽과 다른 점**: 방화벽은 보드 전체에 걸리고 이것은 서비스 하나에 걸립니다
+
+## 막혔을 때
+
+- **한꺼번에 넣지 않는다**: 묶음을 통째로 넣고 서비스가 뜨지 않으면 어느 줄 때문인지 알 수 없습니다. 돌아가는 서비스에 두세 줄씩 더하고 그때마다 할 일을 하는지 봅니다
+- **저널이 까닭을 말해 준다**: 옵션 때문에 뜨지 못하면 `journalctl -u`에 Permission denied나 Read-only file system이 찍힙니다. 서비스가 쓰려던 경로가 거기에 나옵니다
+- **구멍을 내려면 좁게**: 쓸 곳이 더 필요하면 `ProtectSystem=`을 푸는 것이 아니라 `ReadWritePaths=`로 그 경로만 엽니다
+
+<Note>
+점수는 x86-64 리눅스 가상 머신의 systemd 255에서 `--offline=yes`로 유닛 파일만 놓고 셈한 값입니다. 판이 다르면 점수도 조금 다릅니다. 손으로 흉내 낸 스크립트는 `ProtectSystem=strict`, `ProtectHome=`, `CapabilityBoundingSet=`, `NoNewPrivileges=`가 하는 일만 옮긴 것이고 나머지 옵션은 들어 있지 않습니다. root로 돌린 둘째 결과는 루트로 띄운 사용자 관리자에서 묶음의 옵션을 준 유닛으로 얻었습니다. `User=`와 옵션을 함께 준 유닛, 그리고 `IPAddressDeny=`는 돌려 보지 못했습니다. 뒤의 것은 systemd.resource-control(5)에 있는 설정입니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이 OS 에서 sensor.service 를 그대로 띄우고 reach 를 돌린 결과와 systemd-analyze security 의 점수, IPAddressDeny= 가 그 커널에서 듣는지 */}
+
+## 정리
+
+- 유닛의 옵션은 프로세스가 보는 파일 시스템과 커널로 가는 길을 줄입니다. `User=`와 함께 써야 하고, 하나가 다른 하나를 대신하지 못합니다
+- 닫혔는지는 같은 방식으로 돌린 프로그램으로 재고, 빠뜨린 것은 `systemd-analyze security`의 표에서 찾습니다
+- 옵션은 조금씩 더하고, 막히면 저널을 보고 필요한 경로만 엽니다
+
+## 참고 문서
+
+- [systemd.exec(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html): 샌드박스 옵션들, ReadWritePaths=, PrivateDevices=가 남기는 것
+- [systemd-analyze(1)](https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html): security, --offline=
+- [systemd.resource-control(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html): IPAddressAllow=, IPAddressDeny=, DeviceAllow=

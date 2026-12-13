@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '가비지 컬렉션: 뿌리에서 닿는 값 표시하기, 나머지 쓸어 내기, 거두는 때, 뿌리를 빠뜨린 버그';
+export const terms = ['GOGC'];
+
+힙에 만든 값을 누가 돌려줄지를 프로그래머에게 맡기지 않는다면 런타임이 해야 합니다. 프로그램이 어떤 값을 앞으로 쓸지는 알 수 없습니다. 알 수 있는 것은 닿을 수 있는지입니다. 지역 변수 같은 뿌리에서 시작해 가리키는 것을 따라가서 닿는 값은 남기고, 닿지 않는 값은 거둡니다. 예제는 칸 번호로 서로를 가리키는 작은 힙에서 그것을 합니다.
+
+```cpp
+// 가비지 컬렉션: 프로그램이 더는 닿을 수 없는 값을 런타임이 찾아 거둔다.
+// 뿌리(지역 변수 등)에서 시작해 닿는 것을 표시하고, 표시되지 않은 것을 쓸어 낸다.
+#include <print>
+#include <stdexcept>
+#include <vector>
+
+using Ref = int;                                 // 힙의 칸 번호. -1은 없음
+struct Object {
+    bool used = false, marked = false;
+    std::vector<Ref> fields;                     // 이 값이 가리키는 다른 값들
+};
+
+class Heap {
+    std::vector<Object> objects_;
+    std::vector<Ref> free_;
+    std::vector<Ref*> roots_;                    // 지금 살아 있는 지역 변수들
+    std::size_t live_ = 0, threshold_ = 8;
+
+    void mark(Ref start) {
+        std::vector<Ref> work{start};            // 재귀 대신 할 일 목록을 쓴다
+        while (!work.empty()) {
+            Ref r = work.back();
+            work.pop_back();
+            if (r < 0 || objects_[std::size_t(r)].marked) continue;
+            objects_[std::size_t(r)].marked = true;
+            for (Ref f : objects_[std::size_t(r)].fields) work.push_back(f);
+        }
+    }
+
+public:
+    int collections = 0;
+    std::size_t live() const { return live_; }
+    Object& at(Ref r) {
+        Object& o = objects_.at(std::size_t(r));
+        if (!o.used) throw std::logic_error("거둔 값을 씀");
+        return o;
+    }
+    void push_root(Ref* r) { roots_.push_back(r); }
+    void pop_root() { roots_.pop_back(); }
+
+    std::size_t collect() {
+        ++collections;
+        for (Ref* root : roots_) mark(*root);    // 1: 뿌리에서 닿는 것을 표시
+        std::size_t freed = 0;
+        for (std::size_t i = 0; i < objects_.size(); ++i) {      // 2: 쓸어 낸다
+            Object& o = objects_[i];
+            if (o.used && !o.marked) {
+                o = Object{};
+                free_.push_back(Ref(i));
+                ++freed;
+            }
+            o.marked = false;
+        }
+        live_ -= freed;
+        threshold_ = live_ * 2 + 8;              // 살아남은 것의 두 배가 되면 다시
+        return freed;
+    }
+    Ref allocate(std::size_t fields) {
+        if (live_ >= threshold_) collect();      // 할당할 때에만 거둔다
+        if (free_.empty()) {
+            free_.push_back(Ref(objects_.size()));
+            objects_.emplace_back();
+        }
+        Ref r = free_.back();
+        free_.pop_back();
+        objects_[std::size_t(r)] = {true, false, std::vector<Ref>(fields, -1)};
+        ++live_;
+        return r;
+    }
+};
+
+int main() {
+    Heap heap;
+    Ref list = -1;                               // 지역 변수: 뿌리로 알린다
+    heap.push_root(&list);
+    for (int i = 0; i < 5; ++i) {                // 다섯 칸짜리 이어진 목록
+        Ref node = heap.allocate(1);
+        heap.at(node).fields[0] = list;
+        list = node;
+    }
+    Ref a = heap.allocate(1), b = heap.allocate(1), c = heap.allocate(1);
+    heap.at(a).fields[0] = b;                    // 서로를 가리키는 고리.
+    heap.at(b).fields[0] = c;                    // 어느 뿌리에서도 닿지 않는다
+    heap.at(c).fields[0] = a;
+    std::println("거두기 전: 살아 있는 값 {}개", heap.live());
+    std::size_t freed = heap.collect();          // 찍기 전에 먼저 부른다
+    std::println("거둔 값 {}개, 남은 값 {}개", freed, heap.live());
+
+    for (int i = 0; i < 40; ++i) heap.allocate(0);       // 곧 버려지는 값들
+    std::println("버려지는 값 40개를 만든 뒤: 남은 값 {}개, 거두기 {}번",
+                 heap.live(), heap.collections);
+
+    Ref lost = heap.allocate(0);                 // 뿌리로 알리지 않은 지역 변수
+    heap.collect();
+    try {
+        heap.at(lost);
+    } catch (const std::logic_error& e) {
+        std::println("뿌리를 빠뜨린 값: {}", e.what());
+    }
+    heap.pop_root();                             // list가 스코프를 벗어났다
+    freed = heap.collect();
+    std::println("거둔 값 {}개, 남은 값 {}개", freed, heap.live());
+}
+```
+
+```text
+거두기 전: 살아 있는 값 8개
+거둔 값 3개, 남은 값 5개
+버려지는 값 40개를 만든 뒤: 남은 값 6개, 거두기 4번
+뿌리를 빠뜨린 값: 거둔 값을 씀
+거둔 값 5개, 남은 값 0개
+```
+
+- **뿌리에서 표시한다**: 뿌리가 가리키는 값에 표시하고, 그 값이 가리키는 값으로 갑니다. 깊이 이어진 값에서 스택이 넘치지 않도록 재귀 대신 할 일의 목록을 씁니다
+- **표시되지 않은 것을 쓸어 낸다**: 힙 전체를 한 번 훑으며 표시가 없는 칸을 빈칸의 목록에 넣습니다. 표시는 다음을 위해 지웁니다
+- **고리도 거둔다**: 서로를 가리키는 세 값은 어느 뿌리에서도 닿지 않습니다. 첫 거두기에서 셋이 사라지고 목록의 다섯이 남습니다. 가리키는 수를 세는 방법으로는 이 셋을 거두지 못합니다
+- **할당할 때 거둔다**: 살아 있는 값의 수가 문턱을 넘으면 새 값을 만들기 전에 거둡니다. 문턱은 거두고 남은 수의 두 배쯤으로 다시 잡습니다. 버려지는 값 마흔을 만드는 동안 세 번 더 돌았습니다
+- **뿌리를 빠뜨리면 쓰는 값이 사라진다**: `lost`는 지역 변수가 들고 있지만 뿌리로 알리지 않았습니다. 거두고 나면 없는 값입니다. 예제는 칸에 표시가 있어 오류로 드러나지만, 실제로는 그 자리에 다른 값이 들어와 조용히 틀린 답이 나옵니다
+- **뿌리가 사라지면 값도 사라진다**: 마지막에 `list`를 뿌리에서 빼자 목록의 다섯이 모두 거둬졌습니다
+
+## 실제 컴파일러에서는
+
+- **뿌리가 되는 것**: 언어 구현을 다룬 책은 다른 값을 거치지 않고 곧바로 닿는 것을 뿌리로 듭니다. 전역 변수와 값이 놓인 스택이 그렇습니다. 표시하고 쓸어 내는 방법은 첫 Lisp 구현에서 나왔다고 적습니다
+- **세 가지 색**: 같은 책은 값을 세 가지로 나눠 설명합니다. 아직 닿지 않은 것, 닿았지만 가리키는 것을 아직 보지 않은 것, 다 본 것입니다. 가운데 것이 할 일의 목록입니다. 그 목록은 거두는 대상이 아닌 메모리에 잡습니다. 목록을 늘리다가 거두기가 다시 시작되면 안 되기 때문입니다
+- **문턱**: 그 책의 구현도 거두고 남은 바이트 수에 2를 곱한 것을 다음 문턱으로 삼습니다
+- **흔한 버그**: 같은 책은 런타임의 지역 변수에만 들어 있는 값이 거두기에 보이지 않아 연산하는 도중에 사라지는 버그를 듭니다. 잠시 스택에 밀어 두는 것으로 고칩니다
+- **Go의 거두기**: Go의 문서에 따르면 Go는 표시하고 쓸어 내는 방식이고 값을 옮기지 않습니다. 대부분 프로그램과 함께 돌며, 멈추는 시간은 힙의 크기에 따라 늘지 않습니다
+- **메모리와 CPU의 맞바꿈**: Go에서는 살아 있는 힙에 견주어 얼마나 더 커지면 거둘지를 변수 하나로 정합니다. 자주 거두면 메모리를 덜 쓰고 CPU를 더 씁니다
+- **힙에 가지 않는 값**: Go의 컴파일러는 수명을 알 수 있는 값을 스택에 두고, 알 수 없는 값만 힙으로 보냅니다
+
+## 정할 것
+
+- **컴파일된 코드에서 뿌리를 찾는 법**: 예제처럼 지역 변수를 드나들 때마다 알리게 하거나, 스택의 어느 칸이 포인터인지를 적은 표를 컴파일러가 함께 내거나, 스택의 모든 값을 포인터일지도 모른다고 보는 방법이 있습니다
+- **값이 가리키는 것을 아는 법**: 값의 어느 부분이 포인터인지 알아야 따라갈 수 있습니다. 머리에 적은 종류로 가립니다([「힙, 문자열, 배열」](#/read/cpp-lang-impl/rt-heap))
+- **값을 옮길지**: 살아남은 값을 한쪽으로 모으면 빈 곳이 조각나지 않습니다. 그 대신 그 값을 가리키는 모든 포인터를 고쳐야 합니다
+- **거두지 않는 길**: 값마다 임자를 하나로 정해 임자가 사라질 때 돌려주는 언어도 있습니다. 그러면 런타임이 할 일이 없고 컴파일러가 할 일이 늘어납니다
+
+<Note>
+할당할 때마다 거두는 시험 모드를 둡니다. 언어 구현을 다룬 책도 같은 것을 둡니다. 느리지만 거두기가 특정한 순간에 돌 때에만 드러나는 버그를 끌어냅니다. 뿌리를 빠뜨린 버그가 그렇습니다. 거둔 칸을 눈에 띄는 값으로 채워 두면, 거둔 값을 쓰는 프로그램이 조용히 지나가지 않고 이상한 값을 찍습니다.
+</Note>
+
+## 정리
+
+- 거두기는 뿌리에서 닿는 값을 표시하고, 표시되지 않은 값을 쓸어 낸다. 서로를 가리키는 고리도 거둔다
+- 거두는 때는 할당할 때이고, 문턱은 살아남은 양에 견주어 잡는다
+- 뿌리를 하나라도 빠뜨리면 쓰고 있는 값이 사라진다. 할당할 때마다 거두는 시험 모드로 찾는다
+
+## 참고 문서
+
+- [Crafting Interpreters: Garbage Collection(뿌리, 세 가지 색, 문턱, 시험 모드, 흔한 버그)](https://craftinginterpreters.com/garbage-collection.html)
+- [Go 문서: A Guide to the Go Garbage Collector(거두는 방식, 메모리와 CPU의 맞바꿈, 스택에 남는 값)](https://go.dev/doc/gc-guide)

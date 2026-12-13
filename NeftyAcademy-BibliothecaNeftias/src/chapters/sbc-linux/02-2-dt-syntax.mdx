@@ -1,0 +1,179 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '디바이스 트리 소스(dts)의 문법: 노드와 속성, 값의 꼴, 라벨과 phandle, 주소 칸 수.';
+export const terms = ['phandle', 'dtc', 'fdtget'];
+
+디바이스 트리는 사람이 읽고 쓰는 소스(`.dts`)와, 그것을 컴파일한 이진 파일(`.dtb`) 두 꼴로 있습니다. 부트로더와 커널이 다루는 것은 뒤의 것이고, `dtc`가 둘 사이를 오갑니다. 오버레이를 쓰거나 남이 쓴 것을 읽으려면 소스의 문법을 알아야 합니다. 작은 보드 하나를 통째로 적은 파일로 봅니다.
+
+## 보드 하나
+
+```text
+/dts-v1/;
+
+/ {
+    model = "Example Board";
+    compatible = "example,board", "example,soc";
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    aliases {
+        serial0 = &uart0;
+    };
+
+    chosen {
+        bootargs = "console=ttyAMA0,115200 root=/dev/mmcblk0p2 rootwait";
+    };
+
+    memory@0 {
+        device_type = "memory";
+        reg = <0x0 0x40000000>;
+    };
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+
+        gpio: gpio@7e200000 {
+            compatible = "example,soc-gpio";
+            reg = <0x7e200000 0x100>;
+            gpio-controller;
+            #gpio-cells = <2>;
+        };
+
+        uart0: serial@7e201000 {
+            compatible = "arm,pl011", "arm,primecell";
+            reg = <0x7e201000 0x200>;
+        };
+
+        i2c1: i2c@7e804000 {
+            compatible = "example,soc-i2c";
+            reg = <0x7e804000 0x1000>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            status = "disabled";
+        };
+    };
+
+    leds {
+        compatible = "gpio-leds";
+
+        led-act {
+            label = "ACT";
+            gpios = <&gpio 29 0>;
+        };
+    };
+};
+```
+
+- **노드**: `이름 { … };`입니다. 안에 속성과 자식 노드가 들어갑니다. `/`가 뿌리입니다
+- **이름의 `@` 뒤**: 그 노드의 주소입니다. `reg`의 첫 주소와 같아야 합니다. `reg`가 없는 노드는 `@`를 붙이지 않습니다
+- **속성**: `이름 = 값;`입니다. `gpio-controller;`처럼 값 없이 이름만 있는 속성은 있다는 것 자체가 뜻입니다
+
+## 값의 꼴
+
+| 꼴 | 보기 | 담기는 것 |
+| --- | --- | --- |
+| `"…"` | `model = "Example Board";` | 글자열 |
+| `"…", "…"` | `compatible = "arm,pl011", "arm,primecell";` | 글자열 여럿 |
+| `<…>` | `reg = <0x7e804000 0x1000>;` | 32비트 숫자(셀) 여럿 |
+| `[…]` | `mac = [00 11 22 33 44 55];` | 바이트 여럿 |
+| `<&라벨 …>` | `gpios = <&gpio 29 0>;` | 다른 노드를 가리키는 번호와 셀 |
+
+- **셀은 32비트다**: `<>` 안의 숫자 하나가 4바이트입니다. 10진수로 적어도 16진수로 적어도 됩니다
+- **뜻은 속성이 정한다**: `<0x7e804000 0x1000>`이 주소와 크기라는 것은 `reg`라는 이름이 정합니다. `gpios`의 세 셀이 무엇인지는 GPIO 컨트롤러 쪽의 약속입니다
+
+## 라벨과 phandle
+
+`gpio: gpio@7e200000`의 콜론 앞이 라벨입니다. 다른 곳에서 `&gpio`로 이 노드를 가리킵니다. 컴파일한 뒤 다시 소스로 풀어 보면 라벨이 무엇이 되는지 보입니다.
+
+```sh
+dtc -I dts -O dtb -o board.dtb board.dts
+dtc -I dtb -O dts board.dtb
+```
+
+풀어 낸 것 가운데 세 군데입니다.
+
+```text
+    aliases {
+        serial0 = "/soc/serial@7e201000";
+    };
+        gpio@7e200000 {
+            compatible = "example,soc-gpio";
+            reg = <0x7e200000 0x100>;
+            gpio-controller;
+            #gpio-cells = <0x02>;
+            phandle = <0x01>;
+        };
+        led-act {
+            label = "ACT";
+            gpios = <0x01 0x1d 0x00>;
+        };
+```
+
+- **`<>` 안의 `&라벨`은 숫자가 된다**: 컴파일러가 가리켜진 노드에 `phandle`이라는 속성으로 번호를 매기고, 가리키는 쪽에는 그 번호를 적습니다. `gpios`의 첫 셀 `0x01`이 GPIO 노드의 `phandle`입니다
+- **`<>` 밖의 `&라벨`은 경로가 된다**: `aliases`의 `serial0`은 노드의 경로 글자열이 됐습니다
+- **라벨은 사라진다**: 이진 파일에는 라벨이 없습니다. 나중에 오버레이가 라벨로 노드를 찾으려면 컴파일할 때 따로 남겨 달라고 해야 합니다([「오버레이」](#/read/sbc-linux/dt-overlay))
+- **`gpios`의 나머지 셀**: `0x1d`는 29번 핀이고 마지막 `0`은 켜짐이 높은 전압이라는 표시입니다. 몇 셀을 쓰는지는 GPIO 노드의 `#gpio-cells`가 정합니다
+
+## 주소 칸 수
+
+`reg`를 읽으려면 부모 노드의 두 속성을 봐야 합니다. `#address-cells`는 주소에 셀 몇 개를 쓰는지, `#size-cells`는 크기에 몇 개를 쓰는지입니다.
+
+| 부모 | 주소 칸, 크기 칸 | 자식의 `reg` |
+| --- | --- | --- |
+| `soc` | 1, 1 | `<0x7e804000 0x1000>`: 주소와 크기 |
+| `i2c@7e804000` | 1, 0 | `<0x76>`: 주소만 |
+
+- **I2C 장치의 `reg`는 버스 주소다**: I2C 컨트롤러 아래에서는 주소 한 칸뿐이고 크기가 없습니다. 같은 `reg`라는 이름이 메모리 주소도 되고 I2C 주소도 됩니다
+- **물려받지 않는다**: 이 두 속성은 자식을 둔 노드마다 적어야 합니다. 안 적으면 2와 1로 칩니다. 오버레이를 쓸 때 가장 자주 걸리는 곳입니다([「오버레이 직접 쓰기」](#/read/sbc-linux/dt-write))
+- **`ranges;`**: 자식들의 주소가 부모의 주소와 그대로 같다는 뜻입니다
+
+## 값 하나만 꺼내 보기
+
+`fdtget`은 이진 파일에서 속성 하나를 꺼냅니다.
+
+```sh
+fdtget board.dtb / model
+fdtget board.dtb /soc/serial@7e201000 compatible
+fdtget -t x board.dtb /soc/i2c@7e804000 reg      # -t x: 16진수로
+fdtget board.dtb /soc/i2c@7e804000 clock-frequency
+fdtget -l board.dtb /soc                         # 자식 노드의 이름
+fdtget -p board.dtb /chosen                      # 속성의 이름
+```
+
+```text
+Example Board
+arm,pl011 arm,primecell
+7e804000 1000
+100000
+gpio@7e200000
+serial@7e201000
+i2c@7e804000
+bootargs
+```
+
+## 커널 소스의 dts를 읽을 때
+
+- **`.dtsi`와 `#include`**: SoC에 공통인 부분은 `.dtsi` 파일에 두고 보드 파일이 끌어다 씁니다. 같은 노드를 뒤에서 다시 적으면 속성이 더해지거나 덮입니다. SoC 파일에서 `status = "disabled"`로 둔 것을 보드 파일이 `okay`로 바꾸는 식입니다
+- **`&라벨 { … };`**: 뿌리 밖에서 라벨로 노드를 다시 열어 속성을 고치는 꼴입니다. 보드 파일의 대부분이 이 꼴입니다
+- **C 전처리기**: 커널의 dts는 `GPIO_ACTIVE_HIGH` 같은 이름을 쓰려고 C 전처리기를 먼저 거칩니다. 그런 파일은 `dtc`만으로는 컴파일되지 않습니다
+
+<Note>
+보드 파일은 이 책을 위해 지어낸 것이고 실제 보드의 것이 아닙니다. 컴파일과 풀기, `fdtget`은 맥에서 dtc 1.8.1로 돌렸습니다. 컴파일은 경고 없이 끝났고 이진 파일은 1,039바이트였습니다. 풀어 낸 출력은 탭을 빈칸으로 바꿔 세 군데만 실었습니다. 값의 꼴 표에서 바이트 꼴의 보기는 보드 파일에 없는 것입니다.
+</Note>
+
+{/* 확인 필요: 라즈베리파이 커널 소스의 bcm2711-rpi-4-b.dts 를 전처리해 컴파일하는 과정 */}
+
+## 정리
+
+- dts는 노드와 속성의 나무입니다. 값은 글자열 `"…"`, 32비트 셀 `<…>`, 바이트 `[…]` 가운데 하나입니다
+- 라벨은 소스에서만 쓰는 이름입니다. 컴파일하면 `&라벨`은 `phandle` 번호나 경로가 되고 라벨은 사라집니다
+- `reg`의 칸 수는 부모의 `#address-cells`와 `#size-cells`가 정하고, 이 값은 물려받지 않습니다
+
+## 참고 문서
+
+- [Devicetree Specification: The Devicetree](https://devicetree-specification.readthedocs.io/en/stable/devicetree-basics.html): 노드 이름, 표준 속성, 값의 꼴
+- [Raspberry Pi configuration](https://www.raspberrypi.com/documentation/computers/configuration.html): Device Trees, overlays, and parameters의 Basic DTS syntax

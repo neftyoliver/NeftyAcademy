@@ -1,0 +1,128 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '버퍼 풀과 페이지 테이블: 디스크의 페이지를 메모리의 틀에 올려 두기, 틀의 수와 적중률';
+export const terms = [];
+
+디스크에서 페이지 하나를 읽는 것은 메모리를 읽는 것보다 훨씬 느립니다. 그래서 한 번 읽은 페이지를 메모리에 두었다가 다시 달라고 하면 그대로 줍니다. 그 메모리를 버퍼 풀이라고 하고, 페이지 하나가 들어가는 자리를 틀이라고 부릅니다. 틀은 페이지보다 훨씬 적으므로, 어느 페이지가 어느 틀에 올라와 있는지를 적은 표가 필요합니다. 그것이 페이지 테이블입니다.
+
+```cpp
+// 버퍼 풀: 디스크의 페이지를 메모리의 틀에 올려 두고, 다시 달라면 그대로 준다.
+// 어느 페이지가 어느 틀에 있는지는 페이지 테이블이 안다.
+#include <array>
+#include <cstdint>
+#include <print>
+#include <random>
+#include <unordered_map>
+#include <vector>
+
+using PageId = std::uint32_t;
+constexpr std::size_t kPageSize = 4096;
+using Page = std::array<char, kPageSize>;
+
+struct Disk {                                    // 읽은 횟수를 세는 가짜 디스크
+    long reads = 0;
+    void read(PageId id, Page& out) {
+        ++reads;
+        out.fill(char('a' + id % 26));
+    }
+};
+
+class BufferPool {
+    struct Frame { PageId id = 0; bool used = false; Page data; };
+    std::vector<Frame> frames_;
+    std::unordered_map<PageId, std::size_t> table_;  // 페이지 번호 -> 틀 번호
+    std::size_t hand_ = 0;
+    Disk& disk_;
+
+public:
+    long hits = 0, misses = 0;
+    BufferPool(std::size_t frames, Disk& disk) : frames_(frames), disk_(disk) {}
+
+    Page& fetch(PageId id) {
+        if (auto it = table_.find(id); it != table_.end()) {
+            ++hits;                              // 이미 올라와 있다
+            return frames_[it->second].data;
+        }
+        ++misses;
+        std::size_t at = hand_;                  // 틀을 차례로 돌아가며 비운다
+        hand_ = (hand_ + 1) % frames_.size();
+        Frame& f = frames_[at];
+        if (f.used) table_.erase(f.id);          // 있던 페이지는 나간다
+        disk_.read(id, f.data);
+        f.id = id;
+        f.used = true;
+        table_[id] = at;
+        return f.data;
+    }
+};
+
+int main() {
+    constexpr int kPages = 1000, kAccesses = 100'000;
+    std::println("페이지 {}개 가운데 100개가 접근의 80%를 받는다. 접근 {}번",
+                 kPages, kAccesses);
+    for (std::size_t frames : {10, 50, 100, 200, 500, 1000}) {
+        Disk disk;
+        BufferPool pool(frames, disk);
+        std::mt19937 rng(7);
+        long sum = 0;
+        for (int i = 0; i < kAccesses; ++i) {
+            bool hot = rng() % 100 < 80;
+            PageId id = hot ? rng() % 100 : rng() % kPages;
+            sum += pool.fetch(id)[0];
+        }
+        std::println("  틀 {:>4}개 ({:>4} KiB): 적중 {:>5.1f}%, 디스크 읽기 {:>6}",
+                     frames, frames * kPageSize / 1024,
+                     100.0 * double(pool.hits) / kAccesses, disk.reads);
+        if (sum == 0) return 1;
+    }
+}
+```
+
+```text
+페이지 1000개 가운데 100개가 접근의 80%를 받는다. 접근 100000번
+  틀   10개 (  40 KiB): 적중   6.7%, 디스크 읽기  93291
+  틀   50개 ( 200 KiB): 적중  30.8%, 디스크 읽기  69221
+  틀  100개 ( 400 KiB): 적중  52.8%, 디스크 읽기  47204
+  틀  200개 ( 800 KiB): 적중  72.6%, 디스크 읽기  27394
+  틀  500개 (2000 KiB): 적중  87.5%, 디스크 읽기  12481
+  틀 1000개 (4000 KiB): 적중  99.0%, 디스크 읽기   1000
+```
+
+- **페이지 테이블은 해시 표다**: 페이지 번호를 넣으면 틀 번호가 나옵니다. 있으면 적중이고 디스크에 가지 않습니다
+- **없으면 틀 하나를 비운다**: 있던 페이지를 표에서 지우고 그 자리에 새 페이지를 읽어 옵니다. 이 예제는 틀을 차례로 돌아가며 비웁니다
+- **틀이 늘면 읽기가 준다**: 틀 10개로는 93291번을 읽었고, 1000개로는 페이지마다 한 번인 1000번만 읽었습니다
+- **틀 100개인데 절반만 맞는다**: 접근의 80%가 페이지 100개에 몰려 있으니 틀 100개면 넉넉할 것 같지만 적중은 52.8%입니다. 차례로 비우는 방식은 자주 쓰이는 페이지를 가려 남기지 못합니다. 누구를 내보낼지가 중요합니다
+- **돌려주는 것은 참조다**: `fetch`는 틀의 메모리를 복사 없이 그대로 내줍니다. 빠르지만, 그 틀이 비워지면 참조는 다른 페이지를 가리키게 됩니다. 쓰는 동안 붙잡아 두는 장치가 필요합니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL의 크기**: `shared_buffers`의 기본값은 보통 128MB입니다. 문서는 메모리가 1GB 이상인 전용 서버라면 메모리의 25%에서 시작하라고 권합니다. 운영체제의 캐시도 함께 쓰므로 40%를 넘겨도 더 나아지기 어렵다고 적습니다
+- **PostgreSQL의 표**: 페이지를 가리키는 꼬리표에서 버퍼로 가는 표를 잠금이 지킵니다. 그 잠금은 여러 구획으로 나뉘어 있고, 해시 값의 아랫비트로 구획을 고릅니다. 찾는 쪽은 공유로 잡고, 놓기 전에 찾은 버퍼를 붙잡습니다
+- **InnoDB의 크기**: 버퍼 풀은 표와 인덱스의 데이터를 캐시하는 메모리 영역이고, 전용 서버에서는 물리 메모리의 80%까지 주는 일이 많다고 문서는 적습니다
+- **두 숫자의 차이**: 한쪽은 운영체제의 캐시에 기대고 다른 쪽은 자기 풀에 다 둡니다. 설계가 다르면 알맞은 크기도 다릅니다
+
+## 정할 것
+
+- **누구를 내보낼지**: 다음 쪽에서 정책들을 견줍니다([「교체 정책」](#/read/cpp-dbms/bp-replace))
+- **쓰는 중인 틀**: 참조를 쥔 채로 틀이 비워지지 않게 합니다([「핀과 래치」](#/read/cpp-dbms/bp-pin))
+- **고친 페이지**: 비우기 전에 디스크에 써야 합니다([「더티 페이지 쓰기」](#/read/cpp-dbms/bp-flush))
+- **표의 잠금**: 모든 접근이 이 표를 지나므로, 잠금 하나로 지키면 스레드가 늘수록 여기서 줄을 섭니다. 구획으로 나눕니다([「뮤텍스의 종류」](#/read/cpp-advanced/sync-mutex))
+- **디스크를 읽는 동안**: 표의 잠금을 쥔 채 디스크를 읽으면 모두가 기다립니다. "읽는 중"이라고 적어 두고 잠금을 놓습니다. 같은 페이지를 둘이 함께 달라고 하면 한 번만 읽게 합니다
+- **미리 읽기**: 차례로 훑는 중이면 다음 페이지를 미리 읽어 둡니다
+- **쓰는 쪽에서 본 캐시**: 캐시의 크기가 질의에 주는 차이는 SQLite에서 재 본 것이 있습니다([「캐시와 mmap」](#/read/sqlite/tn-cache))
+
+<Note>
+버퍼 풀은 읽은 횟수를 세는 가짜 디스크로 시험합니다. 같은 페이지를 연달아 두 번 달라고 하면 디스크는 한 번만 읽혀야 합니다. 틀이 하나뿐인 풀, 틀이 페이지보다 많은 풀이 경계입니다. 그리고 돌려받은 내용이 디스크의 것과 같은지를 봅니다. 표가 틀린 틀을 가리키는 버그는 적중률에는 보이지 않고 내용에서만 드러납니다.
+</Note>
+
+## 정리
+
+- 버퍼 풀은 읽은 페이지를 메모리의 틀에 두고, 페이지 테이블이 어느 페이지가 어느 틀에 있는지를 안다
+- 틀이 많을수록 디스크를 덜 읽는다. 같은 틀 수에서도 누구를 내보내느냐에 따라 적중률이 크게 달라진다
+- 풀은 틀의 메모리를 그대로 내준다. 쓰는 동안의 붙잡기, 고친 페이지의 쓰기가 이어서 필요하다
+
+## 참고 문서
+
+- [PostgreSQL 문서: Resource Consumption(shared_buffers)](https://www.postgresql.org/docs/current/runtime-config-resource.html)
+- [PostgreSQL 소스: src/backend/storage/buffer/README(버퍼 매핑의 잠금)](https://github.com/postgres/postgres/blob/master/src/backend/storage/buffer/README)
+- [MySQL 문서: Buffer Pool(버퍼 풀의 구실과 크기)](https://dev.mysql.com/doc/refman/8.4/en/innodb-buffer-pool.html)

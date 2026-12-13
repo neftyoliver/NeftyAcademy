@@ -1,0 +1,120 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '오케스트레이터와의 약속: 살아 있느냐와 준비됐느냐, 요청량과 한도, 뜨는 동안의 물음';
+export const terms = [];
+
+컨테이너를 어느 기계에 몇 개 띄울지, 죽으면 다시 띄울지, 요청을 어디로 보낼지를 사람이 정하지 않고 오케스트레이터에 맡깁니다. 가장 널리 쓰이는 것이 쿠버네티스입니다. 서버가 쿠버네티스에 알려 줘야 하는 것은 많지 않습니다. 얼마나 쓰는지, 살아 있는지, 요청을 받을 수 있는지입니다. 그런데 뒤의 두 물음을 섞어 답하면 작은 장애가 큰 장애가 됩니다. 데이터베이스가 5틱 동안 죽는 장면에서 두 가지 답을 견줍니다.
+
+```cpp
+// 살아 있느냐와 준비됐느냐는 다른 물음이다. DB가 5틱 동안 죽을 때,
+// "살아 있느냐"에 DB까지 넣어 답하는 서버와 자기 자신만 보고 답하는 서버.
+#include <print>
+
+struct Pod {
+    bool live_checks_db;
+    int warm_left = 8;                           // 뜬 뒤 캐시를 채우는 데 8틱
+    int live_failures = 0, restarts = 0, ready_ticks = 0;
+
+    bool alive(bool db_up) const { return live_checks_db ? db_up : true; }
+    bool ready(bool db_up) const { return warm_left == 0 && db_up; }
+
+    void tick(bool db_up) {
+        if (warm_left > 0) --warm_left;
+        live_failures = alive(db_up) ? 0 : live_failures + 1;
+        if (live_failures >= 3) {                // 세 번 내리 아니면 다시 띄운다
+            ++restarts;
+            live_failures = 0;
+            warm_left = 8;
+        }
+        ready_ticks += ready(db_up);
+    }
+};
+
+void run(const char* title, bool live_checks_db) {
+    Pod pod{live_checks_db};
+    int back_at = -1;
+    for (int t = 0; t < 30; ++t) {
+        bool db_up = t < 10 || t >= 15;          // 10~14틱에 DB가 죽어 있다
+        pod.tick(db_up);
+        if (t >= 15 && back_at < 0 && pod.ready(db_up)) back_at = t;
+    }
+    std::println("{}:", title);
+    std::println("  다시 띄운 횟수 {}, 30틱 가운데 요청을 받은 틱 {}", pod.restarts,
+                 pod.ready_ticks);
+    std::println("  DB가 돌아온 뒤 다시 받기까지 {}틱", back_at - 15);
+}
+
+int main() {
+    run("살아 있느냐에 DB까지 넣은 서버", true);
+    run("살아 있느냐에는 자기만, 준비됐느냐에 DB를 넣은 서버", false);
+}
+```
+
+```text
+살아 있느냐에 DB까지 넣은 서버:
+  다시 띄운 횟수 1, 30틱 가운데 요청을 받은 틱 13
+  DB가 돌아온 뒤 다시 받기까지 5틱
+살아 있느냐에는 자기만, 준비됐느냐에 DB를 넣은 서버:
+  다시 띄운 횟수 0, 30틱 가운데 요청을 받은 틱 18
+  DB가 돌아온 뒤 다시 받기까지 0틱
+```
+
+- **두 물음은 하는 일이 다르다**: 살아 있느냐에 아니라고 답하면 컨테이너를 다시 띄웁니다. 준비됐느냐에 아니라고 답하면 요청을 보내지 않을 뿐 그대로 둡니다
+- **다시 띄워도 데이터베이스는 살아나지 않는다**: 살아 있느냐에 데이터베이스까지 넣은 서버는 세 번 실패한 뒤 다시 띄워졌습니다. 고장 난 것은 서버가 아니므로 얻은 것이 없습니다
+- **다시 뜨는 데 시간이 든다**: 새로 뜬 서버는 캐시를 채우는 8틱 동안 받지 못합니다. 데이터베이스가 돌아온 뒤에도 5틱을 더 비웠고, 30틱 가운데 13틱만 받았습니다
+- **기다리면 바로 돌아온다**: 준비됐느냐에만 데이터베이스를 넣은 서버는 다시 띄워지지 않았습니다. 데이터베이스가 돌아오자 바로 받았고, 18틱을 받았습니다
+- **모두가 함께 다시 뜬다**: 예제의 서버는 하나지만 데이터베이스는 모든 서버에 함께 죽어 있습니다. 앞의 방식에서는 서버 전부가 같은 때에 다시 뜨고, 찬 캐시로 함께 돌아옵니다
+
+설정에서는 이렇게 적습니다.
+
+```yaml
+containers:
+  - name: server
+    image: registry.example/server:1.4.2
+    resources:
+      requests: { cpu: "2", memory: 512Mi }
+      limits: { memory: 512Mi }
+    startupProbe:
+      httpGet: { path: /livez, port: 8080 }
+      periodSeconds: 2
+      failureThreshold: 30
+    livenessProbe:
+      httpGet: { path: /livez, port: 8080 }
+      failureThreshold: 3
+    readinessProbe:
+      httpGet: { path: /readyz, port: 8080 }
+      periodSeconds: 5
+```
+
+## 문서가 말하는 것
+
+- **살아 있느냐**: 쿠버네티스의 문서에서 이 물음은 컨테이너를 다시 띄워야 하는 때를 알아내려는 것입니다. 돌고는 있지만 나아가지 못하는 교착이 그 예입니다. 정해 둔 횟수만큼 실패하면 다시 띄웁니다
+- **잘못 건 물음의 값**: 같은 문서는 이 물음을 잘못 걸면 부하가 높을 때 컨테이너가 다시 뜨고, 남은 것들이 더 많은 일을 떠안아 연달아 쓰러질 수 있다고 경고합니다
+- **준비됐느냐**: 실패하면 그 파드의 주소를 서비스의 끝점 목록에서 뺍니다. 컨테이너는 그대로 돌고, 물음이 다시 통하면 목록에 돌아옵니다. 꼭 필요한 뒤쪽 서비스의 확인은 여기에 두라고 합니다
+- **뜨는 동안의 물음**: 시작을 묻는 물음이 통할 때까지는 다른 두 물음을 돌리지 않습니다. 뜨는 데 오래 걸리는 서버가 뜨다가 죽임당하지 않게 하는 장치입니다
+- **요청량과 한도**: 자원을 다루는 문서에서 요청량은 파드를 놓을 기계를 고르는 데 쓰이고, 한도는 그 기계에서 지켜집니다. CPU의 한도는 조여서 지키고, 메모리의 한도는 넘은 컨테이너를 죽여서 지킵니다. CPU 1은 코어 하나입니다
+
+## 정할 것
+
+- **살아 있느냐가 볼 것**: 서버 자신이 나아가고 있는지만 봅니다. 루프가 돌고 있으면 그렇다고 답합니다. 뒤쪽 서비스도, 무거운 계산도 넣지 않습니다
+- **준비됐느냐가 볼 것**: 다 떴는지, 내려가는 중이 아닌지, 없으면 아무 요청도 처리할 수 없는 뒤쪽이 살아 있는지를 봅니다. 없어도 일부는 처리할 수 있는 뒤쪽은 넣지 않습니다([「우아한 종료」](#/read/cpp-service-server/srel-shutdown))
+- **바쁠 때의 물음**: 서버가 바빠서 물음에 늦게 답하면 죽은 것으로 보입니다. 이 물음은 요청의 한도 밖에서 받고, 가장 싼 길로 답합니다([「과부하 제어」](#/read/cpp-service-server/srel-overload))
+- **요청량과 스레드 수**: 요청한 CPU와 띄우는 스레드의 수를 맞춥니다. CPU에 한도를 걸면 그 몫에서 조여지므로, 걸지 말지를 지연과 함께 정합니다([「컨테이너」](#/read/cpp-service-server/sdep-container))
+- **메모리는 요청량과 한도를 같게**: 메모리는 조일 수 없고 죽일 수만 있습니다. 둘을 같게 두면 기계가 빠듯할 때 먼저 밀려나지 않습니다
+- **파드는 언제든 사라진다**: 기계를 비우거나 수를 줄일 때 파드는 예고 없이 내려갑니다. 메모리에만 둔 것은 그때 없어집니다([「상태 없는 서버」](#/read/cpp-service-server/ss-stateless))
+- **상태를 쥔 서버라면**: 게임 서버처럼 내릴 수 없는 때가 있는 서버는 다른 약속이 필요합니다([「오케스트레이션」](#/read/cpp-game-server/scl-orchestrate))
+
+<Note>
+두 물음은 고장을 내어 시험합니다. 시험 환경에서 데이터베이스를 잠깐 내렸을 때 서버가 다시 띄워지지 않고 목록에서만 빠지는지, 올렸을 때 스스로 돌아오는지를 봅니다. 그리고 서버에 부하를 한계까지 건 채로 물음에 답하는 시간을 잽니다. 그 시간이 기한에 가까워지면, 가장 바쁜 순간에 오케스트레이터가 서버를 죽이게 됩니다.
+</Note>
+
+## 정리
+
+- 살아 있느냐는 다시 띄울지를 묻고, 준비됐느냐는 요청을 보낼지를 묻는다. 뒤쪽 서비스의 상태는 뒤의 물음에만 넣는다
+- 살아 있느냐에 뒤쪽을 넣으면, 뒤쪽이 죽을 때 모든 서버가 함께 다시 뜨고 장애가 길어진다
+- 요청량은 스레드 수와 맞추고, 메모리의 한도는 넘으면 죽는다는 것을 알고 정한다
+
+## 참고 문서
+
+- [Kubernetes: Liveness, Readiness, and Startup Probes(세 물음의 뜻과 경고)](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/)
+- [Kubernetes: Resource Management for Pods and Containers(요청량과 한도)](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)

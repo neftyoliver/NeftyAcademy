@@ -1,0 +1,129 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '누가 누구와 이어지나: 전용 서버, 리슨 서버, P2P, 중계에서 연결의 수와 지연과 판정하는 곳';
+export const terms = [];
+
+여럿이 하는 게임을 만들 때 가장 먼저 정하는 것은 누가 누구와 이어지는가입니다. 모두가 서버 하나에 붙을 수도 있고, 한 사람의 컴퓨터가 서버를 겸할 수도 있고, 서버 없이 서로가 서로에게 붙을 수도 있습니다. 구조마다 달라지는 것은 셋입니다. 연결이 몇 개인가, 한 사람의 행동이 남에게 닿는 데 얼마나 걸리는가, 그리고 누가 판정하는가입니다. 네 사람의 판 하나로 견줍니다.
+
+```cpp
+// 네 사람이 한 판을 할 때: 누가 누구와 이어지고, 행동이 언제 남에게 닿는가
+#include <algorithm>
+#include <array>
+#include <print>
+#include <string>
+
+constexpr int N = 4;
+const std::array<std::string, N> name = {"가람", "나래", "다온", "라온"};
+// 한쪽으로 가는 데 걸리는 시간(ms). 지어낸 숫자다
+const int direct[N][N] = {
+    {0, 8, 20, 45}, {8, 0, 22, 50}, {20, 22, 0, 40}, {45, 50, 40, 0}};
+const int to_server[N] = {6, 9, 18, 42};         // 데이터센터의 서버까지
+const int to_relay[N] = {5, 8, 16, 38};          // 중계 서버까지
+bool reachable(int a, int b) {                   // 공유기 사정으로 바로 못 잇는 쌍
+    return !((a == 1 && b == 3) || (a == 3 && b == 1));
+}
+
+struct Report {
+    int links = 0, worst = 0, cut = 0;
+    std::string worst_pair;
+    int near = 0, far = 0;                       // 판정하는 곳까지 가깝고 먼 사람
+};
+template <typename Delay>
+Report measure(int links, Delay delay, const int* to_judge) {
+    Report r;
+    r.links = links;
+    for (int a = 0; a < N; ++a)
+        for (int b = a + 1; b < N; ++b) {
+            int d = delay(a, b);
+            if (d < 0) { ++r.cut; continue; }
+            if (d > r.worst) r.worst = d, r.worst_pair = name[a] + "-" + name[b];
+        }
+    if (to_judge) {
+        r.near = *std::min_element(to_judge, to_judge + N);
+        r.far = *std::max_element(to_judge, to_judge + N);
+    }
+    return r;
+}
+void show(const char* what, const Report& r, bool judged) {
+    std::print("{} 연결 {}, 가장 느린 쌍 {} {}ms", what, r.links, r.worst_pair,
+               r.worst);
+    if (judged) std::print(", 판정까지 {}~{}ms", r.near, r.far);
+    else std::print(", 판정하는 곳 없음");
+    if (r.cut) std::print(", 못 잇는 쌍 {}", r.cut);
+    std::println("");
+}
+
+int main() {
+    auto star = [](int a, int b) { return to_server[a] + to_server[b]; };
+    show("전용 서버:      ", measure(N, star, to_server), true);
+
+    int host = 0;                                // 가람의 컴퓨터가 서버를 겸한다
+    auto via_host = [&](int a, int b) {
+        if (a == host || b == host) return direct[a][b];
+        return direct[a][host] + direct[host][b];
+    };
+    show("리슨 서버(가람):", measure(N - 1, via_host, direct[host]), true);
+
+    auto mesh = [](int a, int b) { return reachable(a, b) ? direct[a][b] : -1; };
+    show("P2P 그물:       ", measure(N * (N - 1) / 2, mesh, nullptr), false);
+
+    auto relayed = [](int a, int b) {
+        return reachable(a, b) ? direct[a][b] : to_relay[a] + to_relay[b];
+    };
+    show("P2P + 중계:     ", measure(N * (N - 1) / 2, relayed, nullptr), false);
+
+    std::println("사람이 늘면 연결은:");
+    for (int n : {4, 16, 64})
+        std::println("  {:>2}명: 서버 하나에 {:>2}개, 서로 모두 이으면 {}개", n, n,
+                     n * (n - 1) / 2);
+}
+```
+
+```text
+전용 서버:       연결 4, 가장 느린 쌍 다온-라온 60ms, 판정까지 6~42ms
+리슨 서버(가람): 연결 3, 가장 느린 쌍 다온-라온 65ms, 판정까지 0~45ms
+P2P 그물:        연결 6, 가장 느린 쌍 가람-라온 45ms, 판정하는 곳 없음, 못 잇는 쌍 1
+P2P + 중계:      연결 6, 가장 느린 쌍 나래-라온 46ms, 판정하는 곳 없음
+사람이 늘면 연결은:
+   4명: 서버 하나에  4개, 서로 모두 이으면 6개
+  16명: 서버 하나에 16개, 서로 모두 이으면 120개
+  64명: 서버 하나에 64개, 서로 모두 이으면 2016개
+```
+
+- **전용 서버**: 연결은 사람 수만큼입니다. 한 사람의 행동은 서버를 거쳐 남에게 가므로 두 사람 사이의 지연은 각자 서버까지 걸리는 시간의 합입니다. 판정하는 곳까지의 거리는 사람마다 다르지만, 그곳이 누구의 컴퓨터도 아닙니다
+- **리슨 서버**: 가람의 컴퓨터가 서버를 겸합니다. 연결이 하나 줄고 서버 값이 들지 않습니다. 대신 가람만 판정까지 0ms입니다. 다온과 라온의 행동은 가람의 집을 거쳐 65ms가 걸리고, 가람이 나가면 판이 끝납니다
+- **P2P 그물**: 서로 바로 이어지므로 지연이 가장 짧습니다. 판정하는 곳이 없으니 모두가 같은 계산을 해서 같은 결과에 이르러야 합니다. 그리고 나래와 라온은 공유기 사정으로 서로 잇지 못했습니다
+- **중계**: 바로 잇지 못하는 쌍은 중계 서버를 거칩니다. 중계는 받은 것을 넘겨줄 뿐 판정하지 않습니다
+- **연결의 수**: 서버 하나에 붙으면 연결이 사람 수만큼 늘고, 서로 모두 이으면 제곱으로 늡니다. 64명이면 2016개입니다
+
+## 실제 엔진과 서비스
+
+- **엔진의 방식 넷**: Unreal Engine의 문서는 네트워크 방식을 넷으로 나눕니다. 혼자 하는 Standalone, 로컬 플레이어가 없는 Dedicated Server, 로컬 플레이어가 있는 서버인 Listen Server, 그리고 서버에 붙기만 하는 Client입니다. 전용 서버는 그래픽과 소리와 입력을 버리고 돌아 더 효율적이라고 적습니다
+- **둘의 저울질**: 같은 문서는 리슨 서버가 바로 시작하기 쉽지만, 주인이 서버에서 직접 플레이하므로 공정성의 문제가 생길 수 있고 주인의 기계가 그리기까지 떠맡는다고 적습니다. 전용 서버는 기계와 회선이 따로 들어 비싸고 차리기 어렵지만, 모두가 원격으로 붙어 더 공정하다고 적습니다
+- **구조가 바뀌어 온 길**: Glenn Fiedler의 글은 둠이 서로 입력만 주고받는 P2P였고, LAN에서는 좋았지만 인터넷에서는 느린 한 사람이 모두를 늦췄다고 적습니다. 1996년의 퀘이크가 클라이언트와 서버로 나누면서 게임의 질이 가장 느린 상대가 아니라 서버와의 연결에 달리게 됐고, 판 도중에 들어오고 나갈 수 있게 됐습니다
+- **중계망**: Steam Datagram Relay는 게임의 트래픽을 Valve의 중계 서버와 전용 회선으로 나릅니다. 문서는 IP 주소가 드러나지 않으므로 서버와 플레이어가 DoS 공격에서 보호되고, 모든 트래픽이 인증되고 암호화된다고 적습니다. P2P에도 전용 서버에도 쓸 수 있습니다
+
+## 정할 것
+
+- **누가 판정하나**: 리슨 서버와 P2P에서는 참가자의 컴퓨터가 판정에 끼어듭니다. 그 사람이 프로그램을 고치면 막을 길이 없습니다. 돈이나 순위가 걸린 게임은 전용 서버로 갑니다([「틱과 권위」](#/read/cpp-game-server/gs-authority), [「서버 권위」](#/read/cpp-game-server/gsec-authority))
+- **서버의 값**: 전용 서버의 값은 동시에 열려 있는 판의 수에 비례합니다. 판을 필요한 만큼만 띄우고 거두는 장치가 따라옵니다([「오케스트레이션」](#/read/cpp-game-server/scl-orchestrate))
+- **주인이 나갈 때**: 리슨 서버에서는 판을 끝내거나, 남은 사람 가운데 하나에게 서버를 넘깁니다. 넘기려면 판의 상태를 누군가가 함께 지니고 있어야 합니다
+- **바로 잇지 못하는 쌍**: 집의 공유기 뒤에 있는 두 컴퓨터는 서로 바로 잇지 못하는 일이 있습니다. P2P로 가면 그 비율을 재고, 중계할 길과 그 값을 함께 마련합니다
+- **주소가 드러나는 것**: 서로 바로 이으면 상대의 IP 주소를 알게 됩니다. 진 쪽이 이긴 쪽의 회선을 공격하는 일을 막으려면 중계 뒤로 숨깁니다([「DDoS」](#/read/cpp-game-server/gsec-ddos))
+- **서버를 어디에 두나**: 전용 서버의 지연은 서버까지의 거리가 정합니다. 지역마다 서버를 두고, 가까운 사람끼리 한 판에 넣습니다([「로그인, 매치메이킹, 로비」](#/read/cpp-game-server/svc-login))
+
+<Note>
+개발하는 동안에는 모든 컴퓨터가 한 방에 있어서 어느 구조든 잘 돕니다. 차이는 지연과 손실이 있을 때에만 보입니다. 처음부터 지연과 손실을 일부러 넣는 길을 만들어 두고, 가장 먼 사람의 자리에서 플레이해 봅니다. 리슨 서버라면 주인이 아닌 쪽에서, P2P라면 바로 이어지지 않는 쌍으로 시험합니다.
+</Note>
+
+## 정리
+
+- 전용 서버는 연결이 사람 수만큼이고 판정하는 곳이 누구의 컴퓨터도 아니다. 값은 서버의 기계와 회선이다
+- 리슨 서버는 값이 들지 않지만 주인만 지연이 없고 주인이 나가면 판이 끝난다
+- P2P는 지연이 가장 짧지만 판정하는 곳이 없고 연결이 제곱으로 늘며, 바로 잇지 못하는 쌍에는 중계가 필요하다
+
+## 참고 문서
+
+- [Unreal Engine: Networking Overview(네트워크 방식 넷, 리슨 서버와 전용 서버의 저울질)](https://dev.epicgames.com/documentation/en-us/unreal-engine/networking-overview-for-unreal-engine)
+- [Gaffer On Games: What Every Programmer Needs To Know About Game Networking(P2P에서 클라이언트와 서버로 바뀐 길)](https://gafferongames.com/post/what_every_programmer_needs_to_know_about_game_networking/)
+- [Steamworks: Steam Datagram Relay(중계망이 하는 일, 주소 숨기기, 인증과 암호화)](https://partner.steamgames.com/doc/features/multiplayer/steamdatagramrelay)

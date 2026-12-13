@@ -1,0 +1,167 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '손으로 쓰는 스캐너: 가장 긴 것 고르기, 이름을 다 읽은 뒤 키워드 가리기, 겹친 주석, 오류 토큰';
+export const terms = ['rustc_lexer'];
+
+스캐너는 글자를 하나씩 보며 토큰을 만듭니다. 문법은 모릅니다. 지금 자리에서 시작하는 가장 긴 토큰이 무엇인지만 봅니다. 규칙이 몇 안 되어 손으로 쓰기에 알맞고, 손으로 쓰면 오류 메시지와 빠르기를 마음대로 다듬을 수 있습니다.
+
+```cpp
+// 손으로 쓰는 스캐너: 글자를 하나씩 보며 토큰을 만든다. 규칙은 셋이다.
+// 가장 긴 것을 고른다, 키워드는 이름을 다 읽은 뒤에 가린다, 모르는 글자에서 멈춘다.
+#include <cctype>
+#include <print>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+enum class Kind { keyword, name, number, op, end, error };
+struct Token { Kind kind; std::string_view text; };
+
+class Scanner {
+    std::string_view src_;
+    std::size_t at_ = 0;
+    static inline const std::set<std::string_view> keywords{
+        "fn", "let", "if", "else", "while", "return", "true", "false"};
+    // 두 글자짜리를 먼저 맞춰 본다
+    static constexpr std::string_view two[] = {"==", "!=", "<=", ">=",
+                                               "->", "&&", "||"};
+
+    char peek(std::size_t ahead = 0) const {
+        return at_ + ahead < src_.size() ? src_[at_ + ahead] : '\0';
+    }
+    static bool word(char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    }
+    bool skip_blank() {                          // 빈칸과 주석. 닫히지 않으면 거짓
+        while (true) {
+            if (std::isspace(static_cast<unsigned char>(peek()))) {
+                ++at_;
+            } else if (peek() == '/' && peek(1) == '/') {
+                while (peek() != '\n' && peek() != '\0') ++at_;
+            } else if (peek() == '/' && peek(1) == '*') {
+                int depth = 0;                   // 겹쳐 쓴 주석의 깊이를 센다
+                do {
+                    if (peek() == '\0') return false;
+                    if (peek() == '/' && peek(1) == '*') { ++depth; at_ += 2; }
+                    else if (peek() == '*' && peek(1) == '/') { --depth; at_ += 2; }
+                    else ++at_;
+                } while (depth > 0);
+            } else {
+                return true;
+            }
+        }
+    }
+
+public:
+    explicit Scanner(std::string_view src) : src_(src) {}
+
+    Token next() {
+        if (!skip_blank()) return {Kind::error, "닫히지 않은 주석"};
+        std::size_t start = at_;
+        auto made = [&](Kind k) {
+            return Token{k, src_.substr(start, at_ - start)};
+        };
+        char c = peek();
+        if (c == '\0') return made(Kind::end);
+        if (std::isdigit(static_cast<unsigned char>(c))) {
+            while (std::isdigit(static_cast<unsigned char>(peek()))) ++at_;
+            return made(Kind::number);
+        }
+        if (word(c)) {
+            while (word(peek())) ++at_;          // 이름을 끝까지 읽은 뒤에
+            Token t = made(Kind::name);          // 키워드인지를 가린다
+            if (keywords.contains(t.text)) t.kind = Kind::keyword;
+            return t;
+        }
+        for (std::string_view op : two)
+            if (src_.substr(at_).starts_with(op)) {
+                at_ += 2;
+                return made(Kind::op);
+            }
+        ++at_;
+        bool known = std::string_view("+-*/<>=!(){},;:").contains(c);
+        return made(known ? Kind::op : Kind::error);
+    }
+};
+
+void show(std::string_view src) {
+    static const char* names[] = {"키", "이름", "수", "기호", "끝", "오류"};
+    std::string shown(src);                      // 줄바꿈은 보이게 바꿔 찍는다
+    if (auto nl = shown.find('\n'); nl != shown.npos) shown.replace(nl, 1, "\\n");
+    std::print("{:<26} ->", shown);
+    Scanner scanner(src);
+    for (Token t = scanner.next(); t.kind != Kind::end; t = scanner.next()) {
+        std::print(" {}:{}", names[int(t.kind)], t.text);
+        if (t.kind == Kind::error) break;
+    }
+    std::println("");
+}
+
+int main() {
+    show("a<=b");
+    show("a< =b");
+    show("x->y");
+    show("x - >y");
+    show("if iffy");
+    show("return1 return 1");
+    show("a /* 겹친 /* 주석 */ */ b");
+    show("1 // 줄 끝까지\n+ 2");
+    show("a /* 닫지 않음");
+    show("x = y @ 3");
+}
+```
+
+```text
+a<=b                       -> 이름:a 기호:<= 이름:b
+a< =b                      -> 이름:a 기호:< 기호:= 이름:b
+x->y                       -> 이름:x 기호:-> 이름:y
+x - >y                     -> 이름:x 기호:- 기호:> 이름:y
+if iffy                    -> 키:if 이름:iffy
+return1 return 1           -> 이름:return1 키:return 수:1
+a /* 겹친 /* 주석 */ */ b  -> 이름:a 이름:b
+1 // 줄 끝까지\n+ 2        -> 수:1 기호:+ 수:2
+a /* 닫지 않음             -> 이름:a 오류:닫히지 않은 주석
+x = y @ 3                  -> 이름:x 기호:= 이름:y 오류:@
+```
+
+- **가장 긴 것을 고른다**: `a<=b`의 `<=`는 토큰 하나입니다. 사이를 띄운 `a< =b`에서는 둘입니다. 두 글자짜리 기호를 먼저 맞춰 보고, 안 되면 한 글자짜리로 갑니다
+- **키워드는 이름을 다 읽은 뒤에 가린다**: `iffy`와 `return1`은 이름입니다. 앞의 몇 글자만 보고 키워드라고 하면 이름의 앞머리가 잘려 나갑니다
+- **빈칸과 주석은 토큰이 되지 않는다**: 줄 주석은 줄 끝까지 버립니다. 줄바꿈도 빈칸이므로 `1`과 `+ 2`가 다른 줄에 있어도 이어집니다
+- **겹친 주석은 깊이를 센다**: 여는 표시에서 깊이를 올리고 닫는 표시에서 내립니다. 0이 되어야 주석이 끝납니다
+- **오류도 토큰이다**: 닫히지 않은 주석과 모르는 글자는 오류 토큰이 됩니다. 스캐너는 예외를 던지지 않고, 어떻게 할지는 받는 쪽이 정합니다
+- **달라는 만큼만 준다**: `next`를 부를 때마다 토큰 하나를 냅니다. 원문 전체의 토큰을 미리 배열에 담지 않아도 됩니다
+
+## 실제 컴파일러에서는
+
+- **가장 긴 것이 이긴다는 규칙**: Go의 명세는 다음 토큰이 유효한 토큰을 이루는 가장 긴 글자열이라고 적습니다. 언어 구현을 다룬 책은 C의 `---a`를 예로 듭니다. 스캐너는 늘 `--`와 `-a`로 자르고, 그것이 뒤에서 문법 오류가 되더라도 문법을 보고 달리 자르지 않습니다
+- **예약어 표**: 같은 책의 스캐너도 글자나 밑줄로 시작하는 것을 먼저 이름으로 끝까지 읽은 다음 예약어 표에서 찾습니다
+- **도구로 만들기**: 어휘 문법은 정규 언어여서 Lex나 Flex 같은 도구가 정규식 묶음에서 스캐너를 만들어 줍니다. rustc의 낮은 층 렉서는 그런 생성된 상태 기계가 아니라 손으로 쓴 것입니다
+- **주석을 토큰으로 내는 모드**: Clang의 렉서는 주석을 토큰으로 돌려줄 수 있습니다. 주석을 남겨야 하는 옵션과, 주석에 적은 기대 오류를 견주는 시험이 그것을 씁니다
+- **모르는 글자 뒤에도 계속**: 책의 스캐너는 모르는 글자를 알린 뒤 계속 읽습니다. 한 번에 여러 오류를 보이기 위해서입니다. 그 글자를 넘어가야 같은 자리에서 맴돌지 않는다는 점도 적습니다
+- **줄 끝의 세미콜론**: Go는 줄의 마지막 토큰이 이름, 리터럴, `return` 같은 몇 키워드, 닫는 괄호일 때 세미콜론을 스캐너가 넣습니다
+
+## 정할 것
+
+- **주석을 겹칠 수 있게 할지**: 겹칠 수 있으면 주석이 든 코드를 통째로 주석으로 막을 수 있습니다. 그 대신 깊이를 세야 합니다
+- **오류 뒤에 계속 읽을지**: 예제는 첫 오류 토큰에서 멈춥니다. 계속 읽는다면 잇달아 나오는 오류를 어떻게 묶을지도 정합니다([「오류 보고와 회복」](#/read/cpp-lang-impl/parse-errors))
+- **몇 토큰을 미리 볼지**: 파서가 다음 토큰만 보는지, 그다음까지 보는지에 따라 스캐너가 쥐고 있을 토큰의 수가 달라집니다([「재귀 하강」](#/read/cpp-lang-impl/parse-descent))
+- **키워드 표의 꼴**: 정렬된 표, 해시, 길이와 첫 글자로 가르기가 있습니다. 재어 본 뒤에 고릅니다([「벤치마크와 프로파일러」](#/read/cpp-advanced/perf-measure))
+- **이름에 쓸 글자**: 한글 이름을 받을지, 받는다면 어느 글자까지인지 정합니다([「수, 문자열, 유니코드」](#/read/cpp-lang-impl/lex-literals))
+
+<Note>
+입력과 기대한 토큰 목록을 표로 만들어 견줍니다. 빈 입력, 빈칸뿐인 입력, 주석으로 끝나는 입력, 기호로 끝나는 입력, 키워드에 글자 하나를 덧붙인 이름을 넣습니다. 스캐너는 어떤 바이트 열을 받아도 죽지 않고 끝나야 합니다. 마구 만든 입력을 넣어 그것을 확인합니다([「차등 시험과 퍼징」](#/read/cpp-lang-impl/cct-fuzz)).
+</Note>
+
+## 정리
+
+- 스캐너는 지금 자리에서 시작하는 가장 긴 토큰을 고른다. 문법은 보지 않는다
+- 키워드는 이름을 끝까지 읽은 뒤 표에서 찾아 가린다
+- 닫히지 않은 주석과 모르는 글자는 오류 토큰으로 내고, 어떻게 할지는 받는 쪽이 정한다
+
+## 참고 문서
+
+- [Crafting Interpreters: Scanning(가장 긴 것 고르기, 예약어, 오류 뒤에 계속 읽기)](https://craftinginterpreters.com/scanning.html)
+- [The Go Programming Language Specification(토큰, 세미콜론)](https://go.dev/ref/spec)
+- [Rust Compiler Development Guide: Lexing and parsing(손으로 쓴 렉서)](https://rustc-dev-guide.rust-lang.org/the-parser.html)
+- [Clang 문서: Internals Manual(렉서의 모드)](https://clang.llvm.org/docs/InternalsManual.html)

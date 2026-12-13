@@ -1,0 +1,116 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '읽고 쓰는 일 맡기기: Beast로 받는 요청과 응답, 막는 I/O와 안 막는 I/O, 고를 때 보는 것';
+export const terms = ['prepare_payload'];
+
+요청을 바이트에서 읽어 내는 일은 직접 짜지 않습니다. 틀리기 쉽고, 틀리면 보안 문제가 되며, 이미 잘 만든 것이 있습니다. C++에는 표준 HTTP 라이브러리가 없어서 골라야 합니다. 고를 것은 크게 둘입니다. 읽고 쓰는 부품만 주는 것과 서버의 틀을 통째로 주는 것, 그리고 스레드가 소켓에서 기다리는 것과 기다리지 않는 것입니다. 먼저 부품 쪽인 Boost.Beast로 앞 장의 서버를 다시 씁니다.
+
+```cpp nocheck
+// Boost.Beast로 받는 HTTP: 읽고 쓰는 일은 라이브러리가, 응답을 만드는 일은 우리가.
+#include <boost/asio.hpp>
+#include <boost/beast.hpp>
+#include <print>
+#include <string>
+#include <thread>
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+using tcp = asio::ip::tcp;
+
+using Req = http::request<http::string_body>;
+using Res = http::response<http::string_body>;
+
+Res handle(const Req& req) {
+    Res res{http::status::ok, req.version()};
+    if (req.target() == "/hello" && req.method() == http::verb::get) {
+        res.set(http::field::content_type, "text/plain");
+        res.body() = "hello\n";
+    } else {
+        res.result(http::status::not_found);
+    }
+    res.keep_alive(req.keep_alive());
+    res.prepare_payload();                       // content-length를 채운다
+    return res;
+}
+
+void serve(tcp::acceptor& acceptor) {            // 연결 하나를 끝까지 받는다
+    tcp::socket socket = acceptor.accept();
+    beast::flat_buffer buffer;
+    for (;;) {
+        Req req;
+        beast::error_code ec;
+        http::read(socket, buffer, req, ec);     // 요청 하나를 다 읽는다
+        if (ec) break;                           // 상대가 닫았거나 못 읽을 요청
+        http::write(socket, handle(req));
+        if (!req.keep_alive()) break;
+    }
+}
+
+int main() {
+    asio::io_context io;
+    tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
+    tcp::endpoint where = acceptor.local_endpoint();
+    std::thread server([&] { serve(acceptor); });
+
+    tcp::socket socket(io);
+    socket.connect(where);
+    beast::flat_buffer buffer;
+    for (const char* target : {"/hello", "/nothing"}) {
+        Req req{http::verb::get, target, 11};    // 11은 HTTP/1.1
+        req.set(http::field::host, "127.0.0.1");
+        http::write(socket, req);
+        Res res;
+        http::read(socket, buffer, res);
+        std::println("GET {} -> {} {}, 본문 {}바이트", target, res.result_int(),
+                     std::string(res.reason()), res.body().size());
+    }
+    socket.shutdown(tcp::socket::shutdown_both);
+    server.join();
+}
+```
+
+```text nocheck
+GET /hello -> 200 OK, 본문 6바이트
+GET /nothing -> 404 Not Found, 본문 0바이트
+```
+
+- **읽는 일이 한 줄이다**: `http::read`가 요청 하나가 다 올 때까지 소켓에서 읽습니다. 조각을 모으고, 헤더를 가르고, 본문의 길이를 세는 일이 그 안에 있습니다
+- **요청과 응답이 타입이다**: 메서드는 열거값이고 헤더는 이름으로 넣고 꺼냅니다. `string_body`는 본문을 문자열에 담겠다는 뜻이고, 파일이나 버퍼에 담는 다른 종류로 바꿀 수 있습니다
+- **길이는 라이브러리가 적는다**: `prepare_payload`가 본문의 크기를 보고 길이 헤더를 채웁니다
+- **버퍼는 연결에 하나다**: 읽다가 다음 요청의 앞부분까지 받아 버린 바이트는 `flat_buffer`에 남아 다음 읽기에 쓰입니다. 요청마다 새 버퍼를 만들면 그 바이트를 잃습니다
+- **처리 함수는 소켓을 모른다**: `handle`은 요청을 받아 응답을 돌려줄 뿐입니다. 이 함수만 떼어 시험할 수 있습니다
+- **이 서버는 연결 하나만 받는다**: 읽는 동안 스레드가 멈춰 있으므로 한 번에 한 연결입니다. 여러 연결을 받는 길은 뒤에서 봅니다([「Asio와 코루틴」](#/read/cpp-service-server/aio-coroutines))
+- **돌린 곳**: 이 쪽의 예제는 Boost 1.83이 있는 리눅스에서 GCC 14와 Clang 20으로 돌린 것입니다
+
+## 실제 라이브러리
+
+- **Boost.Beast**: 문서는 Beast를 Asio 위에 놓인 HTTP/1과 WebSocket의 낮은 층 부품이라고 소개합니다. 그 자체로 서버나 클라이언트가 아니고, 버퍼와 스레드를 어떻게 다룰지는 쓰는 사람이 정합니다. Boost와 함께만 쓸 수 있습니다
+- **cpp-httplib**: 헤더 파일 하나로 된 C++11 라이브러리이고 HTTP/1.1만 받습니다. 소켓에서 막고 기다리는 방식이며, 안 막는 I/O가 필요하면 맞지 않는다고 스스로 적습니다. 서버는 스레드 풀로 요청을 받고, 기본 스레드 수는 8과 코어 수에서 하나를 뺀 값 가운데 큰 쪽입니다. MIT 라이선스입니다
+- **Drogon**: 서버의 틀을 주는 쪽입니다. epoll이나 kqueue 위의 안 막는 I/O로 돌고, 경로를 컨트롤러에 잇는 라우팅, 필터 사슬, 코루틴, ORM, 비동기 DB 접속을 함께 줍니다. MIT 라이선스입니다
+
+## 정할 것
+
+- **부품인가 틀인가**: 부품은 모든 결정을 직접 하게 하고, 틀은 정해 둔 길을 따르게 합니다. 서버가 하는 일이 평범할수록 틀이 맞고, 스레드와 메모리를 직접 쥐어야 할수록 부품이 맞습니다
+- **막는가 안 막는가**: 막는 I/O에서는 한 연결이 스레드 하나를 쥡니다. 연결이 수천이거나 오래 열려 있는 서버에는 맞지 않습니다([「리액터와 프로액터」](#/read/cpp-service-server/aio-models), [「스레드 모델」](#/read/cpp-service-server/aio-threads))
+- **어느 판까지 받는가**: 앞단이 HTTP/2와 TLS를 받아 준다면 서버는 HTTP/1.1만 알아도 됩니다([「HTTP/1.1, 2, 3」](#/read/cpp-service-server/http-versions))
+- **한도를 걸 수 있는가**: 헤더와 본문의 크기, 읽는 기한을 정할 수 있는지 봅니다. 기본값이 무엇인지도 읽어 둡니다([「요청과 응답」](#/read/cpp-service-server/ss-request))
+- **따라오는 것**: 라이브러리 하나가 끌고 오는 다른 라이브러리와 빌드의 무게를 셈합니다([「vcpkg와 Conan」](#/read/cpp-advanced/tool-packages), [「의존성 관리」](#/read/cpp-service-server/ssec-deps))
+- **고쳐지고 있는가**: 바깥의 바이트를 읽는 코드에는 보안 수정이 따라옵니다. 마지막 판이 언제 나왔는지, 보안 문제를 어디에 알리게 되어 있는지를 봅니다
+- **갈아 끼울 수 있게**: 처리 함수가 라이브러리의 타입을 깊이 끌고 들어가지 않게 가장자리에서 자기 타입으로 바꿉니다([「라우팅과 미들웨어」](#/read/cpp-service-server/http-routing))
+
+<Note>
+이 예제의 포트는 0입니다. 운영체제가 비어 있는 포트를 골라 주고, 고른 번호는 `local_endpoint`로 읽습니다. 서버를 실제로 띄우는 시험에서 번호를 정해 두면 두 시험이 함께 돌 때 부딪칩니다. 처리 함수의 시험은 소켓 없이 하고, 소켓까지 가는 시험은 수를 적게 둡니다.
+</Note>
+
+## 정리
+
+- HTTP를 읽고 쓰는 코드는 라이브러리의 것을 쓴다. 처리 함수는 요청을 응답으로 바꾸는 일만 한다
+- 라이브러리는 부품을 주는 것과 틀을 주는 것, 소켓에서 막는 것과 안 막는 것으로 갈린다
+- 고를 때는 받는 판, 걸 수 있는 한도, 따라오는 의존성, 보안 수정이 이어지는지를 본다
+
+## 참고 문서
+
+- [Boost.Beast: Introduction(무엇이고 무엇이 아닌가, 필요한 것)](https://www.boost.org/doc/libs/latest/libs/beast/doc/html/beast/introduction.html)
+- [cpp-httplib(헤더 하나, 막는 I/O, 스레드 풀)](https://github.com/yhirose/cpp-httplib)
+- [Drogon(안 막는 I/O, 라우팅과 필터, 코루틴)](https://github.com/drogonframework/drogon)

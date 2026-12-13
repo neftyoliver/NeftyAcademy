@@ -1,0 +1,128 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'critical과 atomic: 블록을 지키기, 변수 하나를 지키기, 번호표와 비교 후 바꾸기, barrier';
+export const terms = [];
+
+여러 스레드가 한 곳을 고치면 서로의 고침을 덮어씁니다. 모아서 끝에 합칠 수 없는 일이면 한 번에 하나만 고치게 해야 합니다. `critical`은 블록 전체를 한 번에 한 스레드만 돌게 합니다. `atomic`은 변수 하나를 읽고 고치고 쓰는 일을 쪼개지지 않게 합니다. 둘 다 값을 치르므로, 모을 수 있는 일은 먼저 `reduction`을 생각합니다.
+
+```cpp flags=-fopenmp
+// critical과 atomic: 여러 스레드가 한 곳을 고칠 때 한 번에 하나만 고치게 한다.
+// critical은 블록 전체를, atomic은 변수 하나의 읽고 쓰기를 지킨다.
+#include <omp.h>
+#include <algorithm>
+#include <print>
+#include <vector>
+
+int main() {
+    omp_set_dynamic(0);
+    const int kThreads = 4, kEach = 100'000;
+    long by_critical = 0, by_atomic = 0, by_reduction = 0;
+    std::vector<long> log;                       // 여러 줄로 된 일: critical
+#pragma omp parallel num_threads(kThreads) reduction(+ : by_reduction)
+    {
+        for (int i = 0; i < kEach; ++i) {
+#pragma omp critical(count)
+            ++by_critical;
+#pragma omp atomic
+            ++by_atomic;
+            ++by_reduction;                      // 사본에 더하고 끝에서 합친다
+        }
+#pragma omp critical(log)                        // 이름이 다르면 서로 막지 않는다
+        {
+            log.push_back(omp_get_thread_num());
+            std::sort(log.begin(), log.end());
+        }
+    }
+    std::println("기대하는 값 {}", long(kThreads) * kEach);
+    std::println("critical {}, atomic {}, reduction {}", by_critical, by_atomic,
+                 by_reduction);
+    std::println("log에 남은 번호: {} {} {} {}", log[0], log[1], log[2], log[3]);
+
+    // atomic capture: 고치기 전의 값을 함께 읽어 번호표를 나눠 준다
+    const int kTickets = 40;
+    int next = 0;
+    std::vector<int> taken(kTickets, 0);
+#pragma omp parallel for num_threads(kThreads)
+    for (int i = 0; i < kTickets; ++i) {
+        int mine;
+#pragma omp atomic capture
+        mine = next++;
+        taken[mine] += 1;                        // 번호마다 한 번씩이어야 한다
+    }
+    bool unique = std::all_of(taken.begin(), taken.end(),
+                              [](int n) { return n == 1; });
+    std::println("번호표 {}장이 모두 한 번씩 나갔나: {}", kTickets,
+                 unique ? "예" : "아니오");
+
+    // atomic compare: 더 클 때만 바꾼다
+    int highest = 0;
+#pragma omp parallel for num_threads(kThreads)
+    for (int i = 0; i < 1000; ++i) {
+        int v = i * 37 % 1000;
+#pragma omp atomic compare
+        highest = highest < v ? v : highest;
+    }
+    std::println("가장 큰 값: {}", highest);
+
+    // barrier: 모두가 자기 칸을 채운 뒤에야 이웃의 칸을 읽는다
+    std::vector<int> slot(kThreads), neighbour(kThreads);
+#pragma omp parallel num_threads(kThreads)
+    {
+        int t = omp_get_thread_num();
+        slot[t] = (t + 1) * 11;
+#pragma omp barrier
+        neighbour[t] = slot[(t + 1) % kThreads];
+    }
+    std::println("이웃의 칸: {} {} {} {}", neighbour[0], neighbour[1],
+                 neighbour[2], neighbour[3]);
+}
+```
+
+```text
+기대하는 값 400000
+critical 400000, atomic 400000, reduction 400000
+log에 남은 번호: 0 1 2 3
+번호표 40장이 모두 한 번씩 나갔나: 예
+가장 큰 값: 999
+이웃의 칸: 22 33 44 11
+```
+
+- **세 방법의 답**: 넷 모두 40만에 이릅니다. 답은 같아도 값이 다릅니다. `critical`과 `atomic`은 고칠 때마다 스레드끼리 차례를 정하고, `reduction`은 자기 사본에 더하다가 끝에서 한 번만 합칩니다
+- **이름 붙인 critical**: `critical(count)`와 `critical(log)`는 이름이 달라서 서로 막지 않습니다. 이름 없는 `critical`은 모두 같은 이름 하나를 나눠 씁니다. 상관없는 두 곳이 서로를 기다리게 됩니다
+- **여러 줄의 일**: 벡터에 넣고 정렬하는 일은 변수 하나의 고침이 아니라서 `atomic`으로는 지킬 수 없습니다. 이런 일이 `critical`의 몫입니다
+- **atomic capture**: 고치기 전의 값을 함께 읽습니다. 번호표 40장이 겹치지 않고 한 번씩 나갔습니다. 읽고 더하는 일을 따로 했다면 두 스레드가 같은 번호를 받을 수 있습니다
+- **atomic compare**: 더 클 때만 바꾸는 일을 쪼개지지 않게 합니다. 이 책이 따르는 OpenMP 5.1 명세에 있는 꼴이라서, 오래된 컴파일러는 받지 않을 수 있습니다
+- **barrier**: 모두가 자기 칸을 채운 뒤에야 이웃의 칸을 읽습니다. 기다림이 없으면 이웃이 아직 쓰지 않은 칸을 읽을 수 있습니다
+
+## 문서가 말하는 것
+
+- **critical의 범위**: 명세는 블록을 한 번에 한 스레드만 돈다고 적습니다. 같은 팀만이 아니라 같은 묶음의 모든 스레드에 대해서입니다. 이름은 전역이고, 이름 없는 것들은 모두 이름 하나를 나눠 씁니다
+- **hint**: `hint` 절은 구현에게 주는 귀띔일 뿐이고, 한 번에 하나라는 보장을 바꾸지 않습니다
+- **atomic의 꼴**: 읽기, 쓰기, 고치기, 고치며 읽기, 비교 후 바꾸기가 있습니다. 절을 적지 않으면 고치기입니다
+- **무엇이 쪼개지지 않나**: 변수 `x`를 읽고 쓰는 일만 쪼개지지 않습니다. 오른쪽 식을 계산하는 일은 아닙니다. 메모리 차례를 적지 않으면 느슨한 차례입니다
+- **섞어 쓰지 않기**: 명세는 같은 곳에 `atomic`이 아닌 접근을 함께 하면 지켜지지 않는다고 적습니다. 동시에 일어날 수 있는 모든 접근이 `atomic`이어야 합니다
+- **barrier의 약속**: 팀의 모든 스레드가 닿거나, 아무도 닿지 않아야 합니다. 모든 스레드가 같은 차례로 `for`와 `barrier`를 만나야 합니다
+
+## 정할 것
+
+- **무엇으로 지킬지**: 모을 수 있으면 `reduction`, 변수 하나면 `atomic`, 여러 줄이면 `critical`이나 락입니다([「락」](#/read/cpp-openmp-mpi/omp-locks))
+- **이름**: `critical`에는 늘 이름을 붙입니다. 상관없는 두 곳이 서로를 막지 않게 합니다
+- **블록을 짧게**: `critical` 안에서 오래 걸리는 일을 하면 다른 스레드가 모두 줄을 섭니다. 계산은 밖에서 하고 넣는 일만 안에서 합니다
+- **표준 C++의 원자 변수와**: `std::atomic`도 OpenMP 영역 안에서 쓸 수 있습니다. 메모리 차례를 맞추는 일은 같습니다([「std::atomic」](#/read/cpp-advanced/atm-atomic))
+- **barrier를 조건 안에**: 일부 스레드만 지나는 길에 `barrier`를 두면 나머지가 영영 기다립니다([「교착 상태」](#/read/cpp-openmp-mpi/hdbg-deadlock))
+
+<Note>
+`#pragma omp atomic` 한 줄을 지우고 돌려 봅니다. `by_atomic`이 40만보다 작아지고 돌릴 때마다 달라집니다. 그 판을 ThreadSanitizer로 빌드하면 경쟁을 짚어 줍니다([「경쟁 찾기」](#/read/cpp-openmp-mpi/hdbg-races)). `critical(log)`의 이름을 지워 `count`와 같은 이름 하나를 쓰게 해도 답은 같습니다. 달라지는 것은 서로를 기다리는 시간입니다.
+</Note>
+
+## 정리
+
+- `critical`은 블록 전체를, `atomic`은 변수 하나의 읽고 쓰기를 쪼개지지 않게 한다
+- 같은 곳에 `atomic`과 맨 접근을 섞으면 지켜지지 않는다
+- `barrier`는 팀의 모두가 같은 차례로 만나야 한다
+
+## 참고 문서
+
+- [OpenMP 5.1 명세: critical Construct(한 번에 하나, 이름, hint)](https://www.openmp.org/spec-html/5.1/openmpsu99.html)
+- [OpenMP 5.1 명세: atomic Construct(꼴, 쪼개지지 않는 것, 메모리 차례, 섞어 쓰기)](https://www.openmp.org/spec-html/5.1/openmpsu105.html)
+- [OpenMP 5.1 명세: barrier Construct(모두가 닿기, 같은 차례)](https://www.openmp.org/spec-html/5.1/openmpsu100.html)

@@ -1,0 +1,176 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '제어 흐름 그래프와 지배 관계: 뒤집은 후위 순서, 바로 위 지배자, 지배 경계, 루프 찾기';
+export const terms = ['domfrontier'];
+
+블록을 점으로, 분기를 화살표로 보면 함수는 그래프입니다. 최적화가 묻는 것은 대개 이 그래프에 대한 물음입니다. 이 블록은 실행되기는 하는가, 여기에 오려면 꼭 거쳐야 하는 블록은 무엇인가, 어디가 루프인가. 예제는 루프 안에 두 갈래가 있는 그래프에서 그 답을 구합니다.
+
+```cpp
+// 제어 흐름 그래프와 지배 관계: 블록을 점으로, 분기를 화살표로 본다.
+// "A를 거치지 않고는 B에 갈 수 없다"면 A가 B를 지배한다고 한다.
+#include <algorithm>
+#include <print>
+#include <string>
+#include <vector>
+
+struct Graph {
+    std::vector<std::string> names;
+    std::vector<std::vector<int>> succ, pred;
+
+    int add(const std::string& name) {
+        names.push_back(name);
+        succ.emplace_back();
+        pred.emplace_back();
+        return int(names.size()) - 1;
+    }
+    void edge(int from, int to) {
+        succ[from].push_back(to);
+        pred[to].push_back(from);
+    }
+};
+
+void visit(const Graph& g, int b, std::vector<bool>& seen, std::vector<int>& out) {
+    seen[b] = true;
+    for (int s : g.succ[b])
+        if (!seen[s]) visit(g, s, seen, out);
+    out.push_back(b);                            // 자식이 다 끝난 뒤에 적는다
+}
+// 깊이 우선으로 돌며 "끝난 차례"를 적고 뒤집는다. 닿지 않는 블록은 빠진다
+std::vector<int> reverse_postorder(const Graph& g) {
+    std::vector<int> order;
+    std::vector<bool> seen(g.names.size());
+    visit(g, 0, seen, order);
+    std::ranges::reverse(order);
+    return order;
+}
+
+// 블록마다 "바로 위 지배자" 하나를 구한다. 바뀌지 않을 때까지 되풀이
+std::vector<int> immediate_dominators(const Graph& g, const std::vector<int>& rpo) {
+    std::vector<int> number(g.names.size(), -1), idom(g.names.size(), -1);
+    for (std::size_t i = 0; i < rpo.size(); ++i) number[rpo[i]] = int(i);
+    auto meet = [&](int a, int b) {              // 가장 가까운 공통 지배자
+        while (a != b) {
+            while (number[a] > number[b])
+                a = idom[a];
+            while (number[b] > number[a])
+                b = idom[b];
+        }
+        return a;
+    };
+    idom[0] = 0;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int b : rpo) {
+            if (b == 0) continue;
+            int best = -1;
+            for (int p : g.pred[b]) {
+                if (idom[p] < 0) continue;       // 아직 모르는 선행 블록
+                best = best < 0 ? p : meet(p, best);
+            }
+            if (idom[b] != best) {
+                idom[b] = best;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
+int main() {
+    Graph g;
+    int entry = g.add("entry"), head = g.add("head"), body = g.add("body");
+    int then = g.add("then"), other = g.add("else"), join = g.add("join");
+    int done = g.add("done"), orphan = g.add("orphan");
+    // while (...) { if (...) {...} else {...} }  +  아무도 가지 않는 블록
+    g.edge(entry, head);
+    g.edge(head, body), g.edge(head, done);
+    g.edge(body, then), g.edge(body, other);
+    g.edge(then, join), g.edge(other, join);
+    g.edge(join, head);
+    g.edge(orphan, done);
+
+    std::vector<int> rpo = reverse_postorder(g);
+    std::print("뒤집은 후위 순서:");
+    for (int b : rpo) std::print(" {}", g.names[b]);
+    std::println("");
+
+    std::vector<int> idom = immediate_dominators(g, rpo);
+    auto dominates = [&](int a, int b) {         // b에서 위로 올라가며 a를 찾는다
+        while (b != a && b != 0) b = idom[b];
+        return b == a;
+    };
+    for (std::size_t b = 0; b < g.names.size(); ++b) {
+        if (idom[b] < 0) {
+            std::println("  {:<6} 닿지 않는 블록", g.names[b]);
+            continue;
+        }
+        std::print("  {:<6} 바로 위 지배자 {:<6}", g.names[b],
+                   b == 0 ? "(없음)" : g.names[idom[b]]);
+        std::string frontier;                    // 지배가 끝나는 경계
+        for (std::size_t j = 0; j < g.names.size(); ++j) {
+            if (idom[j] < 0) continue;
+            bool strictly = dominates(int(b), int(j)) && j != b;
+            bool some_pred = false;
+            for (int p : g.pred[j])
+                some_pred |= idom[p] >= 0 && dominates(int(b), p);
+            if (some_pred && !strictly) frontier += " " + g.names[j];
+        }
+        std::println(" 지배 경계:{}", frontier.empty() ? " (없음)" : frontier);
+    }
+    for (std::size_t b = 0; b < g.names.size(); ++b)
+        for (int s : g.succ[b])                  // 목적지가 출발지를 지배하면 루프
+            if (idom[b] >= 0 && dominates(s, int(b)))
+                std::println("되돌아가는 화살표 {} -> {}: 루프의 머리는 {}",
+                             g.names[b], g.names[s], g.names[s]);
+}
+```
+
+```text
+뒤집은 후위 순서: entry head done body else then join
+  entry  바로 위 지배자 (없음) 지배 경계: (없음)
+  head   바로 위 지배자 entry  지배 경계: head
+  body   바로 위 지배자 head   지배 경계: head
+  then   바로 위 지배자 body   지배 경계: join
+  else   바로 위 지배자 body   지배 경계: join
+  join   바로 위 지배자 body   지배 경계: head
+  done   바로 위 지배자 head   지배 경계: (없음)
+  orphan 닿지 않는 블록
+되돌아가는 화살표 join -> head: 루프의 머리는 head
+```
+
+- **뒤집은 후위 순서**: 깊이 우선으로 돌며 블록이 끝난 차례를 적고 뒤집습니다. 되돌아가는 화살표를 빼면, 블록은 자기에게 오는 블록들보다 뒤에 놓입니다. 이 차례로 훑으면 앞 블록의 답이 대개 이미 나와 있습니다
+- **닿지 않는 블록**: `orphan`은 순서에 없습니다. 들어가는 곳에서 갈 길이 없으니 실행되지 않습니다
+- **지배**: 들어가는 곳에서 B로 가는 모든 길이 A를 지나면 A가 B를 지배합니다. `join`을 지배하는 것은 `body`이지 `then`이 아닙니다. `else`로 돌아서 올 수 있기 때문입니다
+- **바로 위 지배자**: 지배자 가운데 가장 가까운 하나입니다. 블록마다 하나씩이므로 나무가 됩니다. 들어오는 블록들의 지배자가 만나는 곳을 구하고, 답이 바뀌지 않을 때까지 되풀이합니다
+- **지배 경계**: 한 블록의 지배가 막 끝나는 곳입니다. `then`과 `else`의 경계는 `join`이고, 루프 안 블록들의 경계는 `head`입니다. 다른 길에서 온 값과 만나는 자리가 여기입니다
+- **되돌아가는 화살표**: 목적지가 출발지를 지배하는 화살표입니다. 이것이 있으면 루프이고 목적지가 루프의 머리입니다
+
+## 실제 컴파일러에서는
+
+- **루프의 뜻**: LLVM의 문서는 루프를 이렇게 정합니다. 서로 오갈 수 있는 블록의 가장 큰 묶음이고 머리가 하나입니다. 밖에서 들어오는 화살표는 모두 머리로 가고, 머리가 루프의 모든 블록을 지배합니다
+- **루프의 부분들**: 머리로 가는 화살표를 가진 루프 안의 블록과 그 화살표에 이름이 따로 있습니다. 루프 밖에서 머리로 들어오는 블록이 하나뿐이고 그 블록이 머리로만 갈 때, 그것을 머리 앞 블록이라고 합니다
+- **루프가 아닌 순환**: 지배하는 머리가 없는 순환은 루프가 아닙니다. LLVM에는 그런 꼴을 루프로 바꿔 주는 패스가 있습니다
+- **분석이 패스로 있다**: LLVM에는 지배 나무, 지배 경계, 루프와 그 깊이를 구하는 분석이 패스로 따로 있습니다
+- **그래프를 다듬는 패스**: LLVM의 한 패스는 닿지 않는 블록을 지우고, 블록을 합치고, 분기 하나만 든 블록을 없앱니다
+
+## 정할 것
+
+- **들어오는 블록의 목록을 어디에 둘지**: 블록에 적어 두면 빨리 찾지만 화살표를 고칠 때마다 함께 고쳐야 합니다. 그때그때 구하면 늘 맞지만 느립니다
+- **분석 결과가 낡는 때**: 블록을 더하거나 화살표를 바꾸면 지배 나무가 낡습니다. 어느 패스가 무엇을 낡게 하는지를 적어 둡니다([「패스와 패스 관리자」](#/read/cpp-lang-impl/opt-passes))
+- **큰 함수에서의 빠르기**: 예제의 경계 구하기는 블록의 수가 늘면 그 제곱보다 빨리 느려집니다. 블록이 수천인 함수가 나오면 바꿉니다
+- **루프의 꼴 다듬기**: 머리 앞에 블록을 하나 두면 루프 밖으로 옮긴 명령을 둘 곳이 생깁니다([「루프 불변식 옮기기」](#/read/cpp-lang-impl/opt-loops))
+
+<Note>
+답을 손으로 구할 수 있는 그래프를 넣습니다. 한 줄로 이어진 것, 갈렸다가 만나는 것, 루프, 겹친 루프, 닿지 않는 블록이 있는 것입니다. 지배는 뜻 그대로 느리게도 구할 수 있습니다. A를 지우고도 B에 닿으면 지배하지 않는 것입니다. 마구 만든 그래프에서 빠른 답과 느린 답을 견줍니다([「차등 시험과 퍼징」](#/read/cpp-lang-impl/cct-fuzz)).
+</Note>
+
+## 정리
+
+- 함수는 블록이 점이고 분기가 화살표인 그래프다. 들어가는 곳에서 닿지 않는 블록은 실행되지 않는다
+- 모든 길이 A를 지나야 B에 닿으면 A가 B를 지배한다. 바로 위 지배자들은 나무를 이룬다
+- 목적지가 출발지를 지배하는 화살표가 루프를 만든다. 지배 경계는 다른 길의 값과 만나는 곳이다
+
+## 참고 문서
+
+- [LLVM Loop Terminology(루프의 뜻과 부분들, 루프가 아닌 순환)](https://llvm.org/docs/LoopTerminology.html)
+- [LLVM's Analysis and Transform Passes(지배 나무, 지배 경계, 루프 분석, 그래프 다듬기)](https://llvm.org/docs/Passes.html)

@@ -1,0 +1,186 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '교체 정책: FIFO, LRU, CLOCK을 같은 접근 기록에 돌리기, 큰 훑기에 견디는 가운데로 넣기';
+export const terms = ['innodb_old_blocks_time'];
+
+틀이 다 찼는데 새 페이지를 읽어야 하면 하나를 내보내야 합니다. 앞으로 가장 오래 쓰이지 않을 페이지를 내보내면 가장 좋지만 앞일은 알 수 없습니다. 그래서 지나간 접근을 보고 어림합니다. 어림하는 방법이 교체 정책입니다. 네 가지를 같은 접근 기록에 돌려 적중률을 견줍니다.
+
+```cpp
+// 교체 정책: 틀이 다 찼을 때 누구를 내보낼지. 같은 접근 기록에 세 가지를 돌린다.
+#include <cstdint>
+#include <list>
+#include <print>
+#include <random>
+#include <unordered_map>
+#include <vector>
+
+using PageId = std::uint32_t;
+
+struct Fifo {                                    // 들어온 지 가장 오래된 것
+    std::size_t cap;
+    std::list<PageId> order;
+    std::unordered_map<PageId, bool> in;
+    bool access(PageId id) {
+        if (in.contains(id)) return true;
+        if (order.size() == cap) {
+            in.erase(order.front());
+            order.pop_front();
+        }
+        order.push_back(id);
+        in[id] = true;
+        return false;
+    }
+};
+
+struct Lru {                                     // 쓴 지 가장 오래된 것
+    std::size_t cap;
+    std::list<PageId> order;                     // 앞이 가장 오래됨
+    std::unordered_map<PageId, std::list<PageId>::iterator> where;
+    bool access(PageId id) {
+        if (auto it = where.find(id); it != where.end()) {
+            order.splice(order.end(), order, it->second);    // 맨 뒤로 옮긴다
+            return true;
+        }
+        if (order.size() == cap) {
+            where.erase(order.front());
+            order.pop_front();
+        }
+        where[id] = order.insert(order.end(), id);
+        return false;
+    }
+};
+
+struct Clock {                                   // 한 바퀴 도는 동안 안 쓰인 것
+    struct Slot { PageId id; bool used, ref; };
+    std::vector<Slot> slots;
+    std::unordered_map<PageId, std::size_t> where;
+    std::size_t hand = 0;
+    explicit Clock(std::size_t cap) : slots(cap) {}
+    bool access(PageId id) {
+        if (auto it = where.find(id); it != where.end()) {
+            slots[it->second].ref = true;        // 비트 하나만 세운다
+            return true;
+        }
+        while (slots[hand].used && slots[hand].ref) {
+            slots[hand].ref = false;             // 한 번 봐주고 지나간다
+            hand = (hand + 1) % slots.size();
+        }
+        if (slots[hand].used) where.erase(slots[hand].id);
+        slots[hand] = {id, true, false};
+        where[id] = hand;
+        hand = (hand + 1) % slots.size();
+        return false;
+    }
+};
+
+struct Midpoint {                                // LRU인데, 새것은 가운데로 넣는다
+    std::size_t cap;
+    std::list<PageId> young, old;                // 저마다 앞이 가장 최근
+    struct Where { bool young; std::list<PageId>::iterator it; };
+    std::unordered_map<PageId, Where> where;
+    bool access(PageId id) {
+        if (auto it = where.find(id); it != where.end()) {
+            auto& from = it->second.young ? young : old;
+            young.splice(young.begin(), from, it->second.it);    // 맨 앞으로
+            it->second.young = true;
+            if (young.size() > cap * 5 / 8) {    // 넘치면 꼬리를 old로 내린다
+                where[young.back()].young = false;
+                old.splice(old.begin(), young, std::prev(young.end()));
+            }
+            return true;
+        }
+        if (young.size() + old.size() == cap) {
+            where.erase(old.back());             // old의 꼬리가 나간다
+            old.pop_back();
+        }
+        old.push_front(id);                      // 처음 온 것은 old의 머리로
+        where[id] = {false, old.begin()};
+        return false;
+    }
+};
+
+std::vector<PageId> trace(bool with_scans) {
+    std::vector<PageId> t;
+    std::mt19937 rng(7);
+    for (int i = 0; i < 100'000; ++i) {
+        t.push_back(rng() % 100 < 80 ? rng() % 100 : rng() % 1000);
+        if (with_scans && i % 1000 == 999)       // 가끔 큰 표를 훑는다
+            for (PageId p = 1000; p < 1400; ++p) t.push_back(p);
+    }
+    return t;
+}
+
+template <class Policy>
+double hit_rate(Policy policy, const std::vector<PageId>& t) {
+    long hits = 0, counted = 0;
+    for (PageId id : t) {
+        bool hit = policy.access(id);
+        if (id < 1000) { ++counted; hits += hit; }   // 훑기의 접근은 세지 않는다
+    }
+    return 100.0 * double(hits) / double(counted);
+}
+
+int main() {
+    constexpr std::size_t kFrames = 150;
+    for (bool scans : {false, true}) {
+        std::vector<PageId> t = trace(scans);
+        std::println("{} (틀 {}개):", scans ? "가끔 훑기가 낄 때" : "평소의 접근",
+                     kFrames);
+        std::println("  FIFO          {:.1f}%", hit_rate(Fifo{kFrames, {}, {}}, t));
+        std::println("  LRU           {:.1f}%", hit_rate(Lru{kFrames, {}, {}}, t));
+        std::println("  CLOCK         {:.1f}%", hit_rate(Clock(kFrames), t));
+        std::println("  가운데로 넣기 {:.1f}%",
+                     hit_rate(Midpoint{kFrames, {}, {}, {}}, t));
+    }
+}
+```
+
+```text
+평소의 접근 (틀 150개):
+  FIFO          65.5%
+  LRU           77.5%
+  CLOCK         80.1%
+  가운데로 넣기 82.1%
+가끔 훑기가 낄 때 (틀 150개):
+  FIFO          62.2%
+  LRU           69.9%
+  CLOCK         71.4%
+  가운데로 넣기 81.3%
+```
+
+- **FIFO는 쓰임새를 보지 않는다**: 들어온 차례대로 내보냅니다. 자주 쓰이는 페이지도 차례가 오면 나가서 65.5%입니다
+- **LRU는 쓴 지 오래된 것을 내보낸다**: 77.5%입니다. 대신 적중할 때마다 목록을 고칩니다. 읽기만 하는 접근이 공유 자료를 쓰게 되어, 스레드가 많으면 여기서 줄을 섭니다
+- **CLOCK은 비트 하나로 흉내 낸다**: 적중하면 비트만 세우고, 바늘이 지나가며 선 비트를 내립니다. 한 바퀴 도는 동안 안 쓰인 것이 나갑니다. 이 기록에서는 80.1%입니다
+- **훑기가 끼면 무너진다**: 한 번 읽고 말 페이지 400개가 가끔 지나가자 LRU는 69.9%, CLOCK은 71.4%로 떨어졌습니다. 방금 읽었다는 것만으로 자주 쓰이는 페이지를 밀어낸 것입니다
+- **새것을 가운데로 넣는다**: 처음 온 페이지를 목록의 맨 앞이 아니라 뒤쪽 3/8의 머리에 넣고, 다시 쓰여야 앞쪽으로 올립니다. 한 번 쓰이고 마는 페이지는 뒤쪽에서만 돌다 나갑니다. 훑기가 끼어도 81.3%입니다
+
+## 실제 DBMS에서는
+
+- **PostgreSQL은 시곗바늘을 쓴다**: 버퍼마다 쓰임 횟수가 있어 붙잡을 때마다 작은 한도까지 오릅니다. 바늘이 돌다가 붙잡히지 않았고 횟수가 0인 버퍼를 고릅니다. 아니면 횟수를 하나 내리고 계속 갑니다. 고른 것이 고친 페이지면 먼저 씁니다
+- **PostgreSQL의 고리**: 페이지를 한 번씩만 건드리는 큰 훑기는 작은 고리의 버퍼만 돌려 써서 캐시 전체가 쓸려 나가지 않게 합니다. 순차 스캔의 고리는 256KB입니다
+- **InnoDB는 가운데로 넣는다**: 목록을 머리 쪽의 새 부분과 꼬리 쪽의 오래된 부분으로 나누고, 오래된 부분이 풀의 3/8입니다. 읽어 온 페이지는 그 경계, 곧 오래된 부분의 머리에 들어갑니다. 오래된 부분의 페이지에 접근하면 새 부분의 머리로 옮깁니다
+- **InnoDB의 시간 조건**: `innodb_old_blocks_time`은 오래된 부분에 든 페이지가 새 부분으로 옮겨질 수 있게 되기까지 지나야 하는 시간입니다. 훑기가 같은 페이지를 잠깐 사이에 여러 번 건드려도 올라가지 않게 합니다
+
+## 정할 것
+
+- **정확함과 값**: 정책이 똑똑할수록 접근마다 하는 일이 늡니다. 적중률이 조금 높아도 모든 접근이 잠금을 잡아야 하면 전체는 느려집니다
+- **붙잡힌 틀은 후보가 아니다**: 쓰는 중인 틀은 건너뜁니다([「핀과 래치」](#/read/cpp-dbms/bp-pin))
+- **고친 페이지를 내보내는 값**: 고친 페이지는 내보내기 전에 써야 하므로 더 비쌉니다([「더티 페이지 쓰기」](#/read/cpp-dbms/bp-flush))
+- **훑기에 대비한다**: 가운데로 넣기, 훑기만의 작은 고리, 두 번 쓰여야 오래 남기기 가운데 하나를 둡니다. 없으면 백업 한 번에 캐시가 비워집니다
+- **기록으로 고른다**: 실제 서비스의 접근 기록을 떠서 정책들을 돌려 봅니다. 위 예제의 틀이 그대로 그 도구입니다
+- **다른 층의 같은 문제**: 서버가 DBMS 앞에 두는 캐시도 같은 것을 정합니다([「캐시」](#/read/cpp-service-server/sdata-cache))
+
+<Note>
+정책은 풀에서 떼어 내 접근 기록만으로 시험합니다. 손으로 따라갈 수 있는 작은 기록을 고정해 둡니다. 틀 셋에 1, 2, 3, 1, 4가 차례로 오면 FIFO는 1을, LRU는 2를 내보내야 합니다. 그다음 큰 기록으로 적중률이 예전보다 떨어지지 않았는지를 봅니다. 정책을 고친 뒤 적중률이 같은데 처리량이 떨어졌다면 정책 자체의 일이 늘어난 것입니다.
+</Note>
+
+## 정리
+
+- 교체 정책은 지나간 접근으로 앞으로 안 쓰일 페이지를 어림한다. FIFO보다 LRU가, 값은 CLOCK이 싸다
+- 한 번 읽고 마는 큰 훑기는 최근성만 보는 정책을 속여 자주 쓰이는 페이지를 밀어낸다
+- 새 페이지를 가운데로 넣고 다시 쓰일 때만 올리면 훑기에 견딘다. 실제 DBMS들이 저마다 이런 장치를 둔다
+
+## 참고 문서
+
+- [PostgreSQL 소스: src/backend/storage/buffer/README(시곗바늘과 버퍼 고리)](https://github.com/postgres/postgres/blob/master/src/backend/storage/buffer/README)
+- [MySQL 문서: Buffer Pool(새 부분과 오래된 부분, 가운데로 넣기)](https://dev.mysql.com/doc/refman/8.4/en/innodb-buffer-pool.html)
