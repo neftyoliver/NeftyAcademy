@@ -1,4 +1,5 @@
 /** 0강 그림: 소스 파일이 실행 파일이 되기까지. 단계를 누르면 그 단계의 명령과 설명이 아래에 뜬다. */
+import { island } from 'paragoniahex';
 import { useState } from 'react';
 
 const STAGES = [
@@ -9,7 +10,7 @@ const STAGES = [
   { file: 'hello', tool: '링크', cmd: 'gcc hello.o -o hello', note: '빈칸을 libc 등과 이어 붙인 실행 파일.' },
 ];
 
-export function Pipeline() {
+function PipelineView() {
   const [sel, setSel] = useState(4);
   const W = 128;
   const GAP = 34;
@@ -60,3 +61,6 @@ export function Pipeline() {
     </div>
   );
 }
+
+/** 단추를 누르면 바뀌는 그림이라, 그 쪽을 열었을 때 브라우저에서 다시 살아나야 한다(ParagoniaHEX.js 의 island) */
+export const Pipeline = island('Pipeline', PipelineView);

@@ -2,6 +2,7 @@
  * 튜링 기계 한 대. 테이프에 적힌 2진수에 1을 더한다.
  * 규칙표에서 "지금 상태 + 읽은 글자"에 맞는 줄 하나를 찾아 쓰고, 옮기고, 상태를 바꾸는 일만 되풀이한다.
  */
+import { island } from 'paragoniahex';
 import { useState } from 'react';
 
 type Sym = '0' | '1' | ' ';
@@ -53,7 +54,7 @@ function step(m: Machine): Machine {
 const FIRST = '1011';
 const SECOND = '111';
 
-export function TuringStepper() {
+function TuringStepperView() {
   const [input, setInput] = useState(FIRST);
   const [m, setM] = useState<Machine>(() => start(FIRST));
   const rule = ruleFor(m);
@@ -126,3 +127,6 @@ export function TuringStepper() {
     </div>
   );
 }
+
+/** 단추를 누르면 바뀌는 그림이라, 그 쪽을 열었을 때 브라우저에서 다시 살아나야 한다(ParagoniaHEX.js 의 island) */
+export const TuringStepper = island('TuringStepper', TuringStepperView);

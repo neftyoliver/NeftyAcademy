@@ -17,7 +17,7 @@ Node.js 22.12 이상.
 cd NeftyAcademy-BibliothecaNeftias
 npm install
 npm run dev      # http://127.0.0.1:5173
-npm run build    # dist/index.html 한 파일
+npm run build    # dist/ 에 쪽마다 HTML 한 장 (dist/index.html 이 앞표지)
 ```
 
 파라곤만 따로 보려면 `cd NeftyAcademy-ParagoniaHEX && npm install && npm run dev` (견본 책).

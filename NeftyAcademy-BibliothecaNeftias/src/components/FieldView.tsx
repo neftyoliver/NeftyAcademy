@@ -1,4 +1,5 @@
 /** 전자공학 입문 7장 그림: 장을 화살표 격자로 본다. 전하 두 개의 전기장, 또는 종이를 뚫고 나오는 전류의 자기장. */
+import { island } from 'paragoniahex';
 import { useState, type ReactElement } from 'react';
 
 type Mode = 'dipole' | 'same' | 'wire';
@@ -30,7 +31,7 @@ function field(mode: Mode, x: number, y: number): [number, number] {
   return [ex, ey];
 }
 
-export function FieldView() {
+function FieldViewView() {
   const [mode, setMode] = useState<Mode>('dipole');
   const arrows: ReactElement[] = [];
   for (let y = STEP / 2; y < H; y += STEP) {
@@ -92,3 +93,6 @@ export function FieldView() {
     </div>
   );
 }
+
+/** 단추를 누르면 바뀌는 그림이라, 그 쪽을 열었을 때 브라우저에서 다시 살아나야 한다(ParagoniaHEX.js 의 island) */
+export const FieldView = island('FieldView', FieldViewView);

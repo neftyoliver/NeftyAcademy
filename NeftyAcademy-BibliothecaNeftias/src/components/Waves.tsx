@@ -1,4 +1,5 @@
 /** 전자공학 입문 1.2 그림: 함수 발생기의 세 파형과 진폭·Vpp·주기·오프셋. 버튼으로 파형과 오프셋을 바꾼다. */
+import { island } from 'paragoniahex';
 import { useState } from 'react';
 
 const KINDS = {
@@ -9,7 +10,7 @@ const KINDS = {
 
 type Kind = keyof typeof KINDS;
 
-export function Waves() {
+function WavesView() {
   const [kind, setKind] = useState<Kind>('sine');
   const [offset, setOffset] = useState(0);
   const W = 420;
@@ -62,3 +63,6 @@ export function Waves() {
     </div>
   );
 }
+
+/** 단추를 누르면 바뀌는 그림이라, 그 쪽을 열었을 때 브라우저에서 다시 살아나야 한다(ParagoniaHEX.js 의 island) */
+export const Waves = island('Waves', WavesView);

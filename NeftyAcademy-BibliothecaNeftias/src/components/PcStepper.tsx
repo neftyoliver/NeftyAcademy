@@ -2,6 +2,7 @@
  * 0강: CPU는 "프로그램 카운터(PC)가 가리키는 명령 하나 실행 → PC를 다음으로" 를 되풀이할 뿐이다.
  * 점프 명령은 PC를 다른 번호로 바꿔서 반복과 분기를 만든다.
  */
+import { island } from 'paragoniahex';
 import { useState } from 'react';
 
 type Op = ['mov', 'r0' | 'r1', number] | ['add', 'r0', 'r1'] | ['sub', 'r1', number] | ['jnz', 'r1', number] | ['halt'];
@@ -51,7 +52,7 @@ function step(c: Cpu): Cpu {
 
 const fmt = (op: Op): string => op.join(' ').replace(/ (\S+) /, ' $1, ');
 
-export function PcStepper() {
+function PcStepperView() {
   const [cpu, setCpu] = useState<Cpu>(START);
   return (
     <div className="pc-stepper">
@@ -93,3 +94,6 @@ export function PcStepper() {
     </div>
   );
 }
+
+/** 단추를 누르면 바뀌는 그림이라, 그 쪽을 열었을 때 브라우저에서 다시 살아나야 한다(ParagoniaHEX.js 의 island) */
+export const PcStepper = island('PcStepper', PcStepperView);

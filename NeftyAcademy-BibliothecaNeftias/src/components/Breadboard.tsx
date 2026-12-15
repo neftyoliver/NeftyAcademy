@@ -1,4 +1,5 @@
 /** 전자공학 입문 1.1 그림: 작은 빵판. 구멍을 누르면 그 구멍과 속에서 이어진 구멍들이 함께 밝아진다. */
+import { island } from 'paragoniahex';
 import { useState } from 'react';
 
 const COLS = 20;
@@ -35,7 +36,7 @@ function holes(): Hole[] {
 
 const HOLES = holes();
 
-export function Breadboard() {
+function BreadboardView() {
   const [net, setNet] = useState('7u');
   const w = 40 + COLS * P + 20;
   const h = HOLES.reduce((m, o) => Math.max(m, o.y), 0) + 24;
@@ -91,3 +92,6 @@ export function Breadboard() {
     </div>
   );
 }
+
+/** 단추를 누르면 바뀌는 그림이라, 그 쪽을 열었을 때 브라우저에서 다시 살아나야 한다(ParagoniaHEX.js 의 island) */
+export const Breadboard = island('Breadboard', BreadboardView);

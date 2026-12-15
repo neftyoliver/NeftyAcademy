@@ -15,8 +15,10 @@ Projects/
 ```sh
 npm install
 npm run dev      # http://127.0.0.1:5173
-npm run build    # dist/index.html 한 파일 (수강생에게 그대로 보내도 열림)
+npm run build    # dist/ 에 쪽마다 HTML 한 장 (폴더째 보내면 index.html 로 열림)
 ```
+
+빌드 결과는 `dist/index.html`(앞표지), `dist/book/<책>.html`, `dist/read/<책>/<챕터>.html`, `dist/assets/`다. 쪽마다 문서가 하나라서 한 쪽을 읽는 데 다른 쪽의 본문을 받지 않는다. 서버에 올려도 되고, `dist/`를 폴더째 압축해 건네도 된다(받은 사람은 풀어서 `index.html`을 연다. 서버가 필요 없다). 내보내는 일은 ParagoniaHEX.js가 한다([그쪽 README의 "내보내기"](../NeftyAcademy-ParagoniaHEX/README.md)).
 
 ## 폴더
 
@@ -26,7 +28,7 @@ src/
 ├─ chapters/basics/     컴퓨터의 입문 MDX
 ├─ chapters/c-basic/    컴퓨터 프로그래밍 초급 MDX (파일 이름 앞 숫자가 차례)
 ├─ chapters/<책 id>/    그 밖의 책 MDX (파일 이름이 NN-M-<챕터 id>.mdx. 폴더에 넣으면 저절로 열린다)
-├─ components/          본문에 넣는 그림·상호작용 (Pipeline, PcStepper, Layers, Memory, Permissions)
+├─ components/          본문에 넣는 그림 (Circuit, Scope, Plane, MathBox … 와, 단추로 움직이는 Pipeline, PcStepper, TuringStepper …)
 └─ style.css            BibliothecaNeftias만의 모양
 ```
 
@@ -60,7 +62,7 @@ src/books/
 
 - 챕터를 더하거나 순서를 바꾸려면 그 글을 고친다. id는 한번 정하면 바꾸지 않는다(한 권 안에서 겹치면 오류)
 - 챕터를 쓰면 `src/chapters/<책 id>/`에 MDX를 넣는다. 그것으로 끝이다(아래 "챕터 쓰기")
-- 책의 id는 도서관 전체에서 겹치면 안 된다(주소가 `#/book/<id>` 하나뿐이라서)
+- 책의 id는 도서관 전체에서 겹치면 안 된다(주소가 `book/<id>.html` 하나뿐이라서). 책과 챕터의 id는 파일 이름이 되므로 대소문자만 다른 id도 안 된다
 
 ## 챕터 쓰기
 
@@ -84,7 +86,9 @@ src/books/
 
 아무 말도 없는 ` ```cpp ` 블록은 GCC 14 `-std=c++23 -Wall -Wextra -Wpedantic`과 새니타이저로 컴파일해 돌렸고, 바로 뒤의 ` ```text ` 블록이 그 출력이다(` ```c `는 `-std=c23`, ` ```python `은 그대로 실행).
 
-다른 챕터를 가리킬 때는 `[글자](#/read/책id/챕터id)`로 링크한다. 예: `[「ABI」](#/read/c-basic/abi)`. 링크를 적으면 지도에서 두 챕터 사이에 줄이 생기고, 가리킨 쪽의 맨 아래 「같이 보기」에 이 쪽이 올라간다(`remark-chapter-links.mjs`가 빌드할 때 모은다).
+다른 챕터를 가리킬 때는 `[글자](#/read/책id/챕터id)`로 링크한다. 예: `[「ABI」](#/read/c-basic/abi)`. 링크를 적으면 지도에서 두 챕터 사이에 줄이 생기고, 가리킨 쪽의 맨 아래 「같이 보기」에 이 쪽이 올라간다(`remark-chapter-links.mjs`가 빌드할 때 모은다). 이 표기는 빌드할 때 진짜 주소(`read/책id/챕터id.html`)로 바뀌고, 가리키는 쪽이 없으면 빌드가 "가리키는 쪽이 없는 링크"라고 알려 준다.
+
+본문은 빌드할 때 HTML 글자로 굳는다. SVG를 그리기만 하는 그림 컴포넌트는 그대로 쓰면 되고, 단추를 누르면 바뀌는 그림(`useState`가 있는 것)은 컴포넌트를 `island('이름', …)`으로 감싸서 내보낸다(`src/components/PcStepper.tsx` 참고). 감싸지 않으면 그림은 보이지만 단추가 듣지 않는다.
 
 바깥 문서는 쪽의 끝(`## 정리` 다음)에 `## 참고 문서` 절을 두고 `- [이름](https://…)` 으로 적는다. 바깥 링크에는 화면에서 ↗ 가 붙는다. 주소는 직접 열어 확인한 것만 적는다.
 

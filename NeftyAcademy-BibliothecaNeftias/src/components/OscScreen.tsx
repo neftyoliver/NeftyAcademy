@@ -1,4 +1,5 @@
 /** 전자공학 입문 1.3 그림: 오실로스코프 화면. 1kHz, 1.6Vpp 사인파를 V/칸과 시간/칸을 바꿔 가며 본다. */
+import { island } from 'paragoniahex';
 import { useState } from 'react';
 
 const V_STEPS = [0.2, 0.5, 1, 2];
@@ -6,7 +7,7 @@ const T_STEPS = [0.1e-3, 0.25e-3, 0.5e-3, 1e-3];
 const VPP = 1.6;
 const FREQ = 1000;
 
-export function OscScreen() {
+function OscScreenView() {
   const [vi, setVi] = useState(1);
   const [ti, setTi] = useState(1);
   const vdiv = V_STEPS[vi]!;
@@ -50,3 +51,6 @@ export function OscScreen() {
     </div>
   );
 }
+
+/** 단추를 누르면 바뀌는 그림이라, 그 쪽을 열었을 때 브라우저에서 다시 살아나야 한다(ParagoniaHEX.js 의 island) */
+export const OscScreen = island('OscScreen', OscScreenView);
