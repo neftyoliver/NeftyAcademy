@@ -4,7 +4,11 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+/** 빌드 쪽(Node)에서 쪽을 그리는 중에는 저장소를 건드리지 않는다. 새 Node 는 localStorage 에 손만 대도 경고를 낸다 */
+const SERVER = typeof window === 'undefined';
+
 function read<T>(key: string, fallback: T): T {
+  if (SERVER) return fallback;
   try {
     const raw = localStorage.getItem(key);
     return raw === null ? fallback : (JSON.parse(raw) as T);
@@ -14,6 +18,7 @@ function read<T>(key: string, fallback: T): T {
 }
 
 function write(key: string, value: unknown): void {
+  if (SERVER) return;
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {

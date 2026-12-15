@@ -102,7 +102,8 @@ function sitePlugin(ctx) {
       if (name === 'server') {
         return [`import { prerender } from 'paragoniahex/prerender';`, `import { library } from ${JSON.stringify(ctx.library)};`, `export default prerender(library);`, ''].join('\n');
       }
-      if (name === 'meta') return `export default ${JSON.stringify(await ctx.meta())};\n`;
+      // 차례는 몇 MB 짜리 글자다. 소스맵을 만들지 않게 빈 것을 준다(붙으면 dev 서버가 내주는 크기가 몇 배가 된다)
+      if (name === 'meta') return { code: `export default ${JSON.stringify(await ctx.meta())};\n`, map: { mappings: '' } };
       if (name === 'client') {
         const lines = [`import 'paragoniahex/style.css';`];
         if (ctx.style) lines.push(`import ${JSON.stringify(ctx.style)};`);
