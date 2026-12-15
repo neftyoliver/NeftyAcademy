@@ -89,10 +89,12 @@ function sitePlugin(ctx) {
     name: 'paragoniahex:site',
     enforce: 'pre',
     resolveId(id) {
-      // 진입점으로 넘긴 이름은 vite 가 프로젝트 폴더를 앞에 붙여서 건넨다(/…/virtual:paragonia/server). 그래서 어디에 있든 찾는다
-      const i = id.indexOf(VIRTUAL);
-      if (i >= 0 && !id.includes('\0')) return `\0${id.slice(i)}`;
-      return undefined;
+      if (id.includes('\0')) return undefined;
+      // 진입점으로 넘긴 이름에는 프로젝트 폴더가 앞에 붙어 올 수 있고(/…/virtual:paragonia/server),
+      // 윈도우에서는 그 구분자가 역슬래시일 수 있다. 그래서 구분자를 맞춘 뒤 어디에 있든 찾는다
+      const plain = id.replace(/\\/g, '/');
+      const i = plain.indexOf(VIRTUAL);
+      return i >= 0 ? `\0${plain.slice(i)}` : undefined;
     },
     async load(id) {
       if (!id.startsWith(RESOLVED)) return undefined;
@@ -217,11 +219,12 @@ export async function buildSite(options) {
     plugins: [plugin()],
     ssr: { noExternal: ['paragoniahex'] },
     build: {
-      ssr: `${VIRTUAL}server`,
+      // 진입점은 rollupOptions.input 으로 넘긴다. ssr 에 이름을 적으면 vite 가 그것을 파일 경로로 보고 프로젝트 폴더에 이어 붙인다
+      ssr: true,
       outDir: work,
       emptyOutDir: true,
       copyPublicDir: false,
-      rollupOptions: { output: { format: 'es', entryFileNames: 'server.mjs' } },
+      rollupOptions: { input: `${VIRTUAL}server`, output: { format: 'es', entryFileNames: 'server.mjs' } },
     },
   });
   log(`본문 묶음 ${((Date.now() - started) / 1000).toFixed(1)}초`);
