@@ -154,7 +154,7 @@ npm run typecheck
 ## 다른 프로젝트에서 쓰기
 
 책 프로젝트를 이 폴더 옆에 두고 `"paragoniahex": "file:../NeftyAcademy-ParagoniaHEX"`로 의존한다. 그때 책 프로젝트의
-`vite.config.ts`에 `resolve.dedupe: ['react', 'react-dom']`, `tsconfig.json`에 react 타입 `paths`를 넣어
+`vite.config.ts`에 `resolve.dedupe: ['react', 'react-dom']`, `tsconfig.json`에 react와 react-dom 타입 `paths`를 넣어
 React가 두 벌 잡히지 않게 한다(NeftyAcademy-BibliothecaNeftias 참고). vite와 react는 책 프로젝트에 깔린 것을 쓴다.
 
 ## 메모
