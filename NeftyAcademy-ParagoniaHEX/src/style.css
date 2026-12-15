@@ -259,6 +259,11 @@ a { color: inherit; }
 }
 
 /* 목록 */
+/* 빌드가 문서에 적어 두는 책 목록. 틀이 붙으면 지도·목록·갤러리로 바뀐다 */
+.bf-static-shelf { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.bf-static-shelf a { font-weight: 600; text-decoration: none; }
+.bf-static-shelf span { color: var(--bf-muted); font-size: 14px; }
+
 .bf-list { display: flex; flex-direction: column; gap: 10px; }
 .bf-list-cat { background: var(--bf-paper); border: 1px solid var(--bf-line); border-radius: var(--bf-radius); padding: 10px 14px; }
 .bf-list-cat > summary { cursor: pointer; font-weight: 700; padding: 4px 0; }

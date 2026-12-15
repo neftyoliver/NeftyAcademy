@@ -6,7 +6,7 @@ import { progressOf } from './common';
 /** 갤러리 보기: 책만 카드로. */
 export function GalleryView({ books }: { books: Book[] }) {
   const { library, record, readOf } = useBook();
-  const reading = record.status === 'ready';
+  const reading = record.active;
   if (books.length === 0) return <p className="bf-empty">이 카테고리에는 아직 책이 없습니다.</p>;
   return (
     <div className="bf-gallery">

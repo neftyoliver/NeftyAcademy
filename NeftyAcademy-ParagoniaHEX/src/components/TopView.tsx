@@ -9,7 +9,7 @@ const day = (ms: number): string => new Date(ms).toLocaleDateString('ko-KR', { y
 /** 자주 본 쪽: 열람 기록에서 많이 연 순서로. 이 보기에 넘어온 책들(서가면 안쪽 책까지)의 쪽만 보인다. */
 export function TopView({ books }: { books: Book[] }) {
   const { record, refs } = useBook();
-  if (record.status !== 'ready') {
+  if (!record.active) {
     return (
       <div className="bf-top-empty">
         <p>열람 기록을 켜면 자주 본 쪽이 여기에 모입니다.</p>

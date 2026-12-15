@@ -1,10 +1,23 @@
 /**
  * ParagoniaHEX.js 예시: 책 여섯 권(5권 이상이라 정육각형 배치)에 아무 내용이나 넣어 본다.
- * 진짜 책을 만들 때는 이 파일처럼 Library 객체 하나를 만들어 <BookApp>에 넘기면 끝.
+ * 진짜 책을 만들 때는 이 파일처럼 Library 객체 하나를 만들어 `library` 라는 이름으로 내보내면 끝이다.
+ * 쪽마다 HTML 한 장으로 내보내는 일은 `paragoniahex build` 가, 고치면서 보는 일은 `paragoniahex dev` 가 한다.
  */
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
-import { BookApp, Figure, Note, type Book, type Library } from '../../src';
+import { Figure, Note, island, type Book, type Library } from 'paragoniahex';
+import { useState } from 'react';
+
+/**
+ * 움직이는 그림의 견본. 본문은 빌드할 때 글자로 굳으므로, 단추처럼 상태가 있는 것은 island() 로 감싸야
+ * 그 쪽을 열었을 때 브라우저에서 살아난다.
+ */
+const Counter = island('DemoCounter', function DemoCounter({ step = 1 }: { step?: number }) {
+  const [n, setN] = useState(0);
+  return (
+    <button type="button" onClick={() => setN(n + step)}>
+      눌러 보기: {n}
+    </button>
+  );
+});
 
 function Sample() {
   return (
@@ -41,6 +54,10 @@ function Sample() {
           {' 는 개념 링크\n'}
         </code>
       </pre>
+      <h2>움직이는 그림</h2>
+      <p>
+        <Counter step={2} /> 단추는 <code>island()</code> 로 감싼 컴포넌트입니다. 이 쪽에서만 그 스크립트가 실립니다.
+      </p>
       <h2>마지막 단락</h2>
       <p>끝.</p>
     </>
@@ -92,7 +109,7 @@ books.push({
   ],
 });
 
-const library: Library = {
+export const library: Library = {
   title: 'ParagoniaHEX.js 예시',
   subtitle: '책 틀만 보여 주는 견본',
   storageKey: 'paragons-bookshelf-demo',
@@ -103,9 +120,3 @@ const library: Library = {
   books,
   footer: 'ParagoniaHEX.js · AGPL-3.0-or-later',
 };
-
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <BookApp library={library} />
-  </StrictMode>,
-);

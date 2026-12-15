@@ -33,7 +33,7 @@ function BookItem({ book }: { book: Book }) {
   const { library, record, readOf } = useBook();
   const inner = book.books ?? [];
   const chapters = flatChapters(book);
-  const reading = record.status === 'ready';
+  const reading = record.active;
   const read = readOf(book);
   return (
     <details className={`bf-list-book${inner.length ? ' is-shelf' : ''}`} style={{ ['--node' as string]: bookColor(library, book) }}>

@@ -9,7 +9,7 @@ export function BookPage({ bookId }: { bookId: string }) {
   const { library, findBook, record, readOf } = useBook();
   const book = findBook(bookId);
   if (!book) return <NotFound />;
-  const reading = record.status === 'ready';
+  const reading = record.active;
   const read = readOf(book);
   const category = library.categories.find((c) => c.id === book.category);
   const inner = book.books ?? [];

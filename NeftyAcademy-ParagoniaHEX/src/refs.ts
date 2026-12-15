@@ -22,7 +22,12 @@ export interface RefIndex {
   at: Map<string, RefTarget>;
 }
 
+/** 도서관마다 한 번만 만든다. 빌드는 쪽을 수천 번 그리는데 그때마다 다시 모으면 느리다 */
+const built = new WeakMap<Library, RefIndex>();
+
 export function buildRefs(library: Library): RefIndex {
+  const hit = built.get(library);
+  if (hit) return hit;
   const out = new Map<string, string[]>();
   const into = new Map<string, string[]>();
   const at = new Map<string, RefTarget>();
@@ -40,5 +45,7 @@ export function buildRefs(library: Library): RefIndex {
         (into.get(to) ?? into.set(to, []).get(to)!).push(from);
       }
     }
-  return { out, into, at };
+  const index: RefIndex = { out, into, at };
+  built.set(library, index);
+  return index;
 }

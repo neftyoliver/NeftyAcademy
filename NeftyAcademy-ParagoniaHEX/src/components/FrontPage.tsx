@@ -1,4 +1,5 @@
 import { useBook } from '../context';
+import { href } from '../router';
 import type { Book, FrontView } from '../types';
 import { GalleryView } from './GalleryView';
 import { ListView } from './ListView';
@@ -30,9 +31,27 @@ export function CategoryPicker() {
   );
 }
 
+/**
+ * 빌드가 문서에 적어 두는 책 목록. 지도·목록·갤러리는 브라우저에서 그려지므로(저장해 둔 보기와 화면 크기에 달렸다),
+ * 스크립트가 오기 전이나 스크립트 없이 연 문서에는 이 목록이 보인다. 틀이 붙으면 고른 보기로 바뀐다.
+ */
+function StaticShelf({ books }: { books: Book[] }) {
+  return (
+    <ul className="bf-static-shelf">
+      {books.map((b) => (
+        <li key={b.id}>
+          <a href={href({ name: 'book', bookId: b.id })}>{b.title}</a>
+          {b.subtitle ? <span> {b.subtitle}</span> : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** 책 여러 권을 지도·목록·갤러리 가운데 고른 보기로 보여 준다. 앞표지와 서가(책 속의 책) 쪽이 함께 쓴다. */
 export function Shelf({ books, tabs }: { books: Book[]; tabs?: boolean }) {
-  const { view, setView } = useBook();
+  const { view, setView, server } = useBook();
+  if (server) return <StaticShelf books={books} />;
   return (
     <>
       {tabs ? <ViewTabs /> : null}
@@ -56,7 +75,7 @@ export function Shelf({ books, tabs }: { books: Book[]; tabs?: boolean }) {
 }
 
 export function FrontPage() {
-  const { library, view, setView, category } = useBook();
+  const { library, view, setView, category, server } = useBook();
   const books = category ? library.books.filter((b) => b.category === category) : library.books;
 
   return (
@@ -66,13 +85,15 @@ export function FrontPage() {
           <h1>{library.title}</h1>
           {library.subtitle ? <p className="bf-lead">{library.subtitle}</p> : null}
         </div>
-        <div className="bf-tabs" role="tablist" aria-label="보기">
-          {VIEWS.map((v) => (
-            <button key={v.id} type="button" role="tab" aria-selected={view === v.id} onClick={() => setView(v.id)}>
-              {v.label}
-            </button>
-          ))}
-        </div>
+        {server ? null : (
+          <div className="bf-tabs" role="tablist" aria-label="보기">
+            {VIEWS.map((v) => (
+              <button key={v.id} type="button" role="tab" aria-selected={view === v.id} onClick={() => setView(v.id)}>
+                {v.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <Shelf books={books} />

@@ -1,26 +1,33 @@
 {
   "name": "paragoniahex",
   "version": "0.1.0",
-  "description": "React로 만드는 웹 책장: 책·챕터·하위 챕터 지도(거미줄·목록·갤러리), 읽기 화면, 스크롤 레일, 북마크, 줄치기",
+  "description": "React로 만드는 웹 책장: 책·챕터·하위 챕터 지도(거미줄·목록·갤러리), 읽기 화면, 스크롤 레일, 북마크, 줄치기. 쪽마다 HTML 한 장으로 내보낸다",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./style.css": "./src/style.css"
+    "./style.css": "./src/style.css",
+    "./prerender": "./src/prerender.tsx",
+    "./site": "./site/index.mjs"
+  },
+  "bin": {
+    "paragoniahex": "./site/cli.mjs"
   },
   "files": [
-    "src"
+    "src",
+    "site"
   ],
   "scripts": {
-    "dev": "vite demo --host 127.0.0.1",
-    "build:demo": "vite build demo",
+    "dev": "node site/cli.mjs dev --root demo --host 127.0.0.1",
+    "build:demo": "node site/cli.mjs build --root demo",
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "vite": "^8.0.0"
   },
   "devDependencies": {
     "@types/react": "^19.3.0",
@@ -29,8 +36,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^5.9.0",
-    "vite": "^8.3.6",
-    "vite-plugin-singlefile": "^2.3.4"
+    "vite": "^8.3.6"
   },
   "engines": {
     "node": ">=22.12"

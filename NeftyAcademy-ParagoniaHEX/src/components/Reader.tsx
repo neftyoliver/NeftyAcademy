@@ -2,6 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { bookColor, useBook } from '../context';
 import { buildIndex, canPaint, caretAt, findOccurrence, occurrenceBefore, offsetOf, paint, rangeOf } from '../marks';
 import type { RefIndex } from '../refs';
+import { BODY_END, BODY_START, StaticPage } from '../meta';
 import { href, parseHash } from '../router';
 import { NotFound } from './BookPage';
 import { ScrollRail, type RailSection } from './ScrollRail';
@@ -43,13 +44,17 @@ function markExternalLinks(root: HTMLElement): void {
   }
 }
 
-/** 다른 쪽으로 가는 링크에, 올리면 보이는 이름표를 단다: "책 제목 › 3.2 챕터 제목". 코드 속 낱말에 걸린 링크가 어디로 가는지 누르기 전에 알 수 있다. */
-function nameInnerLinks(root: HTMLElement, at: RefIndex['at']): void {
-  for (const a of root.querySelectorAll<HTMLAnchorElement>('a[href^="#/read/"]')) {
-    if (a.title) continue;
+/**
+ * 본문에 예전 표기(#/read/책/챕터)로 적힌 링크를 진짜 주소로 바꾸고, 올리면 보이는 이름표를 단다: "책 제목 › 3.2 챕터 제목".
+ * 미리 그려 둔 본문은 빌드가 이미 바꿔 놓았으므로(prerender.tsx) 걸리는 것이 없다.
+ * 브라우저에서 그린 본문(움직이는 그림 안의 링크 등)만 여기서 바뀐다.
+ */
+function fixInnerLinks(root: HTMLElement, at: RefIndex['at']): void {
+  for (const a of root.querySelectorAll<HTMLAnchorElement>('a[href^="#/"]')) {
     const route = parseHash(a.getAttribute('href') ?? '');
+    a.setAttribute('href', href(route));
     const t = route.name === 'read' ? at.get(`${route.bookId}/${route.chapterId}`) : undefined;
-    if (t) a.title = `${t.book.title} › ${t.label} ${t.chapter.title}`;
+    if (t && !a.title) a.title = `${t.book.title} › ${t.label} ${t.chapter.title}`;
   }
 }
 
@@ -63,14 +68,14 @@ interface Placed {
   range: Range;
 }
 
-export function Reader({ bookId, chapterId, section }: { bookId: string; chapterId: string; section?: number }) {
-  const { library, findChapter, marks, addMark, removeMark, bookmarks, toggleBookmark, refs, record } = useBook();
+export function Reader({ bookId, chapterId }: { bookId: string; chapterId: string }) {
+  const { library, findChapter, marks, addMark, removeMark, bookmarks, toggleBookmark, refs, record, body, server } = useBook();
   const found = findChapter(bookId, chapterId);
   const article = useRef<HTMLDivElement>(null);
   const endMark = useRef<HTMLDivElement>(null);
   const pageKey = `${bookId}/${chapterId}`;
   const readable = Boolean(found?.chapter.Content && !found.chapter.draft);
-  const recording = record.status === 'ready';
+  const recording = record.active;
   const pageRecord = record.pages[pageKey];
   const finished = pageRecord?.done !== undefined;
   const [sections, setSections] = useState<RailSection[]>([]);
@@ -89,7 +94,7 @@ export function Reader({ bookId, chapterId, section }: { bookId: string; chapter
     const root = article.current;
     if (!root) return;
     markExternalLinks(root);
-    nameInnerLinks(root, refs.at);
+    fixInnerLinks(root, refs.at);
     const hs = Array.from(root.querySelectorAll('h2'));
     setSections(
       hs.map((h, i) => {
@@ -99,18 +104,19 @@ export function Reader({ bookId, chapterId, section }: { bookId: string; chapter
     );
   }, [refs]);
 
+  // ---------- 미리 그려 둔 본문 받기 ----------
+  // 본문은 문서에 이미 글자로 들어 있다. 그 노드들을 그대로 옮겨 온다(다시 그리지 않는다).
+  // React 는 이 자리에 자식이 없다고 알고 있으므로, 옮겨 온 노드를 건드리지 않는다.
+  useLayoutEffect(() => {
+    const root = article.current;
+    if (root && body && body.childNodes.length > 0) root.append(body);
+  }, [body]);
+
   useLayoutEffect(() => {
     scan();
-    setPending(null);
-    setPopover(null);
-  }, [bookId, chapterId, scan]);
+  }, [scan]);
 
-  // ---------- 처음 들어왔을 때 위치 ----------
-  useEffect(() => {
-    const target = section === undefined ? null : article.current?.querySelectorAll('h2')[section];
-    if (target) target.scrollIntoView({ block: 'start' });
-    else window.scrollTo(0, 0);
-  }, [bookId, chapterId, section]);
+  // 처음 들어왔을 때의 위치(#s3 같은 단락, 뒤로 가기로 돌아온 자리)는 브라우저가 맞춘다. 문서를 새로 여는 것이라서 그렇다
 
   // ---------- 열람 기록: 연 횟수, 끝까지 읽었는가 ----------
   const { countView, markDone } = record;
@@ -277,7 +283,15 @@ export function Reader({ bookId, chapterId, section }: { bookId: string; chapter
           ) : null}
         </header>
 
-        <div ref={article} className="bf-prose" onMouseUp={onSelectEnd} onKeyUp={onSelectEnd} onClick={onArticleClick}>
+        <div
+          ref={article}
+          className="bf-prose"
+          // 빌드가 그린 본문이라는 표시. mount.tsx 가 이것을 보고 본문을 떼어 둔다
+          data-static={server && readable ? '' : undefined}
+          onMouseUp={onSelectEnd}
+          onKeyUp={onSelectEnd}
+          onClick={onArticleClick}
+        >
           {chapter.draft || !chapter.Content ? (
             chapter.children?.length ? (
               <ol className="bf-toc bf-subtoc">
@@ -299,8 +313,15 @@ export function Reader({ bookId, chapterId, section }: { bookId: string; chapter
                 <p>이 챕터는 아직 쓰는 중입니다.</p>
               </div>
             )
-          ) : (
-            <Body key={`${bookId}/${chapterId}`} Content={chapter.Content} />
+          ) : server ? (
+            // 빌드: 본문을 글자로 그린다. 앞뒤의 표시는 prerender.tsx 가 이 사이를 잘라 손본 뒤 지운다
+            <>
+              {BODY_START}
+              <chapter.Content />
+              {BODY_END}
+            </>
+          ) : chapter.Content === StaticPage ? null /* 미리 그려 둔 본문이 위의 useLayoutEffect 에서 들어온다 */ : (
+            <Body Content={chapter.Content} />
           )}
         </div>
 

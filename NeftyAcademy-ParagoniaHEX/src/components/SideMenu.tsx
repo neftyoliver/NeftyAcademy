@@ -108,13 +108,15 @@ export function SideMenu({ open, onClose, current }: { open: boolean; onClose: (
 function MenuBook({ book, current }: { book: Book; current?: { bookId: string; chapterId?: string } }) {
   const { library } = useBook();
   const inside = current ? allBooks([book]).some((b) => b.id === current.bookId) : false;
+  // 펴지 않은 책의 차례는 그리지 않는다. 책이 수백 권이면 접혀 있는 줄만 수천 개가 된다
+  const [open, setOpen] = useState(inside);
   return (
-    <details className="bf-menu-book" open={inside}>
+    <details className="bf-menu-book" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
         <span className="bf-dot" style={{ background: bookColor(library, book) }} />
         {book.title}
       </summary>
-      {book.chapters.length > 0 ? (
+      {open && book.chapters.length > 0 ? (
         <ol className="bf-menu-chapters">
           {flatChapters(book).map(({ chapter: ch, label, depth }) => (
             <li key={ch.id} className={depth ? 'bf-sub' : undefined}>
@@ -130,7 +132,7 @@ function MenuBook({ book, current }: { book: Book; current?: { bookId: string; c
           ))}
         </ol>
       ) : null}
-      {book.books?.length ? (
+      {open && book.books?.length ? (
         <div className="bf-menu-inner">
           <a className="bf-menu-open" href={href({ name: 'book', bookId: book.id })}>
             라이브러리 열기

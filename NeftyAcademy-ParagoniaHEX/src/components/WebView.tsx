@@ -957,7 +957,7 @@ export function WebView({ books }: { books: Book[] }) {
         {placed.map((p) => {
           const color = bookColor(library, p.book);
           const bookAt = T(p.at);
-          const reading = record.status === 'ready';
+          const reading = record.active;
           return (
             <g key={p.book.id} style={{ ['--node' as string]: color }}>
               {p.chapters.map((c) => {

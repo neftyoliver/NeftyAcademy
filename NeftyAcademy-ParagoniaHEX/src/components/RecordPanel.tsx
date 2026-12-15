@@ -14,7 +14,7 @@ export function RecordPanel() {
   if (!record.supported) {
     return (
       <div className="bf-record">
-        <p>이 브라우저에는 HTML 옆의 파일에 적는 기능이 없어서 기록을 켤 수 없습니다. 크롬이나 엣지로 열면 켤 수 있습니다.</p>
+        <p>이 브라우저에는 세이브 파일에 적는 기능이 없어서 기록을 켤 수 없습니다. 크롬이나 엣지로 열면 켤 수 있습니다.</p>
       </div>
     );
   }
@@ -32,7 +32,7 @@ export function RecordPanel() {
       )}
       {record.status === 'pick' && (
         <>
-          <p>세이브 파일을 정해 주세요. 이 HTML 파일 옆에 두면 함께 옮기기 쉽습니다.</p>
+          <p>세이브 파일을 정해 주세요. 책 폴더 옆에 두면 함께 옮기기 쉽습니다.</p>
           <div className="bf-record-actions">
             <button type="button" className="is-main" onClick={() => void record.create()}>
               새 세이브 파일 만들기
@@ -49,7 +49,8 @@ export function RecordPanel() {
       {record.status === 'locked' && (
         <>
           <p>
-            세이브 파일 <strong>{record.fileName}</strong>에 다시 이어야 합니다. 누르면 브라우저가 이 파일을 고쳐도 되는지 묻습니다.
+            세이브 파일 <strong>{record.fileName}</strong>에 다시 이어야 합니다. 누르면 브라우저가 이 파일을 고쳐도 되는지 묻습니다. 그때까지 읽은 것은 이 브라우저에
+            모아 두었다가 이을 때 함께 적습니다.
           </p>
           <div className="bf-record-actions">
             <button type="button" className="is-main" onClick={() => void record.enable()}>

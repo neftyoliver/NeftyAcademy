@@ -18,16 +18,19 @@ React로 만드는 **웹 책의 틀**. 내용은 넣지 않고 틀만 맡는다.
 - 본문의 링크: 바깥(http, https)으로 가는 링크에는 ↗ 가 붙고 새 탭에서 열린다. 다른 쪽으로 가는 링크는 올리면 "책 › 챕터" 이름표가 뜬다. `class="bf-ref"` 인 링크는 코드 속 낱말에 걸린 개념 링크로, 글자색을 바꾸지 않고 옅은 점선 밑줄만 긋는다
 - **열람 기록**: 켜 두면 쪽마다 연 횟수와 끝까지 읽은 때를 세이브 파일(JSON)에 적는다. 다 읽은 책은 지도와 갤러리에서 빛난다(아래 "열람 기록")
 - **북마크**(단락 단위), **줄치기**(드래그 → 「줄치기」, 칠한 곳 누르면 「줄 지우기」)
-- 주소는 해시(`#/read/책/챕터/단락`)라 HTML 한 파일을 `file://`로 열어도 그대로 동작
-- 본문은 아무 React 컴포넌트(MDX 권장). 본문 안의 `<h2>`가 단락
+- **쪽마다 문서(HTML)가 하나**다. 링크를 누르면 화면을 고쳐 그리는 것이 아니라 브라우저가 그 문서를 새로 연다. 한 쪽을 읽는 데 다른 쪽의 본문을 받지 않는다(아래 "내보내기")
+- 주소는 파일 경로 그대로다: `read/책/챕터.html#s단락`. 링크는 모두 상대 경로라 폴더째 `file://`로 열어도, 서버의 어느 아래 경로에 올려도 그대로 동작
+- 본문은 아무 React 컴포넌트(MDX 권장). 본문 안의 `<h2>`가 단락. 본문은 빌드할 때 HTML 글자로 굳고, 단추처럼 상태가 있는 그림만 `island()`로 감싸 두면 그 쪽에서 살아난다(아래 "움직이는 그림")
 
 ## 쓰는 법
 
+`src/library.tsx`에서 Library 객체 하나를 `library`라는 이름으로 내보낸다.
+
 ```tsx
-import { BookApp, type Library } from 'paragoniahex';
+import type { Library } from 'paragoniahex';
 import Intro from './chapters/intro.mdx';
 
-const library: Library = {
+export const library: Library = {
   title: '내 책',
   storageKey: 'my-book',            // 같은 도메인의 다른 책과 겹치지 않게
   categories: [{ id: 'a', name: '기초', color: '#4f7f78' }],
@@ -44,20 +47,85 @@ const library: Library = {
     },
   ],
 };
+```
 
-createRoot(root).render(<BookApp library={library} />);
+그리고 `package.json`의 scripts에서 이 틀의 도구를 부른다.
+
+```json
+"dev": "node node_modules/paragoniahex/site/cli.mjs dev",
+"build": "node node_modules/paragoniahex/site/cli.mjs build"
 ```
 
 본문 조각: `Note`(참고·요령·주의), `Figure`(그림+설명), `Term`(용어 풀이), `Cmd`(명령어와 뜻).
-색은 `--bf-*` CSS 변수를 덮어써서 바꾼다(`src/style.css` 맨 위).
+색은 `--bf-*` CSS 변수를 덮어써서 바꾼다(`src/style.css` 맨 위). 책 프로젝트의 `src/style.css`가 있으면 틀의 모양 뒤에 함께 실린다.
+
+본문에서 다른 쪽을 가리킬 때는 `#/read/책/챕터`(n번째 단락은 `#/read/책/챕터/n`), 책은 `#/book/책`으로 적는다. 빌드가 진짜 주소로 바꾸고, 가리키는 쪽이 없으면 알려 준다.
+
+## 내보내기
+
+`paragoniahex build`는 `dist/`에 쪽마다 HTML 한 장을 만든다.
+
+```
+dist/
+├─ index.html                 앞표지
+├─ book/<책>.html             책 차례
+├─ read/<책>/<챕터>.html      읽기. 본문이 HTML 안에 글자로 들어 있다(아직 안 쓴 챕터에도 "준비 중" 쪽이 있다)
+└─ assets/
+   ├─ app.js                  틀(React 와 이 라이브러리). 모든 쪽이 함께 쓴다
+   ├─ library.js              차례 데이터: 책·챕터의 제목과 요약, 서로 가리키는 줄. 본문은 없다
+   ├─ islands.js              움직이는 그림. 그런 그림이 있는 쪽만 싣는다
+   └─ style.css
+```
+
+- 본문은 문서에 이미 들어 있어서 스크립트가 오기 전에도(스크립트 없이도) 읽힌다. 틀은 그 위에 붙어 메뉴, 스크롤 레일, 북마크, 줄치기를 살린다. 본문은 다시 그리지 않고 노드째 받아 쓴다(`src/mount.tsx`)
+- 스크립트는 모듈이 아닌 예전 방식(`<script defer src>`)이다. `file://`에서는 모듈 스크립트가 막히기 때문이다. 그래서 `dist/`를 폴더째(압축해서) 건네고 `index.html`을 열면 서버 없이 그대로 돈다
+- 파일 이름은 늘 같고, 내용이 바뀌면 주소 끝의 `?v=`가 바뀐다
+- 예전 주소(`index.html#/read/책/챕터`)로 들어오면 그 쪽의 문서로 넘겨 준다
+- 책과 챕터의 id가 곧 파일 이름이다. 윈도우 파일 이름에 못 쓰는 글자가 있거나, 대소문자만 다른 id가 둘이면 빌드가 멈추고 알려 준다
+
+빌드는 세 걸음이다(`site/index.mjs`): ① 도서관 전체를 Node에서 도는 묶음으로 만들고 ② 그것으로 쪽마다 HTML을 그리며 차례 데이터를 뽑고(`src/prerender.tsx`) ③ 브라우저에 실을 틀과 움직이는 그림을 묶는다. 책 프로젝트의 `vite.config.ts`(MDX 플러그인, `minify` 설정 등)는 세 걸음 모두에 그대로 쓰인다.
+
+`paragoniahex dev`는 같은 주소로 열리는 dev 서버다. 쪽은 요청이 올 때 그리고, 파일을 고치면 화면을 다시 연다. 처음 여는 쪽은 본문 전체를 한 번 읽어 들이느라 느리고, 그다음부터는 바로 뜬다.
+
+| 인자 | 뜻 | 기본 |
+| --- | --- | --- |
+| `--library` | Library를 `library`로 내보내는 파일 | `src/library.tsx` |
+| `--style` | 책 프로젝트만의 CSS | `src/style.css`(있으면) |
+| `--out` | 결과 폴더(build) | `dist` |
+| `--lang` | 문서의 언어 | `ko` |
+| `--host`, `--port` | dev 서버가 듣는 곳 | vite의 기본값 |
+| `--root` | 책 프로젝트 폴더 | 지금 폴더 |
+
+`public/`에 `favicon.svg`·`favicon.png`·`favicon.ico` 가운데 하나가 있으면 문서에 걸린다.
+
+## 움직이는 그림
+
+본문은 빌드할 때 글자로 굳으므로, 그 안의 컴포넌트는 브라우저에서 다시 그려지지 않는다. SVG를 그리기만 하는 그림은 그대로 두면 된다. 단추를 누르면 바뀌는 그림처럼 **상태가 있는 컴포넌트**만 `island()`로 감싼다.
+
+```tsx
+import { island } from 'paragoniahex';
+import { useState } from 'react';
+
+function StepperView({ start = 0 }: { start?: number }) {
+  const [n, setN] = useState(start);
+  return <button onClick={() => setN(n + 1)}>{n}</button>;
+}
+export const Stepper = island('Stepper', StepperView);
+```
+
+- 본문에서는 전과 똑같이 `<Stepper start={3} />`로 쓴다. 따로 등록할 곳은 없다: 빌드가 `island('이름', …)`을 찾아 그 그림이 쓰인 쪽에만 `islands.js`를 싣는다
+- 빌드는 처음 모습을 글자로 그려 두고, 브라우저에서 그 자리에 컴포넌트를 다시 그린다
+- 이름은 글자 그대로(따옴표 안에) 적고 도서관 안에서 겹치지 않게 짓는다
+- 받는 값(props)은 JSON으로 적을 수 있는 것만 된다. 함수나 `children`은 넘어가지 않는다
 
 ## 열람 기록
 
-HTML 한 파일을 `file://`로 연 화면은 옆의 파일을 마음대로 읽고 쓸 수 없다. 그래서 사용자가 **한 번 파일을 골라 주는** 방식이다(File System Access API).
+`file://`로 연 화면은 옆의 파일을 마음대로 읽고 쓸 수 없다. 그래서 사용자가 **한 번 파일을 골라 주는** 방식이다(File System Access API).
 
-- 메뉴(왼쪽 위) → 「열람 기록」에서 켠다. 처음에는 「새 세이브 파일 만들기」로 자리를 고른다(이름은 `<storageKey>.save.json`. HTML 옆에 두면 된다). 이미 있는 세이브 파일은 「있는 세이브 파일 열기」로 잇는다
+- 메뉴(왼쪽 위) → 「열람 기록」에서 켠다. 처음에는 「새 세이브 파일 만들기」로 자리를 고른다(이름은 `<storageKey>.save.json`. 책 폴더 옆에 두면 된다). 이미 있는 세이브 파일은 「있는 세이브 파일 열기」로 잇는다
 - 꺼 두면 아무것도 적지 않고 읽지도 않는다. 끄더라도 세이브 파일은 그대로 남는다
-- 다음에 다시 열면 브라우저가 파일에 쓸 허락을 다시 묻는다. 이 물음은 단추를 눌러야 띄울 수 있어서, 상단바에 「기록 이어 쓰기」 단추가 뜬다. 한 번 누르면 이어진다
+- 브라우저는 문서를 새로 열 때 파일에 쓸 허락을 다시 물을 수 있다. 이 물음은 단추를 눌러야 띄울 수 있어서, 그럴 때는 상단바에 「기록 이어 쓰기」 단추가 뜬다. 한 번 누르면 이어진다
+- 쪽마다 문서가 따로라서 쪽을 넘기는 것도 "문서를 새로 여는" 일이다. 그래서 기록은 먼저 이 브라우저의 장부(localStorage의 `<storageKey>:record-pages`)에 쌓는다. 허락을 기다리는 동안에도 장부에는 쌓이고 읽은 표시도 보이며, 이어지는 순간 장부와 세이브 파일을 합쳐 파일에 적는다. 쪽을 급히 넘겨 파일에 적다 만 것도 다음 문서가 장부에서 이어받는다. 끄거나 「다른 파일로」를 누르면 장부도 지운다
 - 적는 것: 쪽마다 `views`(연 횟수), `last`(마지막으로 연 때), `done`(끝까지 읽은 때. 쪽의 끝이 화면에 1.2초 머물면 적는다). 책의 읽을 수 있는 쪽을 모두 끝까지 읽으면 그 책이 **완독**이다
 - 여러 탭에서 같은 파일을 써도 서로 지우지 않는다(적기 전에 파일을 다시 읽어 합친다). 다른 도서관의 세이브 파일이나 세이브 파일이 아닌 JSON을 고르면 건드리지 않고 알려 준다
 - 크롬과 엣지에서 된다. 파이어폭스와 사파리에는 이 API가 없어서 켤 수 없다(그 밖의 기능은 그대로 된다)
@@ -79,7 +147,7 @@ HTML 한 파일을 `file://`로 연 화면은 옆의 파일을 마음대로 읽�
 ```sh
 npm install
 npm run dev          # 예시 책 (demo/)
-npm run build:demo   # demo/dist/index.html 한 파일
+npm run build:demo   # demo/dist/ (쪽마다 HTML 한 장. demo/dist/index.html 을 열면 된다)
 npm run typecheck
 ```
 
@@ -87,12 +155,13 @@ npm run typecheck
 
 책 프로젝트를 이 폴더 옆에 두고 `"paragoniahex": "file:../NeftyAcademy-ParagoniaHEX"`로 의존한다. 그때 책 프로젝트의
 `vite.config.ts`에 `resolve.dedupe: ['react', 'react-dom']`, `tsconfig.json`에 react 타입 `paths`를 넣어
-React가 두 벌 잡히지 않게 한다(NeftyAcademy-BibliothecaNeftias 참고).
+React가 두 벌 잡히지 않게 한다(NeftyAcademy-BibliothecaNeftias 참고). vite와 react는 책 프로젝트에 깔린 것을 쓴다.
 
 ## 메모
 
 - 줄치기는 CSS Custom Highlight API로 칠한다(본문 DOM을 건드리지 않음). Chrome 105+, Safari 17.2+, Firefox 140+
 - 북마크·줄치기·보기 설정은 브라우저 localStorage에만 저장된다(기기 사이 동기화 없음). 열람 기록만 세이브 파일에 적힌다
-- 챕터 id를 바꾸면 그 챕터의 북마크·줄치기가 끊긴다
+- 챕터 id를 바꾸면 그 챕터의 북마크·줄치기가 끊긴다(주소도 바뀐다: id가 파일 이름이다)
+- `file://`로 열었을 때 북마크·줄치기가 쪽을 넘겨도 이어지는 것은 크롬에서 확인했다(크롬은 `file://` 문서들이 저장소를 함께 쓴다). 다른 브라우저에서는 확인하지 않았다
 
 라이선스: AGPL-3.0-or-later

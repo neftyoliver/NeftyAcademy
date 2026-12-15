@@ -27,11 +27,15 @@ interface BookState {
   record: RecordApi;
   /** 이 책(서가면 안쪽 책까지)에서 읽을 수 있는 쪽의 수와 그중 끝까지 읽은 쪽의 수. 기록이 꺼져 있으면 done 은 0 */
   readOf: (book: Book) => { done: number; total: number; complete: boolean };
+  /** 빌드할 때 미리 그려 둔 이 쪽의 본문. 없으면 null (앞표지·책 차례, 그리고 본문을 브라우저에서 그리는 경우) */
+  body: DocumentFragment | null;
+  /** 지금 빌드 쪽(Node)에서 글자로 그리는 중인가. 브라우저에서만 뜻이 있는 것(지도, 메뉴)은 이때 그리지 않는다 */
+  server: boolean;
 }
 
 const Ctx = createContext<BookState | null>(null);
 
-export function BookProvider({ library, children }: { library: Library; children: ReactNode }) {
+export function BookProvider({ library, body, children }: { library: Library; body: DocumentFragment | null; children: ReactNode }) {
   const k = (name: string): string => `${library.storageKey}:${name}`;
   const [bookmarks, setBookmarks] = useStored<Bookmark[]>(k('bookmarks'), []);
   const [marks, setMarks] = useStored<TextMark[]>(k('marks'), []);
@@ -77,8 +81,10 @@ export function BookProvider({ library, children }: { library: Library; children
         const done = keys.reduce((n, key) => n + (record.pages[key]?.done !== undefined ? 1 : 0), 0);
         return { done, total: keys.length, complete: keys.length > 0 && done === keys.length };
       },
+      body,
+      server: typeof document === 'undefined',
     };
-  }, [library, bookmarks, marks, view, category, setBookmarks, setMarks, setView, setCategory, refs, record]);
+  }, [library, bookmarks, marks, view, category, setBookmarks, setMarks, setView, setCategory, refs, record, body]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
