@@ -1,0 +1,167 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '거짓 공유: 카운터 사이의 간격과 시간, 알려 주는 줄 크기와 잰 거리, 코어 종류, 진짜 공유와의 차이';
+export const terms = [];
+
+스레드마다 제 변수만 고치는데도 서로를 늦추는 일이 있습니다. 두 변수가 같은 캐시 줄에 놓여, 한쪽이 쓸 때마다 다른 코어가 가진 그 줄이 쓸모없어지기 때문입니다. 까닭과 고치는 법은 앞의 두 책에서 보았습니다([「거짓 공유」](#/read/cpp-advanced/atm-false-sharing), [「거짓 공유」](#/read/cpp-openmp-mpi/omp-false-sharing)). 여기서는 얼마나 띄워야 하는지를 이 기계에서 재고, 띄워도 풀리지 않는 진짜 공유와 견줍니다.
+
+```cpp
+// 거짓 공유: 스레드마다 제 카운터만 올리는데, 카운터 사이의 간격이 시간을 바꾼다.
+// 간격을 8, 32, 64, 128바이트로 두어 보고, 하나를 함께 올리는 판과 견준다.
+// 쓰는 법: false [time] [스레드 수]
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <latch>
+#include <new>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+template <std::size_t Stride>
+struct alignas(Stride) Slot {  // 크기도 정렬도 Stride: 이웃과 그만큼 떨어진다
+    std::atomic<long> count{0};
+};
+
+// 스레드마다 pick(me)가 고른 카운터를 each번 올린다. 걸린 시간(ns)을 돌려준다
+template <class Pick>
+double hammer(int threads, long each, Pick pick) {
+    std::latch ready(threads), go(1);
+    std::vector<std::jthread> pool;
+    for (int me = 0; me < threads; ++me)
+        pool.emplace_back([&, me] {
+            std::atomic<long>& mine = pick(me);
+            ready.count_down();
+            go.wait();  // 모두 준비된 뒤 함께 시작한다
+            for (long i = 0; i < each; ++i)
+                mine.fetch_add(1, std::memory_order_relaxed);
+        });
+    ready.wait();
+    auto t0 = std::chrono::steady_clock::now();
+    go.count_down();
+    pool.clear();  // 모두 끝나기를 기다린다
+    std::chrono::duration<double, std::nano> took =
+        std::chrono::steady_clock::now() - t0;
+    return took.count();
+}
+
+template <std::size_t Stride>
+void apart(int threads, long each, bool timing) {
+    std::vector<Slot<Stride>> slots(static_cast<std::size_t>(threads));
+    const double ns = hammer(threads, each, [&](int me) -> std::atomic<long>& {
+        return slots[static_cast<std::size_t>(me)].count;
+    });
+    long total = 0;
+    for (auto& s : slots) total += s.count;
+    std::print("간격 {:3}바이트: 카운터 {}개의 합 {}", Stride, threads, total);
+    if (timing) std::print(", 한 번에 {:5.2f}ns", ns / static_cast<double>(each));
+    std::println("");
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    const int threads = argc > 2 ? std::atoi(argv[2]) : 4;
+    const long each = timing ? 20'000'000 : 100'000;
+    std::println("표준의 상수: 떼어 놓을 간격 {}바이트, 붙여 놓을 한도 {}바이트",
+                 std::hardware_destructive_interference_size,
+                 std::hardware_constructive_interference_size);
+    apart<8>(threads, each, timing);
+    apart<32>(threads, each, timing);
+    apart<64>(threads, each, timing);
+    apart<128>(threads, each, timing);
+
+    std::atomic<long> shared{0};  // 진짜 공유: 모두가 같은 카운터를 올린다
+    const double ns =
+        hammer(threads, each, [&](int) -> std::atomic<long>& { return shared; });
+    std::print("하나를 함께:   카운터 1개의 값 {}", shared.load());
+    if (timing) std::print(", 한 번에 {:5.2f}ns", ns / static_cast<double>(each));
+    std::println("");
+}
+```
+
+```text
+표준의 상수: 떼어 놓을 간격 256바이트, 붙여 놓을 한도 64바이트
+간격   8바이트: 카운터 4개의 합 400000
+간격  32바이트: 카운터 4개의 합 400000
+간격  64바이트: 카운터 4개의 합 400000
+간격 128바이트: 카운터 4개의 합 400000
+하나를 함께:   카운터 1개의 값 400000
+```
+
+인자로 `time`을 준 값입니다. 뒤의 다섯 줄은 스레드 수를 1로 준 것입니다.
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2, 스레드 4
+간격   8바이트: 카운터 4개의 합 80000000, 한 번에 10.52ns
+간격  32바이트: 카운터 4개의 합 80000000, 한 번에  8.25ns
+간격  64바이트: 카운터 4개의 합 80000000, 한 번에  1.41ns
+간격 128바이트: 카운터 4개의 합 80000000, 한 번에  1.41ns
+하나를 함께:   카운터 1개의 값 80000000, 한 번에 24.08ns
+같은 실행 파일, 스레드 1
+간격   8바이트: 카운터 1개의 합 20000000, 한 번에  1.31ns
+간격  32바이트: 카운터 1개의 합 20000000, 한 번에  1.32ns
+간격  64바이트: 카운터 1개의 합 20000000, 한 번에  1.32ns
+간격 128바이트: 카운터 1개의 합 20000000, 한 번에  1.32ns
+하나를 함께:   카운터 1개의 값 20000000, 한 번에  1.31ns
+```
+
+- **Slot**: `alignas(Stride)`를 붙이면 크기도 그 배수가 되어, 배열의 이웃 칸이 Stride바이트씩 떨어집니다. 카운터 하나가 8바이트 대신 Stride바이트를 차지합니다
+- **함께 시작**: `std::latch` 둘로, 모든 스레드가 준비된 뒤 같은 때에 시작하게 합니다. 먼저 뜬 스레드가 혼자 도는 구간이 재는 값에 섞이지 않습니다
+- **간격 8과 32**: 넷이 저마다 제 카운터만 올리는데 한 번에 10.5ns와 8.3ns가 걸립니다. 혼자 돌 때의 1.3ns보다 여섯 배에서 여덟 배 느립니다
+- **간격 64와 128**: 1.41ns로, 혼자 돌 때와 거의 같습니다. 스레드 넷에서는 64바이트만 띄워도 충분했습니다
+- **하나를 함께**: 넷이 같은 카운터를 올리면 24ns입니다. 이것은 진짜 공유라 띄울 수가 없습니다. 값은 맞지만 올리기 한 번이 열여덟 배 느려집니다
+
+이 맥의 `sysctl hw.cachelinesize`는 128을 알리고, 표준의 상수는 g++ 16에서 256, Clang 23에서 128입니다. 실제로 서로를 늦추는 거리를 보려고, 256바이트로 정렬한 블록 안에 카운터 둘을 두고 둘째의 거리만 바꿔 가며 스레드 둘로 쟀습니다.
+
+```text nocheck
+거리   8: 한 번에 11.35ns
+거리  16: 한 번에 11.36ns
+거리  32: 한 번에 11.35ns
+거리  56: 한 번에 11.35ns
+거리  64: 한 번에  1.35ns
+거리  72: 한 번에  1.34ns
+거리  96: 한 번에  1.35ns
+거리 120: 한 번에  1.37ns
+거리 128: 한 번에  1.37ns
+```
+
+56바이트까지는 11.4ns, 64바이트부터는 1.35ns입니다. 스레드 둘에서 서로를 늦추는 거리는 64바이트 미만이었습니다. 그런데 스레드를 늘리면 이야기가 달라집니다.
+
+```text nocheck
+스레드 10개(효율 코어까지 쓰는 수), 세 번 돌린 값
+간격  64바이트: 한 번에 3.63ns, 3.30ns, 2.53ns
+간격 128바이트: 한 번에 1.81ns, 1.81ns, 1.79ns
+```
+
+이 맥의 코어는 슈퍼 2, 성능 4, 효율 6입니다. 스레드가 효율 코어까지 퍼지는 수가 되면 64바이트 간격이 128바이트 간격보다 느립니다. 8개에서도 2.33ns와 1.78ns였습니다.
+
+{/* 확인 필요: sysctl이 128을 알리는데 스레드 넷까지는 64바이트 미만에서만 간섭이 생긴 까닭. 코어 종류마다 줄 크기가 다른지는 따로 재지 못했다 */}
+
+## 문서가 말하는 것
+
+- **표준의 상수**: cppreference에서 `hardware_destructive_interference_size`와 `hardware_constructive_interference_size`는 `<new>`에 있고, 값은 구현이 정합니다. 주석은 이 상수들이 L1 데이터 캐시 줄의 크기를 얻는 휴대성 있는 방법이라고 적습니다
+- **perf c2c**: 리눅스의 `perf c2c`는 캐시 줄 경합을 추적하는 도구입니다. 보고서는 가장 비싼 캐시 줄의 목록과, 줄 안의 오프셋마다 접근한 스레드, 코드 주소, 소스의 줄을 보여 줍니다
+
+## 정할 것
+
+- **얼마나 띄울지**: 잰 값만 보면 스레드 넷까지는 64로 충분했지만 코어를 다 쓰면 모자랐습니다. 어느 코어에서 돌지 모르는 코드는 표준의 상수처럼 넉넉한 쪽으로 띄웁니다. 카운터가 수천 개라면 그 넉넉함이 메모리로 돌아옵니다
+- **띄우기보다 모으기**: 루프 안에서는 지역 변수에 모으고 끝에 한 번만 씁니다. 함께 쓰는 줄에 쓰는 횟수가 줄어듭니다
+- **진짜 공유는 나누기**: 모두가 고쳐야 하는 값은 스레드마다 따로 두었다가 읽을 때 합칩니다. 통을 나눈 해시 맵과 같은 생각입니다([「동시 해시 맵」](#/read/cpp-parallel/cds-hashmap))
+- **찾는 법**: 스레드를 늘렸는데 스레드 하나가 하는 일이 느려지면 의심합니다. 리눅스에서는 `perf c2c`가 어느 줄의 어느 오프셋인지 알려 줍니다
+
+<Note>
+둘째 인자로 스레드 수를 바꿔 가며 돌려 봅니다. 이 맥에서 `time 2`는 간격 8에서 12.3ns, 64에서 1.34ns이고, `time 6`은 22.0ns와 1.43ns입니다. `time 10`에서는 간격 8이 48.7ns까지 오르고, 64와 128 사이가 벌어집니다. 같은 줄을 다투는 스레드가 많을수록 한 번의 값이 비싸집니다.
+</Note>
+
+## 정리
+
+- 서로 다른 스레드가 고치는 변수가 가까이 놓이면 저마다 제 것만 써도 느려지고, 충분히 띄우면 혼자 돌 때의 값으로 돌아온다
+- 충분한 거리는 기계가 알려 주는 값과 다를 수 있고 코어 종류에 따라서도 달라지므로, 넉넉히 띄우고 재서 확인한다
+- 모두가 같은 변수를 고치는 진짜 공유는 띄워서는 풀리지 않고, 스레드마다 나눠 두어야 풀린다
+
+## 참고 문서
+
+- [cppreference: hardware_destructive_interference_size(표준의 상수)](https://en.cppreference.com/w/cpp/thread/hardware_destructive_interference_size)
+- [Linux man-pages: perf-c2c(1)(캐시 줄 경합 찾기)](https://man7.org/linux/man-pages/man1/perf-c2c.1.html)

@@ -1,0 +1,166 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '결정성: 스레드 수와 차례에 기대지 않는 결과, 블록 번호로 합치기와 씨앗, 서로 다른 결과 세기';
+export const terms = [];
+
+같은 입력에 같은 결과가 나와야 시험할 수 있고, 어제의 실행과 오늘의 실행을 견줄 수 있습니다. 병렬 프로그램은 잘못이 없어도 이것을 잃기 쉽습니다. 실수의 합은 더하는 차례에 따라 끝자리가 달라지고, 모은 결과의 차례는 먼저 끝난 스레드가 정하고, 난수는 누가 몇 번 뽑았느냐에 달라집니다. 덩어리를 고정해 합을 고정하는 것은 앞에서 보았습니다([「맵과 리듀스」](#/read/cpp-parallel/pat-map-reduce)). 여기서는 한 가지 일을 되는 대로 짠 판과 정해 둔 대로 짠 판으로 만들어, 여러 번 돌렸을 때 서로 다른 결과가 몇 가지 나오는지를 셉니다.
+
+```cpp
+// 결정성: 같은 입력이면 스레드 수와 돌아가는 차례에 상관없이 같은 결과가 나오는가.
+// 한 가지 일(실수의 합, 조건에 맞는 것 모으기, 난수로 고르기)을 두 가지로 짠다.
+//   loose: 되는 대로. 끝난 차례대로 합치고, 스레드마다 난수를 둔다
+//   fixed: 정해 둔 대로. 블록마다 따로 구해 번호 차례로 합치고, 씨앗도 블록 번호
+// 스레드 수를 바꿔 가며 여러 번 돌려 서로 다른 결과가 몇 가지인지 센다.
+#include <atomic>
+#include <bit>
+#include <cstdint>
+#include <mutex>
+#include <print>
+#include <random>
+#include <set>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+constexpr std::size_t Block = 4096;
+
+struct Result {
+    float sum = 0;            // 모든 값의 합
+    std::vector<int> picked;  // 0.999보다 큰 값의 자리
+    std::uint64_t dice = 0;   // 블록마다 난수로 고른 자리들의 합
+    std::uint64_t fingerprint() const {
+        std::uint64_t h = std::bit_cast<std::uint32_t>(sum) + dice * 1000003;
+        for (int i : picked)
+            h = h * 1099511628211ull + static_cast<std::uint64_t>(i);
+        return h;
+    }
+};
+
+// 스레드들이 블록을 하나씩 가져가 work(스레드 번호, 블록 번호)를 부른다
+template <class Work>
+void each_block(std::size_t blocks, int threads, Work work) {
+    std::atomic<std::size_t> next{0};
+    std::vector<std::jthread> pool;
+    for (int me = 0; me < threads; ++me)
+        pool.emplace_back([&, me] {
+            for (std::size_t b; (b = next.fetch_add(1)) < blocks;) work(me, b);
+        });
+}
+
+Result loose(const std::vector<float>& data, int threads) {
+    const std::size_t blocks = (data.size() + Block - 1) / Block;
+    Result total;
+    std::mutex m;
+    std::vector<std::mt19937> rng;
+    for (int t = 0; t < threads; ++t) rng.emplace_back(t);  // 스레드마다 난수
+    each_block(blocks, threads, [&](int me, std::size_t b) {
+        const std::size_t lo = b * Block, hi = std::min(lo + Block, data.size());
+        Result part;
+        for (std::size_t i = lo; i < hi; ++i) {
+            part.sum += data[i];
+            if (data[i] > 0.999f) part.picked.push_back(static_cast<int>(i));
+        }
+        part.dice = lo + rng[static_cast<std::size_t>(me)]() % (hi - lo);
+        std::lock_guard lock(m);  // 끝난 차례대로 합친다
+        total.sum += part.sum;
+        total.picked.insert(total.picked.end(), part.picked.begin(),
+                            part.picked.end());
+        total.dice += part.dice;
+    });
+    return total;
+}
+
+Result fixed(const std::vector<float>& data, int threads) {
+    const std::size_t blocks = (data.size() + Block - 1) / Block;
+    std::vector<Result> part(blocks);  // 블록마다 제 칸
+    each_block(blocks, threads, [&](int, std::size_t b) {
+        const std::size_t lo = b * Block, hi = std::min(lo + Block, data.size());
+        for (std::size_t i = lo; i < hi; ++i) {
+            part[b].sum += data[i];
+            if (data[i] > 0.999f) part[b].picked.push_back(static_cast<int>(i));
+        }
+        std::mt19937 rng(static_cast<std::uint32_t>(b));  // 씨앗은 블록 번호
+        part[b].dice = lo + rng() % (hi - lo);
+    });
+    Result total;
+    for (const Result& p : part) {  // 블록 번호 차례로 합친다
+        total.sum += p.sum;
+        total.picked.insert(total.picked.end(), p.picked.begin(), p.picked.end());
+        total.dice += p.dice;
+    }
+    return total;
+}
+
+int main(int argc, char** argv) {
+    std::vector<float> data(1'000'000);
+    std::mt19937 gen(2026);
+    for (float& x : data)  // 0과 1 사이의 값
+        x = static_cast<float>(gen() >> 8) * 0x1p-24f;
+
+    const bool both = argc > 1 && std::string_view(argv[1]) == "loose";
+    for (bool pinned : {false, true}) {
+        if (!pinned && !both) continue;
+        std::set<std::uint64_t> seen;
+        std::set<float> sums;
+        int runs = 0;
+        for (int threads : {1, 2, 3, 4, 6})
+            for (int again = 0; again < 4; ++again, ++runs) {
+                const Result r =
+                    pinned ? fixed(data, threads) : loose(data, threads);
+                seen.insert(r.fingerprint());
+                sums.insert(r.sum);
+            }
+        std::println("{}: {}번 돌려 서로 다른 결과 {}가지, 합은 {}가지 ({} ~ {})",
+                     pinned ? "fixed" : "loose", runs, seen.size(), sums.size(),
+                     *sums.begin(), *sums.rbegin());
+    }
+}
+```
+
+```text
+fixed: 20번 돌려 서로 다른 결과 1가지, 합은 1가지 (500020.25 ~ 500020.25)
+```
+
+인자로 `loose`를 주면 되는 대로 짠 판도 같은 방법으로 돌립니다. 그 줄만 세 번 모았습니다.
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2, 세 번
+loose: 20번 돌려 서로 다른 결과 17가지, 합은 3가지 (500020.2 ~ 500020.25)
+loose: 20번 돌려 서로 다른 결과 16가지, 합은 3가지 (500020.2 ~ 500020.25)
+loose: 20번 돌려 서로 다른 결과 16가지, 합은 3가지 (500020.22 ~ 500020.28)
+```
+
+- **일**: 값 백만 개의 합을 구하고, 0.999보다 큰 값의 자리를 모으고, 블록마다 난수로 자리 하나를 고릅니다. 스레드들은 블록을 하나씩 가져가므로 어느 스레드가 어느 블록을 맡을지는 돌릴 때마다 다릅니다
+- **loose의 합치기**: 블록이 끝나는 대로 잠금 안에서 더하고 이어 붙입니다. 합은 더한 차례에, 모은 자리의 차례는 끝난 차례에 달립니다
+- **loose의 난수**: 스레드마다 난수 엔진을 하나씩 둡니다. 한 블록이 받는 난수는 어느 스레드가 맡았는지, 그 스레드가 앞서 몇 번 뽑았는지에 달립니다
+- **fixed의 합치기**: 블록마다 제 칸에 따로 구해 두고, 모두 끝난 뒤에 블록 번호 차례로 합칩니다. 누가 언제 끝냈는지가 결과에 들어가지 않습니다
+- **fixed의 난수**: 엔진의 씨앗을 블록 번호로 줍니다. 블록이 받는 난수가 블록 번호만으로 정해집니다
+- **센 값**: 스레드 수 1, 2, 3, 4, 6으로 네 번씩 스무 번 돌렸습니다. fixed는 결과가 1가지, loose는 16~17가지입니다. loose의 합만 보면 2~3가지입니다
+- **컴파일러를 바꿔도**: fixed의 결과는 g++ 16과 Clang 23에서 같았습니다. 더하는 차례가 같고, 난수 엔진에서 나오는 수를 그대로 썼기 때문입니다
+
+## 문서가 말하는 것
+
+- **reduce**: cppreference에 따르면 `std::reduce`는 원소를 임의로 묶고 차례를 바꿀 수 있어, 실수 덧셈처럼 결합 법칙이나 교환 법칙이 성립하지 않는 연산에서는 결과가 정해지지 않습니다. `std::accumulate`는 앞에서부터 차례로 적용합니다
+- **난수 엔진**: cppreference는 `mersenne_twister_engine`의 전이와 생성 알고리즘을 적어 두고, 기본 씨앗을 5489로 둡니다. 엔진이 내는 수열은 씨앗으로 정해집니다
+
+## 정할 것
+
+- **결과에 들어가는 것 가려내기**: 스레드 번호, 끝난 차례, 스레드 수가 결과를 만드는 식에 들어가지 않게 합니다. 블록 번호나 원소 번호처럼 입력으로 정해지는 것만 씁니다
+- **블록의 크기도 입력**: 합은 블록을 나누는 방법에 달립니다. 블록 크기를 스레드 수에서 계산하면 스레드 수가 결과에 들어갑니다. 상수로 둡니다([「oneTBB」](#/read/cpp-parallel/task-tbb))
+- **어디까지 같아야 하나**: 비트까지 같은 결과가 필요한지, 허용 오차 안이면 되는지를 정합니다. 앞의 것은 차례를 고정해야 하고, 뒤의 것은 시험에서 오차를 두면 됩니다
+- **세어 보기**: 결정적이라고 믿는 코드는 스레드 수를 바꿔 가며 여러 번 돌려 지문이 한 가지인지 확인합니다. 예제의 `main`이 그 시험입니다
+
+<Note>
+fixed에서 씨앗을 블록 번호 대신 스레드 번호로 바꿔 봅니다. 람다의 첫 인자에 이름을 붙이고 `std::mt19937 rng(me)`로 고치면 됩니다. 합은 한 가지 그대로인데, 이 맥에서 서로 다른 결과가 다시 16~17가지로 늘어났습니다. 결과를 만드는 식에 스레드 번호가 하나라도 들어가면 결정성이 깨집니다.
+</Note>
+
+## 정리
+
+- 병렬 프로그램은 잘못이 없어도 더하는 차례, 끝난 차례, 난수를 뽑은 스레드에 따라 결과가 달라질 수 있다
+- 블록마다 따로 구해 블록 번호 차례로 합치고 씨앗도 블록 번호로 주면, 스레드 수와 차례에 상관없이 같은 결과가 나온다
+- 결정성은 스레드 수를 바꿔 여러 번 돌려 서로 다른 결과의 수를 세어 확인한다
+
+## 참고 문서
+
+- [cppreference: std::reduce(차례를 바꿀 수 있음)](https://en.cppreference.com/w/cpp/algorithm/reduce)
+- [cppreference: std::mersenne_twister_engine(알고리즘, 기본 씨앗)](https://en.cppreference.com/w/cpp/numeric/random/mersenne_twister_engine)

@@ -1,0 +1,213 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'JIT의 기초: 인터프리터로 시작해 자주 불리는 함수만 기계어로, 옮기는 값과 버는 값, 문턱';
+export const terms = [];
+
+바이트코드 인터프리터는 명령마다 꺼내고 갈라지는 값을 치릅니다([「바이트코드 VM」](#/read/cpp-virtualization/lvm-bytecode)). 그 값을 없애려면 바이트코드를 주인의 기계어로 옮기면 됩니다. 돌리는 도중에 옮기는 것이 JIT 컴파일입니다. 에뮬레이터의 재컴파일([「동적 재컴파일」](#/read/cpp-virtualization/emu-jit))과 같은 기술인데 물음이 하나 더 붙습니다. 옮기는 데도 시간이 드니, 무엇을 언제 옮길 것인가입니다. 앞 쪽의 스택 기계에 가장 단순한 컴파일러를 붙이고, 호출 횟수를 세어 문턱을 넘은 함수만 옮기게 했습니다. x86-64의 기계어를 만들므로 리눅스 샌드박스에서 돌렸습니다.
+
+```cpp nocheck
+// JIT의 기초: 처음에는 인터프리터로 돌리고, 자주 불리는 함수만 기계어로 옮긴다
+// (리눅스, x86-64). 바이트코드는 앞 쪽의 스택 기계의 것이다.
+#include <sys/mman.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <print>
+#include <utility>
+#include <vector>
+
+using Word = std::uint64_t;
+enum Op : Word { Push, Load, Store, Add, Mul, Lt, Jmp, Jz, Ret };
+using Code = std::vector<Word>;
+constexpr bool has_operand(Word op) {
+    return op == Push || op == Load || op == Store || op == Jmp || op == Jz;
+}
+
+Word interpret(const Code& code, Word argument) {
+    Word stack[16], locals[4] = {argument};
+    for (std::size_t pc = 0, top = 0;;) {
+        const Word op = code[pc++], operand = has_operand(op) ? code[pc++] : 0;
+        switch (op) {
+        case Push: stack[top++] = operand; break;
+        case Load: stack[top++] = locals[operand]; break;
+        case Store: locals[operand] = stack[--top]; break;
+        case Add: --top, stack[top - 1] += stack[top]; break;
+        case Mul: --top, stack[top - 1] *= stack[top]; break;
+        case Lt: --top, stack[top - 1] = stack[top - 1] < stack[top]; break;
+        case Jmp: pc = operand; break;
+        case Jz:
+            if (stack[--top] == 0) pc = operand;
+            break;
+        case Ret: return stack[--top];
+        }
+    }
+}
+
+using Native = Word (*)(Word);
+
+class Compiler {  // 바이트코드 명령 하나를 정해 둔 기계어 몇 바이트로 바꾼다
+public:
+    Compiler() {
+        void* memory = mmap(nullptr, Size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        out_ = static_cast<std::uint8_t*>(memory);
+    }
+    Native compile(const Code& code) {
+        std::uint8_t* const entry = out_ + used_;
+        // push %rbp; mov %rsp,%rbp; sub $32,%rsp; mov %rdi,-8(%rbp)
+        put({0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20});
+        put({0x48, 0x89, 0x7d, 0xf8});
+        std::vector<std::size_t> where(code.size());      // 바이트코드의 자리마다
+        std::vector<std::pair<std::size_t, Word>> holes;  // 나중에 메울 거리
+        for (std::size_t pc = 0; pc < code.size();) {
+            where[pc] = used_;
+            const Word op = code[pc++], operand = has_operand(op) ? code[pc++] : 0;
+            const auto slot = static_cast<std::uint8_t>(-8 * (operand + 1));
+            switch (op) {
+            case Push: put({0x68}), put32(operand); break;  // push $imm
+            case Load: put({0xff, 0x75, slot}); break;      // push slot(%rbp)
+            case Store: put({0x8f, 0x45, slot}); break;     // pop slot(%rbp)
+            case Add: put({0x58, 0x48, 0x01, 0x04, 0x24}); break;  // pop; add
+            case Mul:  // pop %rax; imul (%rsp),%rax; mov %rax,(%rsp)
+                put({0x58, 0x48, 0x0f, 0xaf, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24});
+                break;
+            case Lt:  // pop %rax; pop %rcx; cmp %rax,%rcx; setb; movzbl; push
+                put({0x58, 0x59, 0x48, 0x39, 0xc1, 0x0f, 0x92, 0xc0});
+                put({0x0f, 0xb6, 0xc0, 0x50});
+                break;
+            case Jmp:
+                put({0xe9}), holes.emplace_back(used_, operand), put32(0);
+                break;
+            case Jz:  // pop %rax; test %rax,%rax; jz
+                put({0x58, 0x48, 0x85, 0xc0, 0x0f, 0x84});
+                holes.emplace_back(used_, operand), put32(0);
+                break;
+            case Ret: put({0x58, 0xc9, 0xc3}); break;  // pop %rax; leave; ret
+            }
+        }
+        for (const auto& [hole, target] : holes) {  // 뛸 곳이 정해졌으니 메운다
+            const std::size_t distance = where[target] - (hole + 4);
+            std::memcpy(out_ + hole, &distance, 4);
+        }
+        return reinterpret_cast<Native>(entry);
+    }
+    std::size_t bytes() const { return used_; }
+
+private:
+    static constexpr std::size_t Size = 8 << 20;
+    void put(std::initializer_list<std::uint8_t> bytes) {
+        for (std::uint8_t byte : bytes) out_[used_++] = byte;
+    }
+    void put32(Word value) {
+        std::memcpy(out_ + used_, &value, 4);
+        used_ += 4;
+    }
+    std::uint8_t* out_ = nullptr;
+    std::size_t used_ = 0;
+};
+
+struct Function {
+    const Code* code;
+    int calls = 0;
+    Native native = nullptr;
+};
+
+Word call(Function& f, Word argument, Compiler& compiler, int threshold) {
+    if (f.native) return f.native(argument);  // 이미 옮겼으면 그것을 부른다
+    if (++f.calls >= threshold)  // 뜨거워졌다. 다음 호출부터는 옮긴 것이 돈다
+        f.native = compiler.compile(*f.code);
+    return interpret(*f.code, argument);
+}
+
+const Code sum_of_squares = {
+    Push, 0, Store, 1, Push, 0, Store, 2, Load, 2, Load, 0, Lt,  Jz,    34,
+    Load, 1, Load,  2, Load, 2, Mul,   Add, Store, 1, Load, 2, Push, 1, Add,
+    Store, 2, Jmp,  8, Load, 1, Ret,
+};
+
+double seconds_since(std::chrono::steady_clock::time_point begin) {
+    const std::chrono::duration<double> took =
+        std::chrono::steady_clock::now() - begin;
+    return took.count();
+}
+
+int main() {
+    Compiler check;
+    const Native native = check.compile(sum_of_squares);
+    std::println("인터프리터 {}, 옮긴 것 {}, 기계어 {}바이트",
+                 interpret(sum_of_squares, 10), native(10), check.bytes());
+
+    const int Never = 1 << 30;
+    struct Case {
+        const char* what;
+        int functions, calls;
+        Word n;
+    };
+    for (const Case& c : {Case{"함수 하나를 2만 번, 고리 1000번", 1, 20000, 1000},
+                          Case{"함수 2만 개를 한 번씩, 고리 10번", 20000, 1, 10}}) {
+        std::println("[{}]", c.what);
+        for (const int threshold : {Never, 1, 100}) {
+            Compiler compiler;
+            std::vector<Function> functions(c.functions, Function{&sum_of_squares});
+            Word sum = 0;
+            const auto begin = std::chrono::steady_clock::now();
+            for (Function& f : functions)
+                for (int i = 0; i < c.calls; ++i)
+                    sum += call(f, c.n, compiler, threshold);
+            const char* policy = threshold == Never ? "옮기지 않음"
+                                 : threshold == 1   ? "바로 옮김"
+                                                    : "100번째에 옮김";
+            std::println("  {}: {:.2f}밀리초, 기계어 {}바이트, 합 {}", policy,
+                         seconds_since(begin) * 1e3, compiler.bytes(), sum);
+        }
+    }
+}
+```
+
+```text nocheck
+인터프리터 285, 옮긴 것 285, 기계어 110바이트
+[함수 하나를 2만 번, 고리 1000번]
+  옮기지 않음: 419.94밀리초, 기계어 0바이트, 합 6656670000000
+  바로 옮김: 41.76밀리초, 기계어 110바이트, 합 6656670000000
+  100번째에 옮김: 44.54밀리초, 기계어 110바이트, 합 6656670000000
+[함수 2만 개를 한 번씩, 고리 10번]
+  옮기지 않음: 4.99밀리초, 기계어 0바이트, 합 5700000
+  바로 옮김: 7.72밀리초, 기계어 2200000바이트, 합 5700000
+  100번째에 옮김: 4.89밀리초, 기계어 0바이트, 합 5700000
+```
+
+- **틀 찍기**: 컴파일러는 바이트코드 명령 하나를 미리 정해 둔 기계어 몇 바이트로 바꿉니다. 따져 보는 것이 없습니다. `add`는 언제나 `pop %rax`와 `add %rax,(%rsp)`입니다
+- **스택을 그대로**: 가상 머신의 값 스택 자리에 주인 CPU의 스택을 씁니다. `push`는 주인의 `push`이고, 지역 변수는 `rbp` 아래의 칸입니다. 그래서 틀이 짧습니다
+- **뛰는 거리**: 뛰는 명령은 목적지의 기계어 자리가 정해진 뒤에야 거리를 알 수 있습니다. 자리를 비워 두었다가 끝에서 메웁니다
+- **같은 답, 열 배**: 37낱말의 바이트코드가 110바이트의 기계어가 됐고, 답은 인터프리터와 같은 285입니다. 고리를 천 번 도는 호출 2만 번이 인터프리터로 420밀리초, 옮긴 것으로 42밀리초입니다
+- **바로 옮기면 손해인 때**: 한 번씩만 불리고 금방 끝나는 함수 2만 개에서는 반대입니다. 옮기지 않으면 5.0밀리초인데 부르자마자 옮기면 7.7밀리초이고, 다시 쓰이지 않을 기계어가 2.2MB 생깁니다
+- **문턱**: 백 번째 호출에서 옮기게 하면 양쪽에서 다 좋은 쪽에 붙습니다. 자주 불리는 함수는 처음 99번만 인터프리터로 돌고, 한 번 불리는 함수는 옮기지 않습니다
+
+## 문서가 말하는 것
+
+- **뜻**: 위키백과에 따르면 JIT 컴파일은 실행하기 전이 아니라 실행하는 도중에 컴파일하는 것이고, 대개 바이트코드를 기계어로 옮깁니다. 돌고 있는 코드를 살펴 어디를 옮기면 이득일지 찾습니다
+- **맞바꿈**: 위키백과에 따르면 더 공들여 옮기면 코드는 좋아지지만 처음의 지연이 늘어납니다. 그 지연을 데우는 시간이라고 부르기도 합니다
+- **무엇을 옮기나**: 위키백과에 따르면 자바의 핫스팟은 바이트코드를 인터프리터로 돌리기 시작해, 자주 도는 부분을 지켜보다가 그것만 옮깁니다. 다른 자바 JIT들은 호출 횟수에 바이트코드의 크기나 고리 찾기를 더해 정합니다
+- **쓰기와 실행**: 위키백과에 따르면 기계어를 메모리에 써서 실행하는 일은 실행 금지 보호와 부딪칩니다. 먼저 쓰고, 그다음에 읽기와 실행만 되게 바꾸며, 쓰기와 실행을 함께 열어 두지 않기를 권합니다
+
+## 정할 것
+
+- **문턱을 얼마로 할 것인가**: 낮으면 금방 빨라지지만 쓰이지 않을 코드를 옮기는 일이 늘고, 높으면 느린 채로 도는 시간이 깁니다
+- **무엇을 셀 것인가**: 호출 횟수만 세면 한 번 불려 오래 도는 함수를 놓칩니다. 고리가 뒤로 뛰는 횟수도 세고, 도는 도중에 옮긴 코드로 갈아타는 길을 마련해야 합니다
+- **얼마나 공들여 옮길 것인가**: 예제의 틀 찍기는 빨리 옮기지만 코드가 헤픕니다. 값을 스택에 올렸다가 곧 내립니다. 더 좋은 코드를 내는 컴파일러는 옮기는 데 더 걸리므로, 가장 뜨거운 함수에만 씁니다
+
+<Note>
+한 번 불려 오래 도는 함수를 해 봅니다. 고리를 2천만 번 도는 호출 하나입니다. 인터프리터로 478밀리초, 문턱이 100일 때 475밀리초, 문턱이 1일 때도 475밀리초로 다르지 않았습니다. 문턱이 1이어도 예제는 옮겨 놓기만 하고 그 호출은 인터프리터로 끝까지 돌기 때문입니다. 옮긴 코드로 같은 호출을 곧바로 돌리면 43밀리초입니다. 열 배를 벌 수 있었는데 하나도 벌지 못했습니다. 호출의 경계에서만 갈아타는 JIT의 한계입니다.
+</Note>
+
+## 정리
+
+- JIT은 인터프리터로 돌리기 시작해, 자주 도는 코드만 돌리는 도중에 기계어로 옮긴다
+- 옮기는 데 시간과 메모리가 들므로, 한 번 쓰고 말 코드까지 옮기면 오히려 느려진다
+- 호출 횟수만 세는 문턱은 한 번 불려 오래 도는 고리를 놓친다
+
+## 참고 문서
+
+- [Wikipedia: Just-in-time compilation(뜻, 맞바꿈, 무엇을 옮기나, 쓰기와 실행)](https://en.wikipedia.org/wiki/Just-in-time_compilation)

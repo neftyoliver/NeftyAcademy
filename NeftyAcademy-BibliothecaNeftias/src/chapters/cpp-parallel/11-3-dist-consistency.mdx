@@ -1,0 +1,114 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '일관성 맛보기: 복제본 셋과 늦게 닿는 메시지, 끝난 쓰기를 못 보는 읽기, 정족수 W와 R, 기다리는 값';
+export const terms = [];
+
+자료를 기계 한 대에만 두면 그 기계가 서는 순간 모두가 섭니다. 그래서 복제본을 여럿 둡니다. 그러면 새 문제가 생깁니다. 쓰기는 복제본마다 다른 때에 닿으므로, 어느 복제본에 묻느냐에 따라 답이 달라집니다. 이 쪽은 맛보기입니다. 실제 통신 없이, 메시지마다 걸리는 시간을 난수로 정해 셈만 하는 작은 모의실험으로 한 가지 물음을 봅니다. 끝났다고 들은 쓰기를 그 뒤의 읽기가 못 보는 일이 얼마나 있는가입니다.
+
+```cpp
+// 일관성 맛보기: 복제본 셋에 값을 쓰고 읽는다. 메시지마다 걸리는 시간이 다르다.
+// 쓰기는 W곳이 받았다고 답하면 끝난 것으로 치고, 읽기는 R곳의 답에서 새것을 고른다.
+// 끝났다고 들은 쓰기를 그 뒤의 읽기가 못 보는 일이 몇 번인지 센다.
+// 실제 통신은 없고 시간만 셈한다.
+#include <algorithm>
+#include <array>
+#include <print>
+#include <random>
+
+constexpr int N = 3;           // 복제본의 수
+constexpr int Rounds = 10000;  // 쓰고 읽기를 되풀이하는 횟수
+
+struct Tally {
+    int stale = 0;                    // 끝난 쓰기를 못 본 읽기
+    double write_ms = 0, read_ms = 0; // 평균 걸린 시간
+};
+
+Tally simulate(int W, int R, unsigned seed) {
+    std::mt19937 rng(seed);
+    auto delay = [&] { return 1 + static_cast<int>(rng() % 20); };  // 1~20ms
+    Tally t;
+    for (int round = 1; round <= Rounds; ++round) {
+        // 쓰기: 셋 모두에게 보낸다. 복제본 i는 arrive[i]에 새 값을 갖게 되고,
+        // 그 답은 ack[i]에 돌아온다. W번째로 빠른 답이 오면 쓰기가 끝난다
+        std::array<int, N> arrive, ack;
+        for (std::size_t i = 0; i < N; ++i)
+            arrive[i] = delay(), ack[i] = arrive[i] + delay();
+        std::array<int, N> sorted = ack;
+        std::ranges::sort(sorted);
+        const int written = sorted[static_cast<std::size_t>(W - 1)];
+
+        // 읽기: 쓰기가 끝난 1ms 뒤에 셋 모두에게 묻는다. 물음이 닿은 때에
+        // 새 값이 이미 와 있던 복제본만 새 값으로 답한다
+        const int start = written + 1;
+        std::array<std::pair<int, bool>, N> reply;  // (답이 온 때, 새 값인가)
+        for (std::size_t i = 0; i < N; ++i) {
+            const int asked = start + delay();
+            reply[i] = {asked + delay(), arrive[i] <= asked};
+        }
+        std::ranges::sort(reply);  // 먼저 온 답부터
+        bool fresh = false;
+        for (int k = 0; k < R; ++k)
+            fresh |= reply[static_cast<std::size_t>(k)].second;
+        t.stale += !fresh;
+        t.write_ms += written;
+        t.read_ms += reply[static_cast<std::size_t>(R - 1)].first - start;
+    }
+    t.write_ms /= Rounds, t.read_ms /= Rounds;
+    return t;
+}
+
+int main() {
+    std::println(" W  R   못 본 읽기   쓰기(ms)   읽기(ms)");
+    for (auto [W, R] : {std::pair{1, 1}, {1, 2}, {2, 1}, {2, 2}, {3, 1}, {1, 3}}) {
+        const Tally t = simulate(W, R, 2026);
+        std::println(" {}  {}   {:>5}/{}   {:>6.1f}   {:>8.1f}{}", W, R, t.stale,
+                     Rounds, t.write_ms, t.read_ms, W + R > N ? "   W+R > N" : "");
+    }
+}
+```
+
+```text
+ W  R   못 본 읽기   쓰기(ms)   읽기(ms)
+ 1  1     782/10000     14.1       13.9
+ 1  2      76/10000     14.1       20.9
+ 2  1      82/10000     21.0       13.9
+ 2  2       0/10000     21.0       20.9   W+R > N
+ 3  1       0/10000     27.9       13.9   W+R > N
+ 1  3       0/10000     14.1       27.9   W+R > N
+```
+
+- **쓰기**: 새 값을 복제본 셋 모두에게 보냅니다. 닿는 데 1~20ms, 받았다는 답이 돌아오는 데 다시 1~20ms가 걸립니다. W번째 답이 오면 쓰기가 끝났다고 칩니다
+- **읽기**: 쓰기가 끝난 1ms 뒤에 셋 모두에게 묻고, 먼저 온 답 R개 가운데 새 값이 하나라도 있으면 새 값을 읽은 것입니다. 실제 체계라면 값에 붙은 번호로 더 새로운 것을 고릅니다
+- **W 1, R 1**: 가장 빠른 답 하나로 쓰기를 끝내고, 가장 빠른 답 하나로 읽습니다. 만 번 가운데 782번, 끝난 쓰기를 못 봅니다. 새 값이 아직 닿지 않은 복제본이 먼저 답한 경우입니다
+- **한쪽만 올리면**: W나 R 가운데 하나만 2로 올리면 76번과 82번으로 줄지만 0이 되지는 않습니다
+- **W+R &gt; N**: 쓰기가 닿은 복제본들과 읽기가 물은 복제본들이 적어도 하나는 겹칩니다. 못 본 읽기가 0입니다. 표의 아래 세 줄이 모두 그렇습니다
+- **값**: 기다리는 답이 하나 늘 때마다 평균 7ms쯤 느려집니다. 쓰기는 14.1, 21.0, 27.9ms이고 읽기는 13.9, 20.9, 27.9ms입니다. 2와 2는 둘 다 가운데 값을 내고, 3과 1은 쓰기에, 1과 3은 읽기에 값을 몹니다
+
+## 문서가 말하는 것
+
+- **정족수**: 위키백과에 따르면 복제본마다 표를 하나씩 주고 전체를 V라 할 때 규칙은 둘입니다. `Vr + Vw > V`는 읽기 묶음과 쓰기 묶음이 겹치게 해서, 읽기 묶음에 가장 새 판을 가진 곳이 적어도 하나 들게 합니다. `Vw > V/2`는 두 쓰기 묶음이 겹치게 해서, 같은 자료에 두 쓰기가 함께 나아가지 못하게 합니다. 이 방법은 1979년의 기퍼드에게서 왔습니다
+- **결과적 일관성**: 새 갱신이 더 없으면 결국 모든 읽기가 마지막으로 쓴 값을 돌려준다는 약속입니다. 위키백과는 이것을 약한 보장이라 부르고, 도중의 값에 대해서는 아무 약속도 없다고 적습니다. 함께 일어난 갱신을 하나로 정하는 방법으로는 마지막에 쓴 쪽이 이기는 것이 가장 흔합니다
+- **CAP**: 분산 저장소는 일관성, 가용성, 분할 내성 셋 가운데 둘까지만 보장할 수 있다는 정리입니다. 에릭 브루어가 내놓았고 2002년에 길버트와 린치가 증명했습니다. 네트워크가 갈라졌을 때 체계는 연산을 물려 일관성을 지키거나, 가진 값으로 답해 가용성을 지킵니다
+
+## 정할 것
+
+- **무엇을 약속할지**: 끝난 쓰기는 반드시 보여야 하는 자료와, 잠깐 옛 값이어도 되는 자료를 가릅니다. 뒤의 것에 앞의 값을 치를 까닭이 없습니다
+- **W와 R의 자리**: 읽기가 많으면 W를 크게, 쓰기가 많으면 R을 크게 잡아 잦은 쪽을 싸게 합니다
+- **죽은 복제본**: W가 3이면 복제본 하나만 서도 쓰기가 끝나지 않습니다. 겹침을 지키면서 하나가 서도 도는 것은 셋 가운데 2와 2입니다
+- **모의실험의 범위**: 여기에는 잃어버린 메시지도, 선 기계도, 함께 일어난 두 쓰기도 없습니다. 실제 체계는 이것들을 모두 다뤄야 하고, 그 일은 검증된 저장소에 맡깁니다
+
+<Note>
+읽기를 쓰기가 끝난 1ms 뒤가 아니라 20ms 뒤에 시작하게 고쳐 봅니다. 여섯 줄 모두 못 본 읽기가 0이 됩니다. 메시지가 길어야 20ms면 닿으므로, 그만큼 기다린 뒤에는 모든 복제본이 새 값을 갖습니다. 결과적 일관성이 말하는 "결국"이 이 모의실험에서는 20ms입니다. 실제 체계에서는 그 길이를 미리 알 수 없다는 것이 어려움입니다.
+</Note>
+
+## 정리
+
+- 복제본이 여럿이면 쓰기가 닿는 때가 달라, 끝났다고 들은 쓰기를 그 뒤의 읽기가 못 볼 수 있다
+- 쓰기가 기다리는 수 W와 읽기가 묻는 수 R의 합이 복제본 수보다 크면 두 묶음이 겹쳐 새 값을 반드시 본다
+- 겹치게 하는 값은 기다리는 시간이므로, 자료마다 필요한 약속을 정하고 그만큼만 치른다
+
+## 참고 문서
+
+- [Wikipedia: Quorum (distributed computing)(두 규칙, 기퍼드)](https://en.wikipedia.org/wiki/Quorum_%28distributed_computing%29)
+- [Wikipedia: Eventual consistency(정의, 약한 보장, 충돌 정하기)](https://en.wikipedia.org/wiki/Eventual_consistency)
+- [Wikipedia: CAP theorem(셋 가운데 둘, 누가 언제)](https://en.wikipedia.org/wiki/CAP_theorem)

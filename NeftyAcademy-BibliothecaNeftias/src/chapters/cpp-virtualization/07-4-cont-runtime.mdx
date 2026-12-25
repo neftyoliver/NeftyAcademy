@@ -1,0 +1,160 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '작은 컨테이너 런타임 만들기: 무리에 넣고, 방을 새로 만들고, 뿌리를 바꿔 명령 하나 돌리기';
+export const terms = [];
+
+앞의 세 쪽에서 본 조각을 엮으면 컨테이너 런타임의 뼈대가 됩니다. 한도를 걸 무리를 만들고([「cgroup」](#/read/cpp-virtualization/cont-cgroups)), 새 네임스페이스로 들어가고([「네임스페이스」](#/read/cpp-virtualization/cont-namespaces)), 이미지 위에 쓰는 층을 겹쳐([「오버레이 파일 시스템」](#/read/cpp-virtualization/cont-overlay)) 그것을 뿌리로 삼은 뒤 명령을 돌립니다. 이미지는 폴더 하나입니다. `busybox` 실행 파일 하나와 그것을 가리키는 이름들, 빈 `proc`과 `tmp` 폴더, 아래의 셸 스크립트가 들었습니다. QEMU로 띄운 리눅스 7.0에서 루트로 돌렸습니다.
+
+```cpp nocheck
+// 작은 컨테이너 런타임: mini <이미지 폴더> <명령> [인자...] (리눅스, 루트 권한)
+// 방을 새로 만들고, 이미지에 쓰는 층을 겹쳐 뿌리로 삼고, 한도를 걸어 명령을 돌린다.
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <print>
+#include <string>
+
+namespace fs = std::filesystem;
+
+void check(long result, const char* what) {
+    if (result < 0) std::perror(what), std::exit(1);
+}
+void put(const fs::path& file, const std::string& text) {
+    std::ofstream(file) << text;
+}
+
+[[noreturn]] void inside(const fs::path& image, const fs::path& scratch,
+                         char** command) {
+    // 새 프로세스 방의 1번이다. 마운트를 바꿔도 밖으로 퍼지지 않게 해 둔다
+    check(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr), "private");
+    check(sethostname("mini", 4), "sethostname");
+
+    const fs::path merged = scratch / "root";  // 이미지는 읽기만, 쓰기는 위층으로
+    const std::string layers =
+        std::format("lowerdir={},upperdir={},workdir={}", image.string(),
+                    (scratch / "upper").string(), (scratch / "work").string());
+    check(mount("overlay", merged.c_str(), "overlay", 0, layers.c_str()), "겹치기");
+    check(mount("proc", (merged / "proc").c_str(), "proc", 0, nullptr), "proc");
+
+    // 뿌리를 바꾼다. 옛 뿌리는 잠깐 /.old에 걸렸다가 떼어져, 안에서 닿을 길이 없다
+    const fs::path old = merged / ".old";
+    fs::create_directory(old);
+    check(syscall(SYS_pivot_root, merged.c_str(), old.c_str()), "pivot_root");
+    check(chdir("/"), "chdir");
+    check(umount2("/.old", MNT_DETACH), "umount");
+    fs::remove("/.old");
+
+    execv(command[0], command);
+    std::perror("execv");
+    std::exit(127);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) return 2;
+    const fs::path image = fs::absolute(argv[1]);
+    const std::string name = std::format("mini-{}", getpid());
+    const fs::path group = fs::path("/sys/fs/cgroup") / name;
+    const fs::path scratch = fs::path("/tmp") / name;
+
+    put("/sys/fs/cgroup/cgroup.subtree_control", "+pids +memory");
+    fs::create_directory(group);  // 한도를 걸 무리
+    put(group / "pids.max", "16");
+    put(group / "memory.max", "64M");
+    for (const char* folder : {"upper", "work", "root"})
+        fs::create_directories(scratch / folder);
+
+    const pid_t helper = fork();
+    if (helper == 0) {
+        put(group / "cgroup.procs", std::to_string(getpid()));
+        const int rooms =
+            CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWIPC;
+        check(unshare(rooms), "unshare");
+        const pid_t first = fork();  // 새 프로세스 방에는 이 자식부터 든다
+        if (first == 0) inside(image, scratch, argv + 2);
+        int status = 0;
+        waitpid(first, &status, 0);
+        _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+    }
+    int status = 0;
+    waitpid(helper, &status, 0);
+    std::println("[밖] 컨테이너가 {}(으)로 끝남", WEXITSTATUS(status));
+    std::print("[밖] 위층에 남은 것:");
+    for (const auto& entry : fs::directory_iterator(scratch / "upper"))
+        std::print(" {}", entry.path().filename().string());
+    std::println("");
+    fs::remove(group);
+    fs::remove_all(scratch);
+}
+```
+
+```sh
+#!/bin/sh
+# 컨테이너 안에서 돌릴 것: 안에서 보이는 세상을 찍고, 파일 하나를 쓴다
+echo "호스트 이름: $(hostname)"
+echo "내 번호: $$"
+ps
+echo "뿌리에 있는 것: $(ls / | tr '\n' ' ')"
+echo "네트워크 장치: $(ip -o link | cut -d: -f2 | tr -d ' ' | tr '\n' ' ')"
+echo "여기서 쓴 글" > /note.txt
+```
+
+```text nocheck
+./mini /image /bin/sh /look.sh 를 돌린 것. 끝의 두 줄은 이어서 밖에서 본 것
+호스트 이름: mini
+내 번호: 1
+PID   USER     COMMAND
+    1 0        /bin/sh /look.sh
+    3 0        {ps} /bin/sh /look.sh
+뿌리에 있는 것: bin look.sh proc tmp
+네트워크 장치: lo
+[밖] 컨테이너가 0(으)로 끝남
+[밖] 위층에 남은 것: note.txt
+[밖] 호스트 이름: guest
+[밖] 이미지 폴더: bin look.sh proc tmp
+```
+
+- **차례**: 무리를 만들어 한도를 적고, 일꾼 프로세스가 그 무리에 든 뒤 `unshare`를 부릅니다. 일꾼이 낳은 자식이 새 프로세스 번호 네임스페이스의 1번이고, 그 자식이 마운트를 차리고 뿌리를 바꾼 다음 `execv`로 명령이 됩니다
+- **안에서 본 세상**: 호스트 이름은 `mini`, 제 번호는 1, 보이는 프로세스는 저와 `ps`뿐입니다. 뿌리에는 이미지에 든 것만 있고, 네트워크 장치는 `lo` 하나입니다
+- **뿌리 바꾸기**: `pivot_root`가 겹친 폴더를 `/`로 만들고 옛 뿌리를 `/.old`에 겁니다. 그것을 떼어 내면 안에서는 바깥의 파일에 닿을 길이 없습니다
+- **proc을 새로**: `ps`는 `/proc`을 읽습니다. 새 네임스페이스 안에서 `proc`을 새로 걸었기 때문에 안의 프로세스만 보입니다
+- **마운트가 새지 않게**: 맨 먼저 모든 마운트를 `MS_PRIVATE`로 바꿨습니다. 안에서 걸고 떼는 것이 바깥의 마운트 나무로 퍼지지 않게 하는 것이고, `pivot_root`가 요구하는 조건이기도 합니다
+- **밖에서 본 것**: 컨테이너가 0으로 끝난 뒤 위층에는 `note.txt` 하나가 남았습니다. 이미지 폴더는 그대로이고, 바깥의 호스트 이름도 `guest` 그대로입니다
+
+## 문서가 말하는 것
+
+- **pivot_root**: 리눅스 매뉴얼에 따르면 `pivot_root`는 부르는 프로세스의 마운트 네임스페이스에서 뿌리 마운트를 바꿉니다. 지금의 뿌리를 `put_old`로 옮기고 `new_root`를 새 뿌리로 삼습니다. 쓰임새의 하나로 컨테이너의 뿌리를 차리는 일을 듭니다
+- **조건**: 같은 매뉴얼에 따르면 `new_root`는 마운트 지점이어야 하고, `put_old`는 `new_root`이거나 그 아래여야 하며, 관련된 마운트가 `MS_SHARED`이면 안 됩니다. 부른 뒤에는 `chdir("/")`를 하라고 합니다
+- **처음 램 디스크**: 같은 매뉴얼은 처음 램 디스크가 뿌리일 때는 `pivot_root`를 쓸 수 없다고 적습니다. 리눅스 7.0에는 그 밑에 빈 파일 시스템을 하나 더 깔아 처음 램 디스크에서도 되게 하는 변경이 들어갔습니다
+- **무리 안의 자식**: 커널의 cgroup v2 문서에 따르면 자식 프로세스는 부모의 cgroup에서 시작합니다. 일꾼이 무리에 든 뒤에 낳은 것은 모두 한도 안에 있습니다
+
+## 정할 것
+
+- **무엇을 더 채울 것인가**: 이 뼈대에는 `/dev`가 없고, 네트워크는 밖과 이어지지 않았고, 안의 루트는 밖에서도 루트입니다. 쓸 만한 런타임은 장치 파일을 만들어 주고, 네트워크를 잇고, 사용자 네임스페이스와 시스템 호출 거르개를 겁니다([「seccomp」](#/read/cpp-virtualization/cont-seccomp))
+- **한도를 얼마로 할 것인가**: 예제는 프로세스 16개와 메모리 64MB로 박아 두었습니다. 걸지 않은 자원은 기계 전체를 쓸 수 있습니다
+- **끝난 뒤 무엇을 남길 것인가**: 예제는 위층을 보여 주고 지웁니다. 위층을 남기면 다음에 이어 돌릴 수 있고, 따로 묶으면 새 이미지의 한 층이 됩니다
+
+<Note>
+몇 가지를 더 해 봅니다. 안에서 `sleep 2`를 스무 개 파이프로 이으면 `can't fork: Resource temporarily unavailable`로 끝나고, 열두 개는 됩니다. 프로세스 한도 16이 걸린 것입니다. 안에서 `echo x > /dev/null`을 하면 `nonexistent directory`입니다. `/dev`가 없습니다. 안에서 `/proc/meminfo`의 첫 줄을 보면 `MemTotal: 979040 kB`로, 밖에서 본 값과 같습니다. 한도 64MB는 여기에 나타나지 않습니다. 끝으로 안에서 `sleep`을 돌려 두고 밖에서 `ps`로 보면 그 프로세스의 번호는 125입니다. 안에서는 1번인 프로세스입니다.
+</Note>
+
+{/* 확인 필요: 이 예제는 처음 램 디스크가 뿌리인 리눅스 7.0 손님에서 pivot_root가 되는 것을 확인했다. 7.0보다 앞선 커널에서 처음 램 디스크 위라면 매뉴얼대로 실패할 것이나 돌려 보지 못했다. 보통의 디스크가 뿌리인 시스템에서는 해당 없다. */}
+
+## 정리
+
+- 컨테이너 런타임의 뼈대는 무리에 넣기, 새 네임스페이스로 들어가기, 겹친 폴더로 뿌리 바꾸기, 명령 실행의 네 걸음이다
+- 안에서는 제 번호가 1이고 이미지의 파일만 보이지만, 밖에서 보면 한도가 걸린 보통 프로세스다
+- 장치 파일, 네트워크, 권한 줄이기는 뼈대에 없고, 런타임이 하나씩 채워야 한다
+
+## 참고 문서
+
+- [Linux man-pages: pivot_root(2)(하는 일, 조건, 처음 램 디스크)](https://man7.org/linux/man-pages/man2/pivot_root.2.html)
+- [LWN: fs: add immutable rootfs(처음 램 디스크에서 pivot_root가 되게 하는 변경)](https://lwn.net/Articles/1053868/)
+- [Linux 커널 문서: Control Group v2(자식이 시작하는 cgroup)](https://docs.kernel.org/admin-guide/cgroup-v2.html)

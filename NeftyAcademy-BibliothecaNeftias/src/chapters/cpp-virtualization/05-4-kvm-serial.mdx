@@ -1,0 +1,155 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '직렬 포트 에뮬레이션: 고치지 않은 부트 섹터 돌리기, 포트마다 답하는 모형, 종료 43번';
+export const terms = [];
+
+앞에서 만든 직렬 포트 모형([「장치 에뮬레이션」](#/read/cpp-virtualization/vio-emulate))을 고리([「vCPU 루프」](#/read/cpp-virtualization/kvm-vcpu))에 끼웁니다. 손님은 그때의 부트 섹터 그대로입니다. `boot.S`를 지어 얻은 512바이트짜리 `boot.bin`을 한 바이트도 고치지 않고 씁니다. 그때는 QEMU가 받던 포트 접근을 이번에는 직접 짠 모니터가 받습니다. 앞 쪽과 같은 곳에서 돌렸습니다([「/dev/kvm API」](#/read/cpp-virtualization/kvm-api)).
+
+```cpp nocheck
+// 가상 머신에 직렬 포트를 단다.
+// 손님은 부트 섹터 그대로다. 손님이 포트를 건드려 나올 때마다 16550 모형이 답한다.
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <print>
+#include <string>
+#include <vector>
+
+class Uart16550 {  // 포트 0x3f8부터 여덟 칸
+public:
+    static constexpr std::uint16_t Base = 0x3f8;
+    static bool owns(std::uint16_t port) { return port >= Base && port < Base + 8; }
+    std::uint8_t read(std::uint16_t port) {
+        ++reads;
+        switch (port - Base) {
+        case 1: return interrupt_enable;
+        case 2: return 0x01;  // 기다리는 인터럽트가 없다
+        case 3: return line_control;
+        case 5: return 0x60;  // 줄 상태: 보낼 자리가 비어 있다
+        default: return 0;
+        }
+    }
+    void write(std::uint16_t port, std::uint8_t value) {
+        ++writes;
+        switch (port - Base) {
+        case 0: output.push_back(static_cast<char>(value)); break;
+        case 1: interrupt_enable = value; break;
+        case 3: line_control = value; break;
+        default: break;
+        }
+    }
+    std::string output;
+    long reads = 0, writes = 0;
+
+private:
+    std::uint8_t interrupt_enable = 0, line_control = 0;
+};
+
+int main(int argc, char** argv) {
+    std::ifstream file(argc > 1 ? argv[1] : "boot.bin", std::ios::binary);
+    const std::vector<char> image{std::istreambuf_iterator<char>(file), {}};
+    const int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    const int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+    if (image.empty() || kvm < 0 || vm < 0) {
+        std::perror("부트 섹터나 kvm");
+        return 1;
+    }
+    const std::size_t bytes = 0x100000;  // 손님의 메모리 1MB
+    auto* memory = static_cast<std::uint8_t*>(mmap(
+        nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    std::copy(image.begin(), image.end(), memory + 0x7c00);  // 펌웨어가 올리던 자리
+    kvm_userspace_memory_region region{.slot = 0,
+                                       .flags = 0,
+                                       .guest_phys_addr = 0,
+                                       .memory_size = bytes,
+                                       .userspace_addr =
+                                           reinterpret_cast<std::uint64_t>(memory)};
+    ioctl(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    const int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+    auto* run = static_cast<kvm_run*>(
+        mmap(nullptr, ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0), PROT_READ | PROT_WRITE,
+             MAP_SHARED, vcpu, 0));
+    kvm_sregs sregs;
+    ioctl(vcpu, KVM_GET_SREGS, &sregs);
+    sregs.cs.base = 0, sregs.cs.selector = 0;
+    ioctl(vcpu, KVM_SET_SREGS, &sregs);
+    kvm_regs regs{};
+    regs.rip = 0x7c00, regs.rflags = 2;
+    ioctl(vcpu, KVM_SET_REGS, &regs);
+
+    Uart16550 uart;
+    long exits = 0, elsewhere = 0;
+    const char* ended = "";
+    while (!*ended) {
+        if (ioctl(vcpu, KVM_RUN, 0) < 0) return 1;
+        ++exits;
+        auto* data = reinterpret_cast<std::uint8_t*>(run) + run->io.data_offset;
+        const bool out = run->io.direction == KVM_EXIT_IO_OUT;
+        if (run->exit_reason == KVM_EXIT_HLT) {
+            ended = "hlt";
+        } else if (run->exit_reason != KVM_EXIT_IO) {
+            ended = "모르는 까닭";
+        } else if (Uart16550::owns(run->io.port)) {  // 직렬 포트의 레지스터다
+            if (out)
+                uart.write(run->io.port, *data);
+            else
+                *data = uart.read(run->io.port);
+        } else if (out && run->io.port == 0x604) {  // 손님이 전원을 끄라고 한다
+            ended = "전원 끄기";
+        } else {
+            ++elsewhere;
+            if (!out) *data = 0xff;  // 아무 장치도 없는 포트
+        }
+    }
+    std::print("{}", uart.output);
+    std::println("끝난 까닭: {}, 손님이 멈춘 횟수 {}", ended, exits);
+    std::println("직렬 포트: 읽기 {}번, 쓰기 {}번, 다른 포트 {}번", uart.reads,
+                 uart.writes, elsewhere);
+}
+```
+
+```text nocheck
+hello from the guest
+끝난 까닭: 전원 끄기, 손님이 멈춘 횟수 43
+직렬 포트: 읽기 21번, 쓰기 21번, 다른 포트 0번
+```
+
+- **펌웨어 노릇**: 부트 섹터를 손님 메모리의 0x7c00에 놓고 명령 포인터를 거기에 맞췄습니다. 진짜 PC에서 펌웨어가 하던 일입니다. 이 가상 머신에는 펌웨어가 없고, 모니터가 그 자리를 대신합니다
+- **43번**: 손님은 43번 멈췄습니다. 줄 상태를 읽은 21번, 글자를 쓴 21번, 전원을 끄라는 한 번입니다. QEMU에서 추적으로 센 수와 같습니다. 그때는 펌웨어가 부트 섹터에 이르기까지 장치의 레지스터를 4만 번 넘게 건드렸는데, 여기서는 그 몫이 없습니다
+- **포트의 주인 가리기**: 까닭이 포트 입출력이면 포트 번호로 주인을 찾습니다. 0x3f8부터 여덟 칸은 모형이 받고, 0x604에 쓰면 전원 끄기로 삼았습니다. 0x604는 앞에서 QEMU를 끌 때 쓴 포트이고, 부트 섹터가 그렇게 짜여 있어서 따랐습니다
+- **주인 없는 포트**: 어느 장치도 아닌 포트에서 읽으면 0xff를 줍니다. 이번 손님은 그런 포트를 한 번도 건드리지 않았습니다
+- **얇은 모형**: 줄 상태는 늘 보낼 자리가 비었다고 답합니다. 글자를 받자마자 내보낸 셈 치므로 손님은 기다리지 않습니다. 받기와 인터럽트는 아직 없습니다
+
+## 문서가 말하는 것
+
+- **0x7c00**: 위키백과에 따르면 IBM PC 호환기의 펌웨어는 장치의 첫 섹터를 물리 주소 0x7C00에 베끼고 거기로 넘어갑니다. 섹터의 끝 두 바이트 0x55, 0xAA가 부트 섹터라는 표시입니다
+- **줄 상태의 비트**: 리눅스의 `serial_reg.h`에 따르면 줄 상태 레지스터의 0x20은 보내는 레지스터가 비었다는 비트이고 0x40은 보내는 쪽이 다 비었다는 비트입니다. 모형이 주는 0x60은 그 둘입니다
+- **개수**: 커널의 KVM API 문서에 따르면 `KVM_EXIT_IO`에는 개수(`count`)가 있고, 자료는 그 개수만큼 빈틈없이 이어진 배열입니다. 한 번의 종료에 여러 개가 실려 올 수 있다는 뜻입니다
+
+## 정할 것
+
+- **포트에서 장치를 어떻게 찾을 것인가**: 장치가 하나라 `if` 몇 줄이면 됩니다. 장치가 늘면 주소 범위에서 장치를 찾는 표가 필요합니다([「장치 모델 쓰기」](#/read/cpp-virtualization/qemu-device))
+- **글자를 어디로 보낼 것인가**: 예제는 문자열에 모았다가 끝에 찍습니다. 오래 도는 손님이라면 받는 대로 터미널이나 파일로 흘려보내야 합니다
+- **어디까지 흉내 낼 것인가**: 이 손님은 두 레지스터만 건드립니다. 운영체제의 드라이버는 장치가 있는지부터 알아보고 인터럽트를 기다립니다. 그만큼 모형이 자라야 합니다([「리눅스 부팅하기」](#/read/cpp-virtualization/kvm-boot))
+
+<Note>
+여덟 글자를 `rep outsb` 한 명령으로 내보내는 손님과, 여덟 글자를 `rep insb` 한 명령으로 받는 손님을 돌려 봅니다. 내보내는 쪽은 종료가 여덟 번 왔고 개수는 번번이 1이었습니다. 받는 쪽은 종료가 한 번 왔고 개수가 8이었습니다. 프로그램이 여덟 칸을 채워 돌려주자 손님의 메모리에 여덟 글자가 들어갔습니다. 개수는 1이 아닐 수 있습니다. 위의 예제는 첫 칸만 봅니다. 이 부트 섹터에는 맞지만, 문자열 명령을 쓰는 손님을 받으려면 개수만큼 돌아야 합니다.
+</Note>
+
+## 정리
+
+- 고리에 장치 모형을 끼우면, 진짜 장치를 다루도록 짠 손님 코드를 고치지 않고 돌릴 수 있다
+- 스물한 글자를 찍는 데 손님은 43번 멈췄고, 그 수는 QEMU에서 센 것과 같았다
+- 펌웨어가 없는 가상 머신에서는 코드를 올리고 시작 주소를 맞추는 일까지 모니터가 한다
+
+## 참고 문서
+
+- [Wikipedia: Boot sector(펌웨어가 첫 섹터를 올리는 주소, 끝의 표시)](https://en.wikipedia.org/wiki/Boot_sector)
+- [Linux: serial_reg.h(줄 상태의 비트)](https://github.com/torvalds/linux/blob/master/include/uapi/linux/serial_reg.h)
+- [Linux 커널 문서: KVM API(KVM_EXIT_IO의 개수와 자료)](https://docs.kernel.org/virt/kvm/api.html)

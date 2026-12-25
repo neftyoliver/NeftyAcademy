@@ -1,0 +1,184 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '락 없는 구조와 대기 없는 구조: 한 스레드가 멈춰도 나아가는가, 다시 하는 횟수, 세 단계의 약속';
+export const terms = [];
+
+락 없다, 대기 없다는 말은 속도가 아니라 약속에 관한 것입니다. 낱말의 뜻은 앞의 책에서 정리했습니다([「락 없는 자료 구조의 기초」](#/read/cpp-advanced/atm-lockfree)). 여기서는 그 약속을 실험으로 봅니다. 스레드 하나를 연산 한가운데에서 50ms 동안 세워 두고, 그동안 다른 스레드들이 일을 끝낼 수 있는지 셉니다.
+
+```cpp
+// 락 없는 구조와 대기 없는 구조: 한 스레드가 연산 한가운데에서 멈추면
+// 다른 스레드가 나아가는가. 인자로 time 을 주면 다시 한 횟수도 센다.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <print>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+using namespace std::chrono_literals;
+constexpr auto Stall = 50ms;
+
+struct Report {
+    long long others = 0;  // 한 스레드가 멈춘 동안 다른 스레드들이 끝낸 연산
+    int retries = 0;       // 멈췄던 스레드가 다시 한 횟수
+};
+
+// 잠그는 세기: 잠근 채로 멈춘다
+Report stall_locked() {
+    std::mutex m;
+    long long value = 0;
+    std::atomic<bool> stop{false};
+    Report r;
+    {
+        std::vector<std::jthread> others;
+        for (int i = 0; i < 3; ++i)
+            others.emplace_back([&] {
+                while (!stop) {
+                    std::lock_guard lock(m);
+                    ++value;
+                }
+            });
+        std::this_thread::sleep_for(10ms);  // 다른 스레드들이 돌기 시작하게 둔다
+        {
+            std::lock_guard lock(m);
+            const long long before = value;
+            std::this_thread::sleep_for(Stall);  // 잠금을 쥔 채 멈춘다
+            r.others = value - before;
+            ++value;
+        }
+        stop = true;
+    }
+    return r;
+}
+
+// 락 없는 세기: 읽은 뒤, 바꾸기 전에 멈춘다
+Report stall_cas() {
+    std::atomic<long long> value{0};
+    std::atomic<bool> stop{false};
+    Report r;
+    {
+        std::vector<std::jthread> others;
+        for (int i = 0; i < 3; ++i)
+            others.emplace_back([&] {
+                while (!stop) {
+                    long long seen = value.load();
+                    while (!value.compare_exchange_weak(seen, seen + 1)) {}
+                }
+            });
+        std::this_thread::sleep_for(10ms);
+        long long seen = value.load();
+        std::this_thread::sleep_for(Stall);  // 읽은 값을 든 채 멈춘다
+        r.others = value.load() - seen;
+        while (!value.compare_exchange_weak(seen, seen + 1)) ++r.retries;
+        stop = true;
+    }
+    return r;
+}
+
+// 다투는 정도: 스레드 넷이 CAS 고리로 셀 때 연산 하나가 다시 한 횟수
+void contention(int each) {
+    std::atomic<long long> value{0}, total_retries{0};
+    std::atomic<int> worst{0};
+    {
+        std::vector<std::jthread> pool;
+        for (int t = 0; t < 4; ++t)
+            pool.emplace_back([&] {
+                long long mine = 0;
+                int my_worst = 0;
+                for (int i = 0; i < each; ++i) {
+                    int tries = 0;
+                    long long seen = value.load();
+                    while (!value.compare_exchange_weak(seen, seen + 1)) ++tries;
+                    mine += tries;
+                    my_worst = std::max(my_worst, tries);
+                }
+                total_retries += mine;
+                int w = worst;  // 가장 큰 값을 남긴다
+                while (my_worst > w && !worst.compare_exchange_weak(w, my_worst)) {}
+            });
+    }
+    std::println("  CAS 고리: 값 {}, 다시 한 횟수 {}, 한 연산에서 가장 많이 {}",
+                 value.load(), total_retries.load(), worst.load());
+    std::atomic<long long> plain{0};
+    {
+        std::vector<std::jthread> pool;
+        for (int t = 0; t < 4; ++t)
+            pool.emplace_back([&] {
+                for (int i = 0; i < each; ++i) plain.fetch_add(1);
+            });
+    }
+    std::println("  fetch_add: 값 {}, 다시 하는 일이 없다", plain.load());
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    const Report locked = stall_locked(), cas = stall_cas();
+    const auto ms = Stall.count();
+    std::println("잠근 채 {}ms 멈춤: 그동안 다른 스레드가 끝낸 연산 {}", ms,
+                 locked.others);
+    std::println("읽고 나서 {}ms 멈춤: 그동안 다른 스레드가 끝낸 연산 {}", ms,
+                 timing ? std::to_string(cas.others)
+                        : cas.others > 0 ? "있음" : "없음");
+    std::println("  멈췄던 스레드의 첫 CAS는 {}, 다시 해서 성공",
+                 cas.retries > 0 ? "실패" : "성공");
+    if (timing) {
+        std::println("  멈췄던 스레드가 다시 한 횟수 {}", cas.retries);
+        std::println("스레드 넷이 100만 번씩 셀 때");
+        contention(1'000'000);
+    }
+}
+```
+
+```text
+잠근 채 50ms 멈춤: 그동안 다른 스레드가 끝낸 연산 0
+읽고 나서 50ms 멈춤: 그동안 다른 스레드가 끝낸 연산 있음
+  멈췄던 스레드의 첫 CAS는 실패, 다시 해서 성공
+```
+
+인자로 `time`을 주면 횟수를 그대로 찍고, 다투는 정도도 잽니다. 맥 미니(M6, g++ 16, -O2)의 값입니다.
+
+```text nocheck
+잠근 채 50ms 멈춤: 그동안 다른 스레드가 끝낸 연산 0
+읽고 나서 50ms 멈춤: 그동안 다른 스레드가 끝낸 연산 1199226
+  멈췄던 스레드의 첫 CAS는 실패, 다시 해서 성공
+  멈췄던 스레드가 다시 한 횟수 3
+스레드 넷이 100만 번씩 셀 때
+  CAS 고리: 값 4000000, 다시 한 횟수 8319547, 한 연산에서 가장 많이 93
+  fetch_add: 값 4000000, 다시 하는 일이 없다
+```
+
+- **잠근 채 멈춤**: 잠금을 쥔 스레드가 멈춘 50ms 동안 다른 세 스레드가 끝낸 연산은 0입니다. 한 스레드의 사정이 모두의 사정이 됩니다. 운영 체제가 그 스레드를 코어에서 내릴 때에도 같은 일이 생깁니다
+- **읽고 나서 멈춤**: CAS 고리에서는 값을 읽은 스레드가 멈춰도 남들이 계속 나아갑니다. 같은 50ms 동안 약 120만 번을 끝냈습니다. 멈춘 스레드가 쥐고 있는 것이 없기 때문입니다
+- **멈췄던 스레드**: 깨어나서 한 첫 CAS는 실패합니다. 읽어 둔 값이 낡았기 때문입니다. 새 값을 받아 다시 했고, 세 번 실패한 뒤에 성공했습니다
+- **락 없음의 값**: 스레드 넷이 100만 번씩 세는 동안 CAS는 832만 번 실패했고, 한 연산이 93번까지 다시 했습니다. 누군가는 늘 성공하지만 어느 한 스레드는 오래 헛돌 수 있습니다
+- **대기 없음**: `fetch_add`에는 다시 하는 고리가 없습니다. 어느 스레드든 정해진 걸음 안에 끝납니다
+
+## 문서가 말하는 것
+
+- **세 단계**: 위키백과는 약한 것부터 이렇게 적습니다. 방해 없음은 한 스레드가 혼자 돌면 정해진 걸음 안에 끝낸다는 것, 락 없음은 충분한 시간이 지나면 적어도 한 스레드가 나아간다는 것, 대기 없음은 모든 연산에 걸음의 한도가 있다는 것입니다
+- **잠금의 문제**: 같은 글은 잠금을 쥔 스레드가 멈추면 그 잠금이 필요한 스레드가 모두 기다려야 한다고 적습니다. 교착과 우선순위 역전도 잠금에서 온다고 적습니다
+- **대기 없음의 값**: 어떤 알고리즘이든 대기 없이 만들 수 있다는 것은 1980년대에 밝혀졌지만, 그렇게 만든 것의 성능은 대개 잠그는 쪽에 못 미친다고 적습니다. 남의 연산을 도와 끝내 주는 부분이 가장 복잡하고 비싸다고도 적습니다
+
+## 정할 것
+
+- **무엇이 필요한가**: 빠르기가 목적이면 재 보고 고릅니다. 락 없는 구조가 꼭 필요한 자리는 멈춘 스레드 하나가 전체를 세우면 안 되는 곳입니다. 신호 처리기, 실시간 스레드, 우선순위가 다른 스레드가 섞이는 곳이 그렇습니다
+- **CAS 고리를 줄이기**: 다툼이 심하면 다시 하는 횟수가 일의 두 배를 넘습니다. 스레드마다 따로 모았다가 끝에 합치면 다툼이 사라집니다([「맵과 리듀스」](#/read/cpp-parallel/pat-map-reduce))
+- **메모리**: 포인터를 다루는 락 없는 구조에서는 언제 지울지가 따로 문제입니다([「RCU와 해저드 포인터」](#/read/cpp-parallel/cds-reclaim))
+- **확인**: 락 없는 코드는 스레드 새니타이저와 여러 번의 반복으로 시험합니다([「스레드 새니타이저」](#/read/cpp-parallel/cor-tsan))
+
+<Note>
+`stall_locked`에서 멈추는 자리를 잠금 밖으로 옮겨 봅니다. `before`를 읽고 잠금을 푼 뒤에 자고, 다시 잠가서 셉니다. 이 맥에서는 그동안 다른 스레드가 약 168만 번을 끝냈습니다. 잠금이 문제가 되는 것은 쥔 채로 멈출 때입니다. 잠근 구간을 짧게 하라는 말의 뜻이 이것입니다.
+</Note>
+
+## 정리
+
+- 잠근 채 멈춘 스레드는 다른 스레드를 모두 세우고, 락 없는 구조에서는 멈춘 스레드가 있어도 나머지가 나아간다
+- 락 없음은 누군가는 나아간다는 약속이어서, 어느 한 스레드는 여러 번 다시 할 수 있다
+- 대기 없음은 모든 연산에 걸음의 한도가 있다는 약속이며, 만들기 어렵고 대개 더 느리다
+
+## 참고 문서
+
+- [Wikipedia: Non-blocking algorithm(세 단계의 뜻, 잠금의 문제, 대기 없음의 값)](https://en.wikipedia.org/wiki/Non-blocking_algorithm)

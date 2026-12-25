@@ -1,0 +1,198 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장치 모델 쓰기: QEMU에 넣어 지은 작은 ISA 장치, 형 등록과 읽기 쓰기 콜백, 손님에서 써 보기';
+export const terms = [];
+
+앞에서는 장치를 흉내 내는 모형을 손으로 짜고([「장치 에뮬레이션」](#/read/cpp-virtualization/vio-emulate)), 포트 번호를 `if`로 가려 모형에 넘겼습니다([「직렬 포트 에뮬레이션」](#/read/cpp-virtualization/kvm-serial)). QEMU에서는 그 일들에 틀이 있습니다. 장치의 형을 등록하고, 손님에게 보일 주소 영역을 만들고, 읽기와 쓰기 콜백을 답니다. 손님이 쓴 바이트를 더해 두는 장치 `tally`를 만듭니다. QEMU는 C로 짜여 있어서 이 쪽의 코드는 C입니다. 우분투의 소스 꾸러미에서 받은 QEMU 8.2.2의 `hw/misc`에 이 파일을 넣고, 그 폴더의 `meson.build`에 한 줄을 더해 x86-64 시스템 에뮬레이터를 지었습니다.
+
+```c nocheck
+/* tally: 손님이 쓴 바이트를 더해 두는 작은 ISA 장치.
+ * QEMU 8.2의 hw/misc에 넣어 함께 짓는다. */
+#include "qemu/osdep.h"
+#include "hw/isa/isa.h"
+#include "hw/qdev-properties.h"
+#include "qom/object.h"
+
+#define TYPE_TALLY "tally"
+OBJECT_DECLARE_SIMPLE_TYPE(TallyState, TALLY)
+
+struct TallyState {
+    ISADevice parent_obj;  /* 부모가 맨 앞에 온다 */
+    MemoryRegion io;       /* 손님에게 보이는 포트 네 칸 */
+    uint32_t iobase;       /* 속성: 포트의 첫 번호 */
+    uint16_t sum;
+    uint8_t count;
+};
+
+static uint64_t tally_read(void *opaque, hwaddr addr, unsigned size)
+{
+    TallyState *s = opaque;
+
+    switch (addr) {  /* addr은 장치 안에서의 자리(0~3)로 온다 */
+    case 0:
+        return s->sum & 0xff;
+    case 1:
+        return s->sum >> 8;
+    case 2:
+        return s->count;
+    default:
+        return 0xff;
+    }
+}
+
+static void tally_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    TallyState *s = opaque;
+
+    if (addr == 0) {  /* 0번: 더하기 */
+        s->sum += value;
+        s->count++;
+    } else if (addr == 3) {  /* 3번: 지우기 */
+        s->sum = 0;
+        s->count = 0;
+    }
+}
+
+static const MemoryRegionOps tally_ops = {
+    .read = tally_read,
+    .write = tally_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+static void tally_realize(DeviceState *dev, Error **errp)
+{
+    TallyState *s = TALLY(dev);
+
+    memory_region_init_io(&s->io, OBJECT(dev), &tally_ops, s, "tally", 4);
+    isa_register_ioport(ISA_DEVICE(dev), &s->io, s->iobase);
+}
+
+static void tally_reset(DeviceState *dev)
+{
+    TallyState *s = TALLY(dev);
+
+    s->sum = 0;
+    s->count = 0;
+}
+
+static Property tally_properties[] = {
+    DEFINE_PROP_UINT32("iobase", TallyState, iobase, 0x5e0),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
+static void tally_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = tally_realize;
+    dc->reset = tally_reset;
+    device_class_set_props(dc, tally_properties);
+    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
+}
+
+static const TypeInfo tally_info = {
+    .name = TYPE_TALLY,
+    .parent = TYPE_ISA_DEVICE,
+    .instance_size = sizeof(TallyState),
+    .class_init = tally_class_init,
+};
+
+static void tally_register_types(void)
+{
+    type_register_static(&tally_info);
+}
+
+type_init(tally_register_types)
+```
+
+이 장치를 쓰는 손님입니다. 세 수를 쓰고, 합과 쓴 횟수를 읽어 직렬 포트로 내보냅니다.
+
+```asm
+# 부트 섹터: tally 장치에 세 수를 쓰고, 합과 쓴 횟수를 읽어 직렬 포트로 내보낸다.
+    .code16
+    .globl _start
+_start:
+    cli
+    movw $0x5e0, %dx        # tally의 0번 자리
+    movb $20, %al
+    outb %al, %dx
+    movb $30, %al
+    outb %al, %dx
+    movb $15, %al
+    outb %al, %dx
+    inb %dx, %al            # 합의 아래 바이트: 65, 글자로는 A
+    movb %al, %bl
+    movw $0x5e2, %dx        # 2번 자리: 쓴 횟수
+    inb %dx, %al
+    addb $'0', %al
+    movb %al, %bh
+    movw $0x3f8, %dx        # 직렬 포트
+    movb %bl, %al
+    outb %al, %dx
+    movb %bh, %al
+    outb %al, %dx
+    movb $'\n', %al
+    outb %al, %dx
+    movw $0x604, %dx        # 전원 끄기
+    movw $0x2000, %ax
+    outw %ax, %dx
+halt:
+    hlt
+    jmp halt
+    .org 510
+    .word 0xaa55
+```
+
+```text nocheck
+tally.c를 넣어 지은 QEMU 8.2.2에서 돌린 것
+$ qemu-system-x86_64 -device help | grep tally
+name "tally", bus ISA
+$ qemu-system-x86_64 -device tally,help
+tally options:
+  iobase=<uint32>        -  (default: 1504)
+$ qemu-system-x86_64 -display none -serial stdio -device tally \
+      -drive format=raw,file=tally.bin
+A3
+(모니터에서) info qtree
+          dev: tally, id ""
+            iobase = 1504 (0x5e0)
+(모니터에서) info mtree
+    00000000000005e0-00000000000005e3 (prio 0, i/o): tally
+```
+
+- **형 등록**: `TypeInfo`에 이름과 부모 형, 상태의 크기, 초기화 함수를 적고 `type_init`으로 등록합니다. 그것만으로 `-device help`의 목록에 `tally`가 나왔습니다
+- **상태**: `TallyState`가 장치 하나의 상태입니다. 부모의 상태를 맨 앞에 두고, 주소 영역과 속성과 레지스터 값을 뒤에 둡니다
+- **꽂힐 때**: `tally_realize`는 장치가 기계에 꽂힐 때 불립니다. 네 칸짜리 영역을 만들고 ISA 버스의 포트 `iobase`에 겁니다. `info mtree`에 0x5e0부터 0x5e3까지가 `tally`라는 이름으로 나왔습니다
+- **콜백**: 손님의 `out`과 `in`이 그 포트에 닿을 때마다 `tally_write`와 `tally_read`가 불립니다. 포트 번호를 가리는 일은 QEMU가 합니다. 콜백에 오는 `addr`은 포트 번호가 아니라 영역 안에서의 자리였습니다. 손님이 0x5e2를 읽을 때 2번 자리의 값이 나갔습니다
+- **속성**: `iobase`는 명령줄에서 바꿀 수 있는 속성입니다. `-device tally,help`가 기본값 1504를 알려 주고, `info qtree`에서 지금 값이 보입니다
+- **손님에서**: 20과 30과 15를 쓰고 읽으니 합이 65, 글자로 `A`이고 횟수가 3입니다. 직렬 포트로 `A3`이 나왔습니다
+
+## 문서가 말하는 것
+
+- **QOM**: QEMU 문서에 따르면 QOM은 형을 등록하고 그 형의 객체를 만드는 틀입니다. 형은 `TypeInfo`에 이름, 부모, 인스턴스의 크기, `class_init` 같은 갈고리를 적어 `type_register_static`으로 등록하고, 그 등록 함수를 `type_init`으로 걸어 둡니다
+- **부모에게서 물려받기**: 같은 문서에 따르면 클래스는 부모 클래스를 베낀 것에서 시작하므로 부모의 함수 포인터를 물려받고, `class_init`에서 기본값을 정하거나 함수를 갈아 끼웁니다
+- **선언 매크로**: 같은 문서에 따르면 `OBJECT_DECLARE_SIMPLE_TYPE(TallyState, TALLY)` 같은 줄은 형의 이름들과, 객체를 그 형으로 바꿔 보는 `TALLY()` 같은 매크로를 만들어 줍니다
+- **주소 영역**: QEMU 문서에 따르면 메모리 API는 기계의 메모리와 입출력 버스를 `MemoryRegion`의 나무로 나타냅니다. `memory_region_init_io`로 만든 영역은 손님이 읽거나 쓸 때마다 주인의 콜백을 부릅니다. 영역의 이름은 주로 디버깅에 쓰입니다
+- **접근 크기**: 같은 문서에 따르면 `.impl`의 크기는 구현이 받는 접근 크기이고, 다른 크기의 접근은 QEMU가 쪼개어 흉내 냅니다. 4바이트 쓰기가 1바이트 쓰기 네 번이 되는 식입니다
+
+## 정할 것
+
+- **어디에 달 것인가**: 이 장치는 ISA 버스에 달아 포트 번호가 정해져 있습니다. 손님이 그 번호를 미리 알아야 합니다. 손님이 찾아낼 수 있는 장치로 만들려면 다른 버스를 고릅니다([「virtio」](#/read/cpp-virtualization/vio-virtio))
+- **접근 크기를 어디까지 받을 것인가**: 한 바이트만 받는다고 적어 두면 큰 접근은 QEMU가 쪼개 줍니다. 레지스터가 여러 바이트를 한꺼번에 바꿔야 하는 장치라면 그 크기를 직접 받아야 합니다
+- **리셋 때 무엇을 지울 것인가**: 기계가 리셋되면 장치도 처음 상태로 돌아가야 합니다. 예제는 합과 횟수를 지웁니다. 속성인 `iobase`는 남습니다
+
+<Note>
+장치의 자리를 옮겨(`-device tally,iobase=0x5f0`) 같은 손님을 돌려 봅니다. 직렬 포트로 바이트 0xff와 `/`가 나왔습니다. 손님은 여전히 0x5e0에 쓰고 읽는데 거기에는 이제 아무것도 없습니다. 없는 포트는 0xff로 읽히고, 거기에 `0`의 글자 값을 더한 것이 `/`입니다. 이번에는 제자리에 두고 `-d trace:memory_region_ops_read,trace:memory_region_ops_write`로 추적합니다. 이름이 `tally`인 줄은 쓰기 셋(0x14, 0x1e, 0xf)과 읽기 둘(0x41, 0x3)입니다. 추적 전체는 43070줄입니다. 나머지는 펌웨어가 다른 장치들을 건드린 것입니다.
+</Note>
+
+## 정리
+
+- QEMU의 장치 모델은 형을 등록하고, 주소 영역을 만들어 버스에 걸고, 읽기와 쓰기 콜백을 다는 것으로 이루어진다
+- 포트 번호로 주인을 가리는 일과 접근 크기를 맞추는 일은 QEMU의 메모리 API가 맡고, 콜백은 영역 안에서의 자리만 받는다
+- 등록한 형은 `-device`로 꽂을 수 있고, 속성은 명령줄에서 바꾸고 모니터에서 볼 수 있다
+
+## 참고 문서
+
+- [QEMU 문서: The QEMU Object Model(형 등록, 클래스 초기화, 선언 매크로)](https://www.qemu.org/docs/master/devel/qom.html)
+- [QEMU 문서: The memory API(영역의 종류, 콜백, 접근 크기)](https://www.qemu.org/docs/master/devel/memory.html)

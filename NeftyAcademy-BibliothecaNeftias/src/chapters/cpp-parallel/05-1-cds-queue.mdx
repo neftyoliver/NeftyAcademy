@@ -1,0 +1,241 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '동시 큐: 잠금 하나와 둘, 번호표를 둔 고리, 생산자와 소비자 수에 따라 뒤바뀌는 빠르기';
+export const terms = [];
+
+여러 스레드가 함께 넣고 빼는 큐는 병렬 프로그램의 이음매입니다. 가장 단순한 것은 뮤텍스 하나로 감싼 큐입니다. 여기서 두 걸음 나아갑니다. 넣는 쪽과 빼는 쪽이 서로를 막지 않게 잠금을 둘로 나누는 것, 그리고 잠금 없이 칸마다 번호표를 두는 것입니다. 셋을 같은 일로 견줍니다.
+
+```cpp
+// 동시 큐 셋: 잠금 하나, 잠금 둘(머리와 꼬리를 따로), 칸마다 번호표를 둔 고리.
+// 생산자와 소비자 여럿이 함께 쓴다. 인자로 time 을 주면 걸린 시간을 잰다.
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <mutex>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+template <class T>
+class OneLock {  // 넣기와 빼기가 같은 뮤텍스를 다툰다
+    std::mutex m;
+    std::deque<T> items;
+
+public:
+    bool push(T v) {
+        std::lock_guard lock(m);
+        items.push_back(std::move(v));
+        return true;
+    }
+    bool pop(T& out) {
+        std::lock_guard lock(m);
+        if (items.empty()) return false;
+        out = std::move(items.front());
+        items.pop_front();
+        return true;
+    }
+};
+
+template <class T>
+class TwoLock {  // 빈 마디 하나를 늘 두어, 넣는 쪽은 꼬리만 빼는 쪽은 머리만 만진다
+    struct Node {
+        T value{};
+        std::atomic<Node*> next{nullptr};
+    };
+    std::mutex head_m, tail_m;
+    Node* head = new Node;
+    Node* tail = head;
+
+public:
+    ~TwoLock() {
+        while (head) delete std::exchange(head, head->next.load());
+    }
+    bool push(T v) {
+        Node* node = new Node{std::move(v)};
+        std::lock_guard lock(tail_m);
+        tail->next = node;
+        tail = node;
+        return true;
+    }
+    bool pop(T& out) {
+        std::lock_guard lock(head_m);
+        Node* first = head->next;  // 빈 마디의 다음이 첫 값이다
+        if (!first) return false;
+        out = std::move(first->value);
+        delete std::exchange(head, first);  // 값을 내준 마디가 새 빈 마디가 된다
+        return true;
+    }
+};
+
+template <class T>
+class Ring {  // 길이가 정해진 고리. 칸의 번호표가 "지금 넣을 차례"인지 알려 준다
+    struct Cell {
+        std::atomic<std::size_t> turn;
+        T value;
+    };
+    std::vector<Cell> cells;
+    alignas(128) std::atomic<std::size_t> tail{0};
+    alignas(128) std::atomic<std::size_t> head{0};
+
+public:
+    explicit Ring(std::size_t size = 1024) : cells(size) {  // 크기는 2의 거듭제곱
+        for (std::size_t i = 0; i < size; ++i) cells[i].turn = i;
+    }
+    bool push(T v) {
+        for (std::size_t pos = tail.load();;) {
+            Cell& cell = cells[pos & (cells.size() - 1)];
+            const std::size_t turn = cell.turn.load();
+            if (turn == pos) {  // 빈 칸이고 내 차례다: 자리를 차지해 본다
+                if (!tail.compare_exchange_weak(pos, pos + 1)) continue;
+                cell.value = std::move(v);
+                cell.turn = pos + 1;  // 이제 빼는 쪽의 차례
+                return true;
+            }
+            if (turn < pos) return false;  // 한 바퀴 앞의 값이 아직 있다: 가득 참
+            pos = tail.load();
+        }
+    }
+    bool pop(T& out) {
+        for (std::size_t pos = head.load();;) {
+            Cell& cell = cells[pos & (cells.size() - 1)];
+            const std::size_t turn = cell.turn.load();
+            if (turn == pos + 1) {
+                if (!head.compare_exchange_weak(pos, pos + 1)) continue;
+                out = std::move(cell.value);
+                cell.turn = pos + cells.size();  // 다음 바퀴의 넣는 쪽 차례
+                return true;
+            }
+            if (turn < pos + 1) return false;  // 아직 넣지 않았다: 빔
+            pos = head.load();
+        }
+    }
+};
+
+struct Result {
+    long long count = 0, sum = 0;
+    bool in_order = true;  // 한 생산자의 물건이 소비자에게 넣은 차례대로 왔는가
+    double ms = 0;
+};
+
+template <class Queue>
+Result run(int producers, int consumers, int each) {
+    Queue queue;
+    std::atomic<long long> count{0}, sum{0};
+    std::atomic<bool> in_order{true};
+    const long long total = 1LL * producers * each;
+    auto t0 = std::chrono::steady_clock::now();
+    {
+        std::vector<std::jthread> pool;
+        for (int p = 0; p < producers; ++p)
+            pool.emplace_back([&, p] {
+                for (int i = 0; i < each; ++i)
+                    while (!queue.push(p * each + i)) std::this_thread::yield();
+            });
+        for (int c = 0; c < consumers; ++c)
+            pool.emplace_back([&] {
+                std::vector<int> last(producers, -1);
+                long long n = 0, s = 0;
+                for (int v; count + n < total;) {
+                    if (!queue.pop(v)) {
+                        count += std::exchange(n, 0);  // 쉬는 김에 센 것을 알린다
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    if (std::exchange(last[v / each], v % each) >= v % each)
+                        in_order = false;
+                    ++n, s += v;
+                }
+                count += n, sum += s;
+            });
+    }
+    std::chrono::duration<double, std::milli> took =
+        std::chrono::steady_clock::now() - t0;
+    return {count, sum, in_order, took.count()};
+}
+
+template <class Queue>
+void show(const char* name, int producers, int consumers, int each, bool timing) {
+    const Result r = run<Queue>(producers, consumers, each);
+    const long long n = 1LL * producers * each;
+    std::print("  {} 받은 것 {}, 합 {}, 차례 {}", name, r.count,
+               r.sum == n * (n - 1) / 2 ? "맞음" : "틀림",
+               r.in_order ? "지킴" : "어김");
+    if (timing) std::print(", {:.0f}ms", r.ms);
+    std::println("");
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    for (int threads : {1, 2, 4}) {
+        if (!timing && threads != 2) continue;
+        const int each = timing ? 2'000'000 / threads : 50'000;
+        std::println("생산자 {}, 소비자 {}, 물건 {}개", threads, threads,
+                     threads * each);
+        show<OneLock<int>>("잠금 하나:     ", threads, threads, each, timing);
+        show<TwoLock<int>>("잠금 둘:       ", threads, threads, each, timing);
+        show<Ring<int>>("번호표 고리:   ", threads, threads, each, timing);
+    }
+}
+```
+
+```text
+생산자 2, 소비자 2, 물건 100000개
+  잠금 하나:      받은 것 100000, 합 맞음, 차례 지킴
+  잠금 둘:        받은 것 100000, 합 맞음, 차례 지킴
+  번호표 고리:    받은 것 100000, 합 맞음, 차례 지킴
+```
+
+인자로 `time`을 주면 물건 200만 개를 넘기는 시간을 잽니다. 맥 미니(M6, g++ 16, -O2)의 값입니다.
+
+```text nocheck
+생산자 1, 소비자 1, 물건 2000000개
+  잠금 하나:      받은 것 2000000, 합 맞음, 차례 지킴, 55ms
+  잠금 둘:        받은 것 2000000, 합 맞음, 차례 지킴, 214ms
+  번호표 고리:    받은 것 2000000, 합 맞음, 차례 지킴, 12ms
+생산자 2, 소비자 2, 물건 2000000개
+  잠금 하나:      받은 것 2000000, 합 맞음, 차례 지킴, 109ms
+  잠금 둘:        받은 것 2000000, 합 맞음, 차례 지킴, 86ms
+  번호표 고리:    받은 것 2000000, 합 맞음, 차례 지킴, 126ms
+생산자 4, 소비자 4, 물건 2000000개
+  잠금 하나:      받은 것 2000000, 합 맞음, 차례 지킴, 107ms
+  잠금 둘:        받은 것 2000000, 합 맞음, 차례 지킴, 136ms
+  번호표 고리:    받은 것 2000000, 합 맞음, 차례 지킴, 169ms
+```
+
+- **잠금 하나**: 넣기와 빼기가 같은 뮤텍스를 지납니다. 한 번에 한 스레드만 큐를 만집니다
+- **잠금 둘**: 값이 없는 빈 마디를 늘 하나 둡니다. 넣는 쪽은 꼬리와 `tail_m`만, 빼는 쪽은 머리와 `head_m`만 만지므로 넣기 하나와 빼기 하나가 함께 나아갑니다. 큐가 비면 둘이 같은 마디의 `next`를 보므로 그것만 원자적으로 둡니다
+- **번호표 고리**: 칸마다 `turn`이 있습니다. 자리 번호와 같으면 넣을 차례, 하나 크면 뺄 차례입니다. 스레드는 `tail`이나 `head`를 CAS로 올려 자리를 차지한 뒤에 값을 옮기고 번호표를 넘깁니다. 잠금도 할당도 없습니다
+- **확인한 것**: 세 큐 모두 물건이 빠지거나 겹치지 않았고, 한 생산자의 물건은 넣은 차례대로 왔습니다. 스레드 새니타이저도 경쟁을 보고하지 않았습니다
+- **잰 값**: 생산자와 소비자가 하나씩이면 고리가 12ms로 가장 빠릅니다. 둘씩이면 잠금 둘이, 넷씩이면 잠금 하나가 가장 빠릅니다. 스레드가 늘면 여럿이 고리의 같은 `tail`과 `head`를 CAS로 다툽니다
+- **잠금 둘의 214ms**: 하나씩일 때는 이 큐가 가장 느립니다. 셋 가운데 이 큐만 물건마다 마디를 할당하고 지웁니다
+
+{/* 확인 필요: 번호표 고리는 드미트리 뷰코프의 bounded MPMC queue로 알려진 설계다. 원문이 있던 1024cores.net 주소가 다른 곳으로 넘어가 확인하지 못함 */}
+
+## 문서가 말하는 것
+
+- **잠금 둘의 큐**: 마이클과 스콧의 글은 잠금 없는 큐와 잠금 둘의 큐를 함께 냅니다. 잠금 둘의 큐는 머리와 꼬리의 잠금을 따로 두어 넣기 하나와 빼기 하나가 함께 돌 수 있습니다. 비교 후 교환 같은 명령이 있는 기계에는 잠금 없는 쪽을, 더 단순한 명령만 있는 기계의 바쁜 큐에는 잠금 둘을 권합니다
+- **락 없다는 말**: 위키백과에 따르면 락 없음은 충분한 시간이 지나면 적어도 한 스레드가 나아간다는 약속입니다. 빠르다는 약속이 아닙니다([「락 없는 구조와 대기 없는 구조」](#/read/cpp-parallel/cds-lockfree))
+
+## 정할 것
+
+- **길이의 한도**: 고리는 길이가 정해져 있어 가득 차면 `push`가 false를 냅니다. 기다리게 하려면 조건 변수를 얹습니다([「생산자와 소비자」](#/read/cpp-parallel/pat-producer))
+- **누가 몇이나 쓰나**: 넣는 쪽과 빼는 쪽이 하나씩으로 정해져 있으면 CAS도 필요 없는 고리 버퍼가 있습니다([「락 없는 자료 구조의 기초」](#/read/cpp-advanced/atm-lockfree))
+- **재서 고르기**: 표처럼 스레드 수에 따라 순위가 뒤바뀝니다. 실제로 쓸 스레드 수와 물건의 크기로 잽니다
+- **빈 큐에서**: 예제의 소비자는 비었으면 `yield`하고 다시 봅니다. 오래 비는 큐에서는 잠들게 합니다
+
+<Note>
+`Ring`의 `tail`과 `head`에서 `alignas(128)`을 지우고 `time`으로 돌려 봅니다. 이 맥에서 하나씩일 때 12ms가 108~124ms로, 넷씩일 때 169ms가 363ms로 늘었습니다. 둘이 한 캐시 줄에 놓여 넣는 쪽과 빼는 쪽이 그 줄을 서로 빼앗습니다. 고리의 크기를 1024에서 16으로 줄이면 하나씩일 때 28ms가 됩니다.
+</Note>
+
+## 정리
+
+- 잠금을 머리와 꼬리로 나누면 넣는 쪽과 빼는 쪽이 서로를 기다리지 않는다
+- 칸마다 번호표를 둔 고리는 잠금과 할당 없이 여러 생산자와 소비자를 받는다
+- 어느 큐가 빠른지는 스레드 수에 따라 달라지며, 락 없는 큐가 늘 빠른 것은 아니다
+
+## 참고 문서
+
+- [Michael, Scott: Simple, Fast, and Practical Non-Blocking and Blocking Concurrent Queue Algorithms(두 큐, 권하는 자리)](https://www.cs.rochester.edu/~scott/papers/1996_PODC_queues.pdf)
+- [Wikipedia: Non-blocking algorithm(락 없음의 뜻)](https://en.wikipedia.org/wiki/Non-blocking_algorithm)

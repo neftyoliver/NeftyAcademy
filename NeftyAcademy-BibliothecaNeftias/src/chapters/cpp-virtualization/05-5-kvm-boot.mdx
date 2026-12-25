@@ -1,0 +1,237 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '리눅스 부팅하기: 커널 이미지를 부트 규약대로 올려 깨우기, 리눅스가 알아보는 직렬 포트';
+export const terms = [];
+
+이 장의 조각을 모아 리눅스를 부팅합니다. 더할 것은 셋입니다. 커널 이미지를 부트 규약대로 올리고, 인터럽트 컨트롤러와 타이머를 커널에 맡기고, 직렬 포트([「직렬 포트 에뮬레이션」](#/read/cpp-virtualization/kvm-serial))를 리눅스의 드라이버가 알아볼 만큼 키웁니다. 손님은 우분투의 7.0 커널이고, 초기 램 디스크에는 한 줄 찍고 재시동을 청하는 `init` 하나가 들었습니다. 앞 쪽과 같은 곳에서 돌렸습니다([「/dev/kvm API」](#/read/cpp-virtualization/kvm-api)).
+
+```cpp nocheck
+// 리눅스를 부팅하는 작은 모니터: boot <커널 이미지> <초기 램 디스크> "<명령줄>"
+#include <asm/bootparam.h>
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <print>
+#include <vector>
+
+constexpr std::uint64_t MemoryBytes = 256 << 20, ParamsAt = 0x10000,
+                        CommandAt = 0x20000, KernelAt = 0x100000,
+                        DiskAt = MemoryBytes - (16 << 20);
+
+std::vector<char> slurp(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+struct Uart {  // 리눅스의 8250 드라이버가 16450으로 알아볼 만큼만 흉내 낸다
+    int vm;
+    std::uint8_t ier = 0, lcr = 0, mcr = 0, scratch = 0, divisor[2] = {};
+    bool empty_pending = false;  // 보낼 자리가 비었다는 인터럽트가 걸려 있는가
+    long accesses = 0;
+
+    void update_line() {  // 인터럽트 선 4번을 올리거나 내린다
+        kvm_irq_level line{};
+        line.irq = 4, line.level = (ier & 2) && empty_pending;
+        ioctl(vm, KVM_IRQ_LINE, &line);
+    }
+    std::uint8_t read(int reg) {
+        const bool latch = lcr & 0x80;  // 0번과 1번 자리가 속도 나눗수로 바뀐다
+        switch (reg) {
+        case 0: return latch ? divisor[0] : 0;
+        case 1: return latch ? divisor[1] : ier;
+        case 2:
+            if (!(ier & 2) || !empty_pending) return 0x01;  // 걸린 인터럽트 없음
+            empty_pending = false;  // 읽어 가면 내려간다
+            update_line();
+            return 0x02;
+        case 3: return lcr;
+        case 4: return mcr;
+        case 5: return 0x60;  // 보낼 자리가 늘 비어 있다
+        case 6:  // 되돌림 시험: 드라이버가 내보낸 선을 들어오는 선에서 읽어 본다
+            return mcr & 0x10 ? (mcr & 0x0c) << 4 | (mcr & 1) << 5 | (mcr & 2) << 3
+                              : 0xb0;
+        default: return scratch;
+        }
+    }
+    void write(int reg, std::uint8_t value) {
+        const bool latch = lcr & 0x80;
+        if (reg == 0 && !latch) std::putchar(value), empty_pending = true;
+        if (reg == 1 && !latch) {
+            if (value & 2 && !(ier & 2)) empty_pending = true;
+            ier = value & 0x0f;
+        }
+        if (reg <= 1 && latch) divisor[reg] = value;
+        if (reg == 3) lcr = value;
+        if (reg == 4) mcr = value;
+        if (reg == 7) scratch = value;
+        update_line();
+    }
+};
+
+int main(int argc, char** argv) {
+    if (argc < 4) return 2;
+    const auto image = slurp(argv[1]), disk = slurp(argv[2]);
+    const int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    const int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+    if (image.empty() || kvm < 0 || vm < 0) return 1;
+    ioctl(vm, KVM_SET_TSS_ADDR, 0xfffbd000);  // 인텔에서 KVM이 쓸 세 쪽
+    ioctl(vm, KVM_CREATE_IRQCHIP, 0);         // 인터럽트 컨트롤러는 커널에 맡긴다
+    kvm_pit_config pit{};
+    pit.flags = KVM_PIT_SPEAKER_DUMMY;
+    ioctl(vm, KVM_CREATE_PIT2, &pit);  // 타이머도
+
+    auto* memory = static_cast<std::uint8_t*>(
+        mmap(nullptr, MemoryBytes, PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    kvm_userspace_memory_region region{.slot = 0,
+                                       .flags = 0,
+                                       .guest_phys_addr = 0,
+                                       .memory_size = MemoryBytes,
+                                       .userspace_addr =
+                                           reinterpret_cast<std::uint64_t>(memory)};
+    ioctl(vm, KVM_SET_USER_MEMORY_REGION, &region);
+
+    // 커널 이미지: 앞쪽은 실제 모드용 설정 코드, 그 뒤가 보호 모드에서 도는 커널
+    auto* params = reinterpret_cast<boot_params*>(memory + ParamsAt);
+    std::memcpy(&params->hdr, image.data() + 0x1f1, sizeof params->hdr);
+    const std::size_t setup = (params->hdr.setup_sects + 1) * 512;
+    std::memcpy(memory + KernelAt, image.data() + setup, image.size() - setup);
+    std::memcpy(memory + DiskAt, disk.data(), disk.size());
+    std::strcpy(reinterpret_cast<char*>(memory) + CommandAt, argv[3]);
+    params->hdr.type_of_loader = 0xff;  // 이름 없는 부트 로더
+    params->hdr.cmd_line_ptr = CommandAt;
+    params->hdr.ramdisk_image = DiskAt;
+    params->hdr.ramdisk_size = disk.size();
+    params->e820_table[0] = {0, 0x9fc00, 1};  // 펌웨어가 알려 주던 메모리 지도
+    params->e820_table[1] = {KernelAt, MemoryBytes - KernelAt, 1};
+    params->e820_entries = 2;
+
+    const int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+    auto* run = static_cast<kvm_run*>(
+        mmap(nullptr, ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0), PROT_READ | PROT_WRITE,
+             MAP_SHARED, vcpu, 0));
+    std::vector<char> buffer(sizeof(kvm_cpuid2) + 128 * sizeof(kvm_cpuid_entry2));
+    auto* cpuid = reinterpret_cast<kvm_cpuid2*>(buffer.data());
+    cpuid->nent = 128;
+    ioctl(kvm, KVM_GET_SUPPORTED_CPUID, cpuid);  // KVM이 보여 줄 수 있는 CPUID를
+    ioctl(vcpu, KVM_SET_CPUID2, cpuid);          // 손님에게 그대로 보여 준다
+
+    kvm_sregs sregs;  // 32비트 부트 규약: 보호 모드, 4GB를 통째로 덮는 세그먼트
+    ioctl(vcpu, KVM_GET_SREGS, &sregs);
+    kvm_segment flat = sregs.cs;
+    flat.base = 0, flat.limit = 0xffffffff, flat.g = 1, flat.db = 1;
+    flat.selector = 0x10, flat.type = 0xb;
+    sregs.cs = flat;
+    flat.selector = 0x18, flat.type = 0x3;
+    sregs.ds = sregs.es = sregs.fs = sregs.gs = sregs.ss = flat;
+    sregs.cr0 |= 1;
+    ioctl(vcpu, KVM_SET_SREGS, &sregs);
+    kvm_regs regs{};
+    regs.rip = KernelAt, regs.rsi = ParamsAt, regs.rflags = 2;
+    ioctl(vcpu, KVM_SET_REGS, &regs);
+
+    Uart uart{.vm = vm};
+    long exits = 0, other_ports = 0, mmio = 0;
+    const char* ended = "";
+    const auto begin = std::chrono::steady_clock::now();
+    while (!*ended) {
+        if (ioctl(vcpu, KVM_RUN, 0) < 0) return 1;
+        ++exits;
+        auto* data = reinterpret_cast<std::uint8_t*>(run) + run->io.data_offset;
+        const bool out = run->io.direction == KVM_EXIT_IO_OUT;
+        const int reg = run->io.port - 0x3f8;
+        if (run->exit_reason == KVM_EXIT_MMIO) {
+            ++mmio;  // 장치가 없는 주소
+        } else if (run->exit_reason != KVM_EXIT_IO) {
+            ended = run->exit_reason == KVM_EXIT_SHUTDOWN ? "삼중 폴트" : "모름";
+        } else if (reg >= 0 && reg < 8) {
+            ++uart.accesses;
+            if (out)
+                uart.write(reg, *data);
+            else
+                *data = uart.read(reg);
+        } else if (out && run->io.port == 0x64 && *data == 0xfe) {
+            ended = "손님이 재시동을 청함";  // 키보드 컨트롤러의 리셋 선
+        } else {
+            ++other_ports;
+            if (!out)  // 장치가 없는 포트. 키보드 컨트롤러의 상태만 0으로 읽힌다
+                std::memset(data, run->io.port == 0x64 ? 0 : 0xff, run->io.size);
+        }
+    }
+    const std::chrono::duration<double> took =
+        std::chrono::steady_clock::now() - begin;
+    long all = 0;
+    std::ifstream("/sys/kernel/debug/kvm/exits") >> all;  // 커널이 센 VM 종료
+    std::println("\n끝난 까닭: {}, {:.1f}초", ended, took.count());
+    std::println("VM 종료 {}번 가운데 이 프로그램까지 온 것 {}번", all, exits);
+    std::println("직렬 포트 {}번, 다른 포트 {}번, 메모리 {}번", uart.accesses,
+                 other_ports, mmio);
+}
+```
+
+```text nocheck
+겹친 KVM 안에서 ./boot vmlinuz guest.cpio "console=ttyS0"으로 돌린 것(286줄의 일부)
+[    0.000000] Command line: console=ttyS0
+[    0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000009fbff]  System RAM
+[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x000000000fffffff]  System RAM
+[    0.000000] Hypervisor detected: KVM
+[    4.327533] printk: console [ttyS0] enabled
+[    4.992202] APIC: ACPI MADT or MP tables are not detected
+[   14.001349] PM: Unable to read current time from RTC
+[   14.235140] PCI: Fatal: No config space access function found
+[   18.363042] i8042: Can't read CTR while initializing i8042
+[   25.338613] Run /init as init process
+init: pid 1, Linux 7.0.0-56-generic, hypervisor "KVMKVMKVM"
+[   25.613631] reboot: Restarting system
+
+끝난 까닭: 손님이 재시동을 청함, 29.7초
+VM 종료 403702번 가운데 이 프로그램까지 온 것 129540번
+직렬 포트 39364번, 다른 포트 90175번, 메모리 0번
+```
+
+- **부팅됐다**: 커널이 286줄을 찍고 `init`을 pid 1로 띄웠습니다. 커널도 `init`도 제가 KVM 위에 있음을 알아봤습니다. 29.7초는 에뮬레이터 안에 겹쳐 놓은 KVM에서 잰 값이라 진짜 CPU 위의 시간이 아닙니다
+- **펌웨어 대신**: 이미지의 설정 머리말을 베끼고 명령줄, 램 디스크, 메모리 지도를 적어 줍니다. 기록의 `BIOS-e820` 두 줄이 예제가 적은 그 지도입니다
+- **32비트로 깨우기**: 4GB를 덮는 세그먼트로 보호 모드를 켜고 0x100000에서 시작시켰습니다. 64비트로 넘어가는 일은 커널이 스스로 합니다
+- **커널에 맡긴 것**: VM 종료 40만 번 가운데 27만 번은 프로그램까지 오지 않았습니다. `hlt`도 오지 않았습니다([「vCPU 루프」](#/read/cpp-virtualization/kvm-vcpu))
+- **자란 직렬 포트**: 드라이버가 써 보고 읽어 보는 레지스터를 간직하고, 되돌림 시험에 답하고, 4번 선으로 인터럽트를 겁니다. 기록에는 `ttyS0 at I/O 0x3f8 (irq = 4) is a 16450`으로 남았습니다
+- **없는 장치들**: 시계도 PCI도 키보드 컨트롤러도 없습니다. 커널은 저마다 없다고 적고 넘어갔습니다
+
+## 문서가 말하는 것
+
+- **부트 규약**: 커널 문서에 따르면 32비트 규약은 페이징을 끈 보호 모드, 선택자 0x10과 0x18의 4GB 세그먼트, 꺼진 인터럽트, `esi`에 `boot_params`의 주소를 요구합니다. 설정 머리말은 이미지의 0x1f1부터 베끼고, 보호 모드 커널은 `setup_sects`에 1을 더한 섹터 뒤에서 시작합니다
+- **차례**: KVM API 문서에 따르면 `KVM_CREATE_IRQCHIP`은 가상 CPU보다 먼저, `KVM_CREATE_PIT2`는 그 뒤에 불러야 합니다. `KVM_SET_TSS_ADDR`은 인텔에서 필요합니다
+- **재시동**: 리눅스의 `reboot.c`에 따르면 커널은 포트 0x64에서 0x02 비트가 내려가기를 기다렸다가 거기에 0xfe를 써서 리셋을 청합니다
+- **없는 PCI 장치**: 위키백과에 따르면 PCI 설정은 포트 0xCF8과 0xCFC로 읽고, 장치가 없으면 모든 비트가 1로 읽힙니다
+
+## 정할 것
+
+- **어떻게 깨울 것인가**: 32비트 규약은 준비할 것이 적습니다. 64비트 규약은 모니터가 페이지 표까지 만들어 줘야 합니다
+- **무엇을 커널에 맡길 것인가**: 인터럽트 컨트롤러와 타이머처럼 자주 닿는 것을 맡깁니다
+- **장치를 얼마나 줄 것인가**: 디스크와 네트워크는 virtio로 줍니다([「virtio」](#/read/cpp-virtualization/vio-virtio), [「마이크로 VM」](#/read/cpp-virtualization/cld-microvm))
+
+<Note>
+다른 포트 9만 번을 포트별로 세어 봅니다. 0x70에 쓰기 4만 번, 0x71 읽기 4만 번, 0x64 읽기 1만 번입니다. 0x70과 0x71은 시계 칩의 자리이고, 0xff는 그 칩의 말로 시각을 고치는 중이라는 비트가 선 값입니다. 0x71을 0으로 읽히게 바꾸니 다른 포트가 10217번, VM 종료가 259614번, 부팅이 23.1초로 줄었습니다. 없는 장치를 어떤 값으로 답하느냐가 부팅 시간을 바꿉니다.
+</Note>
+
+## 정리
+
+- 리눅스를 부팅하는 데 든 것은 부트 규약대로 올린 이미지, 커널에 맡긴 인터럽트 컨트롤러와 타이머, 직렬 포트 하나다
+- 손님이 프로그램까지 온 13만 번은 모두 포트 입출력이고, 나머지 27만 번은 커널 안에서 끝났다
+- 없는 장치의 포트에 무엇을 답하느냐에 따라 손님이 헛도는 횟수가 달라진다
+
+## 참고 문서
+
+- [Linux 커널 문서: The Linux/x86 Boot Protocol(32비트 규약, 설정 머리말)](https://docs.kernel.org/arch/x86/boot.html)
+- [Linux 커널 문서: KVM API(인터럽트 컨트롤러와 타이머, 부르는 차례)](https://docs.kernel.org/virt/kvm/api.html)
+- [Linux: arch/x86/kernel/reboot.c(포트 0x64로 청하는 리셋)](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/reboot.c)
+- [Linux: serial_reg.h(직렬 포트의 레지스터와 비트)](https://github.com/torvalds/linux/blob/master/include/uapi/linux/serial_reg.h)
+- [Wikipedia: PCI configuration space(설정을 읽는 포트, 없는 장치의 값)](https://en.wikipedia.org/wiki/PCI_configuration_space)
+- [HelpPC: CMOS RTC(포트 0x70과 0x71, 고치는 중 비트)](https://panthema.net/2006/helppc21/HelpPC-2.10-HTML/hw-CMOS_RAM.html)

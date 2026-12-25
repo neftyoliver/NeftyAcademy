@@ -1,0 +1,108 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '컨테이너와의 차이: 커널을 더 띄우는 가상 머신과 함께 쓰는 컨테이너, 안과 밖의 프로세스 번호';
+export const terms = [];
+
+가상 머신은 손님마다 운영체제를 통째로 하나씩 돌립니다([「하이퍼바이저의 두 종류」](#/read/cpp-virtualization/virt-hypervisors)). 컨테이너는 그러지 않습니다. 커널은 주인의 것 하나를 그대로 쓰고, 프로세스에게 보이는 세상만 바꿉니다. 프로세스 번호, 호스트 이름, 파일 시스템, 네트워크가 저만의 것처럼 보이지만, 시스템 호출을 받는 것은 같은 커널입니다. 리눅스에서 그 뼈대만 만들어 봅니다.
+
+이 예제는 리눅스에서만 지어지므로 맥에서 하는 검사에는 넣지 않았습니다. 출력은 x86-64 리눅스(커널 6.18, g++ 14)에서 얻었습니다.
+
+```cpp nocheck
+// 컨테이너의 뼈대: 커널은 그대로 두고, 프로세스에게 보이는 세상만 바꾼다(리눅스).
+// 새 네임스페이스에서 자식을 띄워, 안과 밖에서 보이는 것을 견준다.
+#include <sched.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <print>
+#include <string>
+
+std::string kernel() {
+    utsname u{};
+    uname(&u);
+    return u.release;
+}
+std::string host() {
+    char name[64] = {};
+    gethostname(name, sizeof name - 1);
+    return name;
+}
+std::string ns_id(const char* kind) {  // 이 프로세스가 든 네임스페이스의 번호
+    char id[64] = {};
+    const std::string link = std::string("/proc/self/ns/") + kind;
+    if (readlink(link.c_str(), id, sizeof id - 1) < 0) return "?";
+    return id;
+}
+
+int main() {
+    std::println("밖: pid {}, 이름 {}, 커널 {}", getpid(), host(), kernel());
+    std::println("밖: {} {}", ns_id("pid_for_children"), ns_id("uts"));
+    std::fflush(stdout);
+    const auto t0 = std::chrono::steady_clock::now();
+    // 사용자, PID, 호스트 이름의 네임스페이스를 새로 만든다. PID는 자식부터 든다
+    if (unshare(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWUTS) != 0) {
+        std::perror("unshare");
+        return 1;
+    }
+    const pid_t child = fork();
+    if (child == 0) {
+        if (sethostname("guest", 5) != 0) std::perror("sethostname");
+        std::println("안: pid {}, 이름 {}, 커널 {}", getpid(), host(), kernel());
+        std::println("안: {} {}", ns_id("pid"), ns_id("uts"));
+        return 0;
+    }
+    const std::chrono::duration<double, std::milli> took =
+        std::chrono::steady_clock::now() - t0;
+    waitpid(child, nullptr, 0);
+    std::println("밖에서 본 자식: pid {}", child);
+    std::println("새 네임스페이스와 자식을 만드는 데 {:.2f}ms", took.count());
+}
+```
+
+```text nocheck
+밖: pid 10843, 이름 vm, 커널 6.18.44-fc-v5705
+밖: pid:[4026531836] uts:[4026531838]
+안: pid 1, 이름 guest, 커널 6.18.44-fc-v5705
+안: pid:[4026532265] uts:[4026532264]
+밖에서 본 자식: pid 10844
+새 네임스페이스와 자식을 만드는 데 0.10ms
+```
+
+- **같은 프로세스, 두 번호**: 자식은 안에서 제 번호를 1로 봅니다. 밖에서는 같은 프로세스가 10844입니다. 프로세스는 하나이고 번호를 매기는 세상이 둘입니다
+- **저만의 이름**: 자식이 호스트 이름을 `guest`로 바꿔도 밖의 이름은 `vm` 그대로입니다
+- **같은 커널**: 안과 밖의 커널 판이 같습니다. 새로 뜬 커널은 없습니다
+- **다른 방**: `/proc/self/ns`의 번호가 안과 밖에서 다릅니다. 이 번호가 같은 프로세스들이 한 네임스페이스에 든 것입니다
+- **드는 값**: 새 네임스페이스 셋을 만들고 자식을 띄우는 데 0.06~0.10ms가 걸렸습니다. 운영체제를 부팅하는 일이 없습니다
+
+## 문서가 말하는 것
+
+- **네임스페이스**: namespaces(7)에 따르면 네임스페이스는 시스템 전체에 하나뿐인 자원을 감싸서, 안의 프로세스들에게는 저만의 것이 따로 있는 것처럼 보이게 합니다. 쓰임새의 하나로 컨테이너의 구현을 듭니다
+- **종류**: 같은 글이 드는 종류는 cgroup, IPC, 네트워크, 마운트, PID, 시간, 사용자, UTS(호스트 이름)입니다
+- **방 번호**: `/proc/pid/ns/` 아래의 링크는 `uts:[4026531838]`처럼 종류와 번호를 담고, 두 프로세스의 링크가 같으면 같은 네임스페이스에 있습니다
+- **운영체제 수준 가상화**: 위키백과에 따르면 이 방식은 한 커널이 서로 떼어 놓은 사용자 공간을 여럿 돌리는 것이고, `chroot`를 더 밀고 나간 것입니다. 도커, LXC, FreeBSD의 jail, 솔라리스의 zone이 그 구현입니다
+- **값과 한계**: 같은 글은 프로그램이 흉내 낸 하드웨어가 아니라 주인의 시스템 호출을 그대로 쓰기 때문에 가상 머신보다 덜 든다고 적습니다. 대신 다른 커널을 돌릴 수 없습니다. 리눅스 배포판은 달라도 되지만, 리눅스 주인 위에서 윈도우를 돌리지는 못합니다
+
+## 정할 것
+
+- **무엇을 떼어 놓을 것인가**: 다른 운영체제나 다른 커널 판이 필요하면 가상 머신입니다. 같은 커널 위에서 프로그램과 그 주변만 떼어 놓으면 되는 일은 컨테이너로 충분합니다
+- **담장의 높이**: 컨테이너의 프로세스들은 주인과 같은 커널에 시스템 호출을 합니다. 커널의 한 곳이 뚫리면 모두에게 닿습니다. 가상 머신의 손님은 제 커널과만 이야기하고, 하이퍼바이저와 닿는 면이 훨씬 좁습니다([「탈출 취약점」](#/read/cpp-virtualization/vsec-escape))
+- **둘을 겹치기**: 둘은 함께 쓰기도 합니다. 이 쪽의 예제를 돌린 기계부터가 KVM의 손님이고, 그 안에서 컨테이너가 돌고 있습니다([「마이크로 VM」](#/read/cpp-virtualization/cld-microvm))
+- **이 책에서**: 네임스페이스 하나하나와 자원 제한, 파일 시스템은 7장에서 다룹니다([「네임스페이스」](#/read/cpp-virtualization/cont-namespaces))
+
+<Note>
+`unshare`의 인자에서 `CLONE_NEWPID`를 빼고 돌려 봅니다. 자식이 찍는 번호가 1이 아니라 밖에서 본 번호와 같아지고, `pid:[…]`도 안과 밖이 같아집니다. 호스트 이름은 여전히 따로입니다. 네임스페이스는 종류마다 따로 켜고 끌 수 있고, 컨테이너는 그것들을 한꺼번에 켠 것입니다.
+</Note>
+
+## 정리
+
+- 가상 머신은 손님마다 커널을 하나씩 더 돌리고, 컨테이너는 주인의 커널을 함께 쓰면서 프로세스에게 보이는 세상만 바꾼다
+- 리눅스에서 그 세상을 바꾸는 장치가 네임스페이스이고, 같은 프로세스가 안과 밖에서 다른 번호와 이름으로 보인다
+- 컨테이너는 만들기 싸지만 다른 커널을 돌릴 수 없고, 커널을 함께 쓰는 만큼 담장이 낮다
+
+## 참고 문서
+
+- [man7: namespaces(7)(뜻과 쓰임새, 종류, /proc/pid/ns의 링크)](https://man7.org/linux/man-pages/man7/namespaces.7.html)
+- [Wikipedia: OS-level virtualization(뜻, chroot, 구현들, 값과 한계)](https://en.wikipedia.org/wiki/OS-level_virtualization)

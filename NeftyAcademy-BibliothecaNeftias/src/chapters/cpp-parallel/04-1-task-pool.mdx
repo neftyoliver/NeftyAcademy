@@ -1,0 +1,191 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '스레드 풀과 작업 훔치기: 일꾼마다 제 줄, 새 일은 내가 오래된 일은 남이, 기다리며 일하기와 스택';
+export const terms = [];
+
+줄 하나에서 일을 꺼내 돌리는 풀은 앞의 책에서 만들었습니다([「스레드 풀 만들기」](#/read/cpp-advanced/asy-pool)). 그 풀에는 약점이 둘 있습니다. 모든 일이 뮤텍스 하나를 거치고, 풀의 일이 제가 맡긴 일을 기다리면 멈춥니다. 재귀로 일을 쪼개는 프로그램에서는 둘 다 걸립니다. 일꾼마다 제 줄을 두고 서로 훔치는 풀이 이 둘을 어떻게 푸는지 봅니다.
+
+```cpp
+// 작업 훔치기: 일꾼마다 제 줄을 두고, 제 줄이 비면 남의 줄에서 가져온다.
+// 줄 하나를 모두가 함께 쓰는 풀과 견준다. 인자로 time 을 주면 크게 잡아 잰다.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+using Task = std::function<void()>;
+
+class Pool {
+    struct Line {  // 일이 서는 줄. 주인은 뒤에서, 남은 앞에서 꺼낸다
+        std::mutex m;
+        std::deque<Task> tasks;
+    };
+    std::vector<Line> lines;
+    bool shared;  // true 면 0번 줄 하나를 모두가 함께 쓴다
+    std::atomic<bool> stop{false};
+    static thread_local int me;  // 이 스레드의 줄 번호
+
+    bool take(int from, bool newest, Task& out) {
+        std::lock_guard lock(lines[from].m);
+        auto& q = lines[from].tasks;
+        if (q.empty()) return false;
+        out = std::move(newest ? q.back() : q.front());
+        newest ? q.pop_back() : q.pop_front();
+        return true;
+    }
+    bool run_from(int from, bool newest) {  // 그 줄에서 일 하나를 꺼내 돌린다
+        Task t;
+        if (!take(from, newest, t)) return false;
+        if (!shared && from != me) ++stolen;
+        t();
+        return true;
+    }
+    bool run_one() {  // 손이 빈 일꾼: 제 줄의 새 일, 없으면 남의 줄의 오래된 일
+        if (shared) return run_from(0, false);
+        if (run_from(me, true)) return true;
+        const int n = static_cast<int>(lines.size());
+        for (int i = 1; i < n; ++i)
+            if (run_from((me + i) % n, false)) return true;
+        return false;
+    }
+
+public:
+    std::atomic<long long> spawned{0}, stolen{0};
+    std::vector<int> deepest;  // 줄마다: 기다리며 돌린 일이 가장 깊이 겹친 수
+    std::vector<std::jthread> threads;  // 맨 뒤에 두어 가장 먼저 사라지게 한다
+
+    Pool(int n, bool shared) : lines(n), shared(shared), deepest(n) {
+        for (int i = 1; i < n; ++i)  // 0번 줄은 풀을 만든 스레드가 맡는다
+            threads.emplace_back([this, i] {
+                me = i;
+                while (!stop)
+                    if (!run_one()) std::this_thread::yield();
+            });
+    }
+    ~Pool() { stop = true; }
+
+    void spawn(Task t) {
+        ++spawned;
+        Line& line = lines[shared ? 0 : me];
+        std::lock_guard lock(line.m);
+        line.tasks.push_back(std::move(t));
+    }
+    static int current() { return me; }
+    // 기다리는 동안에는 제 줄의 가장 새 일을 돌린다. 제 줄이 비면
+    // 내 일을 가져간 일꾼(runner)의 줄에서만 훔친다
+    void help_until(const std::atomic<bool>& done,
+                    const std::atomic<int>& runner) {
+        thread_local int depth = 0;
+        deepest[me] = std::max(deepest[me], ++depth);
+        while (!done) {
+            if (run_from(shared ? 0 : me, true)) continue;
+            const int r = runner;
+            if (shared || r < 0 || r == me || !run_from(r, false))
+                std::this_thread::yield();
+        }
+        --depth;
+    }
+};
+thread_local int Pool::me = 0;
+
+long long plain(int n) { return n < 2 ? n : plain(n - 1) + plain(n - 2); }
+
+long long fib(Pool& pool, int n, int cut) {
+    if (n < cut) return plain(n);
+    long long a = 0;
+    std::atomic<bool> done{false};
+    std::atomic<int> runner{-1};  // 맡긴 일을 돌리는 일꾼의 번호
+    pool.spawn([&, n] {
+        runner = Pool::current();
+        a = fib(pool, n - 1, cut);
+        done = true;
+    });
+    long long b = fib(pool, n - 2, cut);
+    pool.help_until(done, runner);  // 맡긴 일이 끝날 때까지 다른 일을 돌린다
+    return a + b;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2 || std::string_view(argv[1]) != "time") {
+        std::println("fib(28): 20 아래는 그냥 셈한다. 일꾼 4");
+        for (bool shared : {false, true}) {
+            Pool pool(4, shared);
+            long long value = fib(pool, 28, 20);
+            std::println("{} 값 {}, 맡긴 일 {}개",
+                         shared ? "줄 하나를 함께" : "줄을 따로     ", value,
+                         pool.spawned.load());
+        }
+        return 0;
+    }
+    // 줄 하나를 함께 쓰는 풀은 이 크기에서 스택이 넘친다. 여기서는 돌리지 않는다
+    std::println("fib(40): 20 아래는 그냥 셈한다. 줄을 따로 두는 풀");
+    for (int workers : {1, 2, 4, 6}) {
+        Pool pool(workers, false);
+        auto t0 = std::chrono::steady_clock::now();
+        long long value = fib(pool, 40, 20);
+        std::chrono::duration<double, std::milli> took =
+            std::chrono::steady_clock::now() - t0;
+        std::println("  일꾼 {}: {:>4.0f}ms, 훔친 일 {:>3}, 가장 깊은 겹 {}{}",
+                     workers, took.count(), pool.stolen.load(),
+                     std::ranges::max(pool.deepest),
+                     value == 102334155 ? "" : "  값이 다르다");
+    }
+}
+```
+
+```text
+fib(28): 20 아래는 그냥 셈한다. 일꾼 4
+줄을 따로      값 317811, 맡긴 일 88개
+줄 하나를 함께 값 317811, 맡긴 일 88개
+```
+
+인자로 `time`을 주면 fib(40)을 일꾼 수를 바꿔 가며 잽니다. 맥 미니(M6, g++ 16, -O2)의 값입니다.
+
+```text nocheck
+fib(40): 20 아래는 그냥 셈한다. 줄을 따로 두는 풀
+  일꾼 1:   76ms, 훔친 일   0, 가장 깊은 겹 21
+  일꾼 2:   43ms, 훔친 일  12, 가장 깊은 겹 19
+  일꾼 4:   23ms, 훔친 일 111, 가장 깊은 겹 16
+  일꾼 6:   16ms, 훔친 일 353, 가장 깊은 겹 17
+```
+
+- **제 줄**: 일꾼은 새 일을 제 줄의 뒤에 넣고, 일을 찾을 때도 뒤에서 꺼냅니다. 방금 넣은 일이 가장 먼저 나옵니다. 그 일이 쓰는 자료는 방금 만진 것이어서 캐시에 남아 있습니다
+- **훔치기**: 제 줄이 비면 남의 줄의 앞에서 가져옵니다. 앞에는 가장 오래된 일, 곧 재귀의 위쪽에서 나온 큰 일이 있습니다. 그래서 몇 번만 훔쳐도 일이 퍼집니다. fib(40)에서 맡긴 일은 28656개인데 일꾼 넷이 훔친 것은 111개입니다
+- **기다리며 일하기**: `help_until`은 맡긴 일이 끝나기를 기다리는 동안 제 줄의 일을 돌립니다. 일꾼이 기다림에 묶이지 않으므로 풀이 멈추지 않습니다
+- **기다릴 때 훔치는 곳**: 제 줄이 비면 내 일을 가져간 일꾼의 줄에서만 훔칩니다. 거기에는 내가 기다리는 일에서 갈라져 나온 일만 있습니다. 아무 줄에서나 훔치면 기다리는 겹 위에 큰 일이 얹히고 그 안에서 또 기다려, 스택이 끝없이 깊어집니다
+- **줄 하나를 함께**: 작은 입력에서는 값이 같습니다. 줄 하나에는 누구의 일인지가 없어서, 기다리며 꺼낸 일이 내 일과 무관한 큰 일일 수 있습니다. 그래서 큰 입력은 돌리지 않습니다
+- **잰 값**: 일꾼 1, 2, 4, 6에서 76, 43, 23, 16ms입니다. 가장 깊은 겹은 21을 넘지 않습니다
+
+## 문서가 말하는 것
+
+- **양쪽이 열린 줄**: 위키백과는 작업 훔치기를 이렇게 적습니다. 프로세서마다 일의 줄이 있고, 새 일은 그것을 만든 프로세서의 줄에 들어갑니다. 주인은 아래쪽에서 넣고 꺼내며, 일이 떨어진 프로세서가 남의 줄의 위쪽에서 가져갑니다. 모두에게 일이 있는 동안에는 일이 옮겨 다니지 않습니다
+- **쓰는 곳**: 같은 글은 Cilk, 자바의 포크-조인 틀, 닷넷의 TPL, 러스트의 Tokio를 듭니다
+- **oneTBB의 차례**: oneTBB 문서는 스레드가 다음 일을 고르는 차례를 적습니다. 방금 끝낸 태스크가 넘겨준 것, 제 줄의 아래쪽, 무작위로 고른 남의 줄의 위쪽 순입니다. 새 일부터 하는 까닭으로 캐시에 남아 있을 가능성과, 함께 살아 있는 태스크의 수가 줄어드는 것을 듭니다
+
+## 정할 것
+
+- **직접 만들지 않기**: 예제의 줄은 뮤텍스로 지킵니다. 쓸 만한 풀은 잠금 없는 줄, 잠드는 일꾼, 예외와 취소를 갖춰야 합니다. 라이브러리를 씁니다([「oneTBB」](#/read/cpp-parallel/task-tbb))
+- **일의 크기**: 20 대신 14 아래까지 쪼개면 일이 51만 개가 되고, 일꾼 6에서 16ms가 30ms 안팎으로 늘었습니다. 일 하나는 맡기는 값보다 훨씬 커야 합니다([「문제를 나누는 방식」](#/read/cpp-parallel/par-decompose))
+- **쉬는 일꾼**: 예제의 일꾼은 일이 없으면 `yield`를 되풀이하며 코어를 씁니다. 오래 쉬는 풀은 조건 변수로 재웁니다([「조건 변수」](#/read/cpp-advanced/sync-condvar))
+- **줄을 빠르게**: 주인만 한쪽 끝을 쓴다는 점을 살리면 잠금 없이 만들 수 있습니다([「락 없는 구조와 대기 없는 구조」](#/read/cpp-parallel/cds-lockfree))
+
+<Note>
+`main`의 `Pool pool(workers, false)`를 `true`로 바꿔 `time`으로 돌려 봅니다. 이 맥에서는 아무것도 찍지 못하고 종료 상태 138로 죽었습니다. 스택이 넘친 것입니다. 이 맥에서 새 스레드의 스택은 524KB로, 주 스레드의 8176KB보다 훨씬 작습니다.
+</Note>
+
+## 정리
+
+- 작업 훔치기 풀에서 일꾼은 제 줄의 가장 새 일을 하고, 일이 떨어지면 남의 줄의 가장 오래된 일을 가져온다
+- 오래된 일은 큰 일이어서 적은 횟수의 훔치기로 일이 고르게 퍼진다
+- 기다리는 동안 일하되 아무 일이나 가져오면 스택이 넘치므로, 가져올 곳을 제한해야 한다
+
+## 참고 문서
+
+- [Wikipedia: Work stealing(줄의 양 끝, 쓰는 실행 체계)](https://en.wikipedia.org/wiki/Work_stealing)
+- [oneTBB: How Task Scheduler Works(다음 일을 고르는 차례와 까닭)](https://uxlfoundation.github.io/oneTBB/main/tbb_userguide/How_Task_Scheduler_Works.html)

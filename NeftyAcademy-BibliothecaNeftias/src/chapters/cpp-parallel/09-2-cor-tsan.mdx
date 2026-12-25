@@ -1,0 +1,182 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '스레드 새니타이저: 잡는 것과 못 잡는 것 다섯 장면, 라이브러리에 따른 거짓 보고, 잠금 차례 검사';
+export const terms = [];
+
+스레드 새니타이저는 프로그램을 돌리면서 보호 없이 겹친 메모리 접근을 찾아 알립니다. 드는 값과 켜는 법은 앞의 책에서 쟀습니다([「새니타이저」](#/read/cpp-advanced/tool-sanitizers)). 여기서는 이 도구가 무엇을 알리고 무엇을 알리지 못하는지를 작은 장면 다섯으로 확인합니다. 같은 소스를 이 맥의 Clang과 리눅스의 g++로 돌렸더니 결과가 두 곳에서 달랐습니다.
+
+```cpp
+// 스레드 새니타이저가 잡는 것과 못 잡는 것. 인자로 장면을 고른다.
+// 인자가 없으면 race만 빼고 모두 돈다.
+//   race     보호 없이 함께 올리는 카운터
+//   logic    원자적 연산뿐인 확인하고 빼기
+//   order    두 잠금을 반대 차례로 잡지만 때가 겹치지 않는다
+//   barrier  배리어를 사이에 둔 쓰기와 읽기
+//   unrun    이번에는 돌지 않은 길에 있는 경쟁
+#include <atomic>
+#include <barrier>
+#include <mutex>
+#include <print>
+#include <string_view>
+#include <thread>
+
+long plain = 0;  // 아무것도 지키지 않는 카운터
+void bump() {
+    for (int i = 0; i < 100000; ++i) ++plain;
+}
+
+void race() {
+    {
+        std::jthread a(bump), b(bump);
+    }
+    std::println("race: 200000번 올렸다. 값이 200000인가: {}", plain == 200000);
+}
+
+void logic() {
+    std::atomic<int> balance{100};
+    std::barrier gap(2);
+    auto withdraw = [&] {
+        if (balance.load() < 100) return;
+        gap.arrive_and_wait();  // 둘 다 확인을 마친 뒤에
+        balance.fetch_sub(100);
+    };
+    {
+        std::jthread a(withdraw), b(withdraw);
+    }
+    std::println("logic: 잔고 {}", balance.load());
+}
+
+void order() {
+    std::mutex left, right;
+    int done = 0;
+    {
+        std::jthread a([&] {
+            std::lock_guard first(left), second(right);
+            ++done;
+        });
+    }  // a가 끝난 뒤에 b를 띄운다. 그래서 이번에는 멈출 수 없다
+    {
+        std::jthread b([&] {
+            std::lock_guard first(right), second(left);
+            ++done;
+        });
+    }
+    std::println("order: 끝난 스레드 {}", done);
+}
+
+void barrier() {
+    int cell = 0;
+    std::barrier written(2);
+    int seen = 0;
+    {
+        std::jthread writer([&] {
+            cell = 42;
+            written.arrive_and_wait();
+        });
+        std::jthread reader([&] {
+            written.arrive_and_wait();  // 쓰기가 끝난 뒤에만 읽는다
+            seen = cell;
+        });
+    }
+    std::println("barrier: 읽은 값 {}", seen);
+}
+
+void unrun(bool take_the_path) {
+    if (take_the_path) {  // 이 길로 들어설 때에만 경쟁이 있다
+        std::jthread a(bump), b(bump);
+    }
+    std::println("unrun: 경쟁이 있는 길로 {}",
+                 take_the_path ? "갔다" : "가지 않았다");
+}
+
+int main(int argc, char** argv) {
+    const std::string_view which = argc > 1 ? argv[1] : "";
+    if (which == "race") race();
+    if (which == "logic" || which.empty()) logic();
+    if (which == "order" || which.empty()) order();
+    if (which == "barrier" || which.empty()) barrier();
+    if (which == "unrun" || which.empty()) unrun(argc > 2);
+}
+```
+
+```text
+logic: 잔고 -100
+order: 끝난 스레드 2
+barrier: 읽은 값 42
+unrun: 경쟁이 있는 길로 가지 않았다
+```
+
+`-fsanitize=thread -O1 -g`로 지어 장면을 하나씩 돌리고, 나온 보고의 종류와 수를 적었습니다. `unrun x`는 경쟁이 있는 길로 가도록 인자를 하나 더 준 것입니다.
+
+```text nocheck
+장면       맥(Clang 23, libc++)     리눅스(g++ 14, libstdc++)
+race       data race 1건            data race 1건
+logic      없음 (잔고는 -100)       없음 (잔고는 -100)
+order      없음                     lock-order-inversion 1건
+barrier    data race 1건            없음
+unrun      없음                     없음
+unrun x    data race 1건            data race 1건
+```
+
+- **race**: 두 곳 모두 잡습니다. 이번 실행에서 값은 200000으로 맞게 나왔는데도 알립니다. 결과가 아니라 접근을 보기 때문입니다
+- **logic**: 원자적 연산뿐이라 자료 경쟁이 없습니다. 잔고가 -100이 되어도 조용합니다. 이 도구는 값이 맞는지를 모릅니다([「경쟁, 교착, 기아」](#/read/cpp-parallel/cor-hazards))
+- **order**: 두 스레드가 잠금을 반대 차례로 잡지만 때가 겹치지 않아 이번에는 멈출 수 없습니다. 리눅스에서는 그래도 잠금 차례가 뒤집혔다고 알립니다. 이 맥에서는 `detect_deadlocks=1`을 줘도 알리지 않았습니다
+- **barrier**: 쓰기가 끝난 뒤에만 읽으므로 경쟁이 아닙니다. 그런데 이 맥에서는 자료 경쟁으로 알립니다
+- **unrun**: 이번 실행이 지나가지 않은 길의 경쟁은 보지 못합니다. 그 길로 가게 하면 바로 잡습니다
+
+이 맥에서 `barrier` 장면이 낸 보고입니다. 스택의 뒷부분은 줄였습니다.
+
+```text nocheck
+WARNING: ThreadSanitizer: data race
+  Read of size 4 at 0x… by thread T2:
+    #0 barrier()::$_1::operator()() const tsan.cpp:70
+  Previous write of size 4 at 0x… by thread T1:
+    #0 barrier()::$_0::operator()() const tsan.cpp:65
+  Location is stack of main thread.
+SUMMARY: ThreadSanitizer: data race tsan.cpp:70 in barrier()::$_1::operator()()
+```
+
+libc++의 `<barrier>`를 열어 보면 배리어의 실제 일은 `_LIBCPP_EXPORTED_FROM_ABI`가 붙은 함수들, 곧 라이브러리 파일 안에서 합니다. 그 파일은 새니타이저 없이 지어졌으므로, 도구는 두 스레드가 배리어에서 차례를 맞췄다는 것을 보지 못합니다. 배리어를 뮤텍스와 조건 변수로 직접 만든 것으로 바꾸자 보고가 사라졌습니다. 리눅스의 libstdc++에서는 처음부터 보고가 없었습니다.
+
+리눅스에서 `order` 장면이 낸 보고입니다.
+
+```text nocheck
+WARNING: ThreadSanitizer: lock-order-inversion (potential deadlock)
+  Cycle in lock order graph: M0 (0x…) => M1 (0x…) => M0
+  Mutex M1 acquired here while holding mutex M0 in thread T1:
+    #0 pthread_mutex_lock …
+  Mutex M0 acquired here while holding mutex M1 in thread T2:
+    #0 pthread_mutex_lock …
+order: 끝난 스레드 2
+ThreadSanitizer: reported 1 warnings
+```
+
+## 문서가 말하는 것
+
+- **값과 켜는 법**: Clang 문서는 속도가 5배에서 15배 느려지고 메모리를 5배에서 10배 쓴다고 적습니다. `-fsanitize=thread`로 컴파일하고 링크하며, 보고에 파일과 줄이 나오게 `-g`를 붙입니다
+- **계측되지 않은 코드**: 같은 문서는 이 옵션 없이 지은 코드, 이를테면 미리 지어 둔 동적 라이브러리가 섞이면 경쟁을 놓치거나 거짓으로 알릴 수 있다고 적습니다
+- **실행 옵션**: 옵션은 환경 변수 `TSAN_OPTIONS`로 줍니다. `halt_on_error`는 첫 보고에서 멈추게 하고, `exitcode`의 기본값은 66이며, `suppressions`에 억누를 무늬를 적은 파일을 줍니다
+- **잠금 차례 검사**: 위키의 설명으로는, 잠금 A를 쥐고 B를 잡으면 A에서 B로 가는 선을 긋고, 그 그래프에 고리가 생기면 이번에 멈추지 않았더라도 교착 가능성으로 알립니다. 지원하는 잠금은 `pthread_mutex`, `pthread_rwlock`, `pthread_spin`입니다
+
+## 정할 것
+
+- **어디서 돌릴지**: 보고는 표준 라이브러리와 플랫폼에 따라 달라집니다. 할 수 있으면 두 곳에서 돌리고, 한 곳에서만 나오는 보고는 라이브러리 쪽을 먼저 의심합니다
+- **억누르기는 좁게**: 이 맥에서 `race:barrier()` 한 줄을 적은 파일을 `suppressions`로 주면 보고가 사라집니다. 그 함수의 진짜 경쟁도 함께 가려지므로, 까닭을 확인한 것만 좁게 적습니다
+- **조용함의 뜻**: 보고가 없다는 것은 이번에 지나간 길에 자료 경쟁이 없었다는 뜻입니다. 지나가지 않은 길과, 원자적 연산으로 짠 틀린 논리는 다른 방법으로 봅니다([「모델 검사」](#/read/cpp-parallel/cor-model))
+- **CI의 종료 값**: 보고가 있으면 실패로 끝나게 둡니다. 리눅스에서 `race` 장면의 종료 값은 66이었고, 이 맥에서는 134였습니다
+
+<Note>
+`barrier` 함수의 `std::barrier`를, 뮤텍스와 조건 변수로 만든 둘짜리 배리어로 바꿔 이 맥의 Clang으로 돌려 봅니다. 도착한 수를 뮤텍스 안에서 올리고 둘이 될 때까지 조건 변수로 기다리는 열 줄쯤의 구조체입니다. 보고가 0건이 되고 읽은 값은 그대로 42입니다. 헤더 안에 있는 뮤텍스와 조건 변수는 도구가 볼 수 있기 때문입니다.
+</Note>
+
+## 정리
+
+- 스레드 새니타이저는 실행 중에 지나간 길의 자료 경쟁을 잡고, 값이 우연히 맞게 나와도 알린다
+- 지나가지 않은 길, 원자적 연산으로 짠 틀린 논리는 잡지 못하고, 계측되지 않은 라이브러리의 동기화는 보지 못해 거짓으로 알릴 수 있다
+- 보고는 플랫폼과 표준 라이브러리에 따라 달라지므로, 한 곳에서만 나오는 보고는 까닭을 확인한 뒤에 좁게 억누른다
+
+## 참고 문서
+
+- [Clang: ThreadSanitizer(값, 켜는 법, 한계)](https://clang.llvm.org/docs/ThreadSanitizer.html)
+- [sanitizers wiki: ThreadSanitizerFlags(실행 옵션)](https://github.com/google/sanitizers/wiki/ThreadSanitizerFlags)
+- [sanitizers wiki: ThreadSanitizerDeadlockDetector(잠금 차례 검사)](https://github.com/google/sanitizers/wiki/ThreadSanitizerDeadlockDetector)

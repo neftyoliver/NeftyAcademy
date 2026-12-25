@@ -1,0 +1,80 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'ARM의 EL2: 네 예외 수준, 하이퍼바이저의 자리와 VHE, 이 맥이 손님에게 내줄 수 있는 것';
+export const terms = [];
+
+AArch64는 특권의 층을 예외 수준이라 부르고, 하이퍼바이저의 자리를 그 안에 하나 정해 두었습니다. 응용 프로그램은 EL0, 운영체제는 EL1, 하이퍼바이저는 EL2에서 돕니다. x86이 나중에 상태를 하나 덧붙인 것과 견주면([「VT-x와 AMD-V」](#/read/cpp-virtualization/vcpu-vtx)) 층이 처음부터 나뉘어 있습니다. 맥 미니의 CPU가 이 구조이니, 이 맥의 하이퍼바이저에게 직접 물어봅니다.
+
+```cpp flags=-framework,Hypervisor
+// 이 맥의 하이퍼바이저가 손님에게 무엇을 내줄 수 있는지 묻는다(애플 실리콘).
+// 가상 머신을 만들지는 않는다. 설정의 한도만 읽으므로 따로 권한이 필요 없다.
+#include <Hypervisor/Hypervisor.h>
+#include <sys/sysctl.h>
+
+#include <cstdint>
+#include <print>
+
+std::int64_t ask(const char* key) {  // 커널이 알려 주는 값 하나
+    std::int64_t value = 0;
+    std::size_t size = sizeof value;
+    if (sysctlbyname(key, &value, &size, nullptr, 0) != 0) return -1;
+    return value;
+}
+
+int main() {
+    std::println("하이퍼바이저를 쓸 수 있는가: {}", ask("kern.hv_support"));
+    std::println("지금 손님으로 도는가: {}", ask("kern.hv_vmm_present"));
+    std::uint32_t most = 0, usual = 0;
+    hv_vm_config_get_max_ipa_size(&most);
+    hv_vm_config_get_default_ipa_size(&usual);
+    std::println("손님의 물리 주소: 보통 {}비트, 많게는 {}비트", usual, most);
+    bool el2 = false;
+    hv_vm_config_get_el2_supported(&el2);
+    std::println("손님에게 EL2를 내줄 수 있는가: {}", el2 ? 1 : 0);
+}
+```
+
+```text
+하이퍼바이저를 쓸 수 있는가: 1
+지금 손님으로 도는가: 0
+손님의 물리 주소: 보통 36비트, 많게는 40비트
+손님에게 EL2를 내줄 수 있는가: 1
+```
+
+- **만들지 않고 묻기**: 애플 문서는 Hypervisor의 API를 쓰려면 프로세스에 권한이 있어야 한다고 적습니다. 한도만 읽는 이 호출들은 권한 없이 답했습니다. 가상 머신을 만드는 호출은 여기서 해 보지 않았습니다
+- **손님의 물리 주소**: 손님이 제 물리 메모리라고 여기는 주소의 폭입니다. 36비트면 64GB, 40비트면 1TB까지입니다
+- **EL2를 내줄 수 있다**: 이 맥은 손님에게 EL2까지 내줄 수 있다고 답했습니다. 손님이 그 안에서 다시 하이퍼바이저를 돌릴 수 있다는 뜻입니다([「중첩 가상화」](#/read/cpp-virtualization/cld-nested))
+- **EL0에서 본 벽**: 사용자 프로그램이 지금의 수준을 읽거나 `hvc`로 하이퍼바이저를 부르면 SIGILL로 막혔습니다([「특권 수준과 트랩」](#/read/cpp-virtualization/vcpu-privilege))
+
+## 문서가 말하는 것
+
+- **네 수준**: 위키백과에 따르면 ARMv8의 예외 수준은 넷입니다. 응용 프로그램(EL0), 운영체제(EL1), 하이퍼바이저(EL2), 보안 모니터와 펌웨어(EL3)입니다
+- **내력**: ARMv7의 가상화 확장이 Hyp 모드를 더했고, ARMv8에서는 그것이 EL2에 해당합니다. TrustZone은 프로세서를 보안 세계와 비보안 세계로 나눕니다
+- **커널이 들어오는 수준**: 리눅스 문서에 따르면 arm64 커널은 비보안 상태의 EL2나 EL1로 들어와야 하고, EL2가 권장입니다. EL2로 들어와야 가상화 확장을 쓸 수 있기 때문입니다. EL3이 있는 기계에서 EL2로 들어오려면 그 전에 SCR_EL3.HCE가 1로 놓여 있어야 합니다
+- **VHE**: 위키백과에 따르면 ARMv8.1의 VHE는 주인 운영체제가 EL1이 아니라 EL2에서 거의 고치지 않고 돌게 해서, 2형 하이퍼바이저의 부담을 줄입니다. ARMv8.3은 중첩 가상화를, ARMv8.4는 보안 EL2를 더했습니다
+- **x86과 견주면**: 위키백과는 x86의 하드웨어 가상화를 "링 −1"이라 부릅니다. 하이퍼바이저가 가장 높은 자리에 있고 손님의 커널은 링 0에서 돕니다. 그 전에는 손님을 링 1에 두고 특권 연산을 트랩으로 받아 흉내 냈습니다
+- **애플의 함수**: 애플 문서는 `hv_vm_config_get_el2_supported`가 지금의 플랫폼이 EL2를 지원하는지 알려 준다고 적고, 이 함수를 중첩 가상화 항목에 둡니다
+
+## 정할 것
+
+- **주인 커널의 자리**: 하이퍼바이저의 일은 EL2에서만 할 수 있습니다. 주인의 커널이 EL1에 있으면 그 일을 하러 EL2를 오가야 하고, VHE가 있으면 커널이 EL2에서 돕니다. 부팅 때 EL2로 들어오지 못한 커널은 가상화 확장을 쓰지 못합니다
+- **손님에게 줄 층**: 보통의 손님에게는 EL1과 EL0만 줍니다. 손님 안에서 다시 가상 머신을 돌려야 할 때만 EL2까지 내줍니다
+- **이 책의 5장**: 직접 만드는 가상 머신은 리눅스의 KVM으로 합니다([「/dev/kvm API」](#/read/cpp-virtualization/kvm-api)). 맥에서 같은 일을 하려면 Hypervisor 프레임워크와 권한 서명이 필요합니다([「하이퍼바이저의 두 종류」](#/read/cpp-virtualization/virt-hypervisors))
+
+<Note>
+터미널에서 `sysctl -a | grep kern.hv`를 쳐 봅니다. 이 맥에서는 `kern.hv.supported: 1`, `kern.hv.max_address_spaces: 128`, `kern.hv.ipa_size_4k: 1099511627776`, `kern.hv.ipa_size_16k: 4398046511104`가 나왔습니다. 뒤의 두 값은 2의 40제곱과 42제곱입니다. 손님의 페이지 크기에 따라 줄 수 있는 물리 주소의 범위가 다르다는 것을 커널이 따로 적어 두고 있습니다.
+</Note>
+
+## 정리
+
+- AArch64의 예외 수준은 EL0부터 EL3까지 넷이고, 하이퍼바이저의 자리는 EL2로 처음부터 정해져 있다
+- 리눅스 커널은 EL2로 들어와야 가상화 확장을 쓸 수 있고, VHE가 있으면 주인 커널이 EL2에서 그대로 돈다
+- 이 맥의 하이퍼바이저는 손님에게 40비트까지의 물리 주소와 EL2를 내줄 수 있다고 답했다
+
+## 참고 문서
+
+- [Wikipedia: Protection ring(ARMv8의 네 수준, x86의 링 −1)](https://en.wikipedia.org/wiki/Protection_ring)
+- [Wikipedia: ARM architecture family(Hyp 모드와 EL2, TrustZone)](https://en.wikipedia.org/wiki/ARM_architecture_family)
+- [Wikipedia: AArch64(VHE, 중첩 가상화, 보안 EL2)](https://en.wikipedia.org/wiki/AArch64)
+- [kernel.org: Booting AArch64 Linux(들어오는 수준, SCR_EL3.HCE)](https://docs.kernel.org/arch/arm64/booting.html)
+- [Apple: Hypervisor, Apple Silicon(중첩 가상화의 함수들)](https://developer.apple.com/documentation/hypervisor/apple-silicon)

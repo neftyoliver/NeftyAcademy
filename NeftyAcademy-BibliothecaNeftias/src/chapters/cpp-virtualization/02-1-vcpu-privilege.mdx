@@ -1,0 +1,121 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '특권 수준과 트랩: 사용자 프로그램이 낸 특권 명령, 걸리지 않는 명령, 포펙과 골드버그의 조건';
+export const terms = [];
+
+하이퍼바이저가 손님 운영체제를 다루는 오래된 방법은 손님을 특권이 없는 자리에서 돌리는 것입니다. 손님이 CPU의 상태를 건드리는 명령을 내면 CPU가 그것을 막고 하이퍼바이저에게 넘깁니다. 이것이 트랩입니다. 하이퍼바이저는 손님이 하려던 일을 대신 흉내 내 주고 돌려보냅니다. 이 방법이 통하려면 그런 명령이 빠짐없이 걸려야 합니다. 운영체제가 보통의 프로그램을 다루는 방식이 바로 이것이니, 사용자 프로그램으로 직접 해 봅니다.
+
+```cpp
+// 특권이 없는 프로그램이 CPU의 상태를 건드리는 명령을 내 보면 어떻게 되나.
+// 명령마다 한 번씩 해 보고, 그냥 돌았는지 운영체제가 신호로 막았는지 적는다.
+#include <csetjmp>
+#include <csignal>
+#include <cstdint>
+#include <print>
+#if defined(__x86_64__)
+#include <x86intrin.h>
+#endif
+
+static sigjmp_buf back;
+static void on_fault(int sig) { siglongjmp(back, sig); }
+
+template <class Try>
+void attempt(const char* what, Try body) {
+    const int sig = sigsetjmp(back, 1);  // 막히면 신호 번호를 들고 여기로 돌아온다
+    if (sig == 0) {
+        body();
+        std::println("{:<12} 돌았다", what);
+    } else {
+        std::println("{:<12} 막혔다({})", what,
+                     sig == SIGILL ? "SIGILL" : "SIGSEGV");
+    }
+}
+
+int main() {
+    std::signal(SIGILL, on_fault);
+    std::signal(SIGSEGV, on_fault);
+#if defined(__x86_64__)
+    std::uint64_t cr0 = 0, msw = 0, tsc = 0, flags = 0;
+    struct [[gnu::packed]] {
+        std::uint16_t limit;
+        std::uint64_t base;
+    } table{};
+    attempt("hlt", [] { asm volatile("hlt"); });  // CPU 멈추기
+    attempt("cli", [] { asm volatile("cli"); });  // 인터럽트 끄기
+    attempt("mov %cr0", [&] { asm volatile("mov %%cr0, %0" : "=r"(cr0)); });
+    attempt("sidt", [&] { asm volatile("sidt %0" : "=m"(table)); });
+    attempt("smsw", [&] { asm volatile("smsw %0" : "=r"(msw)); });
+    attempt("rdtsc", [&] { tsc = __rdtsc(); });
+    attempt("popf", [&] {
+        __writeeflags(__readeflags() & ~0x200ull);  // 인터럽트를 받는다는 IF를 끈다
+        flags = __readeflags();
+    });
+    std::println("sidt가 준 주소 {:#x}, smsw가 준 값 {:#x}", table.base + 0, msw);
+    std::println("popf 뒤의 IF: {}", flags >> 9 & 1);
+#elif defined(__aarch64__)
+    std::uint64_t v = 0;
+    attempt("CurrentEL", [&] { asm volatile("mrs %0, CurrentEL" : "=r"(v)); });
+    attempt("daifset", [] { asm volatile("msr daifset, #2"); });  // 인터럽트 끄기
+    attempt("hvc", [] { asm volatile("hvc #0"); });  // 하이퍼바이저 부르기
+    attempt("cntvct_el0", [&] { asm volatile("mrs %0, cntvct_el0" : "=r"(v)); });
+#endif
+}
+```
+
+```text
+CurrentEL    막혔다(SIGILL)
+daifset      막혔다(SIGILL)
+hvc          막혔다(SIGILL)
+cntvct_el0   돌았다
+```
+
+맥(AArch64)의 결과입니다. 같은 원본을 x86-64 리눅스에서 지어 돌리면 이렇습니다.
+
+```text nocheck
+x86-64 리눅스(KVM의 손님)에서
+hlt          막혔다(SIGSEGV)
+cli          막혔다(SIGSEGV)
+mov %cr0     막혔다(SIGSEGV)
+sidt         돌았다
+smsw         돌았다
+rdtsc        돌았다
+popf         돌았다
+sidt가 준 주소 0xffffffffffff0000, smsw가 준 값 0x80050033
+popf 뒤의 IF: 1
+```
+
+- **막힌 것**: 맥에서 지금의 수준을 읽거나, 인터럽트를 끄거나, 하이퍼바이저를 부르면 CPU가 예외를 내고 운영체제가 신호로 알립니다. x86-64의 `hlt`, `cli`, 제어 레지스터 읽기도 그렇습니다
+- **돈 것**: 시각을 세는 수를 읽는 일은 두 CPU 모두 사용자 프로그램에 허락합니다
+- **조용히 무시된 것**: x86-64의 `popf`는 막히지 않았습니다. 그런데 끄라고 한 IF가 그대로 1입니다. 걸리지도 않았고, 하라는 대로 하지도 않았습니다
+- **지어낸 답**: `sidt`와 `smsw`도 돌았지만 받은 값은 커널이 꾸민 것입니다. 이 CPU는 이런 명령을 사용자 프로그램에서 막는 기능(UMIP)을 켜고 있고, 걸린 명령을 커널이 대신 답해 주었습니다
+- **답하는 쪽마다 다른 값**: 같은 실행 파일을 `qemu-x86_64`로 돌리면 `sidt`가 0x2aaaab2e7000을 받습니다. 같은 원본을 맥에서 x86-64용으로 지어 로제타로 돌리면 0x0을 받습니다. 이 값은 하드웨어의 것이 아니라 그 순간 답해 준 프로그램의 것입니다
+
+## 문서가 말하는 것
+
+- **모니터의 세 조건**: 위키백과에 따르면 포펙과 골드버그는 가상 머신 모니터가 갖출 것을 셋으로 들었습니다. 프로그램이 실제 기계에서와 본질적으로 같게 돌 것, 모니터가 자원을 온전히 쥘 것, 대부분의 명령이 모니터를 거치지 않고 돌 것입니다
+- **두 가지 명령**: 특권 명령은 사용자 모드에서는 트랩이 나고 시스템 모드에서는 나지 않는 명령입니다. 민감한 명령은 자원의 설정을 바꾸려 하거나, 그 설정에 따라 결과가 달라지는 명령입니다
+- **정리 1**: 민감한 명령이 모두 특권 명령이면 모니터를 만들 수 있습니다. 민감한 명령은 걸려서 모니터가 흉내 내고, 나머지는 CPU에서 그대로 돕니다
+- **x86의 구멍**: 같은 글은 펜티엄의 IA-32에 민감하지만 특권은 아닌 명령이 18개 있었다고 적고, SGDT, SIDT, SLDT, SMSW, PUSHF, POPF를 듭니다. 그래서 예전의 모니터는 그런 명령을 다른 코드로 바꿔 치우는 이진 번역이나, 손님 운영체제를 고치는 반가상화를 썼습니다
+- **하드웨어의 답**: 2005년에 AMD-V와 인텔 VT-x가 나와 x86이 이 조건을 채우게 되었습니다([「VT-x와 AMD-V」](#/read/cpp-virtualization/vcpu-vtx))
+- **UMIP**: 리눅스 커널의 설정 설명에 따르면 UMIP가 켜지면 SGDT, SLDT, SIDT, SMSW, STR을 사용자 모드에서 냈을 때 일반 보호 오류가 납니다. 이 명령들이 디스크립터 표의 자리 같은 하드웨어 상태를 드러내기 때문입니다. 커널은 이 명령을 쓰는 드문 프로그램을 위해 흉내를 내 주되, 실제 값이 아닌 꾸민 값을 돌려줍니다
+
+## 정할 것
+
+- **빠짐없이 걸리는가**: 어떤 CPU를 트랩으로 가상화하려면 민감한 명령이 모두 걸리는지부터 봅니다. 위의 `popf`처럼 조용히 지나가는 것이 하나라도 있으면 손님은 제가 한 일이 안 된 줄 모른 채 틀리게 돕니다
+- **걸리는 값**: 트랩 한 번에는 값이 듭니다. 민감한 명령을 자주 내는 손님은 그만큼 느려집니다([「VM 종료 다루기」](#/read/cpp-virtualization/vcpu-exits))
+- **AArch64**: 맥에서 해 본 세 명령은 모두 걸렸습니다. 이 CPU의 수준들이 어떻게 나뉘는지는 따로 봅니다([「ARM의 EL2」](#/read/cpp-virtualization/vcpu-arm))
+
+<Note>
+x86-64 리눅스에서 프로그램을 돌린 뒤 `dmesg | grep umip`으로 커널의 기록을 봅니다. "SMSW instruction cannot be used by applications."와 "For now, expensive software emulation returns the result."가, 그리고 SIDT에 대해서도 같은 줄이 찍혀 있었습니다. 프로그램은 아무 일 없이 돈 것처럼 보였지만, 그 두 명령은 CPU에서 걸렸고 커널이 받아서 답을 지어 준 것입니다.
+</Note>
+
+## 정리
+
+- 특권이 없는 자리에서 CPU의 상태를 건드리는 명령을 내면 CPU가 막고 위의 소프트웨어에 넘기며, 트랩으로 하는 가상화는 이 성질에 기댄다
+- 포펙과 골드버그의 조건은 민감한 명령이 모두 걸려야 한다는 것이고, 예전의 x86에는 걸리지 않는 것이 18개 있었다
+- 걸린 명령의 답은 받아 준 쪽이 정하므로, 같은 명령이 커널과 에뮬레이터와 번역기 아래에서 서로 다른 값을 돌려준다
+
+## 참고 문서
+
+- [Wikipedia: Popek and Goldberg virtualization requirements(세 조건, 두 가지 명령, 정리 1, x86의 18개, 하드웨어 지원)](https://en.wikipedia.org/wiki/Popek_and_Goldberg_virtualization_requirements)
+- [Linux: arch/x86/Kconfig(X86_UMIP의 설명)](https://github.com/torvalds/linux/blob/master/arch/x86/Kconfig)

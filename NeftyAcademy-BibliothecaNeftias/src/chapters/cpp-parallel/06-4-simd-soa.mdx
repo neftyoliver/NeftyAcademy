@@ -1,0 +1,228 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '자료 배치: 구조체의 배열과 배열의 구조체, 쓰는 필드만 모으기, 벡터화되는 쪽, 골라 읽을 때의 값';
+export const terms = [];
+
+벡터 명령은 같은 종류의 값이 메모리에 나란히 있을 때 한 번에 싣습니다. 입자 하나를 구조체로 두고 그 배열을 만들면 한 입자의 필드들이 나란히 놓입니다. 구조체의 배열(AoS)입니다. 필드마다 배열을 따로 두면 같은 필드의 값끼리 나란히 놓입니다. 배열의 구조체(SoA)입니다. 앞의 책에서 캐시의 눈으로 잰 배치를([「객체 배치와 캐시」](#/read/cpp-advanced/mm-layout)) 여기서는 벡터화와 함께 봅니다. 같은 입자들을 두 배치로 두고 두 가지 일을 시킵니다.
+
+```cpp
+// 자료 배치: 같은 입자들을 구조체의 배열(AoS)과 배열의 구조체(SoA)로 두고
+// 같은 두 가지 일을 시킨다. 인자로 time 을 주면 시간을 잰다.
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <print>
+#include <string_view>
+#include <vector>
+
+struct Particle {  // 입자 하나에 필드 여덟
+    float x, y, z, vx, vy, vz, mass, charge;
+};
+struct Particles {  // 필드마다 배열 하나
+    std::vector<float> x, y, z, vx, vy, vz, mass, charge;
+    explicit Particles(std::size_t n)
+        : x(n), y(n), z(n), vx(n), vy(n), vz(n), mass(n), charge(n) {}
+};
+
+// 일 1: 모든 입자의 x를 옮긴다. 여덟 필드 가운데 둘만 쓴다
+[[gnu::noinline]] void drift(Particle* p, std::size_t n, float dt) {
+    for (std::size_t i = 0; i < n; ++i) p[i].x += p[i].vx * dt;
+}
+[[gnu::noinline]] void drift(float* x, const float* vx, std::size_t n, float dt) {
+    for (std::size_t i = 0; i < n; ++i) x[i] += vx[i] * dt;
+}
+
+// 일 2: 여기저기서 입자 하나를 골라 여덟 필드를 모두 쓴다
+struct Picker {  // 다음에 볼 자리를 정한다
+    std::uint32_t state = 12345;
+    std::size_t next(std::size_t n) {
+        state = state * 1664525u + 1013904223u;
+        return (state >> 8) % n;
+    }
+};
+inline float energy(const Particle& p) {
+    return 0.5f * p.mass * (p.vx * p.vx + p.vy * p.vy + p.vz * p.vz) +
+           p.charge * (p.x + p.y + p.z);
+}
+[[gnu::noinline]] double probe(const Particle* p, std::size_t n, int picks) {
+    double total = 0;
+    Picker pick;
+    for (int k = 0; k < picks; ++k) total += energy(p[pick.next(n)]);
+    return total;
+}
+[[gnu::noinline]] double probe(const Particles& s, std::size_t n, int picks) {
+    double total = 0;
+    Picker pick;
+    for (int k = 0; k < picks; ++k) {
+        const std::size_t i = pick.next(n);
+        total += energy(Particle{s.x[i], s.y[i], s.z[i], s.vx[i], s.vy[i], s.vz[i],
+                                 s.mass[i], s.charge[i]});
+    }
+    return total;
+}
+
+Particle make(std::size_t i) {  // 끝자리가 남지 않는 값만 쓴다
+    auto f = [i](std::size_t mod, float step) {
+        return static_cast<float>(i % mod) * step;
+    };
+    Particle p;
+    p.x = f(64, 0.125f), p.y = f(32, 0.25f), p.z = f(16, 0.5f);
+    p.vx = f(9, 0.25f) - 1.0f, p.vy = f(5, 0.25f), p.vz = f(3, 0.5f);
+    p.mass = 0.5f + f(4, 0.5f), p.charge = f(3, 1.0f) - 1.0f;
+    return p;
+}
+void fill(std::vector<Particle>& aos, Particles& soa) {
+    for (std::size_t i = 0; i < aos.size(); ++i) {
+        const Particle p = aos[i] = make(i);
+        soa.x[i] = p.x, soa.y[i] = p.y, soa.z[i] = p.z, soa.vx[i] = p.vx;
+        soa.vy[i] = p.vy, soa.vz[i] = p.vz, soa.mass[i] = p.mass;
+        soa.charge[i] = p.charge;
+    }
+}
+
+template <class Work>
+double ns_each(double count, int inner, Work work) {  // 다섯 번 가운데 가장 짧은 것
+    double best = 1e300;
+    for (int r = 0; r < 5; ++r) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < inner; ++k) work();
+        std::chrono::duration<double, std::nano> took =
+            std::chrono::steady_clock::now() - t0;
+        best = took.count() < best ? took.count() : best;
+    }
+    return best / inner / count;
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    std::println("입자 하나 {}바이트, 필드 하나 {}바이트", sizeof(Particle),
+                 sizeof(float));
+    {
+        const std::size_t n = 1 << 16;
+        std::vector<Particle> aos(n);
+        Particles soa(n);
+        fill(aos, soa);
+        drift(aos.data(), n, 0.5f);
+        drift(soa.x.data(), soa.vx.data(), n, 0.5f);
+        double xa = 0, xs = 0;
+        for (std::size_t i = 0; i < n; ++i) xa += aos[i].x, xs += soa.x[i];
+        std::println("옮긴 뒤 x의 합: AoS {}, SoA {}", xa, xs);
+        std::println("고른 입자 1000개의 에너지 합: AoS {}, SoA {}",
+                     probe(aos.data(), n, 1000), probe(soa, n, 1000));
+    }
+    if (!timing) return 0;
+    for (std::size_t n : {std::size_t{1} << 12, std::size_t{1} << 22}) {
+        std::vector<Particle> aos(n);
+        Particles soa(n);
+        fill(aos, soa);
+        const int sweeps = n > 100000 ? 1 : 2000, picks = 1 << 22;
+        const double count = static_cast<double>(n);
+        double sink = 0;
+        Particle* p = aos.data();
+        float *x = soa.x.data(), *vx = soa.vx.data();
+        std::println("입자 {}개 (AoS {}KB, SoA의 배열 하나 {}KB)", n,
+                     n * sizeof(Particle) / 1024, n * sizeof(float) / 1024);
+        std::println("  x 옮기기, 입자 하나에   AoS {:6.3f}ns   SoA {:6.3f}ns",
+                     ns_each(count, sweeps, [&] { drift(p, n, 0.5f); }),
+                     ns_each(count, sweeps, [&] { drift(x, vx, n, 0.5f); }));
+        std::println("  골라 읽기, 입자 하나에  AoS {:6.3f}ns   SoA {:6.3f}ns",
+                     ns_each(picks, 1, [&] { sink += probe(p, n, picks); }),
+                     ns_each(picks, 1, [&] { sink += probe(soa, n, picks); }));
+        if (sink == 0.5) std::println("");
+    }
+}
+```
+
+```text
+입자 하나 32바이트, 필드 하나 4바이트
+옮긴 뒤 x의 합: AoS 258047.125, SoA 258047.125
+고른 입자 1000개의 에너지 합: AoS 411.109375, SoA 411.109375
+```
+
+`-O3`으로 지으며 받은 보고에서 두 `drift`의 반복문(21줄과 24줄)만 추렸습니다.
+
+```text nocheck
+g++ 16 -O3
+  21줄: missed: Loop costings may not be worthwhile.
+  21줄: missed: couldn't vectorize loop
+  24줄: optimized:  loop versioned for vectorization because of possible aliasing
+  24줄: optimized: loop vectorized using 16 byte vectors and unroll factor 4
+Clang 23 -O3
+  21줄: remark: interleaved loop (interleaved count: 4)
+  21줄: remark: the cost-model indicates that vectorization is not beneficial
+  24줄: remark: vectorized loop (vectorization width: 4, interleaved count: 4)
+```
+
+인자로 `time`을 준 값입니다(맥 미니 M6).
+
+```text nocheck
+g++ 16 -O3
+입자 4096개 (AoS 128KB, SoA의 배열 하나 16KB)
+  x 옮기기, 입자 하나에   AoS  0.433ns   SoA  0.102ns
+  골라 읽기, 입자 하나에  AoS  1.140ns   SoA  0.921ns
+입자 4194304개 (AoS 131072KB, SoA의 배열 하나 16384KB)
+  x 옮기기, 입자 하나에   AoS  0.476ns   SoA  0.072ns
+  골라 읽기, 입자 하나에  AoS  5.457ns   SoA 21.595ns
+Clang 23 -O3
+입자 4096개 (AoS 128KB, SoA의 배열 하나 16KB)
+  x 옮기기, 입자 하나에   AoS  0.370ns   SoA  0.082ns
+  골라 읽기, 입자 하나에  AoS  1.260ns   SoA  0.923ns
+입자 4194304개 (AoS 131072KB, SoA의 배열 하나 16384KB)
+  x 옮기기, 입자 하나에   AoS  0.465ns   SoA  0.072ns
+  골라 읽기, 입자 하나에  AoS  5.237ns   SoA 21.664ns
+```
+
+- **두 배치**: `Particle`은 필드 여덟이 32바이트로 붙어 있습니다. `Particles`는 필드마다 배열 하나라, 같은 필드의 값이 4바이트 간격으로 이어집니다
+- **x 옮기기**: 여덟 필드 가운데 `x`와 `vx`만 씁니다. AoS에서는 32바이트마다 8바이트만 쓰고 나머지를 지나칩니다. SoA에서는 두 배열만 처음부터 끝까지 읽습니다
+- **벡터화**: 두 컴파일러 모두 SoA의 반복문만 벡터화했습니다. AoS 쪽은 GCC가 "costings may not be worthwhile", Clang이 비용 모형이 이득이 없다고 본다고 알립니다
+- **옮기기의 값**: 입자 419만 개에서 AoS 0.476ns, SoA 0.072ns로 여섯 배 넘게 차이 납니다. 캐시에 드는 4096개에서도 네 배입니다. 이 값은 다시 돌리면 절반까지 흔들렸지만 비는 그대로였습니다
+- **골라 읽기**: 여기저기서 입자 하나를 골라 여덟 필드를 모두 씁니다. AoS에서는 32바이트 한 곳, SoA에서는 여덟 배열의 여덟 곳을 읽습니다. 419만 개에서 AoS 5.5ns, SoA 21.6ns로 뒤집힙니다
+- **크기가 작으면**: 모두 캐시에 드는 4096개에서는 골라 읽기의 차이가 거의 없습니다.
+- **값은 같다**: 두 배치에서 x의 합과 에너지의 합은 같습니다. 배치는 답이 아니라 시간을 바꿉니다
+
+같은 소스를 리눅스의 x86(제온 2.3GHz, g++ 14)에서 지은 것입니다.
+
+```text nocheck
+g++ 14 -O3
+  21줄: missed: couldn't vectorize loop
+  24줄: optimized: loop vectorized using 16 byte vectors
+  x 옮기기, 4096개      AoS  0.484ns   SoA  0.074ns
+  x 옮기기, 4194304개   AoS  1.658ns   SoA  0.272ns
+  골라 읽기, 4194304개  AoS 12.459ns   SoA 61.775ns
+g++ 14 -O3 -march=native
+  21줄: optimized: loop vectorized using 32 byte vectors
+  24줄: optimized: loop vectorized using 32 byte vectors
+  x 옮기기, 4096개      AoS  0.682ns   SoA  0.059ns
+  x 옮기기, 4194304개   AoS  1.873ns   SoA  0.271ns
+  골라 읽기, 4194304개  AoS 10.982ns   SoA 66.377ns
+```
+
+`-march=native`를 주자 AoS의 반복문도 32바이트 벡터로 벡터화되었습니다. 그런데 캐시에 드는 크기에서 0.484ns가 0.682ns로 오히려 느려졌습니다. 떨어져 있는 값을 벡터로 모으는 일이 공짜가 아닙니다.
+
+## 문서가 말하는 것
+
+- **이름**: 위키백과는 필드마다 배열을 따로 두는 배치를 SoA, 레코드의 필드를 붙여 두는 더 흔한 배치를 AoS로 부릅니다. 필드를 벡터 너비만큼씩 묶어 번갈아 두는 중간 꼴은 AoSoA입니다
+- **얻는 것**: 같은 글에 따르면 SoA는 한 레지스터에 같은 종류의 값을 실을 수 있어 SIMD에 맞습니다. 일부 필드만 쓸 때는 그 필드만 훑으므로 캐시 줄에 더 많은 자료가 듭니다
+- **잃는 것**: 번호로 한 객체를 찾아 쓰는 일은 SoA에서 비효율적이고, 훑을 때 캐시의 길을 더 많이 씁니다
+- **언어의 받침**: 대부분의 언어는 AoS를 더 자연스럽게 받치고, SoA는 주로 라이브러리와 메타프로그래밍 도구로 씁니다
+
+## 정할 것
+
+- **많이 하는 일**: 전체를 훑으며 몇 필드만 쓰는 일이 많으면 SoA, 하나를 골라 여러 필드를 쓰는 일이 많으면 AoS입니다
+- **함께 쓰는 필드끼리**: 둘 사이도 있습니다. 늘 함께 쓰는 필드만 한 구조체로 묶고 나머지를 떼어 두면, 훑을 때 지나치는 바이트가 줄어듭니다
+- **길이를 한곳에서**: SoA는 배열 여럿의 길이가 늘 같아야 합니다. 예제의 `Particles`처럼 넣고 빼는 일을 한 형 안에 가둡니다
+- **실제 크기로 재기**: 캐시에 드는 크기와 넘는 크기에서 결과가 달랐습니다. 자료의 실제 크기로 잽니다
+
+<Note>
+`drift`가 `x`, `y`, `z`를 모두 옮기게 고쳐 봅니다. SoA 쪽은 반복문 셋이 됩니다. 이 맥에서 입자 419만 개에 AoS 0.502ns, SoA 0.233ns였습니다. 여덟 필드 가운데 여섯을 쓰니 AoS가 지나치는 바이트가 줄어, 차이가 여섯 배에서 두 배 남짓으로 좁혀집니다. 쓰는 필드의 비율이 배치의 이득을 정합니다.
+</Note>
+
+## 정리
+
+- 구조체의 배열은 한 객체의 필드가, 배열의 구조체는 같은 필드의 값이 메모리에 나란히 놓인다
+- 전체를 훑으며 일부 필드만 쓰는 일은 배열의 구조체가 캐시와 벡터화 양쪽에서 유리하다
+- 하나를 골라 여러 필드를 쓰는 일은 구조체의 배열이 유리하므로, 많이 하는 일과 실제 크기로 재서 정한다
+
+## 참고 문서
+
+- [Wikipedia: AoS and SoA(이름, 얻는 것과 잃는 것)](https://en.wikipedia.org/wiki/AoS_and_SoA)

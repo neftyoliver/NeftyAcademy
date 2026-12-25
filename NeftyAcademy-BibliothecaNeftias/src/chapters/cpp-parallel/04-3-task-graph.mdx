@@ -1,0 +1,206 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '태스크 그래프: 먼저 끝나야 할 일을 적기, 준비된 일부터 돌리기, 가장 긴 사슬과 맡기는 차례, 고리';
+export const terms = [];
+
+반복문이나 재귀로 나뉘지 않는 일이 있습니다. 서로 다른 일들이 "이것이 끝나야 저것을 할 수 있다"는 관계로 얽힌 경우입니다. 프로그램을 짓는 일, 표 계산, 게임의 한 프레임이 그렇습니다. 일을 마디로, 관계를 화살표로 적어 두면 준비된 일부터 일꾼에게 맡길 수 있습니다. 프로그램 하나를 짓는 여덟 가지 일로 봅니다.
+
+```cpp
+// 태스크 그래프: 일마다 먼저 끝나야 할 일을 적어 두면 준비된 일부터 돌린다.
+// 인자로 time 을 주면 일의 값만큼 실제로 기다리게 해서 걸린 시간을 잰다.
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+struct Node {
+    const char* name;
+    int cost;                // 일의 값(단위)
+    std::vector<int> needs;  // 먼저 끝나야 하는 일의 번호
+};
+using Graph = std::vector<Node>;
+
+const Graph build = {
+    {"설정 읽기", 1, {}},         {"머리 파일 만들기", 2, {0}},
+    {"a.cpp 컴파일", 4, {1}},     {"b.cpp 컴파일", 3, {1}},
+    {"c.cpp 컴파일", 5, {1}},     {"그림 압축", 6, {0}},
+    {"링크", 2, {2, 3, 4}},       {"꾸러미 만들기", 1, {5, 6}},
+};
+
+bool needs(const Node& node, int i) { return std::ranges::contains(node.needs, i); }
+
+// 앞 일이 모두 끝난 일부터 하나씩 꺼내 본다. 고리가 있으면 다 꺼내지 못한다
+std::vector<int> order_of(const Graph& g) {
+    std::vector<int> order;
+    std::vector<bool> out(g.size());
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (std::size_t i = 0; i < g.size(); ++i) {
+            auto ready = [&](int d) { return out[d]; };
+            if (out[i] || !std::ranges::all_of(g[i].needs, ready)) continue;
+            out[i] = moved = true;
+            order.push_back(static_cast<int>(i));
+        }
+    }
+    return order;
+}
+
+// 셈: 준비된 일을 번호 순서로 일꾼에게 맡길 때 모두 끝나는 때
+int finish_time(const Graph& g, int workers) {
+    const int n = static_cast<int>(g.size());
+    std::vector<int> end(n, -1);  // 끝나는 때. -1 이면 아직 시작하지 않았다
+    int now = 0, busy = 0;
+    for (int done = 0; done < n;) {
+        for (int i = 0; i < n && busy < workers; ++i) {
+            auto over = [&](int d) { return end[d] >= 0 && end[d] <= now; };
+            if (end[i] < 0 && std::ranges::all_of(g[i].needs, over))
+                end[i] = now + g[i].cost, ++busy;
+        }
+        int next = 1 << 30;  // 돌고 있는 일 가운데 가장 먼저 끝나는 때로 간다
+        for (int e : end)
+            if (e > now) next = std::min(next, e);
+        for (int e : end)
+            if (e == next) ++done, --busy;
+        now = next;
+    }
+    return now;
+}
+
+// 실제로 돌린다. 앞 일이 끝나기 전에 시작한 일의 수를 돌려준다(0이어야 한다)
+template <class Body>
+int run(const Graph& g, int workers, Body body) {
+    const int n = static_cast<int>(g.size());
+    std::mutex m;
+    std::condition_variable changed;
+    std::deque<int> ready;
+    std::vector<int> left(n), began(n), ended(n);
+    int remaining = n, stamp = 0;
+    for (int i = 0; i < n; ++i) {
+        left[i] = static_cast<int>(g[i].needs.size());
+        if (left[i] == 0) ready.push_back(i);
+    }
+    auto awake = [&] { return !ready.empty() || remaining == 0; };
+    {
+        std::vector<std::jthread> pool;
+        for (int w = 0; w < workers; ++w)
+            pool.emplace_back([&] {
+                std::unique_lock lock(m);
+                for (;;) {
+                    changed.wait(lock, awake);
+                    if (ready.empty()) return;
+                    const int i = ready.front();
+                    ready.pop_front();
+                    began[i] = stamp++;
+                    lock.unlock();
+                    body(i);  // 일하는 동안에는 잠그지 않는다
+                    lock.lock();
+                    ended[i] = stamp++;
+                    for (int j = 0; j < n; ++j)  // 나를 기다리던 일을 깨운다
+                        if (needs(g[j], i) && --left[j] == 0) ready.push_back(j);
+                    --remaining;
+                    changed.notify_all();
+                }
+            });
+    }
+    int early = 0;
+    for (int i = 0; i < n; ++i)
+        for (int d : g[i].needs) early += ended[d] > began[i];
+    return early;
+}
+
+int main(int argc, char** argv) {
+    const int n = static_cast<int>(build.size());
+    int work = 0, longest = 0;
+    std::vector<int> chain(n);  // 그 일이 끝나기까지 이어지는 가장 긴 사슬의 값
+    for (int i : order_of(build)) {
+        for (int d : build[i].needs) chain[i] = std::max(chain[i], chain[d]);
+        chain[i] += build[i].cost;
+        work += build[i].cost;
+        longest = std::max(longest, chain[i]);
+    }
+    std::println("일 {}개, 값의 합 {}, 가장 긴 사슬 {}", n, work, longest);
+    std::print("셈으로 본 끝나는 때:");
+    for (int w = 1; w <= 4; ++w)
+        std::print(" 일꾼 {}이면 {}", w, finish_time(build, w));
+    std::println("");
+    std::println("스레드 3개로 돌림: 앞 일이 끝나기 전에 시작한 일 {}개",
+                 run(build, 3, [](int) {}));
+
+    Graph loop = build;
+    loop[1].needs.push_back(6);  // 링크가 끝나야 머리 파일을 만든다고 잘못 적었다
+    std::println("고리를 넣으면: {}개 가운데 {}개만 차례를 얻는다", n,
+                 order_of(loop).size());
+
+    if (argc > 1 && std::string_view(argv[1]) == "time") {
+        using namespace std::chrono;
+        std::println("잰 값: 값 1을 20ms로");
+        for (int w = 1; w <= 4; ++w) {
+            auto t0 = steady_clock::now();
+            run(build, w, [](int i) {
+                std::this_thread::sleep_for(milliseconds(20 * build[i].cost));
+            });
+            auto took = duration_cast<milliseconds>(steady_clock::now() - t0);
+            std::println("  일꾼 {}: {}ms, 셈으로는 {}ms", w, took.count(),
+                         20 * finish_time(build, w));
+        }
+    }
+}
+```
+
+```text
+일 8개, 값의 합 24, 가장 긴 사슬 11
+셈으로 본 끝나는 때: 일꾼 1이면 24 일꾼 2이면 15 일꾼 3이면 14 일꾼 4이면 11
+스레드 3개로 돌림: 앞 일이 끝나기 전에 시작한 일 0개
+고리를 넣으면: 8개 가운데 2개만 차례를 얻는다
+```
+
+인자로 `time`을 주면 값 1을 20ms의 잠으로 바꿔 실제로 돌립니다. 맥 미니(M6)의 값입니다.
+
+```text nocheck
+잰 값: 값 1을 20ms로
+  일꾼 1: 529ms, 셈으로는 480ms
+  일꾼 2: 341ms, 셈으로는 300ms
+  일꾼 3: 308ms, 셈으로는 280ms
+  일꾼 4: 228ms, 셈으로는 220ms
+```
+
+- **적는 법**: 일마다 값과, 먼저 끝나야 할 일의 번호를 적습니다. 컴파일 셋은 머리 파일만 기다리므로 서로 독립이고, 그림 압축은 설정만 읽으면 시작할 수 있습니다
+- **돌리는 법**: 일마다 아직 안 끝난 앞 일의 수 `left`를 둡니다. 일이 끝나면 그것을 기다리던 일의 수를 하나씩 줄이고, 0이 된 일을 준비된 줄에 넣습니다. 일하는 동안에는 잠금을 풉니다
+- **가장 긴 사슬**: 설정 읽기, 머리 파일, c.cpp, 링크, 꾸러미로 이어지는 사슬의 값이 11입니다. 일꾼이 아무리 많아도 11보다 빨리 끝나지 않습니다. 값의 합이 24이므로 속도의 한계는 24 ÷ 11, 약 2.2배입니다
+- **일꾼 수**: 둘이면 15, 셋이면 14, 넷이면 11입니다. 넷째 일꾼까지 있어야 한계에 닿습니다
+- **맡기는 차례**: 일꾼 둘일 때 준비된 컴파일 가운데 번호가 앞선 a.cpp를 먼저 잡아 15가 되었습니다. 가장 긴 사슬 위의 c.cpp를 먼저 잡으면 14에 끝납니다
+- **고리**: 링크가 끝나야 머리 파일을 만든다고 적으면 서로를 기다리는 고리가 생깁니다. 여덟 가운데 둘만 차례를 얻고 나머지는 영원히 준비되지 않습니다. 돌리기 전에 `order_of`로 세어 보면 알 수 있습니다
+- **잰 값**: 잠이 조금씩 길어져 셈보다 8~49ms 더 걸리지만, 일꾼 수에 따른 모양은 셈과 같습니다
+
+## 문서가 말하는 것
+
+- **위상 정렬**: 위키백과는 화살표마다 출발 마디가 도착 마디보다 앞에 오도록 마디를 늘어놓는 것을 위상 정렬이라 부르고, 방향 있는 고리가 없을 때만 그런 차례가 있다고 적습니다. 칸의 알고리즘은 들어오는 화살표가 없는 마디부터 꺼내며, 꺼낼 마디가 떨어졌는데 화살표가 남으면 고리가 있다고 알립니다
+- **oneTBB의 의존 그래프**: oneTBB 문서에서 `continue_node`는 제 앞 마디의 수를 알고, 받은 메시지의 수가 그 수와 같아질 때에만 태스크를 만듭니다. 예제의 `left`와 같은 생각입니다
+- **부분 순서**: 같은 문서는 화살표가 계산들 사이에 부분 순서를 만든다고 적습니다. 순서가 적히지 않은 일끼리는 어느 것이 먼저 돌아도 됩니다
+
+## 정할 것
+
+- **마디의 크기**: 마디 하나가 일꾼에게 맡길 만큼 커야 합니다. 작은 일은 한 마디로 묶습니다
+- **준비된 일의 차례**: 뒤에 긴 사슬이 달린 일부터 맡기면 끝나는 때가 앞당겨집니다. 예제는 번호 순서로 맡깁니다
+- **자료를 넘기기**: 예제의 화살표는 차례만 정합니다. 앞 일의 결과를 뒤 일에 넘기려면 화살표에 값을 실어야 합니다([「파이프라인」](#/read/cpp-parallel/pat-pipeline))
+- **있는 도구**: OpenMP는 태스크에 depend 절을 붙여 같은 일을 합니다([「태스크 의존」](#/read/cpp-openmp-mpi/omp-depend)). C++26의 std::execution에는 여러 일이 모두 끝나기를 기다리는 조합이 있습니다([「std::execution(센더와 리시버)」](#/read/cpp-advanced/asy-execution))
+
+<Note>
+`finish_time`이 준비된 일을 번호 순서 대신, 그 일부터 끝까지 이어지는 사슬이 가장 긴 것부터 고르게 바꿔 봅니다. 사슬의 길이는 뒤에서 앞으로 계산합니다. 그렇게 하면 끝나는 때가 일꾼 둘에서 15가 14로, 셋에서 14가 13으로 줄어듭니다.
+</Note>
+
+## 정리
+
+- 태스크 그래프는 일과 먼저 끝나야 할 일의 관계를 적어 두고, 앞 일이 모두 끝난 일부터 돌린다
+- 속도의 한계는 값의 합을 가장 긴 사슬의 값으로 나눈 것이고, 준비된 일을 맡기는 차례가 끝나는 때를 바꾼다
+- 관계에 고리가 있으면 그 위의 일은 영원히 준비되지 않으므로 돌리기 전에 확인한다
+
+## 참고 문서
+
+- [Wikipedia: Topological sorting(뜻, 칸의 알고리즘, 고리)](https://en.wikipedia.org/wiki/Topological_sorting)
+- [oneTBB: Dependence Graph(continue_node, 부분 순서)](https://uxlfoundation.github.io/oneTBB/main/tbb_userguide/Dependence_Graph.html)

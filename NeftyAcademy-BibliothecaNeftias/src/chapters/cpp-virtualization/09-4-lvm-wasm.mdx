@@ -1,0 +1,256 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'WebAssembly 런타임: 모듈의 바이트를 구획으로 가르기, 겹친 블록과 뛰기, 돌리기 전에 검증하는 까닭';
+export const terms = [];
+
+WebAssembly는 어느 한 언어의 것이 아닌 바이트코드입니다. 여러 언어의 컴파일러가 이것을 내고, 브라우저와 여러 런타임이 이것을 돌립니다. 앞에서 본 것과 같은 스택 기계인데([「바이트코드 VM」](#/read/cpp-virtualization/lvm-bytecode)), 남이 만든 코드를 받아 돌리는 것을 처음부터 생각하고 짜였습니다. 계승을 구하는 함수 하나짜리 모듈을 글 형식으로 쓰고 `wat2wasm`으로 70바이트의 모듈로 옮긴 뒤, 그 바이트를 읽어 돌리는 런타임의 뼈대를 만듭니다.
+
+```wat
+(module
+  (func (export "fac") (param $n i32) (result i32)
+    (local $acc i32)
+    i32.const 1
+    local.set $acc
+    block $done
+      loop $again
+        local.get $n
+        i32.eqz
+        br_if $done          ;; n이 0이면 바깥 블록의 끝으로
+        local.get $acc
+        local.get $n
+        i32.mul
+        local.set $acc       ;; acc = acc * n
+        local.get $n
+        i32.const 1
+        i32.sub
+        local.set $n         ;; n = n - 1
+        br $again            ;; 고리의 처음으로
+      end
+    end
+    local.get $acc))
+```
+
+```cpp
+// WebAssembly 런타임의 뼈대: 모듈의 바이트를 읽어 구획을 가르고,
+// 내보낸 함수를 찾아 인터프리터로 돌린다. 명령은 이 예제에 쓰인 것만 안다.
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <map>
+#include <print>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using Bytes = std::span<const std::uint8_t>;
+
+// 아래의 fac.wat을 wat2wasm으로 옮긴 70바이트
+constexpr std::uint8_t module_bytes[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03,
+    0x66, 0x61, 0x63, 0x00, 0x00, 0x0a, 0x27, 0x01, 0x25, 0x01, 0x01, 0x7f,
+    0x41, 0x01, 0x21, 0x01, 0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x45, 0x0d,
+    0x01, 0x20, 0x01, 0x20, 0x00, 0x6c, 0x21, 0x01, 0x20, 0x00, 0x41, 0x01,
+    0x6b, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x01, 0x0b,
+};
+
+struct Reader {  // 바이트를 앞에서부터 읽어 나간다
+    Bytes bytes;
+    std::size_t at = 0;
+    bool more() const { return at < bytes.size(); }
+    std::uint8_t byte() { return bytes[at++]; }
+    std::uint32_t leb() {  // 7비트씩 끊어 적은 수. 맨 윗비트가 1이면 더 이어진다
+        std::uint32_t value = 0;
+        for (int shift = 0;; shift += 7) {
+            const std::uint8_t b = byte();
+            value |= static_cast<std::uint32_t>(b & 0x7f) << shift;
+            if (!(b & 0x80)) return value;
+        }
+    }
+    std::int32_t sleb() {  // 부호 있는 수. 마지막 바이트의 0x40이 부호다
+        std::uint32_t value = 0;
+        for (int shift = 0;; shift += 7) {
+            const std::uint8_t b = byte();
+            value |= static_cast<std::uint32_t>(b & 0x7f) << shift;
+            if (b & 0x80) continue;
+            if ((b & 0x40) && shift + 7 < 32) value |= ~0u << (shift + 7);
+            return static_cast<std::int32_t>(value);
+        }
+    }
+    Reader slice(std::size_t length) {
+        Reader part{bytes.subspan(at, length)};
+        at += length;
+        return part;
+    }
+};
+
+struct Function {
+    std::uint32_t params = 0, locals = 0;
+    Bytes code;
+};
+
+struct Module {
+    std::vector<std::uint32_t> params_of_type;
+    std::vector<Function> functions;
+    std::map<std::string, std::uint32_t> exports;
+
+    explicit Module(Bytes bytes) {
+        if (bytes.size() < 8 || std::memcmp(bytes.data(), "\0asm\1\0\0\0", 8) != 0)
+            throw std::runtime_error("WebAssembly 모듈이 아니다");
+        Reader in{bytes, 8};
+        for (std::size_t body = 0; in.more();) {
+            const std::uint8_t id = in.byte();  // 구획마다 번호, 길이, 내용
+            Reader section = in.slice(in.leb());
+            std::println("구획 {:2}: {}바이트", id, section.bytes.size());
+            if (id != 1 && id != 3 && id != 7 && id != 10) continue;  // 모르는 것
+            for (std::uint32_t count = section.leb(); count > 0; --count) {
+                if (id == 1) {  // 형: 0x60, 인자의 형들, 결과의 형들
+                    section.byte();
+                    const std::uint32_t params = section.leb();
+                    section.at += params;
+                    const std::uint32_t results = section.leb();
+                    section.at += results;
+                    params_of_type.push_back(params);
+                } else if (id == 3) {  // 함수: 형의 번호만
+                    functions.push_back({params_of_type[section.leb()], 0, {}});
+                } else if (id == 7) {  // 내보내기: 이름, 종류, 번호
+                    const Reader name = section.slice(section.leb());
+                    section.byte();
+                    exports[std::string(name.bytes.begin(), name.bytes.end())] =
+                        section.leb();
+                } else {  // 코드: 지역 변수 선언, 그리고 명령들
+                    Reader code = section.slice(section.leb());
+                    Function& f = functions[body++];
+                    for (std::uint32_t groups = code.leb(); groups > 0; --groups) {
+                        f.locals += code.leb();
+                        code.byte();
+                    }
+                    f.code = code.bytes.subspan(code.at);
+                }
+            }
+        }
+    }
+
+    std::uint32_t call(const std::string& name, std::uint32_t argument) const {
+        const Function& f = functions[exports.at(name)];
+        std::map<std::size_t, std::size_t> end_of;  // 블록의 자리 → 짝인 end의 다음
+        std::vector<std::size_t> open;
+        for (Reader scan{f.code}; scan.more();) {
+            const std::size_t at = scan.at;
+            const std::uint8_t op = scan.byte();
+            if (op == 0x02 || op == 0x03) scan.byte(), open.push_back(at);
+            if (op == 0x0b && !open.empty())
+                end_of[open.back()] = scan.at, open.pop_back();
+            if (op == 0x0c || op == 0x0d || op == 0x20 || op == 0x21) scan.leb();
+            if (op == 0x41) scan.sleb();
+        }
+        struct Label {
+            bool loop;
+            std::size_t start, end;
+        };
+        std::vector<Label> labels;
+        std::vector<std::uint32_t> locals(f.params + f.locals), stack;
+        locals[0] = argument;
+        const auto pop = [&stack] {
+            const std::uint32_t value = stack.back();
+            stack.pop_back();
+            return value;
+        };
+        for (Reader in{f.code};;) {
+            const std::size_t at = in.at;
+            const std::uint8_t op = in.byte();
+            if (op == 0x02 || op == 0x03) {  // block, loop
+                in.byte();
+                labels.push_back({op == 0x03, in.at, end_of.at(at)});
+            } else if (op == 0x0b) {  // end. 함수의 맨 끝이면 결과를 돌려준다
+                if (labels.empty()) return pop();
+                labels.pop_back();
+            } else if (op == 0x0c || op == 0x0d) {  // br, br_if: 몇 겹 밖으로
+                const std::uint32_t depth = in.leb();
+                if (op == 0x0d && pop() == 0) continue;
+                labels.resize(labels.size() - depth);
+                if (labels.back().loop) {
+                    in.at = labels.back().start;  // 고리이면 그 처음으로
+                } else {
+                    in.at = labels.back().end;  // 블록이면 그 끝 다음으로
+                    labels.pop_back();
+                }
+            } else if (op == 0x20) {  // local.get
+                stack.push_back(locals[in.leb()]);
+            } else if (op == 0x21) {  // local.set
+                locals[in.leb()] = pop();
+            } else if (op == 0x41) {  // i32.const
+                stack.push_back(static_cast<std::uint32_t>(in.sleb()));
+            } else if (op == 0x45) {  // i32.eqz
+                stack.back() = stack.back() == 0;
+            } else if (op == 0x6b) {  // i32.sub
+                const std::uint32_t right = pop();
+                stack.back() -= right;
+            } else if (op == 0x6c) {  // i32.mul
+                const std::uint32_t right = pop();
+                stack.back() *= right;
+            } else {
+                throw std::runtime_error(std::format("모르는 명령 {:#x}", op));
+            }
+        }
+    }
+};
+
+int main() {
+    const Module module{module_bytes};
+    for (const auto& [name, index] : module.exports) {
+        const Function& f = module.functions[index];
+        std::println("내보낸 함수 {}: 인자 {}개, 지역 변수 {}개, 명령 {}바이트",
+                     name, f.params, f.locals, f.code.size());
+    }
+    for (const std::uint32_t n : {5u, 10u, 13u})
+        std::println("fac({}) = {}", n, module.call("fac", n));
+}
+```
+
+```text
+구획  1: 6바이트
+구획  3: 2바이트
+구획  7: 7바이트
+구획 10: 39바이트
+내보낸 함수 fac: 인자 1개, 지역 변수 1개, 명령 34바이트
+fac(5) = 120
+fac(10) = 3628800
+fac(13) = 1932053504
+```
+
+- **구획**: 모듈은 여덟 바이트의 머리 뒤에 구획이 이어집니다. 구획마다 번호와 길이가 앞에 있어서, 모르는 구획은 길이만큼 건너뜁니다. 이 모듈에는 형(1), 함수(3), 내보내기(7), 코드(10)의 네 구획이 있습니다
+- **수를 적는 법**: 길이와 번호는 7비트씩 끊어 적습니다. 작은 수는 한 바이트로 끝납니다
+- **겹친 블록**: 뛰는 명령에 주소가 없습니다. `br`은 지금 자리에서 몇 겹 밖의 블록으로 나갈지를 수로 적습니다. 그 블록이 `loop`이면 처음으로, `block`이면 끝 다음으로 갑니다. 아무 데로나 뛰는 코드를 쓸 수 없습니다
+- **같은 답**: `fac(5)`는 120, `fac(10)`은 3628800입니다. `fac(13)`은 32비트를 넘쳐 1932053504가 됩니다. 같은 70바이트를 Node 22에 주어도 세 값이 같습니다
+
+## 문서가 말하는 것
+
+- **머리**: WebAssembly 명세에 따르면 모듈은 네 바이트 `0x00 0x61 0x73 0x6D`과 판 번호 `0x01 0x00 0x00 0x00`으로 시작합니다
+- **구획의 꼴**: 같은 명세에 따르면 구획은 한 바이트의 번호, 내용의 길이, 내용으로 되어 있습니다. 0번은 뜻을 따지지 않는 구획이라 건너뛸 수 있습니다
+- **함수와 코드를 가른 까닭**: 같은 명세에 따르면 함수 구획에는 형의 번호만 있고 몸통은 코드 구획에 있습니다. 형부터 읽어 두면 몸통을 받는 대로, 여러 개를 한꺼번에 컴파일할 수 있습니다
+- **계산의 틀**: 명세의 개요에 따르면 WebAssembly는 스택 기계이고, 흐름은 잘 겹쳐진 블록과 고리와 조건으로만 적으며 뛰기는 그 구조만을 향합니다. 형 검사로 스택의 높이를 미리 알 수 있어서 구현이 진짜 스택을 둘 필요는 없습니다
+- **세 단계**: 같은 개요에 따르면 모듈은 풀기, 검증, 실행의 세 단계를 거칩니다. 검증은 꼴이 바른지와 함께 명령의 줄이 스택을 앞뒤가 맞게 쓰는지를 형 검사로 확인합니다
+- **트랩**: 같은 개요에 따르면 어떤 명령은 트랩을 내어 실행을 곧 멈춥니다. 모듈의 코드는 트랩을 다룰 수 없고 런타임을 품은 쪽이 받습니다
+
+## 정할 것
+
+- **검증을 할 것인가**: 예제에는 검증이 없습니다. 남이 만든 모듈을 받는 런타임이라면 빠질 수 없는 단계입니다([「샌드박스」](#/read/cpp-virtualization/vsec-sandbox))
+- **어떻게 돌릴 것인가**: 예제는 바이트를 그대로 읽어 돌립니다. 쓰이는 런타임은 기계어로 옮깁니다([「JIT의 기초」](#/read/cpp-virtualization/lvm-jit))
+- **밖의 무엇을 내줄 것인가**: 모듈은 스스로 파일을 열거나 화면에 찍지 못합니다. 런타임이 들여보내 준 함수만 부를 수 있습니다
+
+<Note>
+Node 22와 견줘 봅니다(리눅스 샌드박스). `fac(10)`을 백만 번 부르면 예제는 0.38초, Node는 0.014초입니다. 다음은 모듈을 망가뜨려 봅니다. 고리 안의 `local.get` 하나를 `i32.eqz` 둘로 바꿔 빈 스택에서 값을 꺼내게 했습니다. Node는 돌리기 전에 `not enough arguments on the stack for i32.eqz (need 1, got 0)`이라며 받지 않습니다. 예제에 같은 바이트를 주면 그대로 돌리다가 스택 밖의 메모리를 읽습니다. 주소 검사기가 `heap-buffer-overflow`로 잡았습니다. 검증이 없으면 모듈이 런타임의 메모리를 건드립니다.
+</Note>
+
+## 정리
+
+- WebAssembly 모듈은 머리와 구획들로 된 바이트열이고, 런타임은 그것을 풀고 검증한 뒤 실행한다
+- 명령은 스택 기계의 것이고, 뛰기는 겹친 블록의 몇 겹 밖인지로만 적는다
+- 돌리기 전에 스택을 맞게 쓰는지 검증하기 때문에, 모듈이 런타임의 메모리를 건드리지 못한다
+
+## 참고 문서
+
+- [WebAssembly 명세: Binary Format, Modules(머리, 구획, 함수와 코드)](https://webassembly.github.io/spec/core/binary/modules.html)
+- [WebAssembly 명세: Overview(스택 기계, 겹친 흐름, 세 단계, 트랩)](https://webassembly.github.io/spec/core/intro/overview.html)

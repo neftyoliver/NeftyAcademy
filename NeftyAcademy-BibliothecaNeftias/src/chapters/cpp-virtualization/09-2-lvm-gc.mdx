@@ -1,0 +1,158 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '가비지 컬렉션: 뿌리에서 닿는 것만 남기기, 표시하고 쓸기, 참조 세기가 놓치는 고리';
+export const terms = [];
+
+언어의 가상 머신은 명령만 돌리지 않습니다. 프로그램이 만든 객체의 메모리도 맡습니다. 프로그램이 객체를 돌려주지 않아도 되는 언어에서는 가상 머신이 더는 쓰이지 않을 객체를 찾아 치웁니다. 무엇이 쓰이지 않을지 가상 머신이 알 길은 하나입니다. 프로그램이 닿을 수 없는 객체는 쓰일 수 없습니다. 뿌리에서 닿는 것에 표시하고 표시가 없는 것을 쓸어 내는, 가장 단순한 방식을 만들어 봅니다.
+
+```cpp
+// 가비지 컬렉션: 프로그램이 더는 닿을 수 없는 객체를 찾아서 치운다.
+// 표시하고 쓸기(mark and sweep)를 작은 힙에 구현한다.
+#include <algorithm>
+#include <cstddef>
+#include <initializer_list>
+#include <memory>
+#include <print>
+#include <vector>
+
+struct Object {  // 값 하나와, 다른 객체를 가리키는 칸 둘
+    int value = 0;
+    Object* first = nullptr;
+    Object* second = nullptr;
+    bool marked = false;
+    Object* next = nullptr;  // 힙이 만든 모든 객체를 잇는 줄
+};
+
+class Heap {
+public:
+    std::vector<Object*> roots;  // 프로그램이 직접 쥔 것. 스택과 전역 변수의 몫이다
+
+    ~Heap() {
+        roots.clear();
+        collect();
+    }
+    Object* make(int value, Object* first = nullptr, Object* second = nullptr) {
+        // 치우는 동안 인자가 가리키는 객체를 잃지 않게 뿌리처럼 넘긴다
+        if (live_ >= threshold_) collect({first, second});
+        all_ = new Object{value, first, second, false, all_};
+        ++live_;
+        return all_;
+    }
+    std::size_t collect(std::initializer_list<Object*> extra = {}) {
+        std::vector<Object*> work(roots);  // 표시: 뿌리에서 닿는 것을 모두 따라간다
+        work.insert(work.end(), extra);
+        while (!work.empty()) {
+            Object* object = work.back();
+            work.pop_back();
+            if (!object || object->marked) continue;
+            object->marked = true;
+            work.push_back(object->first);
+            work.push_back(object->second);
+        }
+        const std::size_t before = live_;  // 쓸기: 표시가 없는 것을 돌려준다
+        for (Object** link = &all_; *link;) {
+            Object* object = *link;
+            if (object->marked) {
+                object->marked = false;
+                link = &object->next;
+            } else {
+                *link = object->next;
+                delete object;
+                --live_;
+            }
+        }
+        ++collections;
+        threshold_ = std::max<std::size_t>(2 * live_, 8);  // 남은 것의 두 배
+        return before - live_;
+    }
+    std::size_t live() const { return live_; }
+    int collections = 0;
+
+private:
+    Object* all_ = nullptr;
+    std::size_t live_ = 0, threshold_ = 8;
+};
+
+struct Counted {  // 견줄 것: 참조를 세는 포인터로 만든 고리
+    std::shared_ptr<Counted> other;
+};
+
+int main() {
+    Heap heap;
+    Object* list = nullptr;
+    for (int i = 5; i >= 1; --i) list = heap.make(i, list);  // 1 → 2 → 3 → 4 → 5
+    heap.roots.push_back(list);
+    std::size_t freed = heap.collect();
+    std::println("목록 5개를 쥔 채로: {}개 치움, {}개 남음", freed, heap.live());
+
+    list->first->first = nullptr;  // 2에서 끊는다. 3, 4, 5에는 닿을 길이 없다
+    freed = heap.collect();
+    std::println("뒤의 셋을 끊고: {}개 치움, {}개 남음", freed, heap.live());
+
+    Object* a = heap.make(10);
+    Object* b = heap.make(20, a);
+    a->first = b;  // 서로를 가리키는 고리. 뿌리에서는 닿지 않는다
+    freed = heap.collect();
+    std::println("고리 둘을 만들고: {}개 치움, {}개 남음", freed, heap.live());
+
+    auto c = std::make_shared<Counted>(), d = std::make_shared<Counted>();
+    c->other = d, d->other = c;
+    const std::weak_ptr<Counted> watch = c;
+    c.reset(), d.reset();  // 손을 놓는다
+    std::println("참조 세기의 고리: 손을 놓은 뒤 살아 있나 {}", !watch.expired());
+    watch.lock()->other.reset();  // 고리를 손으로 끊어야 사라진다
+    std::println("참조 세기의 고리: 끊은 뒤 살아 있나 {}", !watch.expired());
+
+    heap.collections = 0;
+    for (int i = 0; i < 1000; ++i) heap.make(i);  // 만들자마자 버리는 객체 천 개
+    std::println("버리는 객체 1000개: 저절로 {}번 치움, 지금 {}개 남음",
+                 heap.collections, heap.live());
+}
+```
+
+```text
+목록 5개를 쥔 채로: 0개 치움, 5개 남음
+뒤의 셋을 끊고: 3개 치움, 2개 남음
+고리 둘을 만들고: 2개 치움, 2개 남음
+참조 세기의 고리: 손을 놓은 뒤 살아 있나 true
+참조 세기의 고리: 끊은 뒤 살아 있나 false
+버리는 객체 1000개: 저절로 166번 치움, 지금 6개 남음
+```
+
+- **뿌리**: 프로그램이 직접 쥐고 있는 객체가 뿌리입니다. 진짜 가상 머신에서는 값 스택과 지역 변수와 전역 변수가 가리키는 것입니다. 예제에서는 `roots`에 손으로 넣습니다
+- **표시**: 뿌리에서 시작해 객체가 가리키는 객체를 따라가며 표시합니다. 다섯 개짜리 목록을 쥐고 있으면 다섯이 모두 표시되고 치울 것이 없습니다
+- **쓸기**: 힙의 모든 객체를 훑어 표시가 없는 것을 돌려주고, 남은 것의 표시를 지웁니다. 목록을 2번에서 끊자 뒤의 셋에 닿을 길이 없어져 셋이 치워졌습니다
+- **고리도 치운다**: 서로를 가리키는 두 객체는 누가 가리키고 있긴 하지만, 뿌리에서는 닿지 않습니다. 둘 다 치워졌습니다
+- **참조 세기는 고리를 놓친다**: 같은 고리를 `std::shared_ptr`로 만들고 손을 놓으면 둘은 살아 있습니다. 서로가 서로를 세고 있어서 수가 0이 되지 않습니다. 한쪽을 손으로 끊어야 사라졌습니다
+- **저절로**: `make`는 살아 있는 객체가 문턱을 넘으면 먼저 치웁니다. 쓰고 버리는 객체 천 개를 만드는 동안 166번 치웠고, 힙에는 여섯 개만 남았습니다
+- **치우는 도중의 인자**: `make`가 치우기를 부를 때 인자로 받은 객체는 아직 어느 뿌리에도 없습니다. 예제는 그것을 뿌리처럼 넘깁니다. 빠뜨리면 방금 만든 객체가 쓰이기도 전에 치워집니다
+
+## 문서가 말하는 것
+
+- **닿을 수 있음**: 위키백과에 따르면 추적하는 가비지 컬렉션은 뿌리에서 참조를 따라 닿을 수 있는 객체를 찾고 나머지를 쓰레기로 봅니다. 뿌리는 호출 스택의 지역 변수와 인자, 그리고 전역 변수가 가리키는 객체입니다. 프로그램이 다시는 쓰지 않을 객체를 가려내는 것은 실용적이지 않아서, 닿을 수 없는 객체만 치웁니다
+- **표시하고 쓸기**: 위키백과에 따르면 객체마다 표시 한 비트를 두고, 뿌리에서 닿는 것에 표시한 뒤 메모리 전체를 훑어 표시 없는 것을 돌려줍니다. 치우는 동안 프로그램 전체가 멈춰야 한다는 것이 큰 흠입니다
+- **세 가지 색**: 위키백과에 따르면 요즘의 수집기는 대개 객체를 흰색, 회색, 검은색으로 나누는 방식을 쓰고, 이 방식은 프로그램을 오래 세우지 않고 조금씩 진행할 수 있습니다
+- **옮기는 수집기**: 위키백과에 따르면 살아 있는 객체를 다른 곳으로 옮기고 참조를 고치는 수집기도 있습니다. 죽은 객체를 들르지 않아도 되고 새 객체를 빨리 내줄 수 있습니다
+- **세대**: 위키백과에 따르면 갓 만든 객체일수록 곧 닿을 수 없게 되기 쉽다는 관찰에 기대어, 객체를 나이로 나누고 대개 젊은 쪽만 치우는 수집기가 있습니다
+- **참조 세기**: 위키백과에 따르면 참조 세기는 객체가 가리켜지지 않게 되는 즉시, 긴 멈춤 없이 돌려줍니다. 서로를 가리키는 객체들은 수가 0이 되지 않아 순수한 참조 세기로는 돌려받지 못합니다. 약한 참조로 고리를 끊거나, 추적하는 수집기를 가끔 돌려 고리를 치웁니다
+
+## 정할 것
+
+- **언제 치울 것인가**: 예제는 살아남은 것의 두 배가 차면 치웁니다. 자주 치우면 메모리를 덜 쓰고 시간을 더 씁니다
+- **멈춤을 얼마나 견딜 수 있는가**: 표시하고 쓸기는 치우는 동안 프로그램이 멈춥니다. 화면을 그리거나 요청에 답하는 프로그램이라면 조금씩 나눠 치우거나 젊은 객체만 치우는 방식을 고릅니다
+- **뿌리를 어떻게 빠짐없이 찾을 것인가**: 뿌리 하나를 빠뜨리면 살아 있는 객체가 치워집니다. 가상 머신은 스택의 어느 칸이 객체를 가리키는지 알고 있어야 합니다
+
+<Note>
+치우는 데 걸리는 시간이 무엇에 달렸는지 재 봅니다(이 맥). 백만 개가 모두 살아 있을 때 한 번 치우는 데 5.5밀리초, 백만 개가 모두 쓰레기일 때 8.6밀리초, 산 것 백만과 쓰레기 백만이 함께 있을 때 10.9밀리초입니다. 표시는 살아 있는 객체의 수만큼, 쓸기는 힙에 있는 객체 전체만큼 일합니다. 그리고 그 시간 동안 프로그램은 서 있습니다. 힙이 클수록 멈춤이 길어지는 것이 이 방식의 값입니다.
+</Note>
+
+## 정리
+
+- 추적하는 가비지 컬렉션은 뿌리에서 닿는 객체만 남기고 나머지를 치운다
+- 표시하고 쓸기는 서로를 가리키는 고리도 치우지만, 치우는 동안 프로그램이 멈춘다
+- 참조 세기는 곧바로 돌려주지만 고리를 놓치므로, 약한 참조나 추적하는 수집기가 함께 필요하다
+
+## 참고 문서
+
+- [Wikipedia: Tracing garbage collection(닿을 수 있음, 표시하고 쓸기, 세 가지 색, 세대)](https://en.wikipedia.org/wiki/Tracing_garbage_collection)
+- [Wikipedia: Reference counting(곧바로 돌려주기, 고리, 약한 참조)](https://en.wikipedia.org/wiki/Reference_counting)

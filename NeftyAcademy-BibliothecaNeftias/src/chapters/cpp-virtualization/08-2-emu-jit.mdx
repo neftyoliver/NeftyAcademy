@@ -1,0 +1,224 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '동적 재컴파일: 손님 명령의 덩어리를 주인의 기계어로 옮겨 두기, 옮긴 것을 다시 쓰기, 잇기의 값';
+export const terms = [];
+
+인터프리터는 같은 손님 명령을 만날 때마다 다시 꺼내고 다시 풉니다([「인터프리터」](#/read/cpp-virtualization/emu-interpreter)). 동적 재컴파일은 처음 만났을 때 손님 명령의 덩어리를 주인의 기계어로 옮겨 두고, 다음부터는 옮겨 둔 것을 곧바로 실행합니다. 같은 지어낸 기계를 x86-64의 기계어로 옮기는 작은 재컴파일러를 만들어 인터프리터와 견줍니다. 기계어를 직접 만들어 내므로 x86-64에서만 돌고, 리눅스 샌드박스에서 돌렸습니다.
+
+```cpp nocheck
+// 동적 재컴파일: 손님 명령의 덩어리를 주인의 기계어로 옮겨 두고 그것을 돌린다
+// (리눅스, x86-64). 손님은 앞 쪽의 지어낸 기계다.
+#include <sys/mman.h>
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <print>
+#include <unordered_map>
+#include <vector>
+
+enum Op : std::uint32_t { Li, Add, Addi, Load, Store, Jnz, Out, Halt };
+using Rom = std::vector<std::uint32_t>;
+constexpr std::uint32_t enc(Op op, unsigned a, unsigned b, int imm) {
+    return op << 24 | a << 20 | b << 16 | (static_cast<unsigned>(imm) & 0xffff);
+}
+struct Insn {
+    Op op;
+    unsigned a, b;
+    std::int32_t imm;
+    explicit Insn(std::uint32_t word)
+        : op(static_cast<Op>(word >> 24)), a(word >> 20 & 0xf), b(word >> 16 & 0xf),
+          imm(static_cast<std::int16_t>(word & 0xffff)) {}
+    bool native() const { return op == Li || op == Add || op == Addi || op == Jnz; }
+};
+struct Machine {
+    std::array<std::uint32_t, 4> reg{};
+    std::uint32_t pc = 0;
+    bool halted = false;
+};
+
+// 인터프리터. 옮기지 않는 명령은 옮긴 뒤에도 이것이 맡는다
+void step(Machine& m, const Rom& rom) {
+    const Insn insn(rom[m.pc++]);
+    switch (insn.op) {
+    case Li: m.reg[insn.a] = static_cast<std::uint32_t>(insn.imm); break;
+    case Add: m.reg[insn.a] += m.reg[insn.b]; break;
+    case Addi: m.reg[insn.a] += static_cast<std::uint32_t>(insn.imm); break;
+    case Jnz:
+        if (m.reg[insn.a] != 0) m.pc = static_cast<std::uint16_t>(insn.imm);
+        break;
+    case Out: std::println("손님이 내보낸 값: {}", m.reg[insn.a]); break;
+    case Halt: m.halted = true; break;
+    default: break;
+    }
+}
+
+class Translator {
+public:
+    using Block = std::uint32_t (*)(std::uint32_t* reg);  // 다음 pc를 돌려준다
+    explicit Translator(bool chain) : chain_(chain) {
+        void* memory = mmap(nullptr, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        code_ = static_cast<std::uint8_t*>(memory);
+    }
+    Block block_at(std::uint32_t pc, const Rom& rom) {
+        auto& block = cache_[pc];  // 한번 옮긴 덩어리는 다시 옮기지 않는다
+        if (!block) block = translate(pc, rom);
+        return block;
+    }
+    std::size_t blocks() const { return cache_.size(); }
+    std::size_t bytes() const { return used_; }
+
+private:
+    static constexpr std::uint8_t host[4] = {0, 1, 2, 6};  // eax, ecx, edx, esi
+    void put(std::initializer_list<std::uint8_t> bytes) {
+        for (std::uint8_t byte : bytes) code_[used_++] = byte;
+    }
+    void put32(std::uint32_t value) {
+        std::memcpy(code_ + used_, &value, 4);
+        used_ += 4;
+    }
+    void leave(std::uint32_t next_pc) {  // 레지스터를 메모리에 돌려놓고 나간다
+        for (std::uint8_t i = 0; i < 4; ++i)  // mov %reg, 4*i(%rdi)
+            put({0x89, static_cast<std::uint8_t>(0x47 | host[i] << 3),
+                 static_cast<std::uint8_t>(4 * i)});
+        put({0xb8}), put32(next_pc), put({0xc3});  // mov $next_pc, %eax; ret
+    }
+    Block translate(std::uint32_t pc, const Rom& rom) {
+        std::uint8_t* const entry = code_ + used_;
+        for (std::uint8_t i = 0; i < 4; ++i)  // mov 4*i(%rdi), %reg
+            put({0x8b, static_cast<std::uint8_t>(0x47 | host[i] << 3),
+                 static_cast<std::uint8_t>(4 * i)});
+        const std::size_t body = used_;
+        for (const std::uint32_t first = pc;; ++pc) {
+            const Insn insn(rom[pc]);
+            const std::uint8_t a = host[insn.a & 3], b = host[insn.b & 3];
+            const auto imm = static_cast<std::uint32_t>(insn.imm);
+            if (insn.op == Li) {  // mov $imm, %a
+                put({static_cast<std::uint8_t>(0xb8 | a)}), put32(imm);
+            } else if (insn.op == Add) {  // add %b, %a
+                put({0x01, static_cast<std::uint8_t>(0xc0 | b << 3 | a)});
+            } else if (insn.op == Addi) {  // add $imm, %a
+                put({0x81, static_cast<std::uint8_t>(0xc0 | a)}), put32(imm);
+            } else if (insn.op == Jnz) {  // test %a, %a; jnz ...
+                const std::uint32_t target = imm & 0xffff;
+                put({0x85, static_cast<std::uint8_t>(0xc0 | a << 3 | a)});
+                put({0x0f, 0x85});
+                if (chain_ && target == first) {  // 제 처음으로 뛰면 안에서 돈다
+                    put32(static_cast<std::uint32_t>(body - (used_ + 4)));
+                    leave(pc + 1);
+                } else {  // 뛰는 쪽과 안 뛰는 쪽 모두 나가서 다음 pc를 알린다
+                    const std::size_t hole = used_;
+                    put32(0), leave(pc + 1);
+                    const std::size_t skip = used_ - (hole + 4);
+                    std::memcpy(code_ + hole, &skip, 4);
+                    leave(target);
+                }
+                break;
+            } else {  // 옮기지 않는 명령 앞에서 덩어리를 끝낸다
+                leave(pc);
+                break;
+            }
+        }
+        return reinterpret_cast<Block>(entry);
+    }
+    std::uint8_t* code_ = nullptr;
+    std::size_t used_ = 0;
+    bool chain_;
+    std::unordered_map<std::uint32_t, Block> cache_;
+};
+
+int main(int argc, char** argv) {
+    const int outer = argc > 2 ? std::atoi(argv[1]) : 3;
+    const int inner = argc > 2 ? std::atoi(argv[2]) : 5;
+    const Rom rom = {
+        enc(Li, 2, 0, outer), enc(Li, 0, 0, inner), enc(Add, 1, 0, 0),
+        enc(Addi, 0, 0, -1),  enc(Jnz, 0, 0, 2),    enc(Addi, 2, 0, -1),
+        enc(Jnz, 2, 0, 1),    enc(Out, 1, 0, 0),    enc(Halt, 0, 0, 0)};
+    const char* names[] = {"인터프리터", "옮기되 잇지 않음",
+                           "옮기고 제 고리는 이음"};
+    for (int mode = 0; mode < 3; ++mode) {
+        Machine m;
+        Translator translator(mode == 2);
+        std::uint64_t entered = 0;
+        const auto begin = std::chrono::steady_clock::now();
+        while (!m.halted) {
+            if (mode == 0 || !Insn(rom[m.pc]).native()) {
+                step(m, rom);
+            } else {
+                m.pc = translator.block_at(m.pc, rom)(m.reg.data());
+                ++entered;
+            }
+        }
+        const std::chrono::duration<double> took =
+            std::chrono::steady_clock::now() - begin;
+        std::println("[{}] {:.3f}초, 덩어리 {}개 {}바이트, 들어간 횟수 {}",
+                     names[mode], took.count(), translator.blocks(),
+                     translator.bytes(), entered);
+    }
+}
+```
+
+```text nocheck
+x86-64 리눅스 샌드박스에서 ./jit 10000 30000 (손님 명령 9억 개)
+[인터프리터] 2.298초, 덩어리 0개 0바이트, 들어간 횟수 0
+[옮기되 잇지 않음] 0.785초, 덩어리 4개 269바이트, 들어간 횟수 300010000
+[옮기고 제 고리는 이음] 0.094초, 덩어리 4개 251바이트, 들어간 횟수 30000
+```
+
+```text nocheck
+안쪽 고리(손님의 2~4번 명령)를 옮긴 덩어리. 만들어진 바이트를 objdump로 푼 것
+  4a:   mov    0x0(%rdi),%eax        # 들어가며: 손님의 레지스터 넷을 읽어 온다
+  4d:   mov    0x4(%rdi),%ecx
+  50:   mov    0x8(%rdi),%edx
+  53:   mov    0xc(%rdi),%esi
+  56:   add    %eax,%ecx             # 2: r1 += r0
+  58:   add    $0xffffffff,%eax      # 3: r0 -= 1
+  5e:   test   %eax,%eax             # 4: r0이 0이 아니면
+  60:   jne    0x56                  #    이 덩어리의 몸통 처음으로
+  66:   mov    %eax,0x0(%rdi)        # 나가며: 레지스터 넷을 돌려놓는다
+  69:   mov    %ecx,0x4(%rdi)
+  6c:   mov    %edx,0x8(%rdi)
+  6f:   mov    %esi,0xc(%rdi)
+  72:   mov    $0x5,%eax             # 다음에 돌 손님 명령의 번호
+  77:   ret
+```
+
+- **옮기는 단위는 덩어리**: 손님의 명령을 차례로 옮기다가 뛰는 명령을 만나면 거기서 끊습니다. 손님 프로그램 아홉 낱말이 덩어리 넷이 됐습니다
+- **한 번만 옮긴다**: 옮긴 덩어리는 손님의 명령 번호로 찾는 표에 넣어 둡니다. 9억 개의 손님 명령을 도는 동안 옮기는 일은 네 번뿐입니다
+- **손님 레지스터를 주인 레지스터에**: 덩어리에 들어갈 때 손님의 레지스터 넷을 주인의 레지스터 넷으로 읽어 오고, 나갈 때 돌려놓습니다. 그 사이에서 손님의 `add` 하나는 주인의 `add` 하나입니다
+- **잇지 않으면**: 덩어리가 끝날 때마다 다음에 돌 명령 번호를 들고 C++의 고리로 돌아옵니다. 3억 번 넘게 드나들었고, 인터프리터보다 2.9배 빠른 데 그쳤습니다
+- **제 고리를 이으면**: 덩어리의 끝이 제 처음으로 뛰는 것이면 주인의 `jne`가 덩어리의 몸통으로 곧바로 뛰게 했습니다. 드나든 횟수가 3만 번으로 줄고, 인터프리터보다 24배 빨라졌습니다
+- **옮기지 않는 명령**: 값을 내보내는 명령과 멈추는 명령은 옮기지 않고 인터프리터에 맡겼습니다.
+
+## 문서가 말하는 것
+
+- **뜻**: 위키백과에 따르면 동적 재컴파일은 에뮬레이터나 가상 머신이 프로그램의 일부를 실행 도중에 다시 컴파일하는 것이고, 대개 한 구조의 기계어를 다른 구조의 기계어로 바꿉니다.
+- **덩어리와 캐시**: 위키백과에 따르면 이런 컴파일러는 실행이 아직 옮기지 않은 코드에 닿을 때를 기다렸다가 한 덩어리를 주인의 코드로 옮기고, 옮긴 것을 캐시에 둡니다. 원래 코드는 그대로 둡니다
+- **쓰면서 실행할 수 없는 곳**: 애플 문서에 따르면 애플 실리콘에서는 한 스레드가 같은 메모리에 쓰면서 동시에 거기의 명령을 실행할 수 없습니다. `mmap`에 `MAP_JIT`을 주어 얻은 메모리를 쓰는 상태와 실행하는 상태 사이에서 바꿔 가며 써야 합니다
+- **명령 캐시**: 같은 문서에 따르면 애플 실리콘에서는 방금 쓴 기계어를 실행하기 전에 `sys_icache_invalidate`를 불러야 합니다. 명령 캐시와 자료 캐시가 따로 놀기 때문입니다
+
+## 정할 것
+
+- **손님의 레지스터를 어디에 둘 것인가**: 예제는 덩어리 안에서 주인의 레지스터에 둡니다. 드나들 때마다 읽고 돌려놓는 값이 붙습니다. QEMU는 메모리의 구조체에 두고 필요할 때 읽습니다([「TCG」](#/read/cpp-virtualization/qemu-tcg))
+- **손님이 제 코드를 고치면**: 옮겨 둔 덩어리가 낡습니다. 예제의 손님 프로그램은 고칠 수 없는 곳에 있어 이 문제가 없지만, 진짜 손님을 받으려면 코드가 있는 메모리에 쓰는 것을 알아채고 그 덩어리를 버려야 합니다
+- **언제 옮길 것인가**: 예제는 처음 만나자마자 옮깁니다. 옮기는 데도 시간이 들므로, 여러 번 도는 덩어리만 옮기고 나머지는 인터프리터로 돌리는 길도 있습니다([「JIT의 기초」](#/read/cpp-virtualization/lvm-jit))
+
+<Note>
+고리를 작게 주어(`./jit`) 드나든 횟수를 세어 봅니다. 잇지 않으면 18번, 제 고리를 이으면 9번입니다. 만든 기계어는 269바이트와 251바이트입니다. 손님 프로그램은 36바이트이니 일곱 배입니다. 위에 푼 덩어리에서도 열네 줄 가운데 손님의 일을 하는 것은 네 줄입니다. 덩어리가 짧고 드나드는 일이 잦으면 옮긴 보람이 줄어듭니다. 잇지 않았을 때 2.9배에 그친 까닭입니다.
+</Note>
+
+## 정리
+
+- 동적 재컴파일은 손님 명령의 덩어리를 처음 만났을 때 주인의 기계어로 옮겨 캐시에 두고, 다음부터 그것을 실행한다
+- 같은 손님 프로그램이 인터프리터로 2.3초, 옮기되 잇지 않으면 0.78초, 제 고리를 이으면 0.09초 걸렸다
+- 만든 기계어를 실행하려면 쓰고 실행할 수 있는 메모리가 필요하고, 그 규칙은 운영체제와 CPU마다 다르다
+
+## 참고 문서
+
+- [Wikipedia: Dynamic recompilation(뜻)](https://en.wikipedia.org/wiki/Dynamic_recompilation)
+- [Wikipedia: Emulator(덩어리를 옮겨 캐시에 두기)](https://en.wikipedia.org/wiki/Emulator)
+- [Apple: Porting just-in-time compilers to Apple silicon(쓰기와 실행, MAP_JIT, 명령 캐시)](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon)

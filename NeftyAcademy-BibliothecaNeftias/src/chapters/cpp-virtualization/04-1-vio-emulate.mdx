@@ -1,0 +1,150 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '장치 에뮬레이션: 직렬 포트 칩을 흉내 내는 모형, 레지스터마다 멈추는 손님, QEMU에서 세어 본 것';
+export const terms = [];
+
+손님 운영체제는 제가 아는 장치를 찾습니다. 직렬 포트 칩, 디스크 컨트롤러, 네트워크 카드 같은 것들입니다. 그런 부품이 실제로는 없으니 모니터가 그 부품인 척합니다. 손님의 드라이버가 장치의 레지스터를 읽거나 쓰려 하면 CPU가 손님을 멈추고([「VM 종료 다루기」](#/read/cpp-virtualization/vcpu-exits)), 모니터는 진짜 부품이라면 했을 대답을 소프트웨어로 지어 줍니다. 가장 단순한 장치인 직렬 포트로 해 봅니다.
+
+```cpp
+// 장치 에뮬레이션: 직렬 포트 칩(16550)을 흉내 내는 작은 모형.
+// 손님이 포트를 읽고 쓸 때마다 손님은 멈추고, 모니터가 이 모형의 함수를 부른다.
+#include <cstdint>
+#include <print>
+#include <string>
+#include <string_view>
+
+class Uart16550 {  // 포트 0x3f8부터 여덟 칸을 차지한다
+public:
+    static constexpr std::uint16_t Base = 0x3f8;
+    std::uint8_t read(std::uint16_t port) {
+        ++reads;
+        switch (port - Base) {
+        case 1: return interrupt_enable;
+        case 2: return 0x01;  // 기다리는 인터럽트가 없다
+        case 3: return line_control;
+        case 5: return 0x60;  // 줄 상태: 보낼 자리가 비어 있다
+        default: return 0;
+        }
+    }
+    void write(std::uint16_t port, std::uint8_t value) {
+        ++writes;
+        switch (port - Base) {
+        case 0: output.push_back(static_cast<char>(value)); break;  // 보낼 글자
+        case 1: interrupt_enable = value; break;
+        case 3: line_control = value; break;
+        default: break;
+        }
+    }
+    std::string output;  // 진짜 칩이라면 선으로 나갔을 글자들
+    long reads = 0, writes = 0;
+
+private:
+    std::uint8_t interrupt_enable = 0, line_control = 0;
+};
+
+// 손님 쪽의 드라이버. 진짜 칩을 다루는 코드와 한 글자도 다르지 않다
+template <class Port>
+void guest_puts(Port& port, std::string_view text) {
+    for (char ch : text) {
+        while (!(port.read(0x3fd) & 0x20)) {}  // 보낼 자리가 빌 때까지 기다린다
+        port.write(0x3f8, static_cast<std::uint8_t>(ch));
+    }
+}
+
+int main() {
+    Uart16550 uart;
+    guest_puts(uart, "hello from the guest\n");
+    std::print("{}", uart.output);
+    std::println("레지스터를 읽음 {}번, 씀 {}번", uart.reads, uart.writes);
+}
+```
+
+```text
+hello from the guest
+레지스터를 읽음 21번, 씀 21번
+```
+
+- **드라이버는 그대로**: `guest_puts`는 진짜 16550 칩을 다루는 코드와 같습니다. 줄 상태 레지스터를 읽어 보낼 자리가 비었는지 보고, 비었으면 글자를 씁니다
+- **글자 하나에 두 번**: 스물한 글자를 내보내는 데 레지스터를 42번 건드렸습니다. 손님 안에서라면 42번 멈춥니다
+- **간직하는 값**: 인터럽트 허용이나 줄 제어처럼 드라이버가 썼다가 다시 읽는 값은 모형이 간직합니다. 드라이버는 그런 값을 써 보고 읽어 보는 것으로 장치가 있는지 알아봅니다
+
+이번에는 진짜 손님 코드입니다. 512바이트짜리 부트 섹터가 같은 일을 하고, QEMU가 흉내 내는 16550이 받습니다. 리눅스에서 `as`와 `ld`로 짓고 `qemu-system-x86_64 -display none -serial stdio -drive format=raw,file=boot.bin`으로 돌렸습니다.
+
+```asm
+# 부트 섹터: COM1(포트 0x3f8)로 글자를 하나씩 내보내고 멈춘다. 16비트 실제 모드.
+    .code16
+    .globl _start
+_start:
+    cli
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw $message, %si
+next:
+    lodsb                   # al = 다음 글자
+    testb %al, %al
+    jz done
+    movb %al, %bl
+wait:
+    movw $0x3fd, %dx        # 줄 상태 레지스터(LSR)
+    inb %dx, %al
+    testb $0x20, %al        # 보낼 자리가 비었는가(THRE)
+    jz wait
+    movw $0x3f8, %dx        # 보내는 레지스터(THR)
+    movb %bl, %al
+    outb %al, %dx
+    jmp next
+done:
+    movw $0x604, %dx        # QEMU에게 전원을 끄라고 알리는 포트
+    movw $0x2000, %ax
+    outw %ax, %dx
+halt:
+    hlt
+    jmp halt
+message:
+    .asciz "hello from the guest\n"
+    .org 510
+    .word 0xaa55
+```
+
+```text nocheck
+QEMU 8.2.2(TCG)로 부트 섹터를 돌리고, 직렬 포트 모형에 닿은 접근을 추적으로 센 것
+직렬 포트로 나온 글: hello from the guest
+0x3f8(보내는 레지스터)에 쓰기  21번
+0x3fd(줄 상태 레지스터) 읽기   21번
+그 밖의 직렬 포트 레지스터: 쓰기 2번, 읽기 2번(부트 섹터가 돌기 전에 펌웨어가 한 것)
+```
+
+- **센 것이 같다**: QEMU의 직렬 포트 모형에 닿은 접근은 0x3f8에 쓰기 21번, 0x3fd 읽기 21번입니다. 위의 모형이 센 수와 같습니다
+- **펌웨어의 흔적**: 부트 섹터가 돌기 전에 펌웨어가 0x3f9에 두 번 쓰고 0x3f9와 0x3fa를 한 번씩 읽었습니다. 써 보고 읽어 보며 장치를 알아본 것입니다
+- **끄기**: 부트 섹터의 끝에서 포트 0x604에 0x2000을 쓰자 이 QEMU가 가상 머신을 끄고 0으로 끝났습니다. 이 포트도 QEMU가 흉내 내는 장치의 레지스터입니다
+- **값의 어림**: 손님 안에서 잰 종료 한 번이 16000사이클쯤이었습니다. 그 값을 그대로 대면 이 한 줄에 67만 사이클입니다. 다른 기계의 다른 종류의 종료이므로 어림일 뿐입니다
+
+## 문서가 말하는 것
+
+- **16550**: 위키백과에 따르면 16550은 내셔널 세미컨덕터가 만든 UART이고 IBM PC 호환기의 직렬 포트에 흔히 쓰였습니다. 앞선 8250과 16450은 받는 버퍼가 한 바이트뿐이라 바이트마다 인터럽트를 걸었고, 16550은 16바이트 FIFO를 두었습니다
+- **포트**: 위키백과에 따르면 PC 호환기에서 COM1은 포트 0x3F8부터 0x3FF까지를 씁니다
+- **레지스터**: 리눅스의 `serial_reg.h`에 따르면 그 여덟 칸은 차례로 주고받는 자료(0), 인터럽트 허용(1), 인터럽트 식별과 FIFO 제어(2), 줄 제어(3), 모뎀 제어(4), 줄 상태(5), 모뎀 상태(6), 스크래치(7)입니다. 줄 상태의 0x20이 보낼 자리가 비었다는 비트입니다
+- **누가 흉내 내나**: 위키백과에 따르면 KVM은 프로세서를 흉내 내지 않고, 장치 에뮬레이션은 QEMU나 crosvm, Firecracker 같은 사용자 공간 프로그램이 맡습니다
+
+## 정할 것
+
+- **어떤 부품을 흉내 낼 것인가**: 손님 운영체제에 드라이버가 이미 들어 있는, 오래되고 단순한 부품을 고릅니다. 16550이 그런 부품입니다([「직렬 포트 에뮬레이션」](#/read/cpp-virtualization/kvm-serial))
+- **얼마나 충실하게**: 손님의 드라이버가 실제로 건드리는 레지스터부터 채웁니다. 위의 모형은 보내기만 합니다. 받기와 인터럽트는 없습니다
+- **느림을 어디서 받아들일 것인가**: 레지스터 하나마다 손님이 멈춥니다. 글자 몇 줄을 찍는 콘솔에는 괜찮지만, 디스크와 네트워크처럼 자료가 많은 장치에는 다른 길이 필요합니다([「virtio」](#/read/cpp-virtualization/vio-virtio))
+
+<Note>
+QEMU에 `-d trace:memory_region_ops_read,trace:memory_region_ops_write -D trace.txt`를 더해 돌리고 `wc -l trace.txt`로 줄 수를 세어 봅니다. 43081줄이 나왔습니다. 그 가운데 직렬 포트에 닿은 것은 46줄입니다. 512바이트짜리 부트 섹터가 돌기까지, 펌웨어가 흉내 낸 장치들의 레지스터를 4만 번 넘게 건드렸습니다. 에뮬레이터 아래라 금방 끝났지만, 하나하나가 종료인 가상 머신에서는 이것이 부팅 시간이 됩니다.
+</Note>
+
+## 정리
+
+- 장치 에뮬레이션은 손님의 드라이버가 건드리는 레지스터마다 진짜 부품이 했을 대답을 소프트웨어로 지어 주는 일이다
+- 손님의 드라이버는 고치지 않아도 되지만, 레지스터 하나를 건드릴 때마다 손님이 멈춘다
+- 직렬 포트로 스물한 글자를 내는 데 42번의 접근이 필요했고, 모형과 실제 QEMU에서 센 수가 같았다
+
+## 참고 문서
+
+- [Wikipedia: 16550 UART(어디에 쓰였나, FIFO를 둔 까닭)](https://en.wikipedia.org/wiki/16550_UART)
+- [Wikipedia: COM, hardware interface(COM1의 포트)](https://en.wikipedia.org/wiki/COM_%28hardware_interface%29)
+- [Linux: serial_reg.h(레지스터의 차례, 줄 상태의 비트)](https://github.com/torvalds/linux/blob/master/include/uapi/linux/serial_reg.h)
+- [Wikipedia: Kernel-based Virtual Machine(장치 에뮬레이션을 맡는 쪽)](https://en.wikipedia.org/wiki/Kernel-based_Virtual_Machine)

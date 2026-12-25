@@ -1,0 +1,177 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'std::simd: 너비를 아는 벡터 형, 마스크와 where, 같은 소스의 너비 4·8·16, 구현이 있는 곳';
+export const terms = [];
+
+내장 함수는 명령 집합마다 한 벌씩 써야 했습니다. 벡터 한 묶음을 값 하나처럼 다루는 형이 있으면 같은 소스를 어느 CPU에서나 지을 수 있습니다. 이 형은 병렬성 TS 2에서 `std::experimental::simd`로 나왔고, C++26에 `<simd>`로 들어갔습니다. 이 맥의 컴파일러로 돌릴 수 있는 것은 TS 쪽이라 그것으로 씁니다. 앞의 두 쪽에서 본 찾기, 합, 조건에 따라 쓰기를 다시 씁니다.
+
+```cpp flags=-Wno-psabi
+// std::simd: 벡터 한 묶음을 값 하나처럼 다루는 형. 너비는 형이 안다.
+// 병렬성 TS 2의 <experimental/simd>를 쓴다. C++26의 <simd>는 이름이 다르다.
+// 인자로 time 을 주면 하나씩 도는 반복문과 견준다.
+#include <chrono>
+#include <experimental/simd>
+#include <print>
+#include <string_view>
+#include <vector>
+
+namespace stdx = std::experimental;
+using floats = stdx::native_simd<float>;  // 지금 옵션에서 가장 알맞은 너비
+constexpr int W = static_cast<int>(floats::size());
+
+[[gnu::noinline]] int first_over(const float* a, int n, float limit) {
+    int i = 0;
+    for (; i + W <= n; i += W) {
+        const floats v(a + i, stdx::element_aligned);  // 메모리에서 W개를 싣는다
+        const auto over = v > limit;                   // 칸마다 참과 거짓인 마스크
+        if (stdx::any_of(over)) return i + stdx::find_first_set(over);
+    }
+    for (; i < n; ++i)
+        if (a[i] > limit) return i;
+    return n;
+}
+[[gnu::noinline]] float sum(const float* a, int n) {
+    floats acc = 0.0f;  // 부분합 W개
+    int i = 0;
+    for (; i + W <= n; i += W) acc += floats(a + i, stdx::element_aligned);
+    float s = stdx::reduce(acc);  // 부분합을 하나로
+    for (; i < n; ++i) s += a[i];
+    return s;
+}
+[[gnu::noinline]] void floor_at_zero(float* a, int n) {
+    int i = 0;
+    for (; i + W <= n; i += W) {
+        floats v(a + i, stdx::element_aligned);
+        stdx::where(v < 0.0f, v) = 0.0f;  // 마스크가 참인 칸에만 쓴다
+        v.copy_to(a + i, stdx::element_aligned);
+    }
+    for (; i < n; ++i)
+        if (a[i] < 0) a[i] = 0;
+}
+
+// 견줄 기준: 하나씩 도는 반복문
+[[gnu::noinline]] int first_over_plain(const float* a, int n, float limit) {
+    for (int i = 0; i < n; ++i)
+        if (a[i] > limit) return i;
+    return n;
+}
+[[gnu::noinline]] float sum_plain(const float* a, int n) {
+    float s = 0;
+    for (int i = 0; i < n; ++i) s += a[i];
+    return s;
+}
+
+int main(int argc, char** argv) {
+    const int n = 4099;  // 꼬리가 남는 길이
+    std::vector<float> a(n);
+    for (int i = 0; i < n; ++i) a[i] = static_cast<float>(i % 97) * 0.125f - 3.0f;
+    std::println("한 묶음에 실수 {}개", W);
+    std::println("first_over: 묶어서 {}번째, 하나씩 {}번째",
+                 first_over(a.data(), n, 8.9f),
+                 first_over_plain(a.data(), n, 8.9f));
+    floor_at_zero(a.data(), n);
+    int negative = 0;
+    for (float v : a) negative += v < 0;
+    std::println("floor_at_zero 뒤에 남은 음수 {}개, 합 {}", negative,
+                 sum(a.data(), n));
+    const int many = 1'000'003;
+    const std::vector<float> tenth(many, 0.1f);
+    std::println("0.1을 {}번 더하면: 묶어서 {}, 하나씩 {}", many,
+                 sum(tenth.data(), many), sum_plain(tenth.data(), many));
+
+    if (argc > 1 && std::string_view(argv[1]) == "time") {
+        const int big = 1 << 14, reps = 50000;
+        std::vector<float> v(big, 0.5f);
+        auto ns = [&](auto&& call) {
+            double sink = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) {
+                float* volatile p = v.data();
+                sink += call(p);
+            }
+            std::chrono::duration<double, std::nano> took =
+                std::chrono::steady_clock::now() - t0;
+            return took.count() / reps / big + (sink == 0.25 ? 1.0 : 0.0);
+        };
+        const double find_plain =
+            ns([&](float* p) { return first_over_plain(p, big, 1.0f); });
+        const double find_simd =
+            ns([&](float* p) { return first_over(p, big, 1.0f); });
+        const double sum_one = ns([&](float* p) { return sum_plain(p, big); });
+        const double sum_simd = ns([&](float* p) { return sum(p, big); });
+        std::println("원소 하나에(ns)  하나씩  묶어서");
+        std::println("  찾기           {:.3f}   {:.3f}", find_plain, find_simd);
+        std::println("  합             {:.3f}   {:.3f}", sum_one, sum_simd);
+    }
+}
+```
+
+```text
+한 묶음에 실수 4개
+first_over: 묶어서 96번째, 하나씩 96번째
+floor_at_zero 뒤에 남은 음수 0개, 합 13797
+0.1을 1000003번 더하면: 묶어서 99760.16, 하나씩 100958.65
+```
+
+같은 소스를 리눅스의 x86에서 옵션만 바꿔 지은 것입니다. 줄이지 않은 두 줄만 옮깁니다.
+
+```text nocheck
+g++ 14 -O2                 한 묶음에 실수 4개
+    0.1을 1000003번 더하면: 묶어서 99760.16, 하나씩 100958.65
+g++ 14 -O2 -mavx2          한 묶음에 실수 8개
+    0.1을 1000003번 더하면: 묶어서 99910.63, 하나씩 100958.65
+g++ 14 -O2 -march=native   한 묶음에 실수 16개
+    0.1을 1000003번 더하면: 묶어서 100060.305, 하나씩 100958.65
+```
+
+인자로 `time`을 주어 잰, 원소 하나에 걸린 시간(ns)입니다.
+
+```text nocheck
+                        찾기: 하나씩  묶어서    합: 하나씩  묶어서
+맥 미니 M6, 너비 4          0.230    0.055        0.518    0.126
+제온 2.3GHz, 너비 4         0.375    0.094        0.492    0.121
+제온 2.3GHz, 너비 8         0.385    0.054        0.509    0.064
+제온 2.3GHz, 너비 16        0.390    0.030        0.504    0.056
+```
+
+- **native_simd**: 지금의 컴파일 옵션에서 가장 알맞은 너비의 형입니다. 이 맥에서는 넷, x86에서는 옵션에 따라 넷, 여덟, 열여섯이 됩니다. 소스는 `W`만 씁니다
+- **싣기와 쓰기**: 생성자에 포인터를 주면 메모리에서 W개를 싣고, `copy_to`가 되돌려 씁니다. `element_aligned`는 그 메모리가 원소의 정렬만 맞추고 있다는 표시입니다
+- **마스크**: `v > limit`은 칸마다 참과 거짓인 마스크를 줍니다. `any_of`로 하나라도 참인지 보고, `find_first_set`으로 처음 참인 칸을 얻습니다. 내장 함수에서 명령 집합마다 달랐던 부분이 한 줄입니다
+- **where**: `where(조건, v) = 0`은 조건이 참인 칸에만 값을 넣습니다. 조건문 없이 조건에 따라 씁니다
+- **reduce**: 묶음 안의 칸들을 하나로 더합니다. 부분합 W개를 따로 쌓다가 마지막에 합치므로, 하나씩 더할 때와 더하는 차례가 다릅니다
+- **0.1의 합**: 0.1을 1,000,003번 더한 값은 100000.3이어야 합니다. 하나씩 더하면 100958.65, 넷씩 묶으면 99760.16, 여덟씩 99910.63, 열여섯씩 100060.305입니다. 값이 묶음의 너비에 따라 달라지고, 여기서는 넓을수록 가까웠습니다
+- **잰 값**: 찾기는 이 맥에서 0.230ns가 0.055ns로, 손으로 쓴 NEON과 같은 자리에 옵니다. x86에서는 너비가 넓어질수록 0.094, 0.054, 0.030ns로 줄었습니다
+- **이 맥에서 되는 것**: g++ 16에는 `<simd>` 헤더가 있지만, `bits/version.h`의 조건에 `__SSE2__`가 있어 이 맥에서는 내용이 비어 있습니다. `std::simd::vec`을 쓰면 선언이 없다는 오류가 납니다. Clang 23의 libc++는 `-fexperimental-library`를 줘야 `<experimental/simd>`의 형이 보이고, 견주기와 `reduce`, `where`가 없어 이 예제가 지어지지 않습니다
+- **알림 끄기**: g++ 16은 이 헤더를 쓴 예제에 ABI에 관한 알림을 93줄 냅니다. 오류가 아니며 `-Wno-psabi`로 끕니다
+
+## 문서가 말하는 것
+
+- **TS의 구성**: cppreference에서 헤더는 `<experimental/simd>`, 이름공간은 `std::experimental`입니다. `simd`와 `simd_mask`, 너비를 구현이 정하는 `native_simd`와 사람이 정하는 `fixed_size_simd`, `where` 식, `reduce`·`hmin`·`hmax`, 마스크를 줄이는 `all_of`·`any_of`·`none_of`·`popcount`·`find_first_set`이 있습니다
+- **정렬 표시**: `element_aligned`는 `copy_from`과 `copy_to`의 버퍼가 원소의 정렬에 맞춰져 있음을, `vector_aligned`는 벡터의 정렬에 맞춰져 있음을 나타냅니다
+- **구현**: 같은 쪽은 libstdc++의 구현이 GCC 11과 함께 나온다고 적고, 이 기능이 C++26의 `std::simd`로 합쳐졌다고 알립니다
+- **C++26의 이름**: cppreference의 C++26 쪽에서 헤더는 `<simd>`, 이름공간은 `std::simd`입니다. 형은 `basic_vec`과 별칭 `vec`, `basic_mask`와 `mask`입니다. 싣고 쓰기는 `unchecked_load`·`partial_load`·`unchecked_store`·`partial_store`, 고르기는 `select`, 줄이기는 `reduce`·`reduce_min`·`reduce_max`·`reduce_count`입니다
+
+{/* 확인 필요: partial_load가 범위보다 넓은 칸을 무엇으로 채우는지. cppreference의 해당 쪽을 읽지 못했다 */}
+
+## 정할 것
+
+- **TS와 C++26**: 지금 GCC로 여러 CPU에서 돌릴 수 있는 것은 TS 쪽입니다. 이름이 달라 나중에 옮길 때 고칠 곳이 생기므로, 벡터 코드를 몇 함수 안에 모아 둡니다
+- **너비에 기대지 않기**: 묶음의 크기는 옵션에 따라 달라집니다. 실수 합처럼 결과가 너비에 따라 달라지는 것은 테스트에서 허용 오차를 두고 견줍니다
+- **넓은 너비와 배포**: 넓은 너비는 `-mavx2` 같은 옵션을 줘야 나옵니다. 그렇게 지은 코드를 어느 CPU에서 돌릴지는 앞 쪽의 CPU 확인과 함께 정합니다([「내장 함수」](#/read/cpp-parallel/simd-intrinsics))
+- **꼬리**: 예제는 남는 원소를 하나씩 처리합니다. 꼬리가 맞는지는 앞 쪽처럼 모든 자리를 놓아 보고 확인합니다
+
+<Note>
+`native_simd<float>`를 `fixed_size_simd<float, 8>`로 바꿔 이 맥에서 지어 봅니다. 한 묶음이 여덟 개가 되고, 0.1의 합이 x86의 너비 8과 같은 99910.63으로 나옵니다. 열여섯으로 하면 100060.305입니다. 값을 정하는 것은 CPU가 아니라 묶음의 너비입니다. 합의 시간은 0.126ns에서 0.061ns로 줄었습니다. 너비를 고정하면 어느 기계에서나 같은 값을 얻는 대신, 그 기계에 가장 알맞은 너비는 쓰지 못할 수 있습니다.
+</Note>
+
+## 정리
+
+- `simd` 형은 벡터 한 묶음을 값처럼 다루고, 너비는 형이 알아 같은 소스가 여러 CPU에서 지어진다
+- 마스크와 `where`, `reduce`가 내장 함수에서 명령 집합마다 달랐던 부분을 대신한다
+- TS의 `<experimental/simd>`와 C++26의 `<simd>`는 이름이 다르고, 구현은 컴파일러와 CPU에 따라 아직 고르지 않다
+
+## 참고 문서
+
+- [cppreference: SIMD library(TS 2의 구성, 구현)](https://en.cppreference.com/w/cpp/experimental/simd)
+- [cppreference: element_aligned(정렬 표시)](https://en.cppreference.com/w/cpp/experimental/simd/element_aligned)
+- [cppreference: Data-parallel types(C++26의 이름)](https://en.cppreference.com/w/cpp/numeric/simd)

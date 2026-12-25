@@ -1,0 +1,148 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'vCPU 루프: KVM_RUN으로 들어가고 나오기, 멈춘 까닭을 읽고 답하기, 레지스터를 맞추지 않은 손님';
+export const terms = [];
+
+모니터의 한가운데에는 고리가 하나 있습니다. `KVM_RUN`을 부르면 CPU가 손님으로 들어가고, 손님이 커널 혼자 처리할 수 없는 일을 만나면 그 호출이 돌아옵니다. 프로그램은 왜 돌아왔는지 읽고, 할 일을 하고, 다시 `KVM_RUN`을 부릅니다. 앞에서 본 VM 종료([「VM 종료 다루기」](#/read/cpp-virtualization/vcpu-exits)) 가운데 프로그램까지 올라오는 것을 받는 자리입니다. 예제의 손님은 5부터 1까지를 포트에 찍고, 다른 포트에서 수 하나를 받아 찍은 뒤 멈춥니다. 앞 쪽과 같은 곳에서 돌렸습니다([「/dev/kvm API」](#/read/cpp-virtualization/kvm-api)).
+
+```cpp nocheck
+// 가상 CPU를 돌리는 고리: KVM_RUN으로 손님에 들어가고, 나오면 까닭을 보고 처리한다.
+// 손님은 5부터 1까지 포트에 찍고, 포트 0x40에서 수 하나를 받아 찍은 뒤 멈춘다.
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <print>
+#include <string>
+
+int main() {
+    const int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    const int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+    if (kvm < 0 || vm < 0) {
+        std::perror("kvm");
+        return 1;
+    }
+    const int flags = MAP_SHARED | MAP_ANONYMOUS;
+    auto* memory = static_cast<std::uint8_t*>(
+        mmap(nullptr, 0x2000, PROT_READ | PROT_WRITE, flags, -1, 0));
+    const std::uint8_t code[] = {
+        0xb1, 0x05,        //        mov $5, %cl
+        0xba, 0xf8, 0x03,  //        mov $0x3f8, %dx
+        0x88, 0xc8,        // again: mov %cl, %al
+        0x04, '0',         //        add $'0', %al
+        0xee,              //        out %al, (%dx)
+        0xfe, 0xc9,        //        dec %cl
+        0x75, 0xf7,        //        jnz again
+        0xe4, 0x40,        //        in $0x40, %al   주인이 주는 수
+        0x04, '0',         //        add $'0', %al
+        0xee,              //        out %al, (%dx)
+        0xf4,              //        hlt
+    };
+    std::memcpy(memory + 0x1000, code, sizeof code);
+    kvm_userspace_memory_region region{.slot = 0,
+                                       .flags = 0,
+                                       .guest_phys_addr = 0,
+                                       .memory_size = 0x2000,
+                                       .userspace_addr =
+                                           reinterpret_cast<std::uint64_t>(memory)};
+    ioctl(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    const int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+    auto* run = static_cast<kvm_run*>(
+        mmap(nullptr, ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0), PROT_READ | PROT_WRITE,
+             MAP_SHARED, vcpu, 0));
+    kvm_sregs sregs;
+    ioctl(vcpu, KVM_GET_SREGS, &sregs);
+    sregs.cs.base = 0, sregs.cs.selector = 0;
+    ioctl(vcpu, KVM_SET_SREGS, &sregs);
+    kvm_regs regs{};
+    regs.rip = 0x1000, regs.rflags = 2;
+    ioctl(vcpu, KVM_SET_REGS, &regs);
+
+    std::string printed;
+    std::map<std::string, int> exits;
+    for (bool running = true; running;) {
+        if (ioctl(vcpu, KVM_RUN, 0) < 0) {  // 손님에 들어간다. 돌아오면 멈춘 것이다
+            std::perror("KVM_RUN");
+            return 1;
+        }
+        auto* data = reinterpret_cast<std::uint8_t*>(run) + run->io.data_offset;
+        switch (run->exit_reason) {
+        case KVM_EXIT_IO:
+            if (run->io.direction == KVM_EXIT_IO_OUT) {
+                ++exits["포트에 쓰기"];
+                if (run->io.port == 0x3f8)
+                    printed.push_back(static_cast<char>(*data));
+            } else {
+                ++exits["포트에서 읽기"];
+                *data = run->io.port == 0x40 ? 7 : 0xff;  // 손님이 받을 값
+            }
+            break;  // 다시 들어갈 때 KVM이 그 명령을 마무리한다
+        case KVM_EXIT_HLT:
+            ++exits["hlt"];
+            running = false;
+            break;
+        default:
+            std::println("모르는 까닭 {}", static_cast<int>(run->exit_reason));
+            return 1;
+        }
+    }
+    ioctl(vcpu, KVM_GET_REGS, &regs);
+    std::println("손님이 찍은 것: {}", printed);
+    for (const auto& [why, count] : exits) std::println("{}: {}번", why, count);
+    std::println("멈춘 자리: rip {:#x}, rcx {}",
+                 static_cast<std::uint64_t>(regs.rip),
+                 static_cast<std::uint64_t>(regs.rcx));
+}
+```
+
+```text nocheck
+손님이 찍은 것: 543217
+hlt: 1번
+포트에 쓰기: 6번
+포트에서 읽기: 1번
+멈춘 자리: rip 0x1014, rcx 0
+```
+
+- **들어가기 전에**: 가상 CPU의 레지스터를 프로그램이 정해 줍니다. 세그먼트와 제어 레지스터는 `KVM_GET_SREGS`로 받아 코드 세그먼트만 고쳐 돌려주고, 나머지는 `KVM_SET_REGS`로 명령 포인터와 플래그를 줍니다
+- **여덟 번**: 고리는 여덟 번 돌았습니다. 포트에 쓰기 여섯 번, 포트에서 읽기 한 번, `hlt` 한 번입니다. 손님이 실행한 `mov`, `add`, `dec`, `jnz`는 한 번도 올라오지 않았습니다. 그런 명령은 CPU가 손님 안에서 바로 실행합니다
+- **포트에 쓰기**: 까닭이 `KVM_EXIT_IO`이면 방향과 포트 번호와 크기가 함께 옵니다. 손님이 쓴 바이트는 함께 보는 메모리 안, `data_offset`이 가리키는 자리에 있습니다
+- **포트에서 읽기**: 방향이 반대이면 프로그램이 같은 자리에 값을 적습니다. 예제가 7을 적자 손님의 `al`에 7이 들어갔고, 손님은 그것을 글자로 바꿔 찍었습니다. 마지막 글자 7이 그것입니다
+- **마무리는 다시 들어갈 때**: 값을 적는 것만으로는 `in` 명령이 끝나지 않습니다. 다음 `KVM_RUN`이 그 값을 손님의 레지스터에 넣고 명령을 넘깁니다
+- **멈춘 자리**: `hlt`로 나온 뒤 `KVM_GET_REGS`로 읽으면 명령 포인터는 `hlt` 바로 다음인 0x1014이고, 수를 세던 `rcx`는 0입니다. 손님의 상태는 언제든 꺼내 볼 수 있습니다
+
+## 문서가 말하는 것
+
+- **KVM_RUN**: 커널의 KVM API 문서에 따르면 `KVM_RUN`에는 따로 주는 인자가 없고, 주고받을 것은 `kvm_run` 구조체에 담습니다. 가상 CPU의 디스크립터를 오프셋 0에서 `mmap`하면 그 구조체가 보이고, 크기는 `KVM_GET_VCPU_MMAP_SIZE`가 알려 줍니다
+- **멈춘 까닭**: 같은 문서에 따르면 `exit_reason`은 `KVM_RUN`이 0을 돌려줄 때 뜻이 있습니다. 막지 않은 신호가 걸려 있으면 `KVM_RUN`은 `EINTR`로 돌아옵니다
+- **포트 입출력**: 같은 문서에 따르면 `KVM_EXIT_IO`에는 방향, 크기, 포트, 개수, `data_offset`이 있고 `data_offset`은 `kvm_run`의 처음에서 잰 위치입니다. 쓰기이면 자료가 거기 있고, 읽기이면 프로그램이 다음 `KVM_RUN` 전에 거기에 채웁니다
+- **끝나지 않은 일**: 같은 문서에 따르면 포트 입출력과 메모리 입출력 같은 종료에서는 프로그램이 `KVM_RUN`으로 다시 들어가야 그 일이 끝납니다. 그 사이의 걸린 상태는 프로그램에서 보이지 않으므로, 손님을 다른 기계로 옮기려면 먼저 마무리해야 합니다
+- **바로 돌아오기**: 같은 문서에 따르면 `kvm_run`의 `immediate_exit`를 0이 아닌 값으로 두면 `KVM_RUN`이 손님을 돌리지 않고 `EINTR`로 곧 돌아옵니다. 걸린 일만 마무리하는 데 쓸 수 있습니다
+- **전원을 켠 직후**: 위키백과에 따르면 80386부터의 x86은 리셋 뒤에 물리 주소 0xFFFFFFF0에서 첫 명령을 읽습니다. 그때 코드 세그먼트의 바탕은 0xFFFF0000, 명령 포인터는 0xFFF0이고, 그 주소에는 초기화 코드를 담은 롬이 있어야 합니다
+- **옛 글**: 2015년 LWN의 글은 플래그 레지스터의 비트 1을 꼭 세워야 하고, 세우지 않으면 가상 머신이 시작하지 못한다고 적었습니다
+
+## 정할 것
+
+- **모르는 까닭을 어떻게 할 것인가**: 예제는 찍고 끝냅니다. 까닭의 종류는 많습니다. 아는 것만 처리하고 나머지는 손님을 세우는 쪽이 안전합니다
+- **돌고 있는 손님을 어떻게 세울 것인가**: `KVM_RUN`은 손님이 나올 일을 만들 때까지 돌아오지 않습니다. 밖에서 세우려면 그 스레드에 신호를 보내 `EINTR`로 돌아오게 합니다
+- **무엇을 프로그램까지 올릴 것인가**: 여기까지 올라오는 종료는 커널에서 끝나는 종료보다 길을 더 갑니다. 자주 일어나는 것은 커널에 맡기고([「리눅스 부팅하기」](#/read/cpp-virtualization/kvm-boot)), 드문 것만 프로그램이 받습니다
+
+<Note>
+세그먼트와 레지스터를 맞추는 줄을 모두 지우고 돌려 봅니다. 첫 `KVM_RUN`이 까닭 17(`KVM_EXIT_INTERNAL_ERROR`)로 돌아왔습니다. 그때의 레지스터를 읽으면 명령 포인터 0xfff0, 코드 세그먼트의 바탕 0xffff0000입니다. 전원을 켠 x86이 첫 명령을 읽는 주소 0xfffffff0이고, 진짜 PC라면 펌웨어가 있을 자리입니다. 거기에 메모리를 걸어 주지 않았으니 KVM이 읽을 명령이 없었습니다. 이번에는 플래그만 0으로 주고 돌려 봅니다. 손님은 똑같이 돌았고, 끝난 뒤 읽은 플래그는 0x2였습니다. 옛 글과 달리 이 커널에서는 KVM이 그 비트를 세워 주었습니다.
+</Note>
+
+## 정리
+
+- 모니터는 `KVM_RUN`으로 손님에 들어가고, 돌아오면 `exit_reason`을 보고 처리한 뒤 다시 들어가는 고리를 돈다
+- 프로그램까지 올라오는 것은 포트 입출력이나 `hlt`처럼 커널 혼자 처리할 수 없는 일뿐이고, 보통 명령은 손님 안에서 끝난다
+- 포트에서 읽기는 프로그램이 함께 보는 메모리에 값을 적고 다시 `KVM_RUN`을 불러야 끝난다
+
+## 참고 문서
+
+- [Linux 커널 문서: KVM API(KVM_RUN, kvm_run 구조체, KVM_EXIT_IO, 끝나지 않은 일)](https://docs.kernel.org/virt/kvm/api.html)
+- [LWN: Using the KVM API(레지스터를 맞추고 고리를 도는 차례, 플래그의 비트 1)](https://lwn.net/Articles/658511/)
+- [Wikipedia: Reset vector(x86이 리셋 뒤에 첫 명령을 읽는 주소)](https://en.wikipedia.org/wiki/Reset_vector)

@@ -1,0 +1,185 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '이미지 처리: 행으로 나눈 흐리기, 입력과 출력을 따로 두는 까닭, 스레드마다 세어 합치는 히스토그램';
+export const terms = [];
+
+이미지는 병렬로 다루기 좋은 자료입니다. 픽셀마다 하는 일이 같고, 출력의 한 픽셀은 입력의 가까운 몇 픽셀만 봅니다. 두 가지 일을 합니다. 이웃 아홉 픽셀의 가중 평균으로 흐리게 하는 일은 스텐실이고([「스텐실」](#/read/cpp-parallel/pat-stencil)), 밝기별 픽셀 수를 세는 일은 맵과 리듀스입니다([「맵과 리듀스」](#/read/cpp-parallel/pat-map-reduce)). 패턴 둘을 실제 크기의 자료에 얹어 봅니다.
+
+```cpp
+// 이미지 처리 사례: 흑백 이미지를 3x3으로 흐리게 하고 밝기의 히스토그램을 만든다.
+// 흐리기는 출력의 행들을 스레드에 나눠 주고, 히스토그램은 스레드마다 세어 합친다.
+// 인자로 time 을 주면 8192x8192로 잰다.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+struct Image {
+    std::size_t w, h;
+    std::vector<std::uint8_t> px;
+    Image(std::size_t w_, std::size_t h_) : w(w_), h(h_), px(w_ * h_) {}
+    const std::uint8_t* row(std::size_t y) const { return px.data() + y * w; }
+};
+
+// 행 [0, h)를 threads조각으로 나눠 work(첫 행, 끝 행, 스레드 번호)를 부른다
+template <class Work>
+void by_rows(std::size_t h, std::size_t threads, Work work) {
+    std::vector<std::jthread> pool;
+    for (std::size_t t = 0; t < threads; ++t)
+        pool.emplace_back(work, h * t / threads, h * (t + 1) / threads, t);
+}
+
+// 가중치 1 2 1 / 2 4 2 / 1 2 1 을 곱해 16으로 나눈다. 가장자리는 가까운 픽셀을 쓴다
+void blur(const Image& in, Image& out, std::size_t threads) {
+    by_rows(in.h, threads, [&](std::size_t y0, std::size_t y1, std::size_t) {
+        for (std::size_t y = y0; y < y1; ++y) {
+            const std::uint8_t* up = in.row(y == 0 ? 0 : y - 1);
+            const std::uint8_t* mid = in.row(y);
+            const std::uint8_t* down = in.row(y + 1 == in.h ? y : y + 1);
+            std::uint8_t* to = out.px.data() + y * in.w;  // 이 스레드만 쓰는 행
+            auto at = [&](std::size_t l, std::size_t x, std::size_t r) {
+                const int sum = up[l] + 2 * up[x] + up[r] + 2 * mid[l] +
+                                4 * mid[x] + 2 * mid[r] + down[l] + 2 * down[x] +
+                                down[r];
+                return static_cast<std::uint8_t>((sum + 8) >> 4);
+            };
+            to[0] = at(0, 0, 1);
+            for (std::size_t x = 1; x + 1 < in.w; ++x) to[x] = at(x - 1, x, x + 1);
+            to[in.w - 1] = at(in.w - 2, in.w - 1, in.w - 1);
+        }
+    });
+}
+
+using Histogram = std::array<std::uint64_t, 256>;
+Histogram histogram(const Image& im, std::size_t threads) {
+    std::vector<Histogram> part(threads);  // 스레드마다 제 것
+    by_rows(im.h, threads, [&](std::size_t y0, std::size_t y1, std::size_t t) {
+        Histogram mine{};  // 지역 변수에 세고 끝에 한 번 옮긴다
+        for (std::size_t i = y0 * im.w; i < y1 * im.w; ++i) ++mine[im.px[i]];
+        part[t] = mine;
+    });
+    Histogram total{};
+    for (const Histogram& p : part)
+        for (std::size_t v = 0; v < 256; ++v) total[v] += p[v];
+    return total;
+}
+Histogram histogram_shared(const Image& im, std::size_t threads) {  // 견줄 것
+    std::array<std::atomic<std::uint64_t>, 256> bins{};
+    by_rows(im.h, threads, [&](std::size_t y0, std::size_t y1, std::size_t) {
+        for (std::size_t i = y0 * im.w; i < y1 * im.w; ++i)
+            bins[im.px[i]].fetch_add(1, std::memory_order_relaxed);
+    });
+    Histogram total{};
+    for (std::size_t v = 0; v < 256; ++v) total[v] = bins[v];
+    return total;
+}
+
+int repeats = 1;  // 잴 때는 세 번 돌려 가장 짧은 것을 쓴다
+template <class Work>
+double seconds(Work work) {
+    double best = 1e300;
+    for (int r = 0; r < repeats; ++r) {
+        auto t0 = std::chrono::steady_clock::now();
+        work();
+        std::chrono::duration<double> took = std::chrono::steady_clock::now() - t0;
+        best = std::min(best, took.count());
+    }
+    return best;
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    const std::size_t side = timing ? 8192 : 512;
+    repeats = timing ? 3 : 1;
+    Image in(side, side), base(side, side), out(side, side);
+    std::uint32_t noise = 1;
+    for (std::size_t i = 0; i < in.px.size(); ++i) {  // 물결무늬에 잡음을 얹는다
+        noise = noise * 1664525u + 1013904223u;
+        const std::size_t wave = (i % side) / 4 + (i / side) / 8;
+        in.px[i] = static_cast<std::uint8_t>(wave + (noise >> 27));
+    }
+    const double blur1 = seconds([&] { blur(in, base, 1); });
+    Histogram expect{};
+    const double hist1 = seconds([&] { expect = histogram(base, 1); });
+    std::size_t peak = 0;
+    for (std::size_t v = 0; v < 256; ++v)
+        if (expect[v] > expect[peak]) peak = v;
+    std::println("{}x{}: 가장 흔한 밝기 {}, 그 픽셀 수 {}", side, side, peak,
+                 expect[peak]);
+    for (std::size_t threads : {2u, 4u, 6u, 10u}) {
+        const double tb = seconds([&] { blur(in, out, threads); });
+        Histogram h{};
+        const double th = seconds([&] { h = histogram(out, threads); });
+        Histogram s{};
+        const double ts = seconds([&] { s = histogram_shared(out, threads); });
+        std::print("스레드 {:>2}: 흐린 결과 {}, 히스토그램 {}", threads,
+                   out.px == base.px ? "같다" : "다르다",
+                   h == expect && s == expect ? "같다" : "다르다");
+        if (timing)
+            std::print("\n    흐리기 {:.1f}배, 세기 {:.1f}배, 함께 세면 {:.2f}배",
+                       blur1 / tb, hist1 / th, hist1 / ts);
+        std::println("");
+    }
+    if (timing)
+        std::println("스레드 1: 흐리기 {:.1f}ms, 히스토그램 {:.1f}ms", blur1 * 1e3,
+                     hist1 * 1e3);
+}
+```
+
+```text
+512x512: 가장 흔한 밝기 86, 그 픽셀 수 2175
+스레드  2: 흐린 결과 같다, 히스토그램 같다
+스레드  4: 흐린 결과 같다, 히스토그램 같다
+스레드  6: 흐린 결과 같다, 히스토그램 같다
+스레드 10: 흐린 결과 같다, 히스토그램 같다
+```
+
+인자로 `time`을 주면 8192x8192, 6700만 픽셀로 잽니다.
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2, 8192x8192
+스레드 1: 흐리기 81.5ms, 히스토그램 24.7ms
+스레드  2: 흐리기 1.6배, 세기 1.7배, 함께 세면 0.17배
+스레드  4: 흐리기 3.2배, 세기 3.1배, 함께 세면 0.28배
+스레드  6: 흐리기 3.8배, 세기 4.0배, 함께 세면 0.31배
+스레드 10: 흐리기 6.0배, 세기 5.3배, 함께 세면 0.26배
+```
+
+- **행으로 나누기**: 출력의 행들을 스레드 수로 나눕니다. 스레드마다 제 행만 쓰고, 입력은 모두가 읽기만 합니다. 조각의 경계에서 이웃 조각의 입력 행을 읽지만 읽기끼리는 부딪히지 않습니다
+- **입력과 출력을 따로**: 흐린 값을 입력에 바로 쓰면, 다음 픽셀이 이미 흐려진 이웃을 읽게 됩니다. 그래서 출력 이미지를 따로 둡니다
+- **가장자리**: 첫 열과 끝 열은 반복문 밖에서 따로 처리했습니다. 가운데 반복문에는 조건이 없어 컴파일러가 벡터 명령으로 바꾸기 쉽습니다
+- **스레드마다 세기**: 히스토그램은 스레드마다 지역 배열에 세고 끝에 한 번 옮긴 뒤, 모두 끝나면 256칸씩 더합니다. 정수 덧셈이라 합치는 차례가 결과를 바꾸지 않습니다
+- **함께 세기**: 견주려고 원자적 카운터 256개를 모든 스레드가 함께 올리는 판도 두었습니다. 스레드를 늘려도 스레드 하나보다 세 배에서 여섯 배 느립니다. 진짜 공유입니다([「거짓 공유」](#/read/cpp-parallel/pmem-false))
+- **결과**: 스레드 수를 바꿔도 흐린 이미지와 히스토그램이 스레드 하나의 것과 같습니다. 스레드 열에서 흐리기는 6.0배, 세기는 5.3배입니다. 값은 돌릴 때마다 조금씩 흔들려, 세 번 가운데 가장 짧은 것을 적었습니다
+
+## 문서가 말하는 것
+
+- **커널**: 위키백과에 따르면 커널은 이미지를 처리하는 작은 행렬이고, 출력의 각 픽셀을 입력의 이웃 픽셀들의 가중 함수로 만듭니다. 3x3 가우시안 흐리기의 근사는 1 2 1, 2 4 2, 1 2 1을 16으로 나눈 것입니다
+- **가장자리 다루기**: 같은 글은 바깥 값이 필요한 가장자리의 처리로 늘이기, 감싸기, 비추기, 잘라 내기, 상수 채우기를 듭니다. 예제는 가장자리 픽셀을 바깥으로 늘여 쓰는 쪽입니다
+
+## 정할 것
+
+- **무엇으로 나눌지**: 행 단위의 띠가 가장 간단합니다. 줄 하나가 메모리에서 이어져 있고, 띠 사이에 겹쳐 쓰는 곳이 없습니다
+- **두 버퍼**: 이웃을 읽는 연산은 입력과 출력을 따로 둡니다. 메모리가 두 배 들지만 결과가 스레드 수와 차례에 기대지 않습니다([「결정성」](#/read/cpp-parallel/cor-determinism))
+- **세는 일은 지역에**: 모으는 값은 스레드마다 따로 두고 끝에 합칩니다. 함께 쓰는 카운터는 맞는 답을 내지만 느립니다
+- **한계**: 픽셀 하나의 일이 가벼워, 스레드를 늘리면 계산보다 메모리를 읽고 쓰는 속도가 먼저 한계가 됩니다([「한계」](#/read/cpp-parallel/stdp-limits))
+
+<Note>
+`blur`의 입력과 출력에 같은 이미지를 넘겨, 스레드 하나로 제자리에서 흐려 봅니다. 512x512에서 262,144픽셀 가운데 177,363픽셀이 따로 둔 판과 다릅니다. 윗줄과 왼쪽 이웃이 이미 흐려진 값이기 때문입니다. 스레드를 늘리면 더 나쁩니다. 띠의 경계에서 한 스레드가 쓰는 행을 다른 스레드가 읽게 되어 자료 경쟁이 됩니다.
+</Note>
+
+## 정리
+
+- 이웃만 보는 연산은 출력의 행으로 나누고 입력과 출력을 따로 두면, 잠금 없이 스레드 수와 상관없는 결과를 얻는다
+- 세어 모으는 일은 스레드마다 지역에 세고 끝에 합치며, 함께 쓰는 카운터는 스레드 하나보다도 느리다
+- 픽셀 하나의 일이 가벼운 연산은 메모리의 속도가 스레드 수보다 먼저 한계가 된다
+
+## 참고 문서
+
+- [Wikipedia: Kernel (image processing)(커널, 흐리기의 수, 가장자리)](https://en.wikipedia.org/wiki/Kernel_%28image_processing%29)

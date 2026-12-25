@@ -1,0 +1,159 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '스텐실: 이웃의 값으로 칸을 고치기, 두 판과 배리어, 제자리에서 고칠 때의 차례, 빨강-검정 나누기';
+export const terms = [];
+
+격자의 칸마다 정해진 이웃의 값으로 새 값을 셈하는 일을 스텐실이라 부릅니다. 열이 퍼지는 계산, 이미지를 흐리게 하는 필터, 세포 자동자가 모두 이 모양입니다. 칸의 수만큼 일이 있고 칸마다 하는 일이 같아서 나누기 좋습니다. 다만 이웃을 읽기 때문에, 언제 읽고 언제 쓰느냐가 결과를 정합니다.
+
+```cpp
+// 스텐실: 칸마다 이웃의 값으로 새 값을 셈한다. 열이 퍼지는 판으로 본다.
+// 옛 판에서 읽어 새 판에 쓰면, 줄을 스레드에 어떻게 나눠도 결과가 같다.
+#include <barrier>
+#include <cstdint>
+#include <cstring>
+#include <print>
+#include <thread>
+#include <utility>
+#include <vector>
+
+constexpr int W = 48, H = 32, Steps = 300;
+
+struct Grid {  // 가장자리 한 겹을 두른 판. 가장자리의 온도는 바뀌지 않는다
+    std::vector<double> cell = std::vector<double>((W + 2) * (H + 2));
+    double& at(int y, int x) { return cell[y * (W + 2) + x]; }
+    double at(int y, int x) const { return cell[y * (W + 2) + x]; }
+};
+
+Grid start() {  // 위쪽 가장자리만 100도, 나머지는 0도
+    Grid g;
+    for (int x = 0; x < W + 2; ++x) g.at(0, x) = 100.0;
+    return g;
+}
+
+double around(const Grid& g, int y, int x) {  // 네 이웃의 평균
+    return 0.25 *
+           (g.at(y - 1, x) + g.at(y + 1, x) + g.at(y, x - 1) + g.at(y, x + 1));
+}
+
+std::uint64_t print_of(const Grid& g) {  // 비트까지 같은지 보는 지문(FNV-1a)
+    std::uint64_t h = 14695981039346656037ULL;
+    for (double v : g.cell) {
+        std::uint64_t bits;
+        std::memcpy(&bits, &v, sizeof bits);
+        h = (h ^ bits) * 1099511628211ULL;
+    }
+    return h;
+}
+
+// 두 판: 옛 판에서 읽어 새 판에 쓰고, 걸음이 끝날 때마다 둘을 바꾼다
+Grid two_grids(int threads) {
+    Grid a = start(), b = start();
+    Grid *old = &a, *fresh = &b;
+    std::barrier step_done(threads, [&]() noexcept { std::swap(old, fresh); });
+    {
+        std::vector<std::jthread> pool;
+        for (int t = 0; t < threads; ++t)
+            pool.emplace_back([&, t] {
+                const int y0 = 1 + H * t / threads, y1 = 1 + H * (t + 1) / threads;
+                for (int s = 0; s < Steps; ++s) {
+                    for (int y = y0; y < y1; ++y)
+                        for (int x = 1; x <= W; ++x)
+                            fresh->at(y, x) = around(*old, y, x);
+                    step_done.arrive_and_wait();  // 모두 모이면 판을 바꾼다
+                }
+            });
+    }
+    return *old;  // 마지막에 바꾼 뒤이므로 old 가 가장 새 판이다
+}
+
+// 제자리: 판 하나에서 읽고 바로 쓴다. 방금 고친 이웃을 읽게 된다
+Grid in_place(bool downward) {
+    Grid g = start();
+    for (int s = 0; s < Steps; ++s)
+        for (int i = 0; i < H; ++i) {
+            const int y = downward ? 1 + i : H - i;
+            for (int x = 1; x <= W; ++x) g.at(y, x) = around(g, y, x);
+        }
+    return g;
+}
+
+// 빨강-검정: 바둑판 무늬의 한 색씩 고친다. 같은 색의 칸은 서로를 읽지 않는다
+Grid red_black(bool downward) {
+    Grid g = start();
+    for (int s = 0; s < Steps; ++s)
+        for (int color : {0, 1})
+            for (int i = 0; i < H; ++i) {
+                const int y = downward ? 1 + i : H - i;
+                for (int x = 1 + (y + color) % 2; x <= W; x += 2)
+                    g.at(y, x) = around(g, y, x);
+            }
+    return g;
+}
+
+int main() {
+    auto show = [](const char* name, const Grid& g) {
+        std::println("{} 가운데 {:>9.6f}도, 지문 {:016x}", name, g.at(H / 2, W / 2),
+                     print_of(g));
+    };
+    std::println("판 {}x{}, {}걸음. 위쪽 가장자리 100도", H, W, Steps);
+    const Grid base = two_grids(1);
+    show("두 판, 스레드 1        ", base);
+    for (int t : {2, 3, 4})
+        std::println("두 판, 스레드 {}         지문 {}", t,
+                     print_of(two_grids(t)) == print_of(base) ? "같음" : "다름");
+    const Grid down = in_place(true), up = in_place(false);
+    show("제자리, 위에서 아래    ", down);
+    show("제자리, 아래에서 위    ", up);
+    const Grid rb = red_black(true);
+    show("빨강-검정, 위에서 아래 ", rb);
+    std::println("빨강-검정, 아래에서 위  지문 {}",
+                 print_of(red_black(false)) == print_of(rb) ? "같음" : "다름");
+}
+```
+
+```text
+판 32x48, 300걸음. 위쪽 가장자리 100도
+두 판, 스레드 1         가운데 18.602149도, 지문 d4ca29906dd70025
+두 판, 스레드 2         지문 같음
+두 판, 스레드 3         지문 같음
+두 판, 스레드 4         지문 같음
+제자리, 위에서 아래     가운데 31.893810도, 지문 94085cedc2f57df5
+제자리, 아래에서 위     가운데 31.129809도, 지문 350a6f14a91d2e3e
+빨강-검정, 위에서 아래  가운데 31.548126도, 지문 3ce777341b7e92be
+빨강-검정, 아래에서 위  지문 같음
+```
+
+- **두 판**: 옛 판에서만 읽고 새 판에만 씁니다. 어느 칸을 먼저 셈하든 읽는 값이 같으므로 줄을 스레드에 어떻게 나눠도 됩니다. 스레드 2, 3, 4의 지문이 혼자 한 것과 비트까지 같습니다
+- **배리어**: 걸음이 끝나면 모든 스레드가 `arrive_and_wait`에서 모입니다. 다 모였을 때 한 번 도는 함수가 두 판의 포인터를 바꿉니다. 먼저 끝난 스레드가 다음 걸음으로 넘어가 남이 아직 쓰는 판을 읽는 일이 없습니다
+- **제자리**: 판 하나에서 읽고 바로 쓰면 방금 고친 이웃을 읽습니다. 열이 더 빨리 퍼져 가운데가 18.6도가 아니라 31.9도입니다. 그런데 줄을 도는 차례를 뒤집으면 31.1도로 달라집니다. 스레드에 나누면 차례가 돌릴 때마다 바뀌므로 그대로는 나눌 수 없습니다
+- **빨강-검정**: 바둑판 무늬에서 한 칸의 네 이웃은 모두 다른 색입니다. 한 색을 고치는 동안에는 다른 색만 읽으므로 같은 색의 칸은 어느 차례로 고쳐도 됩니다. 줄을 뒤집어 돌아도 지문이 같습니다
+- **가장자리**: 판을 두른 한 겹은 값이 고정된 칸입니다. 안쪽 칸을 셈할 때 가장자리인지 따로 살피지 않아도 됩니다
+
+## 문서가 말하는 것
+
+- **스텐실**: 위키백과는 스텐실 계산을 정해진 이웃의 무늬에 따라 배열의 원소를 고치는 일로 적고, 야코비와 가우스-자이델을 예로 듭니다. 경계의 값은 대개 바뀌지 않으며, 이 계산은 대개 메모리에 묶인다고 적습니다
+- **배리어의 완료 함수**: cppreference는 `std::barrier`가 다시 쓸 수 있는 모임 자리라고 적습니다. 모두 도착하면 완료 함수를 스레드 하나가 한 번 실행하고, 그 뒤에 기다리던 스레드들을 놓아줍니다. 완료 함수는 예외를 던지지 않아야 합니다
+- **빨강-검정**: 코넬 대학의 강의 노트는 가우스-자이델에서는 고치는 차례가 결과에 들어간다고 적습니다. 바둑판에서 빨강의 이웃이 모두 검정이라는 점을 써서 한 색을 한꺼번에 고칩니다
+
+## 정할 것
+
+- **두 판인가 제자리인가**: 두 판은 메모리가 두 배 들지만 결과가 스레드 수와 무관합니다. 제자리는 더 적은 걸음으로 답에 다가가지만 색으로 나눠야 병렬로 돌릴 수 있습니다
+- **줄을 나누는 법**: 이어진 줄을 한 스레드에 줍니다. 그러면 경계의 줄만 이웃 스레드가 읽습니다. 프로세스로 나누면 그 줄을 주고받아야 합니다([「고스트 셀 교환」](#/read/cpp-openmp-mpi/mpi-ghost))
+- **걸음마다 모이는 값**: 판이 작으면 배리어에서 기다리는 시간이 셈하는 시간보다 큽니다. 한 걸음의 일이 충분히 클 때만 나눕니다
+- **안쪽 반복문**: 한 줄의 셈은 같은 연산의 반복이어서 컴파일러가 벡터 명령으로 바꾸기 좋습니다([「자동 벡터화」](#/read/cpp-parallel/simd-auto))
+
+<Note>
+`Steps`를 1000, 3000으로 늘려 가운데 온도를 봅니다. 1000걸음에서 두 판은 37.19도, 제자리와 빨강-검정은 39.17도입니다. 3000걸음에서는 39.240도와 39.243도로 거의 붙습니다. 세 방법은 같은 답으로 가고, 두 판이 가장 더디게 갑니다.
+</Note>
+
+## 정리
+
+- 옛 판에서 읽어 새 판에 쓰면 칸을 고치는 차례가 결과에 들어가지 않아 줄을 마음대로 나눌 수 있다
+- 제자리에서 고치면 차례가 결과를 바꾸므로, 서로 읽지 않는 칸끼리 색으로 묶어야 나눌 수 있다
+- 걸음이 끝날 때마다 모든 스레드가 모인 뒤에 판을 바꿔야 하며, 배리어가 그 일을 한다
+
+## 참고 문서
+
+- [Wikipedia: Stencil computation(뜻, 예, 경계, 메모리에 묶임)](https://en.wikipedia.org/wiki/Iterative_Stencil_Loops)
+- [cppreference: std::barrier(완료 함수, arrive_and_wait)](https://en.cppreference.com/w/cpp/thread/barrier)
+- [Cornell CS 5220: Stationary iterations 강의 노트(가우스-자이델의 차례, 빨강-검정)](https://www.cs.cornell.edu/courses/CS5220/2020fa/lec/2020-10-27-stationary.html)

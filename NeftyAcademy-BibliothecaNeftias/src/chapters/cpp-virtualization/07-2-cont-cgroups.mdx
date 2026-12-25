@@ -1,0 +1,172 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'cgroup: 프로세스 무리에 거는 한도, 폴더와 파일로 다루기, 수와 CPU와 메모리를 넘겼을 때';
+export const terms = [];
+
+네임스페이스가 프로세스에게 보이는 것을 가른다면([「네임스페이스」](#/read/cpp-virtualization/cont-namespaces)), cgroup은 쓸 수 있는 양을 가릅니다. 프로세스들을 무리로 묶고 무리마다 프로세스 수, CPU 시간, 메모리의 한도를 겁니다. 지금의 방식인 cgroup v2로 해 봅니다. 예제를 돌리던 샌드박스는 옛 방식으로 차려져 있어서, 리눅스 7.0 커널을 QEMU로 따로 띄우고 그 안에서 돌렸습니다. 에뮬레이터 안이므로 시간은 그 리눅스가 잰 값입니다.
+
+```cpp nocheck
+// cgroup v2: 프로세스 무리에 자원의 한도를 건다(리눅스, 루트 권한).
+// 무리는 /sys/fs/cgroup 아래의 폴더이고, 한도는 그 안의 파일에 적는다.
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <print>
+#include <string>
+
+namespace fs = std::filesystem;
+const fs::path root = "/sys/fs/cgroup", group = root / "demo";
+
+void put(const fs::path& file, const std::string& text) {
+    std::ofstream(file) << text;
+}
+
+// "이름 값" 꼴의 줄이 이어지는 파일에서 값 하나를 꺼낸다
+std::string value_of(const fs::path& file, const std::string& key) {
+    std::ifstream in(file);
+    for (std::string name, value; in >> name >> value;)
+        if (name == key) return value;
+    return "?";
+}
+
+// 자식을 무리에 넣고 일을 시킨 뒤 어떻게 끝났는지 돌려준다
+int run_in_group(void (*work)()) {
+    std::fflush(stdout);
+    const pid_t child = fork();
+    if (child == 0) {
+        put(group / "cgroup.procs", std::to_string(getpid()));  // 무리에 든다
+        work();
+        std::fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    put(group / "cgroup.kill", "1");  // 무리에 남은 프로세스를 모두 끝낸다
+    return status;
+}
+
+void many_processes() {
+    int made = 0;
+    for (;; ++made) {
+        const pid_t child = fork();
+        if (child < 0) break;
+        if (child == 0) pause(), _exit(0);
+    }
+    std::println("  fork {}번은 되고 그다음은: {}", made, std::strerror(errno));
+}
+
+void spin() {  // 벽시계로 2초 동안 쉬지 않고 돈다
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < end) {
+    }
+    timespec used{};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
+    std::println("  2초 동안 쓴 CPU 시간: {:.2f}초",
+                 used.tv_sec + used.tv_nsec / 1e9);
+}
+
+void eat_memory() {  // 4MB씩 얻어 모든 쪽에 쓴다
+    for (int megabytes = 4;; megabytes += 4) {
+        void* block = mmap(nullptr, 4 << 20, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        std::memset(block, 1, 4 << 20);
+        std::println("  {}MB까지 씀", megabytes);
+        std::fflush(stdout);
+    }
+}
+
+int main() {
+    // 뿌리에서 조절기 셋을 아래로 내주고, 폴더를 만든다. 폴더가 곧 무리다
+    put(root / "cgroup.subtree_control", "+pids +cpu +memory");
+    fs::create_directory(group);
+    std::string controllers;
+    std::getline(std::ifstream(group / "cgroup.controllers"), controllers);
+    std::println("무리에서 쓸 수 있는 조절기: {}", controllers);
+
+    put(group / "pids.max", "8");
+    std::println("[pids.max 8]");
+    run_in_group(many_processes);
+    std::println("  pids.events의 max: {}", value_of(group / "pids.events", "max"));
+
+    put(group / "cpu.max", "20000 100000");  // 100밀리초마다 20밀리초까지
+    std::println("[cpu.max 20000 100000]");
+    run_in_group(spin);
+    std::println("  cpu.stat: 주기 {}번 가운데 {}번 멈춰 세움",
+                 value_of(group / "cpu.stat", "nr_periods"),
+                 value_of(group / "cpu.stat", "nr_throttled"));
+
+    put(group / "memory.max", "32M");
+    std::println("[memory.max 32M]");
+    const int status = run_in_group(eat_memory);
+    const bool killed = WIFSIGNALED(status);
+    std::println("  끝난 까닭: {}",
+                 killed ? strsignal(WTERMSIG(status)) : "스스로 끝남");
+    std::println("  memory.events의 oom_kill: {}",
+                 value_of(group / "memory.events", "oom_kill"));
+    fs::remove(group);
+}
+```
+
+```text nocheck
+무리에서 쓸 수 있는 조절기: cpu memory pids
+[pids.max 8]
+  fork 7번은 되고 그다음은: Resource temporarily unavailable
+  pids.events의 max: 1
+[cpu.max 20000 100000]
+  2초 동안 쓴 CPU 시간: 0.42초
+  cpu.stat: 주기 21번 가운데 21번 멈춰 세움
+[memory.max 32M]
+  4MB까지 씀
+  8MB까지 씀
+  12MB까지 씀
+  16MB까지 씀
+  20MB까지 씀
+  24MB까지 씀
+  28MB까지 씀
+  끝난 까닭: Killed
+  memory.events의 oom_kill: 1
+```
+
+- **폴더가 무리**: `/sys/fs/cgroup` 아래에 폴더를 만들면 무리가 생기고, 그 안에 한도를 적을 파일들이 나타납니다. 그 전에 뿌리의 `cgroup.subtree_control`에 조절기 이름을 적어 아래로 내줘야 합니다
+- **프로세스 수**: 한도가 8인 무리에서 `fork`는 일곱 번 되고 그다음에 실패했습니다. 무리에 든 자신까지 여덟입니다. 실패는 `Resource temporarily unavailable`이고, `pids.events`가 한도에 걸린 횟수를 셉니다
+- **CPU**: 100밀리초마다 20밀리초로 묶은 무리에서, 2초 동안 쉬지 않고 돈 프로세스가 쓴 CPU 시간은 0.42초입니다. 주기 21번에 21번 모두 멈춰 세워졌습니다. 프로세스는 실패를 보지 않고 느려질 뿐입니다
+- **메모리**: 한도 32MB인 무리에서 28MB까지 쓰고 죽었습니다. `mmap`이 실패를 돌려준 것이 아닙니다. 쪽에 쓰는 순간 한도를 넘자 커널이 프로세스를 죽였고, `memory.events`의 `oom_kill`이 1이 됐습니다
+- **넣고 치우기**: 프로세스는 제 번호를 `cgroup.procs`에 적어 무리에 듭니다. 그 뒤에 낳는 자식은 같은 무리에서 시작합니다. `cgroup.kill`에 1을 적으면 무리의 프로세스가 모두 끝납니다
+
+## 문서가 말하는 것
+
+- **나무**: 커널의 cgroup v2 문서에 따르면 cgroup은 나무를 이루고, 모든 프로세스는 꼭 하나의 cgroup에 속합니다. 자식 프로세스는 부모의 cgroup에서 시작합니다
+- **만들고 지우기**: 같은 문서에 따르면 `mkdir`로 만들고 `rmdir`로 지웁니다. 지울 수 있는 것은 아래에 cgroup도 살아 있는 프로세스도 없을 때입니다
+- **조절기 내주기**: 같은 문서에 따르면 `cgroup.controllers`는 그 cgroup에서 쓸 수 있는 조절기이고, 처음에는 아무것도 켜져 있지 않습니다. `cgroup.subtree_control`에 `+cpu +memory -io`처럼 적어 자식에게 켜거나 끕니다. 자식은 부모가 켠 것만 켤 수 있습니다
+- **프로세스는 잎에**: 같은 문서에 따르면 뿌리가 아닌 cgroup은 제 프로세스를 가진 채로 자식에게 메모리 같은 조절기를 내줄 수 없습니다. 이 손님에서 `pids`는 프로세스가 든 채로도 내줄 수 있었습니다
+- **한도에 닿으면**: 같은 문서에 따르면 `pids.max`에 닿으면 `fork`와 `clone`이 `EAGAIN`으로 실패합니다. `memory.max`에 닿았는데 회수로도 줄이지 못하면 그 cgroup 안에서 OOM 킬러가 돕니다. `memory.high`는 넘어도 죽이지 않고 프로세스를 늦춥니다
+- **cpu.max**: 같은 문서에 따르면 값은 두 수이고, 주기마다 앞의 수만큼의 마이크로초까지 CPU를 쓸 수 있습니다. 기본은 `max 100000`입니다
+
+## 정할 것
+
+- **무엇에 한도를 걸 것인가**: 프로세스 수는 끝없이 불어나는 것을 막고, 메모리는 옆의 무리를 지키고, CPU는 몫을 나눕니다. 걸지 않은 것은 기계 전체가 한도입니다
+- **넘겼을 때 어떻게 되기를 바라는가**: 메모리의 `max`는 죽이고 `high`는 늦춥니다. 죽는 것보다 느려지는 것이 나은 일이라면 `high`를 먼저 둡니다
+- **나무를 어떻게 짤 것인가**: 프로세스는 잎에 두고, 가지는 한도를 나누는 데만 씁니다([「작은 컨테이너 런타임 만들기」](#/read/cpp-virtualization/cont-runtime))
+
+<Note>
+조절기를 내주기 전에 폴더 `x`를 만들어 이름이 `max`로 끝나는 파일을 찾아봅니다. 하나도 없습니다. 뿌리에 `+pids +memory`를 적으면 `memory.max`, `memory.swap.max`, `memory.zswap.max`, `pids.max`가 생깁니다. 이번에는 셸을 `x`에 넣고 `x`의 `cgroup.subtree_control`에 `+memory`를 적어 봅니다. `Device or resource busy`로 실패합니다. 프로세스를 가진 채로는 아래로 내줄 수 없다는 규칙입니다. 셸이 든 채로 `rmdir x`를 해도 같은 오류가 나고, 셸을 뿌리로 옮긴 뒤에야 지워졌습니다.
+</Note>
+
+## 정리
+
+- cgroup v2에서 무리는 `/sys/fs/cgroup` 아래의 폴더이고, 한도와 통계는 그 안의 파일이다
+- 프로세스 수의 한도는 `fork`의 실패로, CPU의 한도는 느려짐으로, 메모리의 한도는 죽음으로 돌아온다
+- 조절기는 위에서 아래로 내줘야 쓸 수 있고, 프로세스는 나무의 잎에 둔다
+
+## 참고 문서
+
+- [Linux 커널 문서: Control Group v2(나무, 조절기 내주기, pids와 memory와 cpu의 파일)](https://docs.kernel.org/admin-guide/cgroup-v2.html)

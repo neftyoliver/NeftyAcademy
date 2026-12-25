@@ -1,0 +1,164 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'NUMA 배치: 놓인 페이지를 커널에 묻기, 처음 건드린 스레드와 폴트 수, 채우지 않는 할당, 자동 균형';
+export const terms = [];
+
+메모리가 노드로 나뉜 서버에서는 페이지가 어느 노드에 놓였느냐가 읽는 시간을 바꿉니다. 리눅스가 페이지를 처음 건드린 스레드의 노드에 놓는다는 것, 그래서 계산할 스레드가 처음 채워야 한다는 것은 앞의 책에서 셈으로 흉내 내어 보았습니다([「NUMA」](#/read/cpp-openmp-mpi/omp-numa)). 여기서는 실제 커널에 묻습니다. 페이지가 놓였는지, 어느 노드인지, 누가 처음 건드렸는지입니다. 이 책을 쓰는 기계들은 노드가 하나뿐이라, 노드 사이의 시간 차이는 재지 못했습니다.
+
+```cpp nocheck
+// 배치를 커널에 묻는다(리눅스): 페이지가 놓였는지, 어느 노드인지, 누가 건드렸는지.
+// 노드가 하나인 기계에서도 "처음 건드린 스레드"는 페이지 폴트의 수로 드러난다.
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <print>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+constexpr std::size_t Pages = 256, Workers = 4;
+const std::size_t PageBytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+
+struct Placement {
+    std::size_t placed = 0, node0 = 0, asked = 0;
+};
+// 범위 안에 온전히 든 페이지마다 놓인 노드를 묻는다. 아직 안 놓였으면 음수가 온다
+Placement where(const double* data, std::size_t count) {
+    const auto first = (reinterpret_cast<std::uintptr_t>(data) + PageBytes - 1) /
+                       PageBytes * PageBytes;
+    const auto last = reinterpret_cast<std::uintptr_t>(data + count) / PageBytes *
+                      PageBytes;
+    std::vector<void*> page;
+    for (auto at = first; at < last; at += PageBytes)
+        page.push_back(reinterpret_cast<void*>(at));
+    std::vector<int> node(page.size(), -1);
+    syscall(SYS_move_pages, 0, page.size(), page.data(), nullptr, node.data(), 0);
+    Placement p{0, 0, page.size()};
+    for (int n : node) p.placed += n >= 0, p.node0 += n == 0;
+    return p;
+}
+long faults() {  // 부른 스레드가 지금까지 겪은 작은 페이지 폴트의 수
+    rusage use{};
+    getrusage(RUSAGE_THREAD, &use);
+    return use.ru_minflt;
+}
+// 일꾼 넷이 범위를 넷으로 나눠 페이지마다 한 칸씩 건드린다. 일꾼마다 폴트를 센다
+template <class Touch>
+std::array<long, Workers> split(double* data, std::size_t count, Touch touch) {
+    std::array<long, Workers> took{};
+    std::vector<std::jthread> pool;
+    for (std::size_t w = 0; w < Workers; ++w)
+        pool.emplace_back([&, w] {
+            const long before = faults();
+            const std::size_t step = PageBytes / sizeof(double);
+            const std::size_t end = count * (w + 1) / Workers;
+            for (std::size_t i = count * w / Workers; i < end; i += step)
+                touch(data[i]);
+            took[w] = faults() - before;
+        });
+    pool.clear();
+    return took;
+}
+
+int main() {
+    const std::size_t count = Pages * PageBytes / sizeof(double);
+    int mode = -1;
+    syscall(SYS_get_mempolicy, &mode, nullptr, 0, nullptr, 0);
+    std::println("페이지 {}바이트, 이 스레드의 정책 {} (0은 기본)", PageBytes,
+                 mode);
+
+    long before = faults();
+    std::vector<double> filled(count);  // 생성자가 0으로 채운다
+    long took = faults() - before;
+    Placement p = where(filled.data(), count);
+    std::println("vector<double>(n) 직후: 놓인 페이지 {}/{}, 만든 스레드의 폴트 {}",
+                 p.placed, p.asked, took);
+    std::atomic<long> seen{0};
+    auto [r0, r1, r2, r3] = split(filled.data(), count, [&](double& x) {
+        seen += x == 0.0;
+    });
+    std::println("  일꾼 넷이 나눠 읽을 때 일꾼의 폴트: {} {} {} {}", r0, r1, r2,
+                 r3);
+
+    before = faults();
+    auto raw = std::make_unique_for_overwrite<double[]>(count);  // 채우지 않는다
+    took = faults() - before;
+    p = where(raw.get(), count);
+    std::println("make_unique_for_overwrite 직후: 놓인 페이지 {}/{}, 폴트 {}",
+                 p.placed, p.asked, took);
+    auto [w0, w1, w2, w3] = split(raw.get(), count, [](double& x) { x = 1.0; });
+    std::println("  일꾼 넷이 나눠 채울 때 일꾼의 폴트: {} {} {} {}", w0, w1, w2,
+                 w3);
+    p = where(raw.get(), count);
+    std::println("  그 뒤: 놓인 페이지 {}/{}, 그 가운데 노드 0에 {}", p.placed,
+                 p.asked, p.node0);
+}
+```
+
+리눅스(x86-64, 커널 6.18, g++ 14 -O2)에서 돌린 것입니다. 맥에는 이 시스템 호출이 없어, 이 예제는 다른 쪽처럼 자동으로 검사하지 못했습니다.
+
+```text nocheck
+페이지 4096바이트, 이 스레드의 정책 0 (0은 기본)
+vector<double>(n) 직후: 놓인 페이지 255/255, 만든 스레드의 폴트 70
+  일꾼 넷이 나눠 읽을 때 일꾼의 폴트: 0 0 0 0
+make_unique_for_overwrite 직후: 놓인 페이지 0/255, 폴트 1
+  일꾼 넷이 나눠 채울 때 일꾼의 폴트: 18 22 16 22
+  그 뒤: 놓인 페이지 255/255, 그 가운데 노드 0에 255
+```
+
+```text nocheck
+$ numactl --hardware
+available: 1 nodes (0)
+node 0 cpus: 0 1
+node 0 size: 8023 MB
+node 0 free: 7707 MB
+node distances:
+node   0
+  0:  10
+```
+
+- **where**: `move_pages`에 옮길 노드를 주지 않으면, 옮기지 않고 페이지마다 지금 놓인 노드를 알려 줍니다. 아직 놓이지 않은 페이지에는 음수가 옵니다
+- **faults**: `getrusage`에 `RUSAGE_THREAD`를 주면 부른 스레드의 값이 옵니다. `ru_minflt`는 그 스레드가 겪은 작은 페이지 폴트의 수이고, 페이지를 처음 건드린 스레드에서 올라갑니다
+- **vector&lt;double&gt;(n)**: 만든 직후에 255쪽이 모두 놓여 있고, 폴트는 만든 스레드가 겪었습니다. 일꾼들이 나눠 읽을 때의 폴트는 0입니다. 배치는 생성자에서 이미 끝났습니다
+- **make_unique_for_overwrite**: 만든 직후에 놓인 페이지가 0입니다. 일꾼 넷이 나눠 채우자 일꾼마다 16~22번의 폴트가 생기고, 그 뒤에 255쪽이 모두 놓였습니다. 노드가 여럿인 기계에서는 이 폴트를 겪은 스레드의 노드에 놓이게 됩니다
+- **폴트가 페이지보다 적다**: 255쪽에 폴트가 70번입니다. 이 커널은 `hugepages-16kB/enabled`가 `always`라서, 폴트 한 번에 16KB, 곧 네 쪽이 함께 놓입니다
+- **노드가 하나**: `numactl --hardware`가 노드 하나를 보입니다. 모든 페이지가 노드 0에 있고, 어디에 놓였느냐에 따른 시간은 여기서 잴 수 없습니다
+
+## 문서가 말하는 것
+
+- **move_pages**: 설명서에 따르면 `nodes`가 NULL이면 페이지를 옮기지 않고, 각 페이지가 지금 있는 노드를 `status`에 돌려줍니다. 페이지가 없으면 `-ENOENT`입니다. `pid`가 0이면 부른 프로세스를 뜻합니다
+- **기본 정책**: 커널 문서에서 기본 정책은 할당하는 태스크가 도는 CPU의 노드에서 페이지를 가져오는 것이고, 할당은 처음 건드릴 때 일어납니다
+- **폴트를 세는 값**: `RUSAGE_THREAD`는 부른 스레드의 사용량을 돌려주고, `ru_minflt`는 입출력 없이 처리된 페이지 폴트의 수입니다
+- **채우는 것과 안 채우는 것**: cppreference에서 배열의 `make_unique`는 원소를 값 초기화하고, C++20의 `make_unique_for_overwrite`는 기본 초기화합니다
+- **자동 균형**: 커널의 `numa_balancing`은 주기적으로 페이지의 매핑을 풀어 어느 스레드가 접근하는지 보고, 그때 생기는 폴트에서 자료를 가까운 노드로 옮길지 정합니다. 문서는 이 부담이 더 나은 배치로 갚아지기를 기대하지만 보장은 없다고 적고, 이미 노드에 묶어 둔 작업이라면 끄라고 합니다
+- **여러 쪽을 한 번에**: 커널 문서의 mTHP는 익명 메모리를 16K, 32K, 64K 같은 크기로 놓게 합니다. 크기마다 `hugepages-<크기>kB/enabled`로 켜고, 페이지 폴트가 4배, 8배, 16배로 줄어든다고 적습니다
+
+## 정할 것
+
+- **채우지 않는 할당**: 여러 스레드가 나눠 쓸 큰 배열은 `vector<T>(n)` 대신 채우지 않는 할당으로 받고, 쓸 스레드가 쓸 범위를 처음 채웁니다. 계산을 풀이나 병렬 알고리즘에 맡길 때도 같은 나누기로 채워야 맞습니다
+- **묶기와 함께**: 채운 뒤 스레드가 다른 노드로 옮겨 가면 소용이 없습니다. 스레드를 묶어 두거나([「스레드 친화도」](#/read/cpp-openmp-mpi/omp-affinity)) 자동 균형에 맡길지를 정합니다
+- **확인하기**: 배치를 바꿨으면 예제의 `where`처럼 실제로 어디에 놓였는지 묻습니다. 폴트 수는 노드가 하나인 개발 기계에서도 누가 처음 건드렸는지를 알려 줍니다
+- **재는 곳**: 시간 차이는 노드가 둘 이상인 기계에서만 나옵니다. 개발 기계에서 맞게 채웠는지를 확인하고, 시간은 돌릴 기계에서 잽니다
+
+<Note>
+`make_unique_for_overwrite`를 `make_unique`로 바꿔 돌려 봅니다. 리눅스에서 "직후: 놓인 페이지 255/255, 폴트 67"이 나오고 일꾼의 폴트는 모두 0이 됩니다. 0으로 채우는 일을 만든 스레드가 해 버려서, vector와 같은 결과가 됩니다. 이름 끝의 `for_overwrite`가 배치를 바꿉니다.
+</Note>
+
+## 정리
+
+- 페이지는 할당할 때가 아니라 처음 건드릴 때 놓이고, 어디에 놓였는지와 누가 건드렸는지는 커널에 물을 수 있다
+- vector의 생성자는 만든 스레드에서 모든 페이지를 건드리므로, 나눠 쓸 배열은 채우지 않고 받아 쓸 스레드가 채운다
+- 노드가 하나인 기계에서는 폴트 수로 채우는 스레드를 확인하고, 시간은 노드가 여럿인 기계에서 잰다
+
+## 참고 문서
+
+- [Linux man-pages: move_pages(2)(놓인 노드 묻기)](https://man7.org/linux/man-pages/man2/move_pages.2.html)
+- [Linux 커널 문서: NUMA Memory Policy(기본 정책, 처음 건드릴 때)](https://docs.kernel.org/admin-guide/mm/numa_memory_policy.html)
+- [Linux man-pages: getrusage(2)(스레드의 폴트 수)](https://man7.org/linux/man-pages/man2/getrusage.2.html)
+- [cppreference: make_unique(값 초기화와 기본 초기화)](https://en.cppreference.com/w/cpp/memory/unique_ptr/make_unique)
+- [Linux 커널 문서: kernel sysctl(numa_balancing)](https://docs.kernel.org/admin-guide/sysctl/kernel.html)
+- [Linux 커널 문서: Transparent Hugepage Support(mTHP, 크기별 설정)](https://docs.kernel.org/admin-guide/mm/transhuge.html)

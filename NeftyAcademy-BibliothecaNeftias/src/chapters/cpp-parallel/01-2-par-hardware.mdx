@@ -1,0 +1,187 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '코어, 캐시, NUMA: 종류가 다른 코어, 함께 쓰는 캐시, 캐시 줄의 크기, 배열이 커질 때의 시간';
+export const terms = [];
+
+일을 코어에 나누기 전에, 나눠 받을 기계가 어떻게 생겼는지 알아야 합니다. 코어가 몇 개인지만으로는 모자랍니다. 코어마다 빠르기가 다를 수 있고, 캐시는 층마다 크기와 함께 쓰는 범위가 다르며, 메모리가 여러 덩어리로 나뉜 기계도 있습니다. 운영 체제에 물어 이 컴퓨터의 모양을 찍어 봅니다.
+
+```cpp
+// 이 컴퓨터의 코어와 캐시를 묻는다. macOS는 sysctl, 리눅스는 /sys 에서 읽는다.
+// 인자로 time 을 주면 배열의 크기마다 한 걸음에 걸리는 시간을 잰다.
+#include <chrono>
+#include <cstdint>
+#include <fstream>
+#include <new>
+#include <numeric>
+#include <print>
+#include <random>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
+#ifdef __APPLE__
+long long ask(const std::string& name) {  // 그런 이름이 없으면 -1
+    long long v = 0;
+    std::size_t n = sizeof v;
+    return sysctlbyname(name.c_str(), &v, &n, nullptr, 0) == 0 ? v : -1;
+}
+std::string ask_text(const std::string& name) {
+    char buf[64] = {};
+    std::size_t n = sizeof buf - 1;
+    return sysctlbyname(name.c_str(), buf, &n, nullptr, 0) == 0 ? buf : "?";
+}
+void topology() {
+    long long levels = ask("hw.nperflevels");
+    std::println("코어의 종류 {}가지", levels);
+    for (long long i = 0; i < levels; ++i) {
+        std::string p = "hw.perflevel" + std::to_string(i) + ".";
+        std::println("  {:<12} {}개, L1d {:>3}KB, L2 {:>5}KB를 {}개가 함께",
+                     ask_text(p + "name"), ask(p + "physicalcpu"),
+                     ask(p + "l1dcachesize") / 1024, ask(p + "l2cachesize") / 1024,
+                     ask(p + "cpusperl2"));
+    }
+    std::println("캐시 줄 {}바이트, 페이지 {}바이트", ask("hw.cachelinesize"),
+                 ask("hw.pagesize"));
+    std::println("NUMA 노드 1개(메모리가 한 덩어리다)");
+}
+#else
+std::string line_of(const std::string& path) {  // 파일의 첫 줄. 없으면 빈 글
+    std::ifstream in(path);
+    std::string s;
+    std::getline(in, s);
+    return s;
+}
+void topology() {
+    const std::string cpu = "/sys/devices/system/cpu/";
+    std::println("켜진 프로세서 {}", line_of(cpu + "online"));
+    for (int i = 0; i < 8; ++i) {
+        std::string c = cpu + "cpu0/cache/index" + std::to_string(i) + "/";
+        if (line_of(c + "level").empty()) break;
+        std::println("  L{} {:<12} {:>7}, 함께 쓰는 프로세서 {}",
+                     line_of(c + "level"), line_of(c + "type"), line_of(c + "size"),
+                     line_of(c + "shared_cpu_list"));
+    }
+    std::println("캐시 줄 {}바이트",
+                 line_of(cpu + "cpu0/cache/index0/coherency_line_size"));
+    std::string nodes = line_of("/sys/devices/system/node/online");
+    std::println("NUMA 노드 {}", nodes.empty() ? "정보 없음" : nodes);
+}
+#endif
+
+// 배열 안을 무작위 차례로 한 바퀴 도는 길을 만들고, 그 길을 따라 걷는다.
+// 다음 자리를 읽어야 그다음 자리를 알 수 있어서 미리 읽기가 통하지 않는다
+double ns_per_step(std::size_t bytes) {
+    std::size_t n = bytes / sizeof(std::uint32_t);
+    std::vector<std::uint32_t> next(n);
+    std::iota(next.begin(), next.end(), 0u);
+    std::mt19937_64 rng(42);
+    for (std::size_t i = n - 1; i > 0; --i) {  // 사톨로 섞기: 한 바퀴짜리 순열
+        std::uniform_int_distribution<std::size_t> pick(0, i - 1);
+        std::swap(next[i], next[pick(rng)]);
+    }
+    const std::size_t steps = 20'000'000;
+    std::uint32_t at = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < steps; ++i) at = next[at];
+    auto t1 = std::chrono::steady_clock::now();
+    std::chrono::duration<double, std::nano> took = t1 - t0;
+    return took.count() / static_cast<double>(steps) + (at == n ? 1.0 : 0.0);
+}
+
+int main(int argc, char** argv) {
+    std::println("논리 프로세서 {}개", std::thread::hardware_concurrency());
+    topology();
+    std::println("표준의 상수: 떼어 놓을 간격 {}바이트, 함께 둘 한도 {}바이트",
+                 std::hardware_destructive_interference_size,
+                 std::hardware_constructive_interference_size);
+    if (argc > 1 && std::string_view(argv[1]) == "time") {
+        std::println("배열의 크기와 한 걸음의 시간(무작위 차례로 걷기)");
+        for (std::size_t kb : {32, 128, 1024, 8192, 32768, 131072, 524288})
+            std::println("  {:>7}KB  {:>6.1f}ns", kb, ns_per_step(kb * 1024));
+    }
+}
+```
+
+맥 미니(M6, macOS 27, g++ 16)의 출력입니다.
+
+```text nocheck
+논리 프로세서 12개
+코어의 종류 3가지
+  Super        2개, L1d 128KB, L2 20480KB를 2개가 함께
+  Performance  4개, L1d  64KB, L2 20480KB를 4개가 함께
+  Efficiency   6개, L1d  96KB, L2  8192KB를 6개가 함께
+캐시 줄 128바이트, 페이지 16384바이트
+NUMA 노드 1개(메모리가 한 덩어리다)
+표준의 상수: 떼어 놓을 간격 256바이트, 함께 둘 한도 64바이트
+```
+
+같은 코드를 리눅스 가상 머신(x86-64, 코어 둘, g++ 14)에서 돌린 출력입니다.
+
+```text nocheck
+논리 프로세서 2개
+켜진 프로세서 0-1
+  L1 Data             48K, 함께 쓰는 프로세서 0
+  L1 Instruction      64K, 함께 쓰는 프로세서 0
+  L2 Unified        2048K, 함께 쓰는 프로세서 0
+  L3 Unified      516096K, 함께 쓰는 프로세서 0-1
+캐시 줄 64바이트
+NUMA 노드 0
+표준의 상수: 떼어 놓을 간격 64바이트, 함께 둘 한도 64바이트
+```
+
+인자로 `time`을 주면 배열을 무작위 차례로 걸을 때 한 걸음의 시간을 잽니다. 맥에서 잰 값입니다.
+
+```text nocheck
+배열의 크기와 한 걸음의 시간(무작위 차례로 걷기)
+       32KB     1.0ns
+      128KB     1.0ns
+     1024KB     2.7ns
+     8192KB    10.9ns
+    32768KB    71.4ns
+   131072KB    99.9ns
+   524288KB   107.0ns
+```
+
+- **논리 프로세서**: `hardware_concurrency()`가 주는 수는 운영 체제가 스레드를 올릴 수 있는 자리의 수입니다. 맥은 12, 가상 머신은 2입니다
+- **코어의 종류**: 이 맥의 12개는 세 종류이고, 종류마다 L1d와 L2의 크기가 다릅니다. 스레드 12개를 띄워도 모두 같은 빠르기로 돌지 않습니다([「속도 향상의 법칙」](#/read/cpp-parallel/par-laws))
+- **함께 쓰는 캐시**: 맥에서는 L2를 같은 종류의 코어들이 함께 씁니다. 가상 머신에서는 L2까지 코어마다 따로 있고 L3를 둘이 함께 씁니다. 함께 쓰는 층에서는 옆 스레드의 자료가 내 자료를 밀어냅니다
+- **캐시 줄**: 맥은 128바이트, x86 가상 머신은 64바이트입니다. 서로 다른 스레드가 고치는 변수가 한 줄에 놓이면 줄을 서로 빼앗습니다([「거짓 공유」](#/read/cpp-parallel/pmem-false))
+- **표준의 상수**: 같은 맥에서 GCC는 256과 64를, Clang은 128과 64를 냅니다. 컴파일할 때 정해지는 값이라 돌리는 기계의 값과 다를 수 있습니다
+- **NUMA**: 두 기계 모두 노드가 하나입니다. 노드가 여럿인 서버에서는 메모리가 노드마다 따로 있어 어느 노드의 메모리를 쓰느냐가 시간을 바꿉니다([「NUMA 배치」](#/read/cpp-parallel/pmem-numa))
+- **배열의 크기와 시간**: 128KB까지는 1ns, 1MB는 2.7ns, L2(20MB)에 드는 8MB는 11ns, L2를 넘는 32MB부터는 70ns 이상입니다. 같은 한 걸음이 100배 차이 납니다
+
+## 문서가 말하는 것
+
+- **리눅스의 /sys**: 커널의 ABI 문서는 `cache/index*` 아래의 속성을 풉니다. `size`는 캐시 전체의 크기(kB), `shared_cpu_list`는 그 캐시를 함께 쓰는 논리 CPU, `coherency_line_size`는 메모리와 캐시 사이를 한 번에 오가는 가장 작은 바이트 수입니다
+- **표준의 두 상수**: cppreference는 둘 다 `<new>`에 있는 C++17의 상수이고 값은 구현이 정한다고 적습니다. 앞의 것은 거짓 공유를 피하려고 두 객체를 떼어 놓을 최소 간격, 뒤의 것은 함께 쓰이도록 붙여 둘 메모리의 최대 크기입니다
+- **GCC의 경고**: GCC 문서는 두 값이 `-mtune`을 따르며 보통 L1 캐시 줄의 크기이고, 범용 조율에서는 범위일 수 있다고 적습니다. 값이 ABI에 영향을 주므로 라이브러리 헤더에서는 쓰지 말라고 권합니다
+- **macOS의 sysctl**: `hw.perflevelN` 아래에 종류마다 코어 수, L1과 L2의 크기, L2 하나를 함께 쓰는 코어 수, 이름이 있습니다. Chromium의 소스는 번호가 낮을수록 성능이 높은 종류라고 적습니다
+
+## 정할 것
+
+- **스레드 수의 기준**: 논리 프로세서 수 대신 빠른 종류의 코어 수를 기준으로 삼을 수 있습니다. 이 맥에서 소수 세기는 6개에서 7.0배, 12개에서 8.1배였습니다
+- **한 스레드가 만지는 크기**: 조각 하나가 캐시의 제 몫에 들도록 일을 자릅니다. 넷이 함께 쓰는 L2 20MB에서 한 스레드의 몫은 5MB쯤으로 잡습니다([「캐시와 자료 배치」](#/read/cpp-advanced/perf-cache))
+- **줄 크기를 코드에 적을 때**: 표준의 상수는 컴파일러가 정한 값입니다. 여러 기계에서 돌 프로그램이면 그중 가장 큰 줄에 맞춥니다
+- **어느 코어에서 돌지**: 스레드를 코어에 묶는 방법은 운영 체제마다 다릅니다([「스레드 친화도」](#/read/cpp-openmp-mpi/omp-affinity))
+
+<Note>
+리눅스에서는 `lscpu -C`가, macOS에서는 `sysctl hw`가 같은 값을 명령줄에 보여 줍니다. 예제의 출력과 견줘 봅니다. 그다음 `time` 인자로 돌려, 시간이 크게 뛰는 배열의 크기가 출력에 찍힌 캐시의 크기와 맞는지 봅니다.
+</Note>
+
+## 정리
+
+- 코어의 수뿐 아니라 종류, 캐시의 크기와 함께 쓰는 범위, 캐시 줄의 크기가 기계마다 다르다
+- 표준의 두 상수는 컴파일러가 정한 값이어서 돌리는 기계의 캐시 줄과 다를 수 있다
+- 한 걸음의 시간은 자료가 어느 층의 캐시에 드느냐에 따라 100배까지 달라졌다
+
+## 참고 문서
+
+- [Linux kernel: ABI/testing/sysfs-devices-system-cpu(cache/index의 속성, online)](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-devices-system-cpu)
+- [cppreference: hardware_destructive_interference_size(두 상수의 뜻)](https://en.cppreference.com/w/cpp/thread/hardware_destructive_interference_size)
+- [GCC: Warning Options, -Winterference-size(값이 -mtune을 따름, ABI)](https://gcc.gnu.org/onlinedocs/gcc/Warning-Options.html)
+- [The Eclectic Light Company: sysctl information(hw.perflevel의 키)](https://eclecticlight.co/sysctl-information/)
+- [Chromium: sys_info_apple.mm(perflevel의 번호와 성능)](https://chromium.googlesource.com/chromium/src/+/6fbdd8d8b2f26cd66b51f79e61f8187b04a0787c/base/system/sys_info_apple.mm)

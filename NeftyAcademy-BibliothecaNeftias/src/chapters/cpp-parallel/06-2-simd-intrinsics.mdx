@@ -1,0 +1,181 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '내장 함수: 벡터 명령을 직접 부르기, NEON과 AVX2로 쓴 같은 찾기, 마스크에서 자리 꺼내기, 꼬리';
+export const terms = [];
+
+앞 쪽에서 두 컴파일러 모두 `first_over`를 빠르게 하지 못했습니다. 중간에 빠져나가는 반복문이기 때문입니다. 이런 자리는 벡터 명령을 함수처럼 직접 부르는 내장 함수로 씁니다. 내장 함수는 명령 집합마다 이름과 형이 다릅니다. 같은 찾기를 ARM의 NEON과 x86의 AVX2로 한 번씩 씁니다. x86 쪽은 앞의 책에서 한 번 보았습니다([「SIMD」](#/read/cpp-advanced/perf-simd)).
+
+```cpp
+// 내장 함수: 벡터 명령을 함수처럼 직접 부른다. 중간에 빠져나가는 찾기를 쓴다.
+// ARM에서는 NEON으로 넷씩, x86에서는 AVX2로 여덟씩. 인자로 time 을 주면 잰다.
+#include <bit>
+#include <chrono>
+#include <cstdint>
+#include <print>
+#include <string_view>
+#include <vector>
+
+[[gnu::noinline]] int first_over(const float* a, int n, float limit) {
+    for (int i = 0; i < n; ++i)
+        if (a[i] > limit) return i;
+    return n;
+}
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+constexpr const char* Name = "NEON";
+constexpr int Lanes = 4;
+
+[[gnu::noinline]] int first_over_simd(const float* a, int n, float limit) {
+    const float32x4_t lim = vdupq_n_f32(limit);  // 네 칸에 같은 값
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        // 넷을 한 번에 견준다. 넘는 칸은 비트가 모두 1이 된다
+        const uint32x4_t over = vcgtq_f32(vld1q_f32(a + i), lim);
+        if (vmaxvq_u32(over) == 0) continue;  // 넷 가운데 넘는 칸이 없다
+        // 칸마다 16비트로 줄여 64비트 정수 하나로 꺼내고, 가장 낮은 1의 자리를 본다
+        const uint16x4_t narrow = vmovn_u32(over);
+        const std::uint64_t bits = vget_lane_u64(vreinterpret_u64_u16(narrow), 0);
+        return i + std::countr_zero(bits) / 16;
+    }
+    for (; i < n; ++i)  // 넷이 안 되는 꼬리
+        if (a[i] > limit) return i;
+    return n;
+}
+std::uint32_t lanes_over(const float* four, float limit) {  // 칸마다 한 비트로
+    const uint32x4_t over = vcgtq_f32(vld1q_f32(four), vdupq_n_f32(limit));
+    const uint32x4_t bit = {1, 2, 4, 8};
+    return vaddvq_u32(vandq_u32(over, bit));
+}
+#elif defined(__x86_64__)
+#include <immintrin.h>
+constexpr const char* Name = "AVX2";
+constexpr int Lanes = 8;
+
+[[gnu::noinline, gnu::target("avx2")]]
+int first_over_simd(const float* a, int n, float limit) {
+    const __m256 lim = _mm256_set1_ps(limit);  // 여덟 칸에 같은 값
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 over = _mm256_cmp_ps(_mm256_loadu_ps(a + i), lim, _CMP_GT_OQ);
+        const unsigned bits = static_cast<unsigned>(_mm256_movemask_ps(over));
+        if (bits != 0) return i + std::countr_zero(bits);  // 칸마다 한 비트
+    }
+    for (; i < n; ++i)  // 여덟이 안 되는 꼬리
+        if (a[i] > limit) return i;
+    return n;
+}
+[[gnu::target("avx2")]] std::uint32_t lanes_over(const float* four, float limit) {
+    const __m128 lim = _mm_set1_ps(limit);
+    const __m128 over = _mm_cmp_ps(_mm_loadu_ps(four), lim, _CMP_GT_OQ);
+    return static_cast<std::uint32_t>(_mm_movemask_ps(over));
+}
+#endif
+
+int main(int argc, char** argv) {
+#if defined(__x86_64__)
+    if (!__builtin_cpu_supports("avx2")) {
+        std::println("이 CPU에는 AVX2가 없다");
+        return 0;
+    }
+#endif
+    std::println("명령 집합 {}, 한 번에 실수 {}개", Name, Lanes);
+    const float four[4] = {1.0f, 3.5f, 2.0f, 9.0f};
+    std::println("[1 3.5 2 9] 가운데 2보다 큰 칸: {:04b} (오른쪽이 첫 칸)",
+                 lanes_over(four, 2.0f));
+
+    const int n = 1003;  // 꼬리가 남는 길이
+    std::vector<float> a(n, 0.0f);
+    int same = 0;
+    for (int at = 0; at <= n; ++at) {  // 넘는 값을 자리마다 한 번씩 놓아 본다
+        if (at < n) a[at] = 1.0f;
+        same += first_over(a.data(), n, 0.5f) == first_over_simd(a.data(), n, 0.5f);
+        if (at < n) a[at] = 0.0f;
+    }
+    std::println("넘는 값의 자리 {}가지 가운데 {}가지에서 같은 답", n + 1, same);
+
+    if (argc > 1 && std::string_view(argv[1]) == "time") {
+        const int big = 1 << 16, reps = 20000;
+        std::vector<float> v(big, 0.0f);
+        auto ns = [&](auto find) {
+            long sink = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) {
+                float* volatile p = v.data();
+                sink += find(p, big, 1.0f);
+            }
+            std::chrono::duration<double, std::nano> took =
+                std::chrono::steady_clock::now() - t0;
+            return took.count() / reps / big + (sink == 1 ? 1.0 : 0.0);
+        };
+        std::println("원소 하나에: 하나씩 {:.3f}ns, 손으로 쓴 것 {:.3f}ns",
+                     ns(first_over), ns(first_over_simd));
+    }
+}
+```
+
+```text
+명령 집합 NEON, 한 번에 실수 4개
+[1 3.5 2 9] 가운데 2보다 큰 칸: 1010 (오른쪽이 첫 칸)
+넘는 값의 자리 1004가지 가운데 1004가지에서 같은 답
+```
+
+같은 소스를 리눅스의 x86에서 지으면 아래쪽 갈래가 쓰입니다.
+
+```text nocheck
+명령 집합 AVX2, 한 번에 실수 8개
+[1 3.5 2 9] 가운데 2보다 큰 칸: 1010 (오른쪽이 첫 칸)
+넘는 값의 자리 1004가지 가운데 1004가지에서 같은 답
+```
+
+인자로 `time`을 주면 넘는 값이 없는 65,536칸을 끝까지 훑는 시간을 잽니다.
+
+```text nocheck
+맥 미니(M6, NEON), g++ 16 -O2
+원소 하나에: 하나씩 0.210ns, 손으로 쓴 것 0.072ns
+맥 미니(M6, NEON), Clang 23 -O2
+원소 하나에: 하나씩 0.213ns, 손으로 쓴 것 0.054ns
+리눅스(제온 2.3GHz, AVX2), g++ 14 -O2
+원소 하나에: 하나씩 0.402ns, 손으로 쓴 것 0.058ns
+```
+
+- **형**: `float32x4_t`는 32비트 실수 네 칸, `__m256`은 여덟 칸입니다. 견주기의 결과는 NEON에서 `uint32x4_t`, AVX에서 `__m256`으로 나옵니다. 어느 쪽이든 조건이 참인 칸은 비트가 모두 1입니다
+- **싣기와 채우기**: `vld1q_f32`와 `_mm256_loadu_ps`가 메모리에서 한 묶음을 싣습니다. `vdupq_n_f32`와 `_mm256_set1_ps`는 모든 칸에 같은 값을 채웁니다
+- **자리 꺼내기, x86**: `_mm256_movemask_ps`가 칸마다 비트 하나씩을 모아 정수로 줍니다. 가장 낮은 1의 자리가 처음으로 넘는 칸입니다
+- **자리 꺼내기, NEON**: 같은 명령이 없습니다. 예제는 `vmaxvq_u32`로 넘는 칸이 있는지만 먼저 보고, 있으면 칸마다 16비트로 줄여(`vmovn_u32`) 64비트 정수 하나로 꺼냅니다. 가장 낮은 1의 자리를 16으로 나눈 몫이 칸 번호입니다
+- **꼬리**: 길이가 묶음의 배수가 아니면 남는 원소는 하나씩 봅니다. 예제는 길이 1003에서 넘는 값을 놓을 수 있는 1004가지 경우를 모두 돌려, 하나씩 도는 함수와 답을 견줍니다
+- **x86의 함수별 옵션**: `gnu::target("avx2")`는 그 함수만 AVX2로 짓게 합니다. 나머지는 기본 옵션 그대로이므로, 부르기 전에 `__builtin_cpu_supports`로 CPU를 확인합니다
+- **잰 값**: 이 맥에서 하나씩 0.21ns, 손으로 쓴 것 0.05~0.07ns입니다. g++의 값은 다시 돌리면 0.11ns까지 흔들렸습니다. x86에서는 0.40ns와 0.06ns입니다
+
+## 문서가 말하는 것
+
+- **arm_neon.h**: ACLE는 `<arm_neon.h>`가 Advanced SIMD(Neon) 내장 함수와 그 자료형을 정의한다고 적습니다. `__ARM_NEON`이 1이면 이 헤더를 쓸 수 있습니다
+- **movemask**: `VMOVMSKPS`는 각 실수의 부호 비트를 모아 범용 레지스터에 넣습니다. 128비트에서는 4비트, 256비트에서는 8비트 마스크이고, 내장 함수는 `_mm_movemask_ps`와 `_mm256_movemask_ps`입니다
+- **NEON에 없는 것**: Arm 커뮤니티의 글(다닐라 쿠테닌, 2022)은 NEON에 `PMOVMSKB`에 해당하는 명령이 없다고 적고, 오른쪽으로 밀며 좁히는 `shrn`으로 64비트 마스크를 얻는 방법을 듭니다
+- **target 속성**: GCC 문서에 따르면 x86의 `target` 속성은 함수마다 다른 명령 집합 옵션을 줍니다. 옵션이 다른 함수는, 불리는 쪽의 옵션이 부르는 쪽의 부분집합일 때가 아니면 인라인되지 않습니다
+- **Highway**: 구글의 Highway는 휴대용 SIMD 내장 함수를 주는 C++ 라이브러리입니다. README에 따르면 대상마다 한 번씩 컴파일해 두고, 실행 중인 CPU에 가장 맞는 것을 골라 부르는 동적 디스패치가 있습니다
+
+## 정할 것
+
+- **먼저 자동 벡터화**: 컴파일러가 바꿔 주는 반복문은 그대로 둡니다. 내장 함수는 보고와 잰 값으로 확인한, 바꾸지 못하는 자리에만 씁니다
+- **명령 집합마다 한 벌**: 예제는 두 벌이고, 둘 다 아닌 CPU에서는 컴파일되지 않습니다. 실제 코드에는 하나씩 도는 판을 기본으로 남겨 둡니다
+- **같은 답인지**: 손으로 쓴 판은 하나씩 도는 판과 견줍니다. 묶음의 경계와 꼬리에서 틀리기 쉬우므로 넘는 값의 자리를 모두 놓아 봅니다
+- **넓은 대상**: 여러 명령 집합을 받쳐야 하면 Highway 같은 라이브러리나 다음 쪽의 형을 봅니다([「std::simd」](#/read/cpp-parallel/simd-std))
+
+<Note>
+NEON 쪽 `first_over_simd`에서 꼬리를 보는 반복문을 지우고 돌려 봅니다. 마지막 줄이 "1004가지 가운데 1001가지에서 같은 답"으로 바뀝니다. 길이 1003은 넷씩 250묶음에 셋이 남고, 넘는 값이 그 세 칸에 있을 때만 답이 틀립니다. 컴파일도 되고 주소 새니타이저도 조용합니다. 모든 자리를 놓아 보는 검사만 이것을 잡습니다.
+</Note>
+
+## 정리
+
+- 내장 함수는 벡터 명령을 함수처럼 직접 부르는 것이고, 컴파일러가 바꾸지 못하는 반복문에 쓴다
+- 명령 집합마다 이름과 형이 달라 한 벌씩 써야 하며, 마스크에서 자리를 꺼내는 방법도 다르다
+- 묶음에 못 드는 꼬리는 따로 처리하고, 하나씩 도는 판과 모든 경계에서 답을 견준다
+
+## 참고 문서
+
+- [Arm C Language Extensions(arm_neon.h, __ARM_NEON)](https://arm-software.github.io/acle/main/acle.html)
+- [x86 명령 참고: MOVMSKPS(부호 마스크, 내장 함수)](https://www.felixcloutier.com/x86/movmskps)
+- [Arm Community: Porting x86 vector bitmask optimizations to Arm NEON(movemask가 없을 때)](https://developer.arm.com/community/arm-community-blogs/b/servers-and-cloud-computing-blog/posts/porting-x86-vector-bitmask-optimizations-to-arm-neon)
+- [GCC: x86 Attributes(target 속성, 인라인 규칙)](https://gcc.gnu.org/onlinedocs/gcc/x86-Attributes.html)
+- [Highway(휴대용 SIMD 내장 함수, 동적 디스패치)](https://github.com/google/highway)

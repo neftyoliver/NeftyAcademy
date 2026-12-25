@@ -1,0 +1,217 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '자동 벡터화: 컴파일러에게 묻는 옵션, 바꾸는 반복문과 못 바꾸는 까닭, 보고와 잰 값의 차이';
+export const terms = [];
+
+스레드를 늘리지 않아도 코어 하나 안에 병렬이 있습니다. 벡터 명령 하나는 실수 넷이나 여덟을 한꺼번에 더합니다. 컴파일러는 반복문을 이런 명령으로 바꿔 주는데, 바꿔도 결과가 같다는 것을 스스로 보일 수 있을 때에만 그렇게 합니다. 어느 반복문을 바꿨고 어느 것을 왜 남겼는지는 컴파일러에게 물을 수 있습니다. 앞의 책은 x86에서 옵션에 따른 시간을 쟀습니다([「SIMD」](#/read/cpp-advanced/perf-simd)). 여기서는 이 맥의 두 컴파일러가 내는 보고를 읽습니다.
+
+```cpp flags=-fopenmp-simd
+// 자동 벡터화: 컴파일러가 반복문을 벡터 명령으로 바꿔 주는 것과 못 바꾸는 것.
+// 어느 반복문을 바꿨는지는 컴파일러에게 물을 수 있다(본문의 옵션).
+// 인자로 time 을 주면 함수마다 원소 하나에 걸린 시간을 잰다.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <print>
+#include <string_view>
+#include <vector>
+
+#define KEEP [[gnu::noinline]]  // 부르는 쪽에 녹아들지 않게 해서 하나씩 본다
+
+KEEP void add(float* out, const float* a, const float* b, int n) {
+    for (int i = 0; i < n; ++i) out[i] = a[i] + b[i];  // 원소끼리 독립
+}
+KEEP long sum_int(const int* a, int n) {
+    long s = 0;
+    for (int i = 0; i < n; ++i) s += a[i];  // 정수는 묶는 차례가 상관없다
+    return s;
+}
+KEEP float sum_float(const float* a, int n) {
+    float s = 0;
+    for (int i = 0; i < n; ++i) s += a[i];  // 실수는 차례를 바꾸면 값이 달라진다
+    return s;
+}
+KEEP float sum_float_free(const float* a, int n) {
+    float s = 0;
+#pragma omp simd reduction(+ : s)  // 차례를 바꿔도 된다고 알려 준다
+    for (int i = 0; i < n; ++i) s += a[i];
+    return s;
+}
+KEEP void running(float* a, int n) {
+    for (int i = 1; i < n; ++i) a[i] += a[i - 1];  // 앞 칸의 새 값을 쓴다
+}
+KEEP int first_over(const float* a, int n, float limit) {
+    for (int i = 0; i < n; ++i)
+        if (a[i] > limit) return i;  // 중간에 빠져나간다
+    return n;
+}
+KEEP void sines(float* out, const float* a, int n) {
+    for (int i = 0; i < n; ++i) out[i] = std::sin(a[i]);  // 함수를 부른다
+}
+KEEP void floor_at_zero(float* a, int n) {
+    for (int i = 0; i < n; ++i)
+        if (a[i] < 0) a[i] = 0;  // 조건에 따라 쓴다
+}
+
+template <class T>
+T* fresh(T* p) {  // 컴파일러가 같은 인자의 호출을 하나로 합치지 못하게 한다
+    T* volatile v = p;
+    return v;
+}
+
+int main(int argc, char** argv) {
+    const int n = 4096;
+    std::vector<float> va(n), vb(n), vout(n);
+    std::vector<int> vints(n);
+    for (int i = 0; i < n; ++i) {
+        va[i] = static_cast<float>(i % 97) * 0.125f - 3.0f;
+        vb[i] = static_cast<float>(i % 13);
+        vints[i] = i % 1000;
+    }
+    float *a = va.data(), *b = vb.data(), *out = vout.data();
+    int* ints = vints.data();
+    add(out, a, b, n);
+    std::println("add: out[5] = {}", out[5]);
+    std::println("sum_int: {}", sum_int(ints, n));
+    std::println("sum_float: {}", sum_float(a, n));
+    std::println("first_over: {}번째", first_over(a, n, 8.9f));
+    floor_at_zero(a, n);
+    std::println("floor_at_zero 뒤의 가장 작은 값: {}",
+                 *std::min_element(a, a + n));
+    running(b, n);
+    std::println("running: 마지막 칸 {}", b[n - 1]);
+
+    if (argc > 1 && std::string_view(argv[1]) == "time") {
+        double sink = 0;
+        auto row = [&](const char* name, auto&& call) {
+            const int reps = 20000;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) call();
+            std::chrono::duration<double, std::nano> took =
+                std::chrono::steady_clock::now() - t0;
+            std::println("  {:<15} {:.3f}", name, took.count() / reps / n);
+        };
+        std::println("원소 하나에 걸린 시간(ns)");
+        row("add", [&] { add(fresh(out), a, b, n); });
+        row("sum_int", [&] { sink += sum_int(fresh(ints), n); });
+        row("sum_float", [&] { sink += sum_float(fresh(a), n); });
+        row("sum_float_free", [&] { sink += sum_float_free(fresh(a), n); });
+        row("running", [&] { b[0] = 0, running(fresh(b), n); });
+        row("first_over", [&] { sink += first_over(fresh(a), n, 1e9f); });
+        row("sines", [&] { sines(fresh(out), a, n); });
+        row("floor_at_zero", [&] { floor_at_zero(fresh(a), n); });
+        if (sink == 0.5) std::println("");
+    }
+}
+```
+
+```text
+add: out[5] = 2.625
+sum_int: 2002560
+sum_float: 12184.875
+first_over: 96번째
+floor_at_zero 뒤의 가장 작은 값: 0
+running: 마지막 칸 24570
+```
+
+g++ 16에 `-O3 -fopenmp-simd -fopt-info-vec-optimized -fopt-info-vec-missed`를 주면 반복문마다 한 일을 표준 오류로 알립니다. 예제의 함수에 해당하는 줄만 추렸습니다.
+
+```text nocheck
+14줄: optimized: loop vectorized using 16 byte vectors and unroll factor 4
+14줄: optimized:  loop versioned for vectorization because of possible aliasing
+18줄: optimized: loop vectorized using 16 byte vectors and unroll factor 4
+23줄: missed: couldn't vectorize loop
+29줄: optimized: loop vectorized using 16 byte vectors and unroll factor 4
+33줄: missed: couldn't vectorize loop
+33줄: missed: not vectorized, possible dependence between data-refs *_9 and *_5
+36줄: missed: couldn't vectorize loop
+41줄: missed: couldn't vectorize loop
+44줄: missed: couldn't vectorize loop
+44줄: missed: not vectorized: unsupported control flow in loop.
+```
+
+Clang 23에는 `-O3 -fopenmp-simd`에 `-Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize`를 줍니다.
+
+```text nocheck
+14줄: remark: vectorized loop (vectorization width: 4, interleaved count: 4)
+18줄: remark: vectorized loop (vectorization width: 4, interleaved count: 4)
+23줄: remark: vectorized loop (vectorization width: 4, interleaved count: 4)
+28줄: remark: vectorized loop (vectorization width: 4, interleaved count: 4)
+33줄: remark: loop not vectorized: unsafe dependent memory operations in loop. U…
+33줄: remark: loop not vectorized
+36줄: remark: the cost-model indicates that vectorization is not beneficial
+41줄: remark: vectorized loop (vectorization width: 2, interleaved count: 1)
+44줄: remark: vectorized loop (vectorization width: 4, interleaved count: 4)
+```
+
+인자로 `time`을 주면 함수마다 원소 하나에 걸린 시간(ns)을 냅니다. 맥 미니(M6)의 값입니다.
+
+```text nocheck
+g++ 16 -O3
+  add             0.077
+  sum_int         0.237
+  sum_float       0.509
+  sum_float_free  0.114
+  running         0.468
+  first_over      0.212
+  sines           1.215
+  floor_at_zero   0.212
+g++ 16 -O3 -fno-tree-vectorize
+  add             0.458
+  sum_int         0.290
+  sum_float       0.520
+  sum_float_free  0.114
+  running         0.468
+  first_over      0.212
+  sines           1.275
+  floor_at_zero   0.212
+Clang 23 -O3
+  add             0.040
+  sum_int         0.031
+  sum_float       0.424
+  sum_float_free  0.032
+  running         0.431
+  first_over      0.213
+  sines           1.229
+  floor_at_zero   0.125
+```
+
+- **add(14줄)**: 둘 다 바꿨습니다. GCC는 "possible aliasing"이라며 두 벌을 만듭니다. `out`이 `a`나 `b`와 겹치는지 실행 중에 보고, 겹치지 않을 때만 벡터 쪽으로 갑니다. 벡터화를 끄면 0.458ns, 켜면 0.077ns입니다
+- **sum_int(18줄)**: 정수 덧셈은 묶는 차례를 바꿔도 값이 같아 둘 다 바꿉니다. GCC는 0.290ns가 0.237ns로 줄었습니다. Clang은 0.031ns입니다
+- **sum_float(23줄)**: 실수 덧셈은 차례를 바꾸면 끝자리가 달라질 수 있어 GCC는 남깁니다. Clang은 바꿨다고 알리지만 시간은 0.424ns로 거의 그대로입니다. 기계어를 보면 실수를 넷씩 싣기만 하고, 더하기는 한 칸씩 원래 차례대로 합니다
+- **sum_float_free(29줄)**: 지시문으로 차례를 바꿔도 된다고 알리면 둘 다 부분합 여럿으로 나눠 더합니다. 0.114ns와 0.032ns입니다. `-fopenmp-simd`는 이 지시문만 알아듣게 하는 옵션입니다([「simd 지시문」](#/read/cpp-openmp-mpi/omp-simd-pragma))
+- **running(33줄)**: 칸마다 바로 앞 칸의 새 값을 쓰므로 여러 칸을 한꺼번에 계산할 수 없습니다. 둘 다 의존을 까닭으로 듭니다
+- **first_over(36줄)**: 몇 번 돌지 미리 알 수 없는 반복문입니다. GCC는 못 바꿨다고만 알리고, Clang은 비용 모형이 이득이 없다고 본다고 알립니다. 둘 다 0.21ns입니다
+- **sines(41줄)**: GCC는 남깁니다. Clang은 너비 2로 바꿨다고 알리지만 기계어에는 `sinf` 호출이 그대로 있고, 시간도 1.2ns로 같습니다
+- **floor_at_zero(44줄)**: 조건이 참일 때만 쓰는 반복문입니다. GCC는 "unsupported control flow"로 남기고, Clang은 바꿉니다. 0.212ns와 0.125ns입니다
+
+## 문서가 말하는 것
+
+- **GCC의 수준**: GCC 문서에서 `-ftree-loop-vectorize`와 `-ftree-slp-vectorize`는 -O2의 목록에 있습니다. -O2는 비용 모형을 `very-cheap`으로, -O3은 `dynamic`으로 둡니다. `very-cheap`은 자료 의존이나 정렬을 실행 중에 확인해야 하는 벡터화를 하지 않습니다
+- **GCC의 보고**: `-fopt-info`는 `-`로 이은 낱말로 무엇을 알릴지 고릅니다. 종류는 `optimized`, `missed`, `note`, `all`입니다. 파일 이름을 주지 않으면 표준 오류로 나갑니다
+- **Clang의 보고**: LLVM 문서에 따르면 반복문 벡터화는 기본으로 켜져 있고 `-fno-vectorize`로 끕니다. `-Rpass`는 바꾼 반복문을, `-Rpass-missed`는 못 바꾼 반복문을, `-Rpass-analysis`는 막은 문장을 알립니다
+- **실수의 합**: 같은 문서는 실수 리덕션에 대개 `-ffast-math`의 일부가 필요하다고 적습니다. AArch64 같은 대상에서는 결과를 그대로 지키는 차례 있는 리덕션을 만들 수 있지만 보통 덜 빠르다고도 적습니다. 위의 `sum_float`가 그 경우입니다
+
+## 정할 것
+
+- **먼저 묻기**: 느린 반복문을 손으로 고치기 전에 보고부터 봅니다. 남긴 까닭이 고칠 길을 알려 줍니다
+- **보고와 시간을 함께**: 바꿨다는 보고가 빨라졌다는 뜻은 아닙니다. 위에서 Clang의 `sum_float`와 `sines`가 그랬습니다. 잰 값으로 확인합니다
+- **실수의 차례**: 합의 차례를 풀어 주면 끝자리가 달라질 수 있습니다. 프로그램 전체에 `-ffast-math`를 주기보다, 달라져도 되는 반복문에만 지시문을 붙입니다
+- **컴파일러마다 다름**: 같은 소스에서 두 컴파일러가 바꾼 반복문이 달랐습니다. 벡터화에 기대는 코드는 쓰는 컴파일러마다 보고를 확인하고, 꼭 필요한 자리는 다음 쪽처럼 직접 씁니다([「내장 함수」](#/read/cpp-parallel/simd-intrinsics))
+
+<Note>
+g++의 `-O3`을 `-O2`로 바꿔 보고를 다시 받아 봅니다. 이 맥에서는 지시문을 붙인 `sum_float_free` 하나만 바뀌고, `add`에는 "would need a runtime alias check"가 붙습니다. 겹침을 실행 중에 확인해야 하는 벡터화를 -O2의 비용 모형이 하지 않기 때문입니다. `add`의 시간도 0.447ns로 벡터화를 끈 값과 비슷합니다. Clang은 `-O2`에서도 `add`를 바꿉니다.
+</Note>
+
+## 정리
+
+- 컴파일러는 결과가 같다고 보일 수 있는 반복문만 벡터 명령으로 바꾸고, 무엇을 왜 남겼는지는 옵션으로 물을 수 있다
+- 겹칠 수 있는 포인터, 앞 칸에 기대는 계산, 중간에 나가기, 함수 호출, 실수 합의 차례가 흔한 걸림돌이다
+- 바꿨다는 보고와 빨라졌다는 것은 다르므로 시간을 함께 잰다
+
+## 참고 문서
+
+- [GCC: Optimize Options(-O2의 벡터화, 비용 모형)](https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html)
+- [GCC: Developer Options(-fopt-info)](https://gcc.gnu.org/onlinedocs/gcc/Developer-Options.html)
+- [GCC: OpenMP and OpenACC Options(-fopenmp-simd)](https://gcc.gnu.org/onlinedocs/gcc/OpenMP-and-OpenACC-Options.html)
+- [LLVM: Auto-Vectorization in LLVM(보고 옵션, 리덕션, 차례 있는 리덕션)](https://llvm.org/docs/Vectorizers.html)

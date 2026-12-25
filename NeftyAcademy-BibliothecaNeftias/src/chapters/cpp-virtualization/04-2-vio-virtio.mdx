@@ -1,0 +1,139 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'virtio: 손님에게 주려고 정한 장치, 표 셋으로 된 가상 큐, 여러 요청을 한 번의 알림에 묶기';
+export const terms = [];
+
+[「장치 에뮬레이션」](#/read/cpp-virtualization/vio-emulate)에서는 레지스터 하나를 건드릴 때마다 손님이 멈췄습니다. 진짜 부품의 생김새를 따라 하느라 그렇습니다. virtio에는 따라 할 진짜 부품이 없습니다. 손님과 주인이 가장 싸게 일을 주고받도록 처음부터 정한 장치입니다. 그 가운데가 가상 큐입니다. 손님의 메모리에 놓인 표 셋으로, 손님은 거기에 버퍼의 자리를 적어 두고 한 번만 알립니다.
+
+```cpp
+// virtio의 가상 큐를 작게 흉내 낸다.
+// 손님은 버퍼의 자리를 표에 적고 장치에 알린다. 장치는 쌓인 것을 한꺼번에 처리한다.
+// 요청 하나는 버퍼 둘의 사슬이다: 장치가 읽을 것과, 장치가 답을 적을 것.
+#include <cstdint>
+#include <cstring>
+#include <print>
+#include <vector>
+
+constexpr std::uint16_t Next = 1, Write = 2;  // 사슬이 이어진다 / 장치가 쓴다
+constexpr int Size = 16;  // 큐의 크기는 2의 거듭제곱이다
+
+struct Descriptor {  // 버퍼 하나: 손님 메모리의 어디에, 얼마나
+    std::uint64_t address;
+    std::uint32_t length;
+    std::uint16_t flags, next;
+};
+struct Queue {  // 손님과 장치가 함께 보는 메모리
+    Descriptor table[Size];
+    std::uint16_t avail_index = 0, avail[Size];  // 손님만 쓴다: 맡기는 사슬의 머리
+    std::uint16_t used_index = 0;                // 장치만 쓴다: 끝낸 사슬과 쓴 길이
+    struct {
+        std::uint32_t id, length;
+    } used[Size];
+};
+
+struct Device {  // 받은 바이트를 모두 더해 답으로 적어 주는 장치
+    std::vector<std::uint8_t>& memory;
+    Queue& queue;
+    std::uint16_t seen = 0;
+    long notified = 0, interrupts = 0;
+    void notify() {  // 손님이 알렸다. 손님이 멈추고 여기로 넘어오는 것은 이때뿐이다
+        ++notified;
+        for (; seen != queue.avail_index; ++seen) {
+            const std::uint16_t head = queue.avail[seen % Size];
+            const Descriptor& in = queue.table[head];
+            const Descriptor& out = queue.table[in.next];
+            std::uint32_t sum = 0;
+            for (std::uint32_t i = 0; i < in.length; ++i)
+                sum += memory[in.address + i];
+            std::memcpy(&memory[out.address], &sum, sizeof sum);
+            queue.used[queue.used_index % Size] = {head, sizeof sum};
+            ++queue.used_index;
+        }
+        ++interrupts;  // 끝났다고 손님에게 알리는 것도 묶어서 한 번
+    }
+};
+
+struct Driver {  // 손님 쪽
+    std::vector<std::uint8_t>& memory;
+    Queue& queue;
+    Device& device;
+    std::uint16_t free_slot = 0;
+    void offer(std::uint64_t data, std::uint32_t length, std::uint64_t answer) {
+        const std::uint16_t head = free_slot % Size, tail = (free_slot + 1) % Size;
+        free_slot += 2;
+        queue.table[head] = {data, length, Next, tail};
+        queue.table[tail] = {answer, 4, Write, 0};
+        queue.avail[queue.avail_index % Size] = head;
+        ++queue.avail_index;  // 표에 적었을 뿐이다. 아직 손님은 멈추지 않았다
+    }
+};
+
+long run(int batch) {  // 요청 64개를 batch개씩 묶어 알린다. 알린 횟수를 돌려준다
+    std::vector<std::uint8_t> memory(64 * 512 + 64 * 4);
+    for (std::size_t i = 0; i < 64 * 512; ++i)
+        memory[i] = static_cast<std::uint8_t>(i);
+    Queue queue{};
+    Device device{memory, queue};
+    Driver driver{memory, queue, device};
+    for (int request = 0; request < 64; ++request) {
+        driver.offer(request * 512, 512, 64 * 512 + request * 4);
+        if ((request + 1) % batch == 0) device.notify();
+    }
+    std::uint64_t total = 0;
+    for (int request = 0; request < 64; ++request) {
+        std::uint32_t sum;
+        std::memcpy(&sum, &memory[64 * 512 + request * 4], sizeof sum);
+        total += sum;
+    }
+    std::println("{}개씩 묶음: 손님이 멈춘 횟수 {:>2}, 인터럽트 {:>2}, 답의 합 {}",
+                 batch, device.notified, device.interrupts, total);
+    return device.notified;
+}
+
+int main() {
+    run(1);
+    run(8);
+}
+```
+
+```text
+1개씩 묶음: 손님이 멈춘 횟수 64, 인터럽트 64, 답의 합 4177920
+8개씩 묶음: 손님이 멈춘 횟수  8, 인터럽트  8, 답의 합 4177920
+```
+
+- **표 셋**: 버퍼의 주소와 길이를 적는 표, 손님이 맡기는 사슬의 머리를 적는 고리, 장치가 끝낸 사슬을 적는 고리입니다. 고리마다 쓰는 쪽이 하나로 정해져 있습니다
+- **적기와 알리기가 따로**: `offer`는 메모리에 적을 뿐이라 손님이 멈추지 않습니다. 손님이 멈추는 것은 `notify`를 부를 때뿐입니다
+- **64번과 8번**: 요청 64개를 하나씩 알리면 64번, 8개씩 묶어 알리면 8번 멈춥니다. 답의 합은 같습니다
+- **직렬 포트와 견주면**: 직렬 포트는 21바이트에 42번 멈췄습니다. 여기서는 512바이트 요청 64개, 32KB에 8번입니다
+- **주소로 넘긴다**: 장치는 표에 적힌 주소로 손님의 메모리를 직접 읽고 씁니다. 자료가 레지스터를 거쳐 한 바이트씩 건너오지 않습니다
+
+## 문서가 말하는 것
+
+- **목적**: OASIS의 명세에 따르면 virtio는 가상 장치의 표준입니다. 손님에게는 보통의 장치처럼 보여 표준 드라이버가 통하고, 단순하고 효율적이며 기능 비트로 넓힐 수 있게 하려는 것입니다
+- **표 셋과 쓰는 쪽**: 나뉜 가상 큐는 디스크립터 표, available 고리, used 고리로 이루어집니다. 디스크립터 표와 available 고리는 드라이버가 쓰고, used 고리는 장치만 씁니다
+- **디스크립터**: 주소, 길이, 플래그, 다음 번호를 가집니다. `VIRTQ_DESC_F_NEXT`는 사슬이 다음 번호로 이어진다는 뜻이고, `VIRTQ_DESC_F_WRITE`는 장치가 쓰는 버퍼라는 뜻입니다
+- **주고받기**: 드라이버는 사슬의 머리 번호를 available 고리에 적고 인덱스를 올린 뒤, 알림이 억제되지 않았으면 장치에 알립니다. 장치는 used 고리에 머리 번호와 쓴 길이를 적고 드라이버에 알립니다
+- **알림 줄이기**: 고리의 플래그나 이벤트 인덱스로 서로에게 알리지 말라고 할 수 있습니다. 명세는 이것이 믿을 수 있는 약속이 아니라 최적화라고 적습니다
+- **큐의 크기**: 늘 2의 거듭제곱이고 가장 크게는 32768입니다
+- **상태 값**: 장치의 상태는 비트의 합입니다. ACKNOWLEDGE가 1, DRIVER가 2, DRIVER_OK가 4, FEATURES_OK가 8입니다
+
+## 정할 것
+
+- **얼마씩 묶을 것인가**: 많이 묶을수록 멈추는 횟수가 줄지만 먼저 적은 요청이 그만큼 기다립니다. 처리량과 응답 시간을 맞바꾸는 일입니다
+- **손님 메모리를 볼 수 있어야 한다**: 장치를 흉내 내는 쪽이 손님의 메모리를 제 주소 공간에서 볼 수 있어야 이 방식이 됩니다([「게스트 메모리」](#/read/cpp-virtualization/kvm-memory))
+- **손님이 적은 것을 믿지 않는다**: 표의 주소와 길이는 손님이 적은 값입니다. 위의 모형은 그대로 믿고 읽지만, 실제 장치는 그 범위가 손님의 메모리 안인지부터 확인해야 합니다([「탈출 취약점」](#/read/cpp-virtualization/vsec-escape))
+- **드라이버가 있는 손님**: virtio는 손님에 그 드라이버가 있어야 합니다([「에뮬레이션과 반가상화」](#/read/cpp-virtualization/virt-emulation))
+
+<Note>
+KVM의 손님인 리눅스 기계에서 살아 있는 virtio 장치를 봅니다. `cat /sys/bus/virtio/devices/virtio1/status`는 0x0000000f를 내놓았습니다. 위의 네 비트가 모두 선 값입니다. `lsblk`에는 디스크가 `vda`부터 `vdf`까지 여섯 개 보였고, `/proc/interrupts`에는 `virtio0-inflate`, `virtio0-deflate`, `virtio0-stats`처럼 가상 큐마다 인터럽트가 따로 잡혀 있었습니다. 이 기계의 디스크에서 4KB 읽기는 하나씩 하면 38~44µs, 64개를 함께 걸어 두면 하나에 3.7~5.2µs였습니다([「io_uring」](#/read/cpp-parallel/paio-uring)).
+</Note>
+
+## 정리
+
+- virtio는 진짜 부품을 흉내 내지 않고, 손님과 주인이 싸게 일을 주고받도록 처음부터 정한 장치다
+- 가상 큐는 손님 메모리의 표 셋이고, 손님은 버퍼의 자리를 적어 둔 뒤 여러 요청을 한 번의 알림으로 넘긴다
+- 장치는 손님이 적은 주소로 메모리를 직접 읽고 쓰므로 빠르지만, 그 주소를 그대로 믿어서는 안 된다
+
+## 참고 문서
+
+- [OASIS: Virtual I/O Device (VIRTIO) Version 1.2(목적, 나뉜 가상 큐, 디스크립터, 알림과 그 억제, 상태 값)](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)

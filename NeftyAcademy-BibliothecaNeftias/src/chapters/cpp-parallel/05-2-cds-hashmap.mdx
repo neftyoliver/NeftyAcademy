@@ -1,0 +1,172 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '동시 해시 맵: 통마다 잠그기, 읽고 고치기를 한 번에, 통의 수와 다툼, 읽기-쓰기 잠금이 느린 자리';
+export const terms = [];
+
+해시 맵을 뮤텍스 하나로 감싸면 스레드가 아무리 많아도 한 번에 하나만 맵을 만집니다. 그런데 열쇠가 다르면 서로 상관없는 일이 대부분입니다. 맵을 여러 통으로 나누고 통마다 잠그면, 열쇠가 다른 통에 떨어진 스레드끼리는 기다리지 않습니다. 동시 해시 맵의 가장 흔한 꼴입니다.
+
+```cpp
+// 동시 해시 맵: 통을 여럿 두고 통마다 잠근다. 열쇠의 통이 다르면 기다리지 않는다.
+// 인자로 time 을 주면 통의 수와 스레드 수를 바꿔 가며 잰다.
+#include <array>
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <print>
+#include <shared_mutex>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+template <class K, class V, std::size_t Shards>
+class ShardedMap {
+    struct alignas(128) Shard {
+        std::shared_mutex m;
+        std::unordered_map<K, V> map;
+    };
+    std::array<Shard, Shards> shards;
+    Shard& of(const K& key) { return shards[std::hash<K>{}(key) % Shards]; }
+
+public:
+    std::optional<V> find(const K& key) {  // 읽기: 같은 통을 여럿이 함께 읽는다
+        Shard& s = of(key);
+        std::shared_lock lock(s.m);
+        auto it = s.map.find(key);
+        return it == s.map.end() ? std::nullopt : std::optional<V>(it->second);
+    }
+    void set(const K& key, V value) {
+        Shard& s = of(key);
+        std::unique_lock lock(s.m);
+        s.map[key] = std::move(value);
+    }
+    template <class F>
+    void update(const K& key, F change) {  // 읽고 고치기를 잠금 한 번 안에서 한다
+        Shard& s = of(key);
+        std::unique_lock lock(s.m);
+        change(s.map[key]);
+    }
+    std::size_t size() {  // 통을 하나씩 잠그므로 어느 한 순간의 크기는 아니다
+        std::size_t n = 0;
+        for (Shard& s : shards) {
+            std::shared_lock lock(s.m);
+            n += s.map.size();
+        }
+        return n;
+    }
+};
+
+constexpr int Keys = 4096;
+int key_at(int thread, int i) {  // 스레드마다 다른, 늘 같은 열쇠의 열
+    unsigned x = static_cast<unsigned>(thread) * 2654435761u;
+    x = (x + static_cast<unsigned>(i)) * 2246822519u;
+    return static_cast<int>((x >> 16) % Keys);
+}
+
+// 스레드 여럿이 열쇠마다 나온 횟수를 센다. 걸린 시간(ms)과 센 값의 합을 낸다
+template <std::size_t Shards>
+std::pair<double, long long> count_keys(int threads, int each, bool in_one_step) {
+    ShardedMap<int, int, Shards> map;
+    auto t0 = std::chrono::steady_clock::now();
+    {
+        std::vector<std::jthread> pool;
+        for (int t = 0; t < threads; ++t)
+            pool.emplace_back([&, t] {
+                for (int i = 0; i < each; ++i) {
+                    const int key = key_at(t, i);
+                    if (in_one_step)
+                        map.update(key, [](int& n) { ++n; });
+                    else  // 따로 읽고 따로 쓴다: 둘 사이에 남이 끼어든다
+                        map.set(key, map.find(key).value_or(0) + 1);
+                }
+            });
+    }
+    std::chrono::duration<double, std::milli> took =
+        std::chrono::steady_clock::now() - t0;
+    long long sum = 0;
+    for (int key = 0; key < Keys; ++key) sum += map.find(key).value_or(0);
+    return {took.count(), sum};
+}
+
+int main(int argc, char** argv) {
+    ShardedMap<int, int, 16> map;
+    map.set(7, 5);
+    // 두 스레드가 엇갈리는 차례를 한 스레드에서 그대로 밟아 본다
+    int a = *map.find(7), b = *map.find(7);  // 둘 다 5를 읽는다
+    map.set(7, a + 1);
+    map.set(7, b + 1);  // 앞의 6을 6으로 덮는다
+    std::println("따로 읽고 따로 쓰면: 5에 두 번 더했는데 {}", *map.find(7));
+    map.update(7, [](int& n) { ++n; });
+    map.update(7, [](int& n) { ++n; });
+    std::println("한 번에 읽고 고치면: 6에 두 번 더해 {}", *map.find(7));
+
+    auto [ms, sum] = count_keys<16>(4, 50'000, true);
+    std::println("스레드 4개가 5만 번씩 update: 합 {}, 열쇠 {}개", sum, Keys);
+
+    if (argc > 1 && std::string_view(argv[1]) == "time") {
+        const int each = 1'000'000;
+        std::println("잰 값: 스레드마다 {}번 update (ms)", each);
+        std::println("  스레드   통 1개  통 16개  통 256개");
+        for (int threads : {1, 2, 4, 6})
+            std::println("{:>8} {:>8.0f} {:>8.0f} {:>9.0f}", threads,
+                         count_keys<1>(threads, each, true).first,
+                         count_keys<16>(threads, each, true).first,
+                         count_keys<256>(threads, each, true).first);
+        auto lost = count_keys<16>(4, each, false);
+        std::println("  따로 읽고 쓰기, 스레드 4: {}번 가운데 {}번이 사라짐",
+                     4LL * each, 4LL * each - lost.second);
+    }
+}
+```
+
+```text
+따로 읽고 따로 쓰면: 5에 두 번 더했는데 6
+한 번에 읽고 고치면: 6에 두 번 더해 8
+스레드 4개가 5만 번씩 update: 합 200000, 열쇠 4096개
+```
+
+인자로 `time`을 주면 통의 수와 스레드 수를 바꿔 가며 잽니다. 맥 미니(M6, g++ 16, -O2)의 값입니다.
+
+```text nocheck
+잰 값: 스레드마다 1000000번 update (ms)
+  스레드   통 1개  통 16개  통 256개
+       1        6        4         5
+       2     2052      179        43
+       4     6285      454        36
+       6     8983      713        62
+  따로 읽고 쓰기, 스레드 4: 4000000번 가운데 10159번이 사라짐
+```
+
+- **통 고르기**: 열쇠의 해시를 통의 수로 나눈 나머지가 통의 번호입니다. 통마다 맵과 잠금이 하나씩 있고, 통끼리는 다른 캐시 줄에 놓습니다
+- **따로 읽고 따로 쓰기**: `find`와 `set`은 저마다 안전하지만, 둘을 이어 부르는 사이에 남이 끼어듭니다. 두 스레드가 5를 읽고 각자 6을 쓰면 더하기 한 번이 사라집니다. 스레드 넷으로 실제로 돌리니 400만 번 가운데 10159번이 사라졌습니다
+- **한 번에 읽고 고치기**: `update`는 잠금을 쥔 채로 넘겨받은 함수를 부릅니다. 읽기와 쓰기 사이에 틈이 없습니다
+- **통의 수**: 스레드 4에서 통 1개는 6285ms, 16개는 454ms, 256개는 36ms입니다. 통이 많을수록 두 스레드가 같은 통에서 만나는 일이 줍니다
+- **스레드 하나**: 통이 몇이든 5ms 안팎입니다. 다툼이 없으면 잠금은 쌉니다. 통 1개에서 스레드를 둘로 늘리자 6ms가 2052ms가 되었습니다
+- **크기**: `size`는 통을 하나씩 잠그며 더합니다. 도는 동안 맵이 바뀌면 어느 한 순간의 크기도 아닌 값이 나옵니다
+
+## 문서가 말하는 것
+
+- **oneTBB의 concurrent_hash_map**: 이 맵에서 원소에 닿는 길은 접근자입니다. `accessor`는 고치는 접근으로, 그것이 원소를 가리키는 동안 같은 열쇠를 찾는 다른 스레드는 기다립니다. `const_accessor`는 읽기 전용이어서 여럿이 같은 원소를 함께 가리킬 수 있습니다
+- **접근자는 짧게**: 같은 문서는 접근자를 가장 안쪽 블록에 두고, 일이 끝나면 `release`로 바로 놓으라고 권합니다. 쥐고 있는 동안 남이 막히기 때문입니다
+
+## 정할 것
+
+- **통의 수**: 스레드 수보다 넉넉히 많이 둡니다. 예제의 통은 하나가 캐시 줄을 통째로 쓰므로 너무 많으면 메모리가 듭니다
+- **읽기-쓰기 잠금인가 뮤텍스인가**: 읽기가 대부분일 때만 `shared_mutex`가 이깁니다. 예제처럼 고치기만 하는 일에서 `mutex`로 바꾸니 통 1개, 스레드 2의 2052ms가 64ms가 되었습니다([「shared_mutex」](#/read/cpp-advanced/sync-shared))
+- **넘겨받은 함수**: `update`에 넘긴 함수는 잠금을 쥔 채 돕니다. 그 안에서 같은 맵을 다시 부르면 교착에 빠질 수 있습니다([「교착 상태와 잠금 순서」](#/read/cpp-advanced/sync-deadlock))
+- **참조를 내주지 않기**: `find`는 값을 복사해 돌려줍니다. 원소의 참조를 내주면 잠금이 풀린 뒤에 그 원소가 지워질 수 있습니다
+
+<Note>
+`time` 쪽의 마지막 줄을 여러 번 돌려 사라지는 횟수를 봅니다. 돌릴 때마다 다릅니다. 이 맥에서는 400만 번 가운데 492번일 때도, 10159번일 때도 있었습니다. 따로 부른 두 연산 사이의 틈은 맵이 아무리 안전해도 막아 주지 않습니다.
+</Note>
+
+## 정리
+
+- 맵을 통으로 나눠 통마다 잠그면 열쇠가 다른 스레드끼리 기다리지 않는다
+- 읽고 고치는 일은 잠금 한 번 안에서 해야 하며, 안전한 연산 둘을 이어 부르는 것으로는 안 된다
+- 다툼이 심한 쓰기에는 읽기-쓰기 잠금이 뮤텍스보다 훨씬 느릴 수 있다
+
+## 참고 문서
+
+- [oneTBB: concurrent_hash_map(접근자 둘, 짧게 쥐기)](https://uxlfoundation.github.io/oneTBB/main/tbb_userguide/concurrent_hash_map.html)

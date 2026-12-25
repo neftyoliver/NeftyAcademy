@@ -1,0 +1,87 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'VM 종료 다루기: 손님을 벗어나는 명령의 값, 시스템 호출의 백 배, 늘 나가는 명령과 고르는 명령';
+export const terms = [];
+
+손님이 돌다가 하이퍼바이저의 손이 필요한 일을 만나면, CPU는 손님을 멈추고 하이퍼바이저로 넘어갑니다. 이것이 VM 종료입니다([「VT-x와 AMD-V」](#/read/cpp-virtualization/vcpu-vtx)). 하이퍼바이저는 왜 나왔는지를 읽고, 그 일을 대신 해 주고, 손님으로 다시 들어갑니다. 가상 머신의 빠르기는 이 왕복이 얼마나 자주 일어나고 한 번에 얼마가 드느냐에 달렸습니다. 손님 안에서 그 값을 재 봅니다.
+
+이 예제는 x86-64 리눅스에서만 지어지므로 맥에서 하는 검사에는 넣지 않았습니다.
+
+```cpp nocheck
+// 손님 안에서 명령 하나의 값을 잰다(x86-64 리눅스).
+// rdtsc는 CPU가 바로 답하고, 시스템 호출은 손님의 커널까지 다녀오고,
+// cpuid는 손님을 벗어나 하이퍼바이저까지 다녀온다.
+#include <cpuid.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <x86intrin.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <print>
+
+template <class Body>
+double cycles_each(Body body) {  // 여러 번 재서 가장 짧았던 묶음의 평균
+    const int rounds = 2000;
+    std::uint64_t best = ~0ull;
+    for (int trial = 0; trial < 20; ++trial) {
+        const std::uint64_t t0 = __rdtsc();
+        for (int i = 0; i < rounds; ++i) body();
+        best = std::min<std::uint64_t>(best, __rdtsc() - t0);
+    }
+    return static_cast<double>(best) / rounds;
+}
+
+int main() {
+    unsigned a, b, c, d;
+    volatile std::uint64_t sink = 0;
+    const double tsc = cycles_each([&] { sink = __rdtsc(); });
+    const double call = cycles_each([&] { sink = syscall(SYS_getppid); });
+    const double exit = cycles_each([&] { __cpuid(0, a, b, c, d); });
+    std::println("rdtsc         {:>8.0f} 사이클", tsc);
+    std::println("시스템 호출   {:>8.0f} 사이클", call);
+    std::println("cpuid         {:>8.0f} 사이클", exit);
+}
+```
+
+```text nocheck
+x86-64 리눅스(KVM의 손님, 2.3GHz)에서
+rdtsc               28 사이클
+시스템 호출        154 사이클
+cpuid            15861 사이클
+```
+
+- **세 층**: `rdtsc`는 CPU가 그 자리에서 답해 28사이클입니다. 시스템 호출은 손님의 커널까지 다녀와 154사이클입니다. `cpuid`는 손님을 벗어나 하이퍼바이저까지 다녀와야 해서 15861사이클입니다
+- **백 배**: 네 번 재서 `cpuid`는 15900~16800사이클, 시스템 호출은 151~155사이클이었습니다. 종료 한 번이 시스템 호출 백 번 값입니다. 이 기계의 2.3GHz로 치면 7마이크로초쯤입니다
+- **한 기계의 값**: 이 기계의 하이퍼바이저가 어떻게 짜였는지는 손님 안에서 알 수 없습니다. 다른 기계에서는 값이 다를 것이고, 여기서는 이 한 곳만 쟀습니다
+
+## 문서가 말하는 것
+
+- **늘 나가는 명령**: 인텔의 설명서에 따르면 VMX 비루트 동작에서 CPUID, GETSEC, INVD, XSETBV는 조건 없이 VM 종료를 일으킵니다. VMCALL이나 VMLAUNCH 같은 VMX의 명령들도 그렇습니다
+- **골라서 나가게 하는 명령**: 어떤 명령은 VM 실행 제어의 설정에 따라 나갑니다. SGDT와 SIDT 같은 명령은 "descriptor-table exiting"이 1일 때 나가고, CR0에 쓰는 명령은 모니터가 쥐겠다고 표시한 비트를 건드릴 때 나갑니다
+- **명령 말고도**: 예외는 예외 비트맵에 표시된 것이 나가고, 트리플 폴트와 INIT 신호도 VM 종료를 일으킵니다
+- **실행되기 전에 나온다**: 같은 설명서는 이런 종료가 따로 적지 않은 한 그 명령이 실행되지 않고 CPU의 상태도 바뀌지 않은 채로 일어난다고 적습니다
+- **나온 까닭**: 종료 까닭 필드의 아래 16비트가 기본 까닭의 번호입니다. INVD는 13, INVLPG는 14, XSETBV는 55입니다
+
+## 정할 것
+
+- **무엇을 나가게 할 것인가**: 손님에게 숨겨야 할 것만 나가게 하고 나머지는 CPU에서 그대로 돌게 둡니다. 나가는 명령이 뜨거운 반복문 안에 있으면 위의 백 배가 그대로 곱해집니다
+- **나온 뒤의 일**: 명령은 아직 실행되지 않았습니다. 모니터가 까닭을 읽고, 손님이 받았어야 할 결과를 손님의 레지스터에 적고, 명령 포인터를 다음 명령으로 넘긴 뒤 다시 들어갑니다([「vCPU 루프」](#/read/cpp-virtualization/kvm-vcpu))
+- **횟수를 줄이는 길**: 자주 나오는 일은 하드웨어가 대신 하게 하거나([「EPT와 NPT」](#/read/cpp-virtualization/vmem-ept)), 여러 일을 한 번의 왕복에 묶습니다([「virtio」](#/read/cpp-virtualization/vio-virtio))
+- **손님 쪽에서**: 손님에서 돌 프로그램을 짤 때는 `cpuid`처럼 늘 나가는 명령을 자주 부르지 않습니다. 한 번 물어 둔 답을 간직합니다
+
+<Note>
+같은 실행 파일을 `qemu-x86_64 ./cost`로 돌려 봅니다. `cpuid`가 8사이클로 나왔고 시스템 호출은 393사이클이었습니다. 에뮬레이터 아래에서는 `cpuid`가 나갈 곳이 없습니다. 흉내 내는 프로그램이 그 자리에서 답합니다. 대신 시스템 호출이 에뮬레이터를 거치느라 두 배 넘게 들었습니다. 같은 명령의 값이, 누가 그 명령을 받아 주느냐에 따라 2000배 달라졌습니다.
+</Note>
+
+## 정리
+
+- VM 종료는 손님을 멈추고 하이퍼바이저까지 다녀오는 왕복이고, 잰 기계에서는 한 번에 시스템 호출 백 번의 값이 들었다
+- 어떤 명령은 늘 나가고 어떤 명령은 하이퍼바이저가 설정으로 고르며, 나올 때 그 명령은 아직 실행되지 않은 상태다
+- 가상 머신을 빠르게 하는 일은 종료의 횟수를 줄이는 일이고, 손님 쪽 코드도 늘 나가는 명령을 아껴 쓴다
+
+## 참고 문서
+
+- [Intel SDM Vol. 3C 25.1(조건 없이 나가는 명령, 설정에 따라 나가는 명령)](https://xem.github.io/minix86/manual/intel-x86-and-64-manual-vol3/o_fe12b1e2a880e0ce-1076.html)
+- [Intel SDM Vol. 3C 25.2(명령 말고 나가게 하는 것)](https://xem.github.io/minix86/manual/intel-x86-and-64-manual-vol3/o_fe12b1e2a880e0ce-1079.html)
+- [Intel SDM Vol. 3C 부록(종료 까닭의 번호)](https://xem.github.io/minix86/manual/intel-x86-and-64-manual-vol3/o_fe12b1e2a880e0ce-1961.html)

@@ -1,0 +1,167 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '문제를 나누는 방식: 미리 자르기와 돌리며 가져가기, 고르지 않은 일, 덩어리의 크기와 건네는 횟수';
+export const terms = [];
+
+병렬로 푸는 첫걸음은 문제를 서로 기다리지 않고 할 수 있는 조각으로 나누는 것입니다. 조각의 수를 코어 수에 맞췄다고 끝나지 않습니다. 조각마다 일의 양이 다르면 가장 큰 조각이 전체 시간을 정합니다. 점 2000개의 모든 쌍을 견주는 일을 작업자 넷에게 여러 방식으로 나눠 봅니다.
+
+```cpp
+// 문제를 나누는 방식: 점 N개의 모든 쌍에서 가장 가까운 쌍을 찾는다.
+// i번째 줄은 i보다 뒤의 점하고만 견주므로 줄마다 일의 양이 다르다.
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <limits>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+constexpr int N = 2000, Workers = 4;
+
+struct Point {
+    std::int64_t x, y;
+};
+
+std::vector<Point> make_points() {  // 늘 같은 점: 선형 합동 난수
+    std::vector<Point> p(N);
+    std::uint64_t s = 12345;
+    auto next = [&] {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::int64_t>(s >> 44);
+    };
+    for (auto& q : p) q = {next(), next()};
+    return p;
+}
+
+// i번째 줄의 일: i와 그 뒤의 모든 점을 견줘 가장 가까운 거리의 제곱을 낸다
+std::int64_t row(const std::vector<Point>& p, int i) {
+    std::int64_t best = std::numeric_limits<std::int64_t>::max();
+    for (int j = i + 1; j < N; ++j) {
+        std::int64_t dx = p[i].x - p[j].x, dy = p[i].y - p[j].y;
+        best = std::min(best, dx * dx + dy * dy);
+    }
+    return best;
+}
+constexpr int pairs_in(int i) { return N - 1 - i; }
+
+struct Plan {
+    std::vector<int> load = std::vector<int>(Workers);  // 작업자마다 맡은 쌍
+    int handed = 0;  // 돌리는 중에 일을 건넨 횟수
+};
+
+Plan blocks() {  // 줄을 작업자 수만큼 이어진 덩어리로 자른다
+    Plan plan;
+    for (int i = 0; i < N; ++i) plan.load[i / (N / Workers)] += pairs_in(i);
+    return plan;
+}
+
+Plan round_robin() {  // 한 줄씩 돌아가며 맡긴다
+    Plan plan;
+    for (int i = 0; i < N; ++i) plan.load[i % Workers] += pairs_in(i);
+    return plan;
+}
+
+// 손이 빈 작업자가 chunk줄씩 가져간다. 쌓인 일이 가장 적은 작업자가 먼저 빈다
+Plan take(int chunk) {
+    Plan plan;
+    for (int i = 0; i < N; i += chunk, ++plan.handed) {
+        auto who = std::ranges::min_element(plan.load);
+        for (int r = i; r < std::min(N, i + chunk); ++r) *who += pairs_in(r);
+    }
+    return plan;
+}
+
+void show(std::string_view name, const Plan& plan) {
+    std::print("{}", name);
+    for (int v : plan.load) std::print(" {:>7}", v);
+    double mean = N * (N - 1) / 2.0 / Workers;
+    double worst = std::ranges::max(plan.load) / mean;
+    std::println("  {:>5.2f} {:>6}", worst, plan.handed);
+}
+
+int main() {
+    std::println("일: 점 {}개의 모든 쌍 {}개. i번째 줄에는 {}-i쌍", N,
+                 N * (N - 1) / 2, N - 1);
+    std::println("나누는 방식          작업자마다 맡은 쌍          "
+                 "최대/평균   건넴");
+    show("줄을 고르게 자르기 ", blocks());
+    show("한 줄씩 돌아가며   ", round_robin());
+    show("500줄씩 가져가기   ", take(500));
+    show("100줄씩 가져가기   ", take(100));
+    show("16줄씩 가져가기    ", take(16));
+    show("1줄씩 가져가기     ", take(1));
+
+    // 실제 스레드로: 공유하는 번호표에서 16줄씩 가져가 계산한다
+    auto points = make_points();
+    std::int64_t alone = std::numeric_limits<std::int64_t>::max();
+    for (int i = 0; i < N; ++i) alone = std::min(alone, row(points, i));
+
+    std::atomic<int> next{0}, done_pairs{0};
+    const auto far = std::numeric_limits<std::int64_t>::max();
+    std::vector<std::int64_t> best(Workers, far);
+    {
+        std::vector<std::jthread> pool;
+        for (int w = 0; w < Workers; ++w)
+            pool.emplace_back([&, w] {
+                for (int lo; (lo = next.fetch_add(16)) < N;)
+                    for (int i = lo; i < std::min(N, lo + 16); ++i) {
+                        best[w] = std::min(best[w], row(points, i));
+                        done_pairs += pairs_in(i);
+                    }
+            });
+    }
+    std::println("스레드 {}개가 16줄씩 가져가며 계산: {}쌍, 가장 가까운 거리² {}",
+                 Workers, done_pairs.load(), std::ranges::min(best));
+    std::println("혼자 계산한 가장 가까운 거리² {}", alone);
+}
+```
+
+```text
+일: 점 2000개의 모든 쌍 1999000개. i번째 줄에는 1999-i쌍
+나누는 방식          작업자마다 맡은 쌍          최대/평균   건넴
+줄을 고르게 자르기   874750  624750  374750  124750   1.75      0
+한 줄씩 돌아가며     500500  500000  499500  499000   1.00      0
+500줄씩 가져가기     874750  624750  374750  124750   1.75      4
+100줄씩 가져가기     514750  504750  494750  484750   1.03     20
+16줄씩 가져가기      500104  499848  499592  499456   1.00    125
+1줄씩 가져가기       499750  499750  499750  499750   1.00   2000
+스레드 4개가 16줄씩 가져가며 계산: 1999000쌍, 가장 가까운 거리² 19289
+혼자 계산한 가장 가까운 거리² 19289
+```
+
+- **일의 모양**: i번째 줄은 i보다 뒤의 점하고만 견주므로 첫 줄은 1999쌍, 마지막 줄은 0쌍입니다. 줄의 수를 똑같이 나눠도 일의 양은 같지 않습니다
+- **줄을 고르게 자르기**: 첫 작업자가 874750쌍, 마지막이 124750쌍을 맡습니다. 가장 큰 몫이 평균의 1.75배이므로 넷이 일해도 속도는 4 ÷ 1.75, 약 2.3배를 넘지 못합니다
+- **한 줄씩 돌아가며**: 이웃한 줄은 일의 양이 비슷해서 넷의 몫이 거의 같아집니다. 일의 양이 줄 번호에 따라 고르게 변할 때만 통합니다
+- **가져가기**: 손이 빈 작업자가 다음 덩어리를 가져갑니다. 일의 양을 미리 몰라도 됩니다. 표는 쌓인 일이 가장 적은 작업자가 먼저 손이 빈다고 보고 셈한 것입니다. 500줄씩이면 미리 자른 것과 같고, 100줄이면 1.03, 16줄이면 1.00입니다
+- **건네는 횟수**: 덩어리가 작을수록 고르지만 건네는 횟수가 4, 20, 125, 2000으로 늡니다. 건넬 때마다 함께 쓰는 번호표를 건드립니다([「속도 향상의 법칙」](#/read/cpp-parallel/par-laws))
+- **실제 스레드로**: `next.fetch_add(16)`이 번호표입니다. 스레드마다 제 `best[w]`에 모으고 끝난 뒤에 가장 작은 값을 고릅니다. 혼자 계산한 값과 같습니다([「맵과 리듀스」](#/read/cpp-parallel/pat-map-reduce))
+
+## 문서가 말하는 것
+
+- **자료로 나누기와 기능으로 나누기**: 리버모어 연구소의 입문서는 나누는 방법을 둘로 듭니다. 영역 분해는 자료를 나눠 태스크마다 한 부분을 맡기고, 기능 분해는 계산을 나눠 태스크마다 일의 한 부분을 맡깁니다
+- **부하 균형**: 같은 글은 태스크들이 쉬지 않도록 일을 고르게 펴는 것을 부하 균형이라 부릅니다. 일의 양이 들쭉날쭉하거나 미리 알 수 없으면 돌리는 중에 배정하라고 하며, 끝낸 태스크가 큐에서 새 조각을 받는 방식을 듭니다
+- **알갱이의 크기**: 같은 글에서 알갱이의 크기는 계산과 통신의 비입니다. 잔 알갱이는 균형을 맞추기 쉽지만 부담이 크고, 굵은 알갱이는 그 반대입니다
+- **oneTBB의 어림**: oneTBB 문서는 grainsize의 기본값이 반복 1번이고, 덩어리가 너무 작으면 부담이 이득을 넘는다고 적습니다. 한 덩어리가 적어도 10만 클록 사이클은 걸리게 하라고 어림합니다
+
+## 정할 것
+
+- **무엇으로 나눌지**: 같은 계산을 많은 자료에 하면 자료로, 서로 다른 단계가 이어지면 기능으로 나눕니다([「파이프라인」](#/read/cpp-parallel/pat-pipeline))
+- **미리 정할지 돌리며 정할지**: 일의 양이 고르면 미리 자르는 쪽이 건네는 비용이 없습니다. OpenMP의 static과 dynamic이 이 둘입니다([「for와 스케줄」](#/read/cpp-openmp-mpi/omp-for))
+- **덩어리의 크기**: 가장 큰 몫이 평균에 가까워질 때까지만 줄입니다. 예제에서는 100줄이면 충분합니다
+- **가져가는 방법**: 번호표 하나를 함께 쓰는 대신 작업자마다 큐를 두고 남의 일을 훔쳐 오는 방법이 있습니다([「스레드 풀과 작업 훔치기」](#/read/cpp-parallel/task-pool))
+
+<Note>
+`Workers`를 8로 바꾸기 전에, 줄을 고르게 자를 때의 최대/평균을 먼저 셈해 봅니다. 돌리면 1.88이 나옵니다. 작업자가 W일 때 이 값은 2 − 1/W에 가깝습니다. 같은 표에서 500줄씩 가져가기는 3.50이 됩니다. 덩어리가 넷뿐이라 작업자 넷은 일을 받지 못합니다.
+</Note>
+
+## 정리
+
+- 조각의 일이 고르지 않으면 가장 큰 조각이 전체 시간을 정한다
+- 미리 자르면 건네는 비용이 없고, 돌리며 가져가면 일의 양을 몰라도 고르게 나뉜다
+- 덩어리를 줄이면 고르게 나뉘지만 건네는 횟수가 늘어난다
+
+## 참고 문서
+
+- [LLNL: Introduction to Parallel Computing Tutorial(분할, 부하 균형, 알갱이의 크기)](https://hpc.llnl.gov/training/tutorials/introduction-parallel-computing-tutorial)
+- [oneTBB: Controlling Chunking(grainsize의 기본값과 어림)](https://uxlfoundation.github.io/oneTBB/main/tbb_userguide/Controlling_Chunking_os.html)

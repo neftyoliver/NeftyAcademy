@@ -1,0 +1,206 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '메시지 전달: 메모리 대신 바이트 주고받기, 흐름에 얹는 틀, 프로세스 사이의 값, 상대가 사라질 때';
+export const terms = [];
+
+지금까지의 스레드는 메모리를 함께 썼습니다. 한 기계의 코어로 모자라 프로세스 여럿, 기계 여럿으로 넓히면 함께 쓸 메모리가 없습니다. 남는 것은 메시지뿐입니다. 한쪽이 바이트를 보내고 다른 쪽이 받습니다. 같은 묻고 답하기를 스레드 사이의 큐로 한 번, 프로세스 사이의 소켓으로 한 번 짜서 무엇이 달라지는지 봅니다. 수치 계산에서 쓰는 메시지 전달의 표준은 앞의 책에서 다뤘습니다([「점대점 송수신」](#/read/cpp-openmp-mpi/mpi-p2p)).
+
+```cpp
+// 메시지 전달: 메모리를 함께 쓰지 않고 바이트를 주고받는다.
+// 같은 묻고 답하기를 스레드 사이의 큐로 한 번, 프로세스 사이의 소켓으로 한 번 한다.
+// 묻는 쪽은 바이트 덩어리를 보내고, 답하는 쪽은 그 바이트들의 합을 돌려준다.
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <print>
+#include <queue>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+std::uint64_t digest(std::string_view body) {  // 답하는 쪽이 하는 일
+    std::uint64_t sum = 0;
+    for (unsigned char c : body) sum += c;
+    return sum;
+}
+
+// --- 스레드 사이: 문자열을 옮겨 담는 큐. 닫히면 pop이 빈 값을 준다
+class Channel {
+    std::mutex m;
+    std::condition_variable cv;
+    std::queue<std::string> items;
+    bool closed = false;
+
+public:
+    void push(std::string s) {
+        std::lock_guard lock(m);
+        items.push(std::move(s));
+        cv.notify_one();
+    }
+    void close() {
+        std::lock_guard lock(m);
+        closed = true;
+        cv.notify_all();
+    }
+    std::optional<std::string> pop() {
+        std::unique_lock lock(m);
+        cv.wait(lock, [&] { return !items.empty() || closed; });
+        if (items.empty()) return std::nullopt;
+        std::string s = std::move(items.front());
+        items.pop();
+        return s;
+    }
+};
+
+// --- 프로세스 사이: 바이트의 흐름 위에 틀을 얹는다. 길이 4바이트, 그 뒤에 내용
+bool write_all(int fd, const char* p, std::size_t n) {
+    while (n > 0) {
+        const ssize_t k = write(fd, p, n);
+        if (k <= 0) return false;
+        p += k, n -= static_cast<std::size_t>(k);
+    }
+    return true;
+}
+bool read_all(int fd, char* p, std::size_t n) {  // 한 번에 다 오지 않을 수 있다
+    while (n > 0) {
+        const ssize_t k = read(fd, p, n);
+        if (k <= 0) return false;  // 0이면 상대가 닫았다
+        p += k, n -= static_cast<std::size_t>(k);
+    }
+    return true;
+}
+bool send_msg(int fd, std::string_view body) {
+    const auto len = static_cast<std::uint32_t>(body.size());
+    return write_all(fd, reinterpret_cast<const char*>(&len), sizeof len) &&
+           write_all(fd, body.data(), body.size());
+}
+bool recv_msg(int fd, std::string& body) {
+    std::uint32_t len = 0;
+    if (!read_all(fd, reinterpret_cast<char*>(&len), sizeof len)) return false;
+    body.resize(len);
+    return read_all(fd, body.data(), len);
+}
+
+struct Outcome {
+    std::uint64_t total = 0;  // 받은 답의 합
+    double ns_each = 0;       // 묻고 답하기 한 번에 걸린 시간
+};
+template <class Ask>
+Outcome ask_many(int count, std::size_t size, Ask ask) {
+    Outcome out;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < count; ++i)
+        out.total += ask(std::string(size, static_cast<char>('a' + i % 26)));
+    std::chrono::duration<double, std::nano> took =
+        std::chrono::steady_clock::now() - t0;
+    out.ns_each = took.count() / count;
+    return out;
+}
+
+Outcome between_threads(int count, std::size_t size) {
+    Channel asks, answers;
+    std::jthread server([&] {
+        while (auto body = asks.pop()) answers.push(std::to_string(digest(*body)));
+    });
+    Outcome out = ask_many(count, size, [&](std::string body) {
+        asks.push(std::move(body));  // 내용은 그대로 있고 주인만 바뀐다
+        return std::stoull(*answers.pop());
+    });
+    asks.close();
+    return out;
+}
+
+Outcome between_processes(int count, std::size_t size) {
+    int fd[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, fd);
+    const pid_t child = fork();
+    if (child == 0) {  // 자식: 답하는 쪽. 부모의 메모리는 보이지 않는다
+        close(fd[0]);
+        std::string body;
+        while (recv_msg(fd[1], body))
+            send_msg(fd[1], std::to_string(digest(body)));
+        _exit(0);
+    }
+    close(fd[1]);
+    std::string answer;
+    Outcome out = ask_many(count, size, [&](std::string body) {
+        send_msg(fd[0], body);  // 커널을 거쳐 복사된다
+        recv_msg(fd[0], answer);
+        return std::stoull(answer);
+    });
+    close(fd[0]);  // 닫으면 자식의 read가 0을 받아 끝난다
+    waitpid(child, nullptr, 0);
+    return out;
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    const int count = timing ? 20000 : 1000;
+    for (std::size_t size : {std::size_t{64}, std::size_t{65536}}) {
+        const Outcome t = between_threads(count, size);
+        const Outcome p = between_processes(count, size);
+        std::println("{}바이트 {}번: 답의 합이 스레드 {}, 프로세스 {}", size,
+                     count, t.total, p.total);
+        if (timing)
+            std::println("    한 번에 스레드 {:.0f}ns, 프로세스 {:.0f}ns",
+                         t.ns_each, p.ns_each);
+    }
+}
+```
+
+```text
+64바이트 1000번: 답의 합이 스레드 7002624, 프로세스 7002624
+65536바이트 1000번: 답의 합이 스레드 7170686976, 프로세스 7170686976
+```
+
+인자로 `time`을 준 값입니다.
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2
+64바이트 20000번: 답의 합이 스레드 140156160, 프로세스 140156160
+    한 번에 스레드 2253ns, 프로세스 4379ns
+65536바이트 20000번: 답의 합이 스레드 143519907840, 프로세스 143519907840
+    한 번에 스레드 6027ns, 프로세스 32288ns
+```
+
+- **스레드 사이**: 큐에 문자열을 옮겨 담습니다. 내용은 제자리에 있고 주인만 바뀝니다. 답하는 스레드는 묻는 스레드가 만든 바로 그 메모리를 읽습니다
+- **프로세스 사이**: `fork` 뒤의 자식은 제 메모리를 따로 갖습니다. 부모가 보낸 바이트는 커널을 거쳐 자식의 버퍼로 복사되고, 답도 같은 길로 돌아옵니다
+- **틀**: 소켓은 바이트의 흐름일 뿐이라 메시지의 경계가 없습니다. 길이 4바이트를 먼저 보내고 그만큼의 내용을 보내는 틀을 얹었습니다
+- **모자라게 오는 읽기**: `read`는 달라는 만큼을 한 번에 주지 않을 수 있습니다. `read_all`은 다 찰 때까지 되풀이합니다. 이것을 빼면 큰 메시지에서만 가끔 틀리는 프로그램이 됩니다
+- **끝을 알리기**: 부모가 소켓을 닫으면 자식의 `read`가 0을 돌려주고, 자식은 그것을 끝으로 압니다. 큐에서는 `close`가 같은 일을 합니다
+- **잰 값**: 64바이트 메시지의 묻고 답하기 한 번이 스레드 사이 2.3µs, 프로세스 사이 4.4µs입니다. 65,536바이트에서는 6.0µs와 32µs로 벌어집니다. 메시지가 클수록 복사가 값을 정합니다
+
+## 문서가 말하는 것
+
+- **socketpair**: 설명서에 따르면 `socketpair`는 이미 서로 이어진, 이름 없는 소켓 한 쌍을 만듭니다. 둘은 구별되지 않습니다
+- **read**: `read`가 달라는 것보다 적게 돌려주는 것은 오류가 아닙니다. 지금 있는 바이트가 그만큼뿐이거나 신호로 끊겼을 때 그렇습니다. 0은 파일의 끝입니다
+- **분산의 착각들**: 위키백과의 "분산 컴퓨팅의 착각"은 분산 프로그램을 처음 짜는 사람이 잘못 믿는 것들을 듭니다. 네트워크는 믿을 만하다, 지연은 0이다, 대역폭은 끝이 없다 같은 것입니다. 처음 일곱은 1994년에 피터 도이치와 선 마이크로시스템즈의 사람들이 정리했습니다
+
+## 정할 것
+
+- **무엇을 보낼지**: 메시지는 포인터를 담을 수 없습니다. 받는 쪽이 혼자 읽을 수 있는 바이트로 풀어 적어야 하고, 두 쪽이 같은 틀을 알아야 합니다. 예제의 길이는 보내는 기계의 바이트 차례 그대로라 한 기계 안에서만 맞습니다
+- **크게 묶기**: 메시지 하나의 값이 스레드 사이에서도 마이크로초입니다. 작은 일을 하나씩 보내지 않고 묶어서 보냅니다([「문제를 나누는 방식」](#/read/cpp-parallel/par-decompose))
+- **실패를 값으로**: 보내기와 받기는 실패할 수 있습니다. 반환값을 보고, 상대가 사라졌을 때 무엇을 할지를 정합니다. 스레드에는 없던 걱정입니다
+- **기성품**: 프로세스 사이의 수치 계산에는 MPI가, 서비스 사이에는 직렬화 형식과 RPC 라이브러리가 있습니다. 틀과 재시도를 직접 짜는 것은 배울 때의 일입니다
+
+<Note>
+자식이 답을 열 번만 하고 끝나게 고쳐 돌려 봅니다. 이 맥에서 부모는 아무것도 찍지 못하고 종료 값 141로 죽습니다. 닫힌 소켓에 쓰다가 `SIGPIPE`를 받은 것입니다. `main`의 첫 줄에서 `SIGPIPE`를 무시하게 하면 끝까지 돌지만, 프로세스 쪽 합이 7002624가 아니라 6781120으로 나옵니다. 예제가 `send_msg`와 `recv_msg`의 반환값을 보지 않아, 실패한 뒤에는 마지막으로 받은 답을 계속 더하기 때문입니다. 상대가 사라지면 죽거나, 조용히 틀립니다.
+</Note>
+
+## 정리
+
+- 프로세스나 기계 사이에는 함께 쓰는 메모리가 없어, 받는 쪽이 혼자 읽을 수 있는 바이트를 메시지로 주고받는다
+- 바이트의 흐름에는 경계가 없으므로 틀을 얹고, 모자라게 오는 읽기와 닫힘을 다뤄야 한다
+- 메시지는 복사와 커널을 거치는 만큼 비싸고 실패할 수 있으므로, 크게 묶어 보내고 실패를 값으로 다룬다
+
+## 참고 문서
+
+- [Linux man-pages: socketpair(2)(이어진 소켓 한 쌍)](https://man7.org/linux/man-pages/man2/socketpair.2.html)
+- [Linux man-pages: read(2)(모자라게 오는 읽기, 0의 뜻)](https://man7.org/linux/man-pages/man2/read.2.html)
+- [Wikipedia: Fallacies of distributed computing(착각들, 누가 언제)](https://en.wikipedia.org/wiki/Fallacies_of_distributed_computing)

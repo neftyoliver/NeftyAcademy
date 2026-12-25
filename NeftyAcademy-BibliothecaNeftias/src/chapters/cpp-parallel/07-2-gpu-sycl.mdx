@@ -1,0 +1,137 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'SYCL: 람다로 쓰는 커널, 버퍼와 접근자, 사라질 때 돌아오는 결과, 짓는 방식에 따라 달라진 값';
+export const terms = [];
+
+[「CUDA」](#/read/cpp-parallel/gpu-cuda)의 원본은 한 제조사의 장치에서만 돕니다. SYCL은 같은 일을 제조사에 묶이지 않는 C++ 하나로 쓰게 한 표준입니다. 커널은 람다이고, 장치를 고르고 자료를 옮기는 일은 구현이 맡습니다. 같은 흐리기를 SYCL로 옮깁니다.
+
+이 쪽의 예제는 AdaptiveCpp라는 구현으로 리눅스에서 돌렸습니다(`acpp -std=c++23 -O2 sycl.cpp`). GPU의 뒷단을 넣지 않고 지은 구현이라 장치는 CPU이고, 아래의 시간은 GPU의 값이 아닙니다. 맥에서 하는 검사에는 넣지 않았습니다.
+
+```cpp nocheck
+// SYCL: 커널을 C++ 람다로 쓰고, 한 원본을 구현이 고른 장치에서 돌린다.
+// 4096x4096 그림(픽셀 하나가 uint)의 3x3 흐리기를 장치에 맡기고 CPU의 것과 견준다.
+// 인자로 time 을 주면 걸린 시간을 찍는다.
+#include <sycl/sycl.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+constexpr int W = 4096, H = 4096;
+using Image = std::vector<std::uint32_t>;
+
+void blur_cpu(const Image& in, Image& out) {  // CPU의 기준
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            std::uint32_t sum = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    sum += in[std::clamp(y + dy, 0, H - 1) * W +
+                              std::clamp(x + dx, 0, W - 1)];
+            out[y * W + x] = sum / 9;
+        }
+}
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0).count();
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    Image in(W * H), cpu(W * H), gpu(W * H);
+    for (std::uint32_t i = 0; i < in.size(); ++i) in[i] = i * 2654435761u >> 24;
+
+    sycl::queue queue;  // 장치는 구현이 고른다
+    const sycl::range<2> whole(H, W);
+    double run_ms = 0, back_ms = 0;
+    {
+        sycl::buffer<std::uint32_t, 2> src(in.data(), whole);  // in 을 빌린다
+        sycl::buffer<std::uint32_t, 2> dst(gpu.data(), whole);
+        auto t0 = std::chrono::steady_clock::now();
+        queue.submit([&](sycl::handler& h) {
+            // 접근자가 이 일이 무엇을 읽고 무엇을 쓰는지 알린다
+            sycl::accessor from(src, h, sycl::read_only);
+            sycl::accessor to(dst, h, sycl::write_only, sycl::no_init);
+            h.parallel_for(whole, [=](sycl::id<2> at) {  // 픽셀 하나가 할 일
+                const int y = static_cast<int>(at[0]);
+                const int x = static_cast<int>(at[1]);
+                std::uint32_t sum = 0;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                        sum += from[sycl::id<2>(std::clamp(y + dy, 0, H - 1),
+                                                std::clamp(x + dx, 0, W - 1))];
+                to[at] = sum / 9;
+            });
+        });
+        queue.wait();
+        run_ms = ms_since(t0);
+        t0 = std::chrono::steady_clock::now();
+        sycl::host_accessor peek(dst, sycl::read_only);  // 결과를 이쪽에서 본다
+        back_ms = ms_since(t0);
+    }  // 버퍼가 사라지면서 결과가 gpu 에 돌아와 있다
+
+    auto t0 = std::chrono::steady_clock::now();
+    blur_cpu(in, cpu);
+    const double cpu_ms = ms_since(t0);
+    std::println("장치가 흐린 그림이 CPU의 것과 {}",
+                 gpu == cpu ? "같다" : "다르다");
+    if (!timing) return 0;
+    const auto name = queue.get_device().get_info<sycl::info::device::name>();
+    std::println("장치: {}", name);
+    std::println("커널 돌리기 {:.1f}ms, 결과 보기 {:.1f}ms", run_ms, back_ms);
+    std::println("CPU: 스레드 1개 {:.1f}ms", cpu_ms);
+}
+```
+
+```text nocheck
+장치가 흐린 그림이 CPU의 것과 같다
+리눅스(x86-64, 코어 둘). 장치는 두 판 모두 CPU다
+g++ 14로 지은 판(커널을 보통의 C++ 함수로 짓는 방식)
+  장치: AdaptiveCpp OpenMP host device
+  커널 돌리기 57.2 ~ 61.1ms, CPU 스레드 1개 106.0 ~ 111.7ms
+clang 18로 지은 판(커널을 실행 중에 장치에 맞게 짓는 방식)
+  장치: AdaptiveCpp OpenMP host device
+  커널 돌리기: 처음 91.2ms, 그 뒤 12.8 ~ 12.9ms, CPU 스레드 1개 30.3 ~ 30.6ms
+```
+
+- **한 원본**: 커널은 `parallel_for`에 넘긴 람다입니다. C++ 컴파일러가 그 안까지 검사하고, 바깥의 `W`와 `H`도 그대로 씁니다
+- **버퍼**: `src`와 `dst`는 `in`과 `gpu`의 메모리를 빌립니다. 버퍼가 살아 있는 동안에는 그 벡터를 직접 건드리지 않습니다
+- **접근자**: 접근자는 이 일이 어느 버퍼를 읽고 어느 버퍼에 쓰는지 알립니다. 올리고 내려받는 호출은 쓰지 않았습니다. 무엇을 언제 옮길지는 구현이 접근자를 보고 정합니다
+- **돌아오기**: 안쪽 블록이 끝나 버퍼가 사라지면 결과가 `gpu`에 들어 있습니다. 그 뒤에야 `gpu`를 CPU의 것과 견줍니다
+- **두 가지로 지은 값**: g++ 14로 지은 판은 커널이 57~61ms입니다. clang 18로 지어 커널을 실행 중에 짓게 한 판(`--acpp-targets=generic`)은 처음 돌릴 때 91ms, 그 뒤로는 13ms였습니다. 원본도 장치도 같습니다
+- **견주는 쪽**: CPU의 기준도 g++ 14의 `-O2`로는 106~112ms, clang 18로는 30ms입니다. 어느 쪽과 견주느냐에 따라 "몇 배"가 달라집니다
+
+## 문서가 말하는 것
+
+- **SYCL**: 위키백과에 따르면 크로노스 그룹이 관리하는 표준이고, 지금 판은 C++17에 바탕을 둔 SYCL 2020입니다. 장치에서 돌 코드와 나머지가 한 C++ 원본에 함께 있어 커널의 언어가 따로 없습니다
+- **구현**: 같은 글은 인텔의 DPC++와 AdaptiveCpp(예전 이름 hipSYCL)를 주된 구현으로 듭니다. AdaptiveCpp는 NVIDIA, AMD, 인텔의 GPU와 CPU를 대상으로 합니다
+- **빌린 메모리**: SYCL 참고서에 따르면 포인터로 만든 버퍼는 사는 동안 내내 그 메모리를 쓰고, 그동안 그 내용은 정해져 있지 않습니다. 프로그램이 그 메모리를 고치면 정의되지 않은 동작입니다
+- **소멸자**: 버퍼의 소멸자는 그 버퍼를 쓰는 일이 끝나기를 기다린 뒤, 필요하면 내용을 원래 메모리에 되돌려 씁니다
+- **USM**: 위키백과에 따르면 통합 공유 메모리(USM)는 버퍼 옆에 더해진 더 낮은 수준의 메모리 모델입니다
+
+## 정할 것
+
+- **버퍼와 USM**: 버퍼는 옮기는 일을 구현에 맡기고, USM은 포인터로 직접 다룹니다. 이 구현은 버퍼를 쓰는 프로그램이 돌 때마다 USM으로 옮기라는 경고를 냅니다
+- **짓는 방식**: 같은 원본이 짓는 방식에 따라 네 배 넘게 달랐습니다. 장치로 보내기 전에, 견줄 CPU 쪽부터 제대로 지었는지 봅니다
+- **GPU에서**: 이 원본을 GPU에서 돌리려면 그 GPU의 뒷단을 넣어 구현을 지어야 합니다. 여기서는 해 보지 못했습니다
+
+{/* 확인 필요: 이 원본을 GPU 뒷단(CUDA, OpenCL, Metal)에서 돌린 결과와 시간. CPU 뒷단으로만 돌려 봄 */}
+
+<Note>
+버퍼와 접근자를 걷어 내고 `sycl::malloc_shared`로 받은 두 포인터를 람다가 그대로 쓰게 바꿔 봅니다. 그림은 `std::copy`로 넣고 결과도 `std::copy`로 벡터에 옮깁니다. g++ 14로 지은 판에서 경고는 사라졌지만, 커널은 66~69ms로 버퍼 판(57~61ms)보다 조금 길었고 결과를 옮기는 데 10~12ms가 더 들었습니다. 버퍼 판은 결과를 보는 데 든 시간이 0.0ms였습니다. 장치가 CPU라서 옮길 것이 없었던 것으로 보입니다.
+</Note>
+
+## 정리
+
+- SYCL의 커널은 C++ 람다이고, 한 원본을 구현이 고른 장치에서 돌린다
+- 버퍼는 메모리를 빌리고 접근자는 읽고 쓰는 것을 알리며, 버퍼가 사라질 때 결과가 원래 메모리로 돌아온다
+- 같은 원본도 짓는 방식에 따라 값이 크게 달라지므로, 장치를 바꾸기 전에 견줄 기준부터 제대로 짓는다
+
+## 참고 문서
+
+- [Wikipedia: SYCL(관리하는 곳, 한 원본, SYCL 2020, 구현들, USM)](https://en.wikipedia.org/wiki/SYCL)
+- [Khronos: SYCL Reference, buffer(빌린 메모리, 소멸자, 접근자)](https://github.khronos.org/SYCL_Reference/iface/buffer.html)

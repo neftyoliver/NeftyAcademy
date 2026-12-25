@@ -1,0 +1,96 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '/dev/kvm API: 파일 셋으로 다루는 가상 머신, ioctl로 묻고 시키기, 겹친 가상화 안에서 열어 본 것';
+export const terms = [];
+
+앞 장까지는 원리였습니다. 이 장에서는 리눅스의 KVM으로 작은 모니터를 직접 만듭니다. KVM은 CPU의 가상화 기능([「VT-x와 AMD-V」](#/read/cpp-virtualization/vcpu-vtx))을 보통 프로그램이 쓸 수 있게 내주는 커널의 한 부분이고, 들어가는 문은 장치 파일 `/dev/kvm` 하나입니다. 이 쪽에서는 그 파일을 열어 가상 머신과 가상 CPU를 얻는 데까지 갑니다.
+
+이 책을 쓰는 맥에도, 예제를 돌려 보는 리눅스 샌드박스에도 `/dev/kvm`이 없습니다. 그래서 이 장의 예제는 한 겹 더 들어가서 돌렸습니다. QEMU의 에뮬레이터(TCG) 안에 우분투의 리눅스 7.0 커널을 띄우고, QEMU가 흉내 내는 AMD-V 위에 KVM 모듈(`kvm.ko`, `kvm-amd.ko`)을 올린 것입니다([「중첩 가상화」](#/read/cpp-virtualization/cld-nested)). `kvm-amd.ko`는 두 겹 변환을 끈 채(`npt=0`) 올렸습니다. 켠 채로는 이 에뮬레이터 위에서 손님이 첫 명령에서 돌아오지 않았습니다. 그러니 이 장의 숫자 가운데 시간은 진짜 CPU 위의 KVM과 다릅니다. 돌려주는 값과 일의 차례를 보면 됩니다.
+
+```cpp nocheck
+// KVM은 파일로 다룬다. /dev/kvm을 열어 가상 머신을 얻고, 거기서 가상 CPU를 얻는다.
+// 셋 모두 파일 디스크립터이고, 일은 ioctl로 시킨다(리눅스).
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <print>
+
+int main() {
+    const int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    if (kvm < 0) {
+        std::perror("/dev/kvm");
+        return 1;
+    }
+    std::println("API 판: {}", ioctl(kvm, KVM_GET_API_VERSION, 0));
+    struct Cap {
+        int id;
+        const char* what;
+    };
+    for (Cap cap : {Cap{KVM_CAP_USER_MEMORY, "손님 메모리를 프로그램이 대 주기"},
+                    Cap{KVM_CAP_IRQCHIP, "인터럽트 컨트롤러를 커널이 흉내 내기"},
+                    Cap{KVM_CAP_NR_VCPUS, "권하는 가상 CPU의 수"},
+                    Cap{KVM_CAP_MAX_VCPUS, "가상 CPU의 최대 수"},
+                    Cap{KVM_CAP_NR_MEMSLOTS, "메모리 칸의 수"}})
+        std::println("{}: {}", cap.what, ioctl(kvm, KVM_CHECK_EXTENSION, cap.id));
+
+    const int vm = ioctl(kvm, KVM_CREATE_VM, 0);     // 가상 머신. 아직 텅 비어 있다
+    const int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);  // 그 안의 0번 가상 CPU
+    std::println("디스크립터: kvm {}, 가상 머신 {}, 가상 CPU {}", kvm, vm, vcpu);
+    std::println("가상 CPU와 함께 보는 메모리의 크기: {}바이트",
+                 ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
+    close(vcpu);
+    close(vm);  // 디스크립터가 모두 닫히면 가상 머신이 사라진다
+    close(kvm);
+}
+```
+
+```text nocheck
+API 판: 12
+손님 메모리를 프로그램이 대 주기: 1
+인터럽트 컨트롤러를 커널이 흉내 내기: 1
+권하는 가상 CPU의 수: 1
+가상 CPU의 최대 수: 4096
+메모리 칸의 수: 32764
+디스크립터: kvm 3, 가상 머신 4, 가상 CPU 5
+가상 CPU와 함께 보는 메모리의 크기: 12288바이트
+```
+
+- **파일 셋**: `/dev/kvm`을 연 디스크립터(3)에 `ioctl`을 걸어 가상 머신의 디스크립터(4)를 얻고, 거기에 걸어 가상 CPU의 디스크립터(5)를 얻었습니다. 어느 일을 어느 디스크립터에 시키는지가 이 API의 뼈대입니다
+- **판은 12**: `KVM_GET_API_VERSION`이 12를 돌려주었습니다. 커널이 7.0인데도 그렇습니다. 새 기능은 판을 올리지 않고 아래의 물음으로 알립니다
+- **묻고 쓰기**: `KVM_CHECK_EXTENSION`은 없는 기능에 0을, 있는 기능에 양수를 돌려줍니다. 있다는 뜻의 1일 때도 있고, 4096이나 32764처럼 한도를 알려 주는 수일 때도 있습니다
+- **권하는 수 1**: 가상 CPU를 4096개까지 만들 수 있지만 권하는 수는 1입니다. KVM을 올린 리눅스에 CPU가 하나뿐이어서입니다. 그 리눅스를 CPU 둘로 다시 띄우니 2가 나왔습니다
+- **12288바이트**: 가상 CPU마다 프로그램과 커널이 함께 보는 메모리가 있습니다. 여기서는 세 쪽입니다. 손님이 왜 멈췄는지를 커널이 여기에 적어 줍니다([「vCPU 루프」](#/read/cpp-virtualization/kvm-vcpu))
+- **텅 빈 기계**: 방금 만든 가상 머신에는 메모리가 없고, 가상 CPU는 아직 한 번도 돌지 않았습니다. 메모리는 다음 쪽에서 붙입니다([「게스트 메모리」](#/read/cpp-virtualization/kvm-memory))
+
+## 문서가 말하는 것
+
+- **네 부류**: 커널의 KVM API 문서에 따르면 `ioctl`은 시스템, 가상 머신, 가상 CPU, 장치의 네 부류로 나뉘고 저마다 걸 디스크립터가 정해져 있습니다. 시스템 부류는 `/dev/kvm`에 걸어 전체에 걸친 것을 묻거나 가상 머신을 만들고, 가상 머신 부류는 메모리 배치를 정하거나 가상 CPU와 장치를 만듭니다
+- **판**: 같은 문서에 따르면 `KVM_GET_API_VERSION`은 12를 돌려주고, 다른 값이 나오면 프로그램은 돌기를 그만두어야 합니다. 이 API는 리눅스 2.6.22부터 굳어서 앞의 것과 맞지 않는 변경은 허용되지 않고, 더해진 기능은 리눅스의 판 번호가 아니라 기능마다 붙은 이름으로 있는지 묻습니다
+- **만들기**: 같은 문서에 따르면 `KVM_CREATE_VM`으로 만든 가상 머신에는 가상 CPU도 메모리도 없습니다. 인자는 기계의 종류이고 대개 0을 쓰라고 합니다
+- **두 한도**: 같은 문서에 따르면 `KVM_CAP_NR_VCPUS`는 권하는 최대이고 `KVM_CAP_MAX_VCPUS`는 가능한 최대입니다
+- **누가 걸 수 있나**: 같은 문서에 따르면 가상 머신 부류는 그 가상 머신을 만든 프로세스에서 걸어야 하고, 가상 CPU 부류는 그 가상 CPU를 만든 스레드에서 걸어야 합니다. `fork`나 소켓으로 다른 프로세스에 넘긴 디스크립터는 지원하지 않습니다
+- **수명**: 같은 문서에 따르면 가상 머신은 그것을 가리키는 디스크립터가 모두 놓일 때까지 살아 있습니다
+
+## 정할 것
+
+- **무엇을 먼저 확인할 것인가**: 판이 12인지 보고, 쓰려는 기능을 하나하나 묻고 나서 시작합니다. 커널과 CPU에 따라 답이 다릅니다
+- **스레드를 어떻게 나눌 것인가**: 가상 CPU는 만든 스레드에서 다뤄야 하므로 가상 CPU 하나에 스레드 하나를 두는 짜임이 됩니다. 이 장의 예제는 가상 CPU가 하나라 스레드도 하나입니다
+- **직접 짤 것인가**: 이 API 위에 QEMU, crosvm, Firecracker 같은 모니터가 이미 있습니다. 직접 짜는 것은 배우려는 때이거나, 있는 것이 너무 클 때입니다([「구조」](#/read/cpp-virtualization/qemu-structure), [「마이크로 VM」](#/read/cpp-virtualization/cld-microvm))
+
+<Note>
+QEMU에게 가상화 기능이 없는 CPU를 흉내 내게 하고(`-cpu max,-svm`) 같은 일을 해 봅니다. `kvm.ko`는 올라가지만 `kvm-amd.ko`는 `Operation not supported`로 올라가지 않고, 커널 기록에 `kvm_amd: SVM not supported by CPU 0`이 남습니다. `/dev/kvm`은 생기지 않고 예제는 `/dev/kvm: No such file or directory`로 끝납니다. 이 파일은 CPU에 맞는 모듈이 올라가야 생깁니다. 파일이 없다면 모듈이 없거나, CPU에 기능이 없거나, 지금 있는 곳이 그 기능을 받지 못한 손님 안입니다.
+</Note>
+
+## 정리
+
+- KVM은 `/dev/kvm`, 가상 머신, 가상 CPU의 세 디스크립터에 `ioctl`을 걸어 다룬다
+- API의 판은 12로 굳어 있고, 기능이 있는지는 `KVM_CHECK_EXTENSION`으로 하나씩 묻는다
+- 방금 만든 가상 머신은 메모리도 없는 빈 기계이고, 디스크립터가 모두 닫히면 사라진다
+
+## 참고 문서
+
+- [Linux 커널 문서: KVM API(ioctl의 네 부류, 판, 가상 머신과 가상 CPU 만들기, 누가 걸 수 있나)](https://docs.kernel.org/virt/kvm/api.html)
+- [LWN: Using the KVM API(파일을 여는 차례)](https://lwn.net/Articles/658511/)

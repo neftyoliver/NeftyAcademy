@@ -1,0 +1,180 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '분할 정복: 반으로 나눠 풀고 합치기, 스레드를 만드는 깊이의 한도, 합치기가 정하는 한계';
+export const terms = [];
+
+문제를 같은 꼴의 작은 문제 둘로 나누고, 각각을 풀고, 결과를 합칩니다. 나눈 둘은 서로 기다릴 일이 없으니 다른 스레드에 맡길 수 있습니다. 재귀가 내려갈 때마다 스레드를 만들면 스레드가 끝없이 늘어나므로, 어디까지 스레드를 만들고 어디서부터 그냥 풀지를 정해야 합니다. 병합 정렬로 봅니다.
+
+```cpp
+// 분할 정복: 문제를 반으로 나눠 각각 풀고 결과를 합친다. 병합 정렬로 본다.
+// 깊이 한도까지만 새 스레드를 만들고, 조각이 작아지면 std::sort 를 부른다.
+// 인자로 time 을 주면 깊이 한도마다 걸린 시간을 잰다.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <span>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+std::atomic<int> spawned{0}, leaves{0};
+
+void merge_sort(std::span<int> a, int depth, int max_depth, std::size_t cutoff) {
+    if (a.size() <= cutoff) {  // 작은 조각은 나누지 않고 바로 푼다
+        std::ranges::sort(a);
+        ++leaves;
+        return;
+    }
+    const std::size_t half = a.size() / 2;
+    if (depth < max_depth) {
+        ++spawned;
+        std::jthread left(merge_sort, a.first(half), depth + 1, max_depth, cutoff);
+        merge_sort(a.subspan(half), depth + 1, max_depth, cutoff);  // 한쪽은 내가
+        // 블록이 끝나며 left 가 사라질 때 왼쪽이 끝나기를 기다린다
+    } else {  // 한도를 넘으면 스레드를 더 만들지 않는다
+        merge_sort(a.first(half), depth + 1, max_depth, cutoff);
+        merge_sort(a.subspan(half), depth + 1, max_depth, cutoff);
+    }
+    std::ranges::inplace_merge(a, a.begin() + static_cast<std::ptrdiff_t>(half));
+}
+
+std::vector<int> make_data(std::size_t n) {
+    std::vector<int> v(n);
+    std::uint64_t s = 7;
+    for (int& x : v) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        x = static_cast<int>(s >> 33);
+    }
+    return v;
+}
+
+// 셈으로 본 속도: 일은 n*log2(n), 합치기는 차례로 돈다고 본다
+double model(double n, int depth) {
+    double leaf = n / std::exp2(depth);  // 깊이 한도에서 스레드 하나가 맡는 조각
+    double merges = n * (2 - std::exp2(1 - depth));  // n + n/2 + ... 의 앞 depth개
+    if (depth == 0) merges = 0;
+    return n * std::log2(n) / (leaf * std::log2(leaf) + merges);
+}
+
+int main(int argc, char** argv) {
+    const std::size_t n = 1 << 20;
+    const std::vector<int> input = make_data(n);
+    std::vector<int> sorted = input;
+    std::ranges::sort(sorted);
+    auto run = [&](int max_depth, std::size_t cutoff) {
+        std::vector<int> v = input;
+        spawned = leaves = 0;
+        merge_sort(v, 0, max_depth, cutoff);
+        return v == sorted;
+    };
+
+    std::println("수 {}개를 병합 정렬. 4096개 이하는 std::sort", n);
+    std::println("깊이 한도  만든 스레드  끝 조각  결과");
+    for (int d = 0; d <= 4; ++d) {
+        bool ok = run(d, 4096);
+        std::println("{:>9} {:>12} {:>8}  {}", d, spawned.load(), leaves.load(),
+                     ok ? "정렬됨" : "틀림");
+    }
+    std::println("깊이 한도 3에서 끝 조각의 크기를 바꾸면");
+    for (std::size_t cutoff : {n, n / 8, std::size_t{4096}, std::size_t{16}}) {
+        run(3, cutoff);
+        std::println("  {:>7}개 이하: 스레드 {}, 끝 조각 {:>5}", cutoff,
+                     spawned.load(), leaves.load());
+    }
+    std::println("셈으로 본 속도: 일은 n*log2(n), 합치기는 차례로");
+    for (int d = 0; d <= 4; ++d)
+        std::println("  깊이 한도 {}: {:.2f}", d, model(static_cast<double>(n), d));
+    std::println("  한도 없이 끝까지 나눠도 {:.2f}", std::log2(n) / 2);
+
+    if (argc > 1 && std::string_view(argv[1]) == "time") {
+        const std::vector<int> big = make_data(std::size_t{1} << 23);
+        std::println("잰 값: 수 {}개", big.size());
+        double base = 0;
+        for (int d = 0; d <= 4; ++d) {
+            double best = 1e300;
+            for (int rep = 0; rep < 3; ++rep) {
+                std::vector<int> v = big;
+                auto t0 = std::chrono::steady_clock::now();
+                merge_sort(v, 0, d, 4096);
+                std::chrono::duration<double, std::milli> took =
+                    std::chrono::steady_clock::now() - t0;
+                best = std::min(best, took.count());
+            }
+            if (d == 0) base = best;
+            double guess = model(static_cast<double>(big.size()), d);
+            std::println("  깊이 한도 {}: {:>5.0f}ms, 속도 {:.2f}, 셈 {:.2f}", d,
+                         best, base / best, guess);
+        }
+    }
+}
+```
+
+```text
+수 1048576개를 병합 정렬. 4096개 이하는 std::sort
+깊이 한도  만든 스레드  끝 조각  결과
+        0            0      256  정렬됨
+        1            1      256  정렬됨
+        2            3      256  정렬됨
+        3            7      256  정렬됨
+        4           15      256  정렬됨
+깊이 한도 3에서 끝 조각의 크기를 바꾸면
+  1048576개 이하: 스레드 0, 끝 조각     1
+   131072개 이하: 스레드 7, 끝 조각     8
+     4096개 이하: 스레드 7, 끝 조각   256
+       16개 이하: 스레드 7, 끝 조각 65536
+셈으로 본 속도: 일은 n*log2(n), 합치기는 차례로
+  깊이 한도 0: 1.00
+  깊이 한도 1: 1.90
+  깊이 한도 2: 3.33
+  깊이 한도 3: 5.16
+  깊이 한도 4: 6.96
+  한도 없이 끝까지 나눠도 10.00
+```
+
+인자로 `time`을 주면 더 큰 입력으로 시간을 잽니다. 맥 미니(M6, g++ 16, -O2)의 값입니다.
+
+```text nocheck
+잰 값: 수 8388608개
+  깊이 한도 0:   411ms, 속도 1.00, 셈 1.00
+  깊이 한도 1:   224ms, 속도 1.84, 셈 1.92
+  깊이 한도 2:   129ms, 속도 3.19, 셈 3.41
+  깊이 한도 3:    90ms, 속도 4.59, 셈 5.41
+  깊이 한도 4:    78ms, 속도 5.25, 셈 7.51
+```
+
+- **나누고 맡기기**: 왼쪽 절반은 새 `jthread`가, 오른쪽 절반은 지금 스레드가 풉니다. 블록이 끝나며 `left`가 사라질 때 왼쪽을 기다리고, 그 뒤에 `inplace_merge`로 합칩니다
+- **깊이의 한도**: 한도가 d이면 스레드를 2^d − 1개 만들고, 가장 바쁠 때 2^d개가 함께 돕니다. 표의 0, 1, 3, 7, 15가 그 수입니다. 한도 아래에서는 같은 재귀를 스레드 없이 이어 갑니다
+- **작은 조각**: 4096개 이하는 나누지 않고 `std::sort`에 넘깁니다. 16개까지 나누면 끝 조각이 65536개가 되어 재귀와 합치기의 횟수만 늡니다
+- **셈으로 본 속도**: 일의 양을 n·log₂n으로 봅니다. 스레드가 아무리 많아도 맨 위의 합치기 n, 그 아래의 n/2는 차례로 돌아야 합니다. 이 사슬의 길이가 2n이라 104만 개에서 한계는 10배입니다
+- **잰 값**: 한도 2까지는 셈과 비슷하고, 3과 4에서는 4.59배와 5.25배로 셈의 5.41과 7.51에 못 미칩니다. 이 맥에서 빠른 종류의 코어는 6개입니다([「코어, 캐시, NUMA」](#/read/cpp-parallel/par-hardware))
+
+## 문서가 말하는 것
+
+- **일과 사슬**: 위키백과는 모든 프로세서가 한 연산의 수를 일(work), 차례로 돌 수밖에 없는 가장 긴 사슬의 길이를 깊이 또는 스팬(span)이라 부릅니다. 일을 스팬으로 나눈 값이 프로세서를 아무리 늘려도 넘지 못하는 속도입니다
+- **oneTBB의 패턴**: oneTBB 문서는 이 패턴의 조건으로 부분 문제를 따로 풀 수 있을 것, 나누고 합치는 값이 푸는 값보다 쌀 것을 듭니다. 부분 문제의 수가 늘 같으면 `parallel_invoke`를, 달라지면 `task_group`을 쓰라고 합니다
+- **작아지면 차례로**: 같은 문서의 퀵 정렬 예제는 원소가 500개보다 적으면 차례로 도는 코드에 넘깁니다
+
+## 정할 것
+
+- **스레드를 어디까지**: 2^d가 코어 수를 넘지 않는 d에서 멈춥니다. 조각마다 스레드를 만드는 대신 풀에 태스크로 넣으면 깊이를 따질 일이 줄어듭니다([「스레드 풀과 작업 훔치기」](#/read/cpp-parallel/task-pool))
+- **끝 조각의 크기**: 재어서 정합니다. 너무 크면 나눌 것이 없고, 너무 작으면 나누는 값이 푸는 값을 넘습니다
+- **합치기도 나누기**: 한계를 올리려면 합치는 단계를 병렬로 바꿔야 합니다([「병렬 정렬」](#/read/cpp-parallel/case-sort))
+- **OpenMP로**: 같은 모양을 task와 taskwait로 씁니다. 작은 일은 태스크로 만들지 않는 것도 같습니다([「task와 taskwait」](#/read/cpp-openmp-mpi/omp-task))
+
+<Note>
+`time` 쪽의 `merge_sort(v, 0, d, 4096)`에서 4096을 `big.size()`로 바꿔 돌려 봅니다. 나누지 않고 `std::sort`만 부르는 셈입니다. 이 맥에서 364ms로, 깊이 한도 0의 411ms보다 빨랐습니다. 속도는 가장 빠른 순차 코드와 견줘야 합니다. 그렇게 하면 깊이 한도 4의 78ms는 5.25배가 아니라 4.7배입니다.
+</Note>
+
+## 정리
+
+- 분할 정복은 나눈 문제들이 서로 독립이어서 나누는 자리마다 다른 스레드에 맡길 수 있다
+- 스레드를 만드는 깊이와 그냥 푸는 조각의 크기에 한도를 두어야 한다
+- 합치기가 차례로 도는 한, 속도는 일을 가장 긴 사슬의 길이로 나눈 값을 넘지 못한다
+
+## 참고 문서
+
+- [Wikipedia: Analysis of parallel algorithms(일, 스팬, 병렬도)](https://en.wikipedia.org/wiki/Analysis_of_parallel_algorithms)
+- [oneTBB: Divide and Conquer(조건, parallel_invoke와 task_group, 작은 문제는 차례로)](https://uxlfoundation.github.io/oneTBB/main/tbb_userguide/design_patterns/Divide_and_Conquer.html)

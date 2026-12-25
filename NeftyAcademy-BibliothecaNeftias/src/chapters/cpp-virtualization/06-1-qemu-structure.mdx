@@ -1,0 +1,162 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '구조: 프로세스 하나와 스레드 몇 개, 객체의 나무로 된 기계, QMP 소켓으로 물어본 짜임';
+export const terms = [];
+
+앞 장에서 이백 줄 남짓으로 모니터를 짰습니다([「리눅스 부팅하기」](#/read/cpp-virtualization/kvm-boot)). QEMU는 같은 일을 하는 큰 모니터입니다. 기계 종류가 백 가지를 넘고 장치가 수백 가지여도 뼈대는 같습니다. 프로세스 하나가 있고, 가상 CPU를 돌리는 스레드가 있고, 장치는 그 프로세스 안의 객체입니다. 그 뼈대를 QEMU에게 직접 물어봅니다. QEMU는 프로그램이 말을 걸 수 있는 소켓을 열어 줍니다. 먼저 `qemu-system-x86_64 -S -display none -name guest1,debug-threads=on -qmp unix:qmp.sock,server=on,wait=off`로 QEMU 8.2.2를 띄워 두고 예제를 돌렸습니다.
+
+```cpp nocheck
+// QEMU에게 말 걸기: QMP 소켓에 붙어 기계가 어떻게 짜였는지 물어본다(리눅스).
+// 먼저 QEMU를 띄워 둔다. 띄우는 명령은 본문에 있다.
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <print>
+#include <string>
+#include <string_view>
+
+class Qmp {
+public:
+    explicit Qmp(const char* path) : fd_(socket(AF_UNIX, SOCK_STREAM, 0)) {
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::strncpy(address.sun_path, path, sizeof address.sun_path - 1);
+        const auto* target = reinterpret_cast<sockaddr*>(&address);
+        if (connect(fd_, target, sizeof address) < 0)
+            throw std::runtime_error("QMP 소켓에 붙지 못했다");
+        greeting = read_line();       // 붙자마자 서버가 먼저 인사한다
+        command("qmp_capabilities");  // 이것을 보내야 다른 명령을 받아 준다
+    }
+    ~Qmp() { close(fd_); }
+
+    std::string command(std::string_view name, std::string_view arguments = "{}") {
+        const std::string request = std::format(
+            "{{\"execute\": \"{}\", \"arguments\": {}}}\n", name, arguments);
+        if (write(fd_, request.data(), request.size()) < 0) return {};
+        for (;;) {  // 답은 한 줄이다. 사이에 끼어드는 사건 알림은 넘긴다
+            std::string line = read_line();
+            if (line.empty() || !line.starts_with("{\"timestamp\"")) return line;
+        }
+    }
+    std::string greeting;
+
+private:
+    std::string read_line() {
+        std::string line;
+        for (char c; read(fd_, &c, 1) == 1 && c != '\n';) line.push_back(c);
+        return line;
+    }
+    int fd_;
+};
+
+// JSON을 다 풀지 않고, "이름": 뒤의 값 하나만 꺼낸다
+std::string field(std::string_view json, std::string_view key,
+                  std::size_t from = 0) {
+    const std::size_t at = json.find(std::format("\"{}\": ", key), from);
+    if (at == json.npos) return {};
+    std::size_t begin = at + key.size() + 4;
+    const bool quoted = json[begin] == '"';
+    if (quoted) ++begin;
+    const std::size_t end = json.find_first_of(quoted ? "\"" : ",}", begin);
+    return std::string(json.substr(begin, end - begin));
+}
+
+int main(int argc, char** argv) {
+    Qmp qmp(argc > 1 ? argv[1] : "qmp.sock");
+    std::println("인사: QEMU {}.{}.{}", field(qmp.greeting, "major"),
+                 field(qmp.greeting, "minor"), field(qmp.greeting, "micro"));
+    std::println("상태: {}", field(qmp.command("query-status"), "status"));
+    const std::string kvm = qmp.command("query-kvm");
+    std::println("KVM: 들어 있나 {}, 쓰고 있나 {}", field(kvm, "present"),
+                 field(kvm, "enabled"));
+
+    const std::string cpus = qmp.command("query-cpus-fast");
+    const std::string thread = field(cpus, "thread-id");
+    std::println("가상 CPU: {} 스레드 {}", field(cpus, "qom-path"), thread);
+
+    const std::string children = qmp.command("qom-list", R"({"path": "/machine"})");
+    std::print("/machine 아래:");
+    for (std::size_t at = 0; (at = children.find("\"name\"", at)) != children.npos;
+         ++at)
+        if (field(children, "type", at).starts_with("child<"))
+            std::print(" {}", field(children, "name", at));
+    std::println("");
+    const std::string machines = qmp.command("query-machines");
+    int kinds = 0;
+    for (std::size_t at = 0; (at = machines.find("\"name\"", at)) != machines.npos;
+         ++at)
+        ++kinds;
+    std::println("고를 수 있는 기계 종류: {}가지", kinds);
+
+    std::println("cont: {}", qmp.command("cont"));  // 멈춰 있던 가상 CPU를 돌린다
+    std::println("상태: {}", field(qmp.command("query-status"), "status"));
+
+    std::string process;  // 가상 CPU 스레드가 속한 프로세스의 스레드를 모두 본다
+    std::ifstream status(std::format("/proc/{}/status", thread));
+    for (std::string word; status >> word;)
+        if (word == "Tgid:") status >> process;
+    std::print("프로세스 {}의 스레드:\n ", process);
+    const std::string tasks = std::format("/proc/{}/task", process);
+    for (const auto& task : std::filesystem::directory_iterator(tasks)) {
+        std::string name;
+        std::getline(std::ifstream(task.path() / "comm"), name);
+        std::print(" [{}]", name);
+    }
+    std::println("");
+    qmp.command("quit");
+}
+```
+
+```text nocheck
+인사: QEMU 8.2.2
+상태: prelaunch
+KVM: 들어 있나 true, 쓰고 있나 false
+가상 CPU: /machine/unattached/device[0] 스레드 23410
+/machine 아래: unattached fw_cfg peripheral-anon peripheral i440fx
+고를 수 있는 기계 종류: 131가지
+cont: {"return": {}}
+상태: running
+프로세스 23407의 스레드:
+  [qemu-system-x86] [qemu-system-x86] [IO mon_iothread] [CPU 0/TCG]
+```
+
+- **한 줄씩 주고받기**: 붙자마자 QEMU가 판 번호를 담은 인사를 보냅니다. `qmp_capabilities`를 보낸 뒤부터 명령 한 줄에 답 한 줄이 옵니다. 모두 JSON입니다
+- **객체의 나무**: 기계는 `/machine`을 뿌리로 하는 나무입니다. 가상 CPU도 그 안의 객체이고 `/machine/unattached/device[0]`이라는 길이 있습니다. `i440fx`는 형 이름이 `i440FX-pcihost`인 객체입니다. 명령줄에서 이름을 붙여 더한 장치는 `peripheral` 아래에, 이름 없이 더한 장치는 `peripheral-anon` 아래에 달립니다
+- **멈춘 채 시작**: `-S`를 주어 가상 CPU가 돌기 전 상태(`prelaunch`)에서 기다리게 했습니다. `cont`를 보내자 `running`이 됐습니다. 기계를 다 차려 놓고 돌리기 전에 들여다볼 틈이 있습니다
+- **KVM은 들어 있되 쓰지 않는다**: 이 QEMU는 KVM을 쓸 줄 알지만 지금은 쓰고 있지 않습니다. 이 샌드박스에 `/dev/kvm`이 없어 TCG로 돕니다([「TCG」](#/read/cpp-virtualization/qemu-tcg)). 가상 CPU를 무엇으로 돌리는지만 다르고 나머지 뼈대는 같습니다
+- **스레드 넷**: 프로세스 하나에 스레드가 넷입니다. 가상 CPU를 돌리는 `CPU 0/TCG`가 따로 있고, 이름에 `mon`이 든 것이 하나, 프로그램 이름 그대로인 것이 둘입니다
+- **131가지**: 이 실행 파일 하나로 고를 수 있는 기계 종류가 131가지입니다. 고르지 않으면 1996년의 PC를 본뜬 종류(i440FX + PIIX)가 쓰입니다
+
+## 문서가 말하는 것
+
+- **가속기**: QEMU 문서에 따르면 QEMU는 가상 CPU를 돌리는 길을 가속기라 부르고, 리눅스의 KVM, Xen, macOS의 hvf, 윈도우의 WHPX, NetBSD의 NVMM을 쓸 수 있습니다. TCG는 순수하게 소프트웨어로 흉내 내는 길이고 기본값입니다. 하드웨어 가상화를 쓰려면 다른 가속기를 이름으로 골라야 합니다
+- **기계 종류**: 같은 문서에 따르면 기계 종류는 플랫폼과 거기에 붙박인 장치를 정하고, `-M help`로 목록을 봅니다
+- **장치와 뒷단**: 같은 문서에 따르면 장치는 기본 구성에 더하는 하드웨어이고, 뒷단은 손님의 자료를 QEMU가 어디로 보내는지입니다. 디스크의 내용이 어느 파일에 있는지, 직렬 포트의 출력이 어디로 가는지가 뒷단입니다
+- **주 고리와 큰 잠금**: QEMU 문서에 따르면 주 고리는 파일 디스크립터를 지켜보다가 읽을 것이 생기면 콜백을 부르는 사건 고리입니다. 가상 CPU 스레드와 주 고리는 큰 잠금 하나(BQL)로 QEMU의 코드를 번갈아 실행합니다. 코드의 많은 부분이 여러 스레드에서 안전하게 짜이지 않았기 때문이고, 문서는 이것을 확장의 병목이라고 적습니다
+- **QMP**: QEMU의 QMP 명세에 따르면 서버는 붙자마자 판과 기능을 담은 인사를 보내고, 처음에는 `qmp_capabilities`만 받습니다. 명령은 `execute`와 `arguments`로 보내고, 답은 `return`이나 `error`로 옵니다. 묻지 않아도 오는 사건 알림에는 `event`와 시각이 들어 있습니다
+
+## 정할 것
+
+- **무엇으로 가상 CPU를 돌릴 것인가**: 손님과 주인의 CPU 구조가 같고 KVM을 쓸 수 있으면 KVM을 고릅니다. 구조가 다르거나 KVM이 없으면 TCG입니다
+- **어떤 기계로 차릴 것인가**: 손님 운영체제가 아는 기계여야 합니다. 오래된 PC를 닮은 종류는 무엇이든 부팅하지만 장치가 많고, 가벼운 종류는 그 반대입니다([「마이크로 VM」](#/read/cpp-virtualization/cld-microvm))
+- **무엇으로 다룰 것인가**: 사람이 치는 모니터(HMP)와 프로그램이 쓰는 QMP가 있습니다. 문서는 관리 도구들이 QMP를 쓴다고 적습니다. 위의 예제처럼 글자를 찾아 값을 꺼내는 방식은 보여 주기용이고, 실제로는 JSON 라이브러리를 씁니다
+
+<Note>
+가상 CPU를 둘로 띄워(`-smp 2`) 다시 물어봅니다. 스레드 목록에 `CPU 0/TCG`와 `CPU 1/TCG`가 나왔습니다. 가상 CPU마다 스레드가 하나입니다. 이번에는 `-accel tcg,thread=single`을 더합니다. 가상 CPU는 여전히 둘인데 스레드는 `ALL CPUs/TCG` 하나가 됐습니다. 한 스레드가 두 가상 CPU를 번갈아 돌립니다. 가상 CPU와 스레드를 어떻게 맺을지는 가속기가 정합니다.
+</Note>
+
+## 정리
+
+- QEMU는 프로세스 하나이고, 그 안에서 가상 CPU 스레드와 주 고리가 큰 잠금 하나를 사이에 두고 돈다
+- 기계는 `/machine`을 뿌리로 하는 객체의 나무이고, 가상 CPU도 장치도 그 안의 객체다
+- 가상 CPU를 돌리는 길(가속기)만 KVM이나 TCG로 바뀌고, 장치와 기계의 뼈대는 같다
+
+## 참고 문서
+
+- [QEMU 문서: Introduction(가속기, 기계 종류, 장치와 뒷단, 모니터)](https://www.qemu.org/docs/master/system/introduction.html)
+- [QEMU 문서: Multiple AioContexts and IOThreads(주 고리, 큰 잠금)](https://www.qemu.org/docs/master/devel/multiple-iothreads.html)
+- [QEMU 문서: QMP specification(인사, 명령과 답, 사건)](https://www.qemu.org/docs/master/interop/qmp-spec.html)

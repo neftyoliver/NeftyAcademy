@@ -1,0 +1,124 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '벌루닝과 페이지 공유: 손님 안의 풍선, 내용이 같은 쪽 합치기, 쓰는 순간 갈라지는 쪽';
+export const terms = [];
+
+주인은 손님들에게 내준 메모리를 다 더한 것보다 적은 메모리로 버티고 싶어 합니다. 손님들이 받은 메모리를 늘 다 쓰지는 않기 때문입니다. 그런데 주인은 손님의 메모리 가운데 어디가 비었는지 알지 못합니다. 그래서 두 가지 수를 씁니다. 하나는 손님 안에 심어 둔 풍선으로 메모리를 돌려받는 것이고, 다른 하나는 내용이 같은 쪽을 찾아 하나로 합치는 것입니다. 뒤의 것은 리눅스에서 직접 해 볼 수 있습니다.
+
+이 예제는 리눅스에서 root로 돌려야 하므로 맥에서 하는 검사에는 넣지 않았습니다.
+
+```cpp nocheck
+// 내용이 같은 쪽을 하나로 합치는 KSM을 직접 겪어 본다(리눅스, root).
+// 쪽 2만 개를 받아 절반은 모두 같은 내용으로, 절반은 쪽마다 다른 내용으로 채운다.
+// 커널이 합친 뒤의 수를 읽고, 합쳐진 쪽 1000개에 써서 다시 갈라지는 것을 본다.
+#include <sys/mman.h>
+
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <print>
+#include <string>
+#include <thread>
+
+constexpr std::size_t PageBytes = 4096, Pages = 20000;
+const std::string Ksm = "/sys/kernel/mm/ksm/";
+
+long number(const std::string& path, const std::string& key = "") {
+    std::ifstream in(path);
+    if (key.empty()) {
+        long value = -1;
+        in >> value;
+        return value;
+    }
+    for (std::string word; in >> word;)  // "이름 값"이 줄마다 있는 파일
+        if (word == key) {
+            long value = -1;
+            in >> value;
+            return value;
+        }
+    return -1;
+}
+void set(const std::string& name, const char* value) {
+    std::ofstream(Ksm + name) << value;
+}
+void wait_scans(int more) {  // 커널이 몇 바퀴 더 훑을 때까지, 길어도 3초만 기다린다
+    const long until = number(Ksm + "full_scans") + more;
+    for (int tick = 0; tick < 150 && number(Ksm + "full_scans") < until; ++tick)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+void report(const char* when) {
+    std::println("{}: 남은 쪽 {}, 그 쪽을 함께 쓰는 자리 {}, 짝이 없는 쪽 {}", when,
+                 number(Ksm + "pages_shared"), number(Ksm + "pages_sharing"),
+                 number(Ksm + "pages_unshared"));
+}
+
+int main() {
+    auto* memory = static_cast<char*>(mmap(nullptr, Pages * PageBytes,
+                                           PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (memory == MAP_FAILED) return 1;
+    for (std::size_t p = 0; p < Pages; ++p) {
+        char* page = memory + p * PageBytes;
+        std::memset(page, 0x5a, PageBytes);
+        if (p >= Pages / 2) std::memcpy(page, &p, sizeof p);  // 뒤의 절반은 제각각
+    }
+    madvise(memory, Pages * PageBytes, MADV_MERGEABLE);  // 합쳐도 좋다고 알린다
+    set("pages_to_scan", "5000");
+    set("sleep_millisecs", "10");
+    set("run", "1");
+    wait_scans(3);
+    report("합친 뒤");
+    const long broken = number("/proc/vmstat", "cow_ksm");
+    for (std::size_t p = 0; p < 1000; ++p)  // 합쳐진 쪽에 쓴다. 쪽마다 다른 값을
+        std::memcpy(memory + p * PageBytes, &p, sizeof p);
+    std::println("쓰다가 복사가 일어난 횟수 {}",
+                 number("/proc/vmstat", "cow_ksm") - broken);
+    wait_scans(3);
+    report("1000쪽에 쓴 뒤");
+    set("run", "2");  // 합친 것을 모두 풀고 멈춘다
+    set("run", "0");
+}
+```
+
+```text nocheck
+x86-64 리눅스(KVM의 손님)에서, root로
+합친 뒤: 남은 쪽 40, 그 쪽을 함께 쓰는 자리 9960, 짝이 없는 쪽 10000
+쓰다가 복사가 일어난 횟수 1000
+1000쪽에 쓴 뒤: 남은 쪽 37, 그 쪽을 함께 쓰는 자리 8963, 짝이 없는 쪽 10001
+```
+
+- **합쳐진 만큼**: 내용이 같은 쪽 1만 개가 40개로 줄었습니다. 9960쪽, 39MB쯤을 아꼈습니다. 쪽마다 내용이 다른 1만 개는 짝이 없는 쪽으로 남았습니다
+- **40개인 까닭**: 한 쪽을 함께 쓸 수 있는 자리의 수에 한도가 있습니다. 이 기계에서 `max_page_sharing`은 256이었고, 1만을 256으로 나누어 올리면 40입니다
+- **쓰는 순간**: 합쳐진 쪽 1000개에 쓰자 복사가 정확히 1000번 일어났습니다. 합쳐진 쪽은 쓰기가 막혀 있다가, 쓰려는 프로세스에게 제 몫의 복사본이 다시 생깁니다
+- **흔들리는 값**: 쓴 뒤의 "짝이 없는 쪽"은 돌릴 때마다 10001이나 10999로 나왔습니다. 커널이 메모리를 훑는 때에 달린 값입니다
+- **풍선**: 이 기계에는 virtio의 풍선 장치가 있습니다. `/proc/vmstat`의 `nr_balloon_pages`와 `balloon_inflate`는 0이었습니다. 주인이 아직 풍선을 불지 않았다는 뜻입니다. 풍선을 부는 것은 주인이 정하는 일이라 손님 안에서는 해 볼 수 없었습니다
+
+## 문서가 말하는 것
+
+- **풍선**: 위키백과에 따르면 손님의 커널에 든 풍선 드라이버가 쓰지 않는 쪽을 가져가 풍선에 넣고 그 주소를 주인의 하이퍼바이저에 알립니다. 드라이버는 그 쪽을 쓰지 않습니다. 주인은 그 뒤의 실제 메모리를 풀어 다른 손님에게 줍니다. 손님이 메모리를 다시 필요로 하면 풍선을 줄이고 주인이 메모리를 다시 댑니다
+- **KSM**: 리눅스 문서에 따르면 KSM은 리눅스 2.6.32에 들어온 기능이고, 처음에는 더 많은 가상 머신을 메모리에 넣으려고 KVM을 위해 만들었습니다. 프로그램이 `MADV_MERGEABLE`로 표시한 익명 쪽을 훑어, 내용이 같은 쪽들을 쓰기가 막힌 한 쪽으로 바꿉니다. 파일에서 온 쪽은 합치지 않습니다
+- **쓰기**: 합쳐진 쪽에 프로세스가 쓰면 커널이 먼저 그 프로세스의 복사본을 만들고, `cow_ksm`이 올라갑니다
+- **설정**: `run`은 0이면 멈추되 합친 것은 두고, 1이면 돌리고, 2이면 멈추면서 합친 것을 모두 풉니다. `pages_shared`는 합쳐서 쓰이는 쪽의 수, `pages_sharing`은 그 쪽을 더불어 가리키는 자리의 수로 아낀 메모리에 해당합니다
+- **한도의 까닭**: `max_page_sharing`은 한 쪽을 가리키는 자리가 너무 많아져 스와핑이나 옮기기 같은 일이 느려지지 않게 하려는 것입니다
+- **효과 보기**: `pages_sharing`을 `pages_shared`에 견주어 높으면 잘 합쳐진 것이고, `pages_unshared`가 `pages_sharing`보다 훨씬 많으면 헛수고가 많은 것입니다
+
+## 정할 것
+
+- **훑는 값**: 합치려면 커널이 메모리를 계속 훑어야 합니다. 위의 예에서 절반은 짝이 없어 훑은 보람이 없었습니다. 손님들이 같은 운영체제와 같은 프로그램을 돌릴 때 얻는 것이 큽니다
+- **쓰기의 값**: 합쳐진 쪽에 쓰는 순간 복사가 일어납니다. 자주 쓰이는 메모리는 합쳐 봐야 곧 다시 갈라집니다
+- **풍선의 전제**: 풍선은 손님 안에 드라이버가 있어야 하고 손님이 그 부탁을 들어주어야 합니다. 손님의 커널이 협조하는 방식이라는 점에서 반가상화의 한 가지입니다([「에뮬레이션과 반가상화」](#/read/cpp-virtualization/virt-emulation))
+
+<Note>
+예제에서 `madvise` 줄을 지우고 돌려 봅니다. 세 수가 모두 0이고 복사도 0번입니다. `full_scans`도 0에서 움직이지 않았습니다. 합쳐도 좋다고 알린 메모리가 하나도 없으면 커널은 훑지 않습니다. 이 예제의 첫 판은 훑기를 끝없이 기다리게 짰다가, 이 경우에 멈추지 않아서 길어도 3초만 기다리도록 고쳤습니다.
+</Note>
+
+## 정리
+
+- 풍선은 손님 안의 드라이버가 쓰지 않는 쪽을 쥐고 주인에게 알려, 주인이 그 메모리를 다른 곳에 쓰게 한다
+- KSM은 내용이 같은 쪽을 쓰기가 막힌 한 쪽으로 합치고, 누가 쓰려는 순간 복사해서 다시 가른다
+- 두 방법 모두 값이 있다. 풍선은 손님의 협조가, 합치기는 훑는 시간과 쓸 때의 복사가 든다
+
+## 참고 문서
+
+- [Wikipedia: Memory ballooning(풍선 드라이버가 하는 일, 불기와 줄이기)](https://en.wikipedia.org/wiki/Memory_ballooning)
+- [kernel.org: Kernel Samepage Merging(내력, 합치는 것, 쓰기, 설정 파일의 뜻, 효과 보기)](https://docs.kernel.org/admin-guide/mm/ksm.html)

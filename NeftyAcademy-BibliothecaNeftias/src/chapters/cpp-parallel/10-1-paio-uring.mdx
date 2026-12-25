@@ -1,0 +1,199 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'io_uring: 요청을 적는 고리와 결과가 오는 고리, 한 번에 내고 거두기, 캐시와 O_DIRECT에서 잰 값';
+export const terms = [];
+
+파일을 읽는 `pread`는 부를 때마다 커널에 들어갔다 나오고, 읽기가 끝날 때까지 그 스레드를 세워 둡니다. 읽을 것이 많을 때 스레드를 늘리는 길이 있고, 요청을 한꺼번에 맡긴 뒤 끝난 것을 한꺼번에 거두는 길이 있습니다. 리눅스의 io_uring이 뒤의 길입니다. 64MB 파일의 4KB 블록을 여기저기서 읽는 일을 세 가지로 해 봅니다.
+
+이 예제는 리눅스에서만 지어지므로 맥에서 돌리는 검사에는 넣지 않았습니다. `g++ -std=c++23 -O2 uring.cpp -luring`으로 지었고, 출력은 클라우드에 있는 리눅스 기계(x86-64, 코어 둘, 커널 6.18, g++ 14, liburing 2.5)에서 얻었습니다.
+
+```cpp nocheck
+// io_uring: 읽기 요청을 한꺼번에 내고, 끝난 것을 한꺼번에 거둔다(리눅스, liburing).
+// 64MB 파일의 4KB 블록을 여기저기서 읽는다. 세 가지로 한다.
+//   하나씩: pread를 한 번에 하나
+//   스레드: 스레드 둘이 pread를 나눠 한다
+//   고리:   스레드 하나가 요청 64개를 한 번에 내고 한 번에 거둔다
+// 한 번은 페이지 캐시에 든 파일로, 한 번은 캐시를 거치지 않는 O_DIRECT로 한다.
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <liburing.h>
+#include <memory>
+#include <print>
+#include <thread>
+#include <unistd.h>
+
+constexpr std::size_t BlockBytes = 4096, Blocks = 16384;  // 64MB
+constexpr int Depth = 64;
+
+struct Free {
+    void operator()(char* p) const { std::free(p); }
+};
+// O_DIRECT는 버퍼의 정렬을 요구하므로 블록 크기에 맞춰 받는다
+std::unique_ptr<char, Free> blocks(std::size_t count) {
+    return std::unique_ptr<char, Free>(
+        static_cast<char*>(std::aligned_alloc(BlockBytes, count * BlockBytes)));
+}
+std::uint64_t pick(int i) {  // i번째로 읽을 블록의 번호
+    return (static_cast<std::uint64_t>(i) * 2654435761u) % Blocks;
+}
+bool intact(const char* block, std::uint64_t number) {  // 블록 앞머리에 제 번호
+    std::uint64_t found;
+    std::memcpy(&found, block, sizeof found);
+    return found == number;
+}
+
+struct Outcome {
+    long good = 0;      // 내용이 맞는 읽기
+    long syscalls = 0;  // 읽으려고 커널에 들어간 횟수
+    double ms = 0;
+};
+
+Outcome one_by_one(int fd, int first, int last) {
+    Outcome out;
+    const auto buf = blocks(1);
+    for (int i = first; i < last; ++i) {
+        const std::uint64_t b = pick(i);
+        const auto at = static_cast<off_t>(b * BlockBytes);
+        const bool whole = pread(fd, buf.get(), BlockBytes, at) == BlockBytes;
+        out.good += whole && intact(buf.get(), b);
+        ++out.syscalls;
+    }
+    return out;
+}
+
+Outcome with_ring(int fd, int reads) {
+    Outcome out;
+    io_uring ring;
+    io_uring_queue_init(Depth, &ring, 0);
+    const auto buf = blocks(Depth);  // 요청마다 제 버퍼
+    for (int next = 0; next < reads;) {
+        const int batch = std::min(Depth, reads - next);
+        for (int k = 0; k < batch; ++k) {  // 요청을 고리에 적기만 한다
+            io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+            const std::uint64_t b = pick(next + k);
+            io_uring_prep_read(sqe, fd, buf.get() + k * BlockBytes, BlockBytes,
+                               b * BlockBytes);
+            io_uring_sqe_set_data64(sqe, static_cast<std::uint64_t>(k) << 32 | b);
+        }
+        io_uring_submit_and_wait(&ring, static_cast<unsigned>(batch));  // 한 번에
+        ++out.syscalls;
+        io_uring_cqe* cqe;
+        unsigned head, seen = 0;
+        io_uring_for_each_cqe(&ring, head, cqe) {  // 끝난 차례대로 온다
+            const std::uint64_t tag = io_uring_cqe_get_data64(cqe);
+            const char* block = buf.get() + (tag >> 32) * BlockBytes;
+            out.good += cqe->res == static_cast<int>(BlockBytes) &&
+                        intact(block, tag & 0xffffffffu);
+            ++seen;
+        }
+        io_uring_cq_advance(&ring, seen);
+        next += batch;
+    }
+    io_uring_queue_exit(&ring);
+    return out;
+}
+
+template <class Work>
+Outcome timed(Work work) {
+    auto t0 = std::chrono::steady_clock::now();
+    Outcome out = work();
+    std::chrono::duration<double, std::milli> took =
+        std::chrono::steady_clock::now() - t0;
+    out.ms = took.count();
+    return out;
+}
+
+void compare(const char* path, bool direct, int reads) {
+    const int fd = open(path, direct ? O_RDONLY | O_DIRECT : O_RDONLY);
+    std::println("{}, 읽기 {}번", direct ? "O_DIRECT" : "페이지 캐시", reads);
+    auto report = [&](const char* name, const Outcome& o) {
+        std::print("  {}: 맞게 읽은 블록 {:>6}, ", name, o.good);
+        std::println("커널에 든 횟수 {:>6}, {:5.2f}µs", o.syscalls,
+                     o.ms * 1000 / reads);
+    };
+    report("하나씩", timed([&] { return one_by_one(fd, 0, reads); }));
+    report("스레드", timed([&] {
+               Outcome a, b;
+               {
+                   std::jthread t([&] { a = one_by_one(fd, 0, reads / 2); });
+                   b = one_by_one(fd, reads / 2, reads);
+               }
+               return Outcome{a.good + b.good, a.syscalls + b.syscalls, 0};
+           }));
+    report("고리  ", timed([&] { return with_ring(fd, reads); }));
+    close(fd);
+}
+
+int main() {
+    char path[] = "./uring-demo-XXXXXX";
+    const int fd = mkstemp(path);
+    const auto block = blocks(1);
+    std::memset(block.get(), 'x', BlockBytes);
+    for (std::uint64_t b = 0; b < Blocks; ++b) {  // 블록마다 제 번호를 적어 둔다
+        std::memcpy(block.get(), &b, sizeof b);
+        if (write(fd, block.get(), BlockBytes) != BlockBytes) return 1;
+    }
+    fsync(fd);
+    close(fd);
+    compare(path, false, 100000);
+    compare(path, true, 20000);
+    unlink(path);
+}
+```
+
+```text nocheck
+페이지 캐시, 읽기 100000번
+  하나씩: 맞게 읽은 블록 100000, 커널에 든 횟수 100000,  0.60µs
+  스레드: 맞게 읽은 블록 100000, 커널에 든 횟수 100000,  0.31µs
+  고리  : 맞게 읽은 블록 100000, 커널에 든 횟수   1563,  0.42µs
+O_DIRECT, 읽기 20000번
+  하나씩: 맞게 읽은 블록  20000, 커널에 든 횟수  20000, 44.25µs
+  스레드: 맞게 읽은 블록  20000, 커널에 든 횟수  20000, 24.91µs
+  고리  : 맞게 읽은 블록  20000, 커널에 든 횟수    313,  3.87µs
+```
+
+- **고리에 적기**: `io_uring_get_sqe`가 내는 고리의 빈 칸을 하나 줍니다. `io_uring_prep_read`는 그 칸에 읽을 것을 적기만 하고 커널에 들어가지 않습니다
+- **한 번에 내고 기다리기**: `io_uring_submit_and_wait`가 적어 둔 64개를 한 번에 내고, 64개가 끝날 때까지 기다립니다. 읽기 10만 번에 커널에 든 횟수가 1563번입니다
+- **꼬리표**: 끝나는 차례는 낸 차례와 다를 수 있습니다. 요청마다 버퍼의 칸 번호와 블록 번호를 꼬리표로 달고, 결과에서 그것을 꺼내 내용을 확인합니다
+- **확인**: 블록마다 앞머리에 제 번호를 적어 두었습니다. 세 방법 모두 읽은 블록이 전부 맞았습니다
+- **캐시에 든 파일**: 읽기 하나가 0.6µs면 끝나고 기다릴 것이 없습니다. 고리가 줄인 것은 커널에 드나드는 횟수뿐이라 네 번 돌려 1.2~1.4배였고, 코어 둘을 쓰는 스레드 판이 1.7~1.9배로 더 빨랐습니다
+- **O_DIRECT**: 읽기 하나가 44µs이고 거의 전부가 장치를 기다리는 시간입니다. 스레드 둘은 둘을 함께 기다려 1.6~2.0배, 고리는 스레드 하나로 64개를 함께 기다려 여덟 배에서 열두 배 빨랐습니다
+
+## 문서가 말하는 것
+
+- **두 고리**: io_uring(7)에 따르면 io_uring은 리눅스 전용 비동기 I/O 인터페이스이고, 커널과 프로그램이 함께 쓰는 고리 버퍼 둘로 이루어집니다. 프로그램은 내는 고리에 요청(SQE)을 적고, 커널은 완료 고리에 결과(CQE)를 적습니다
+- **호출 줄이기**: 요청 여러 개를 적어 두고 `io_uring_enter` 한 번으로 낼 수 있습니다. 커널 스레드가 내는 고리를 지켜보게 하면 그 호출도 필요 없다고 적혀 있습니다
+- **결과와 차례**: CQE의 `user_data`는 요청에 적은 값이 그대로 돌아온 것이고, `res`는 같은 일을 하는 시스템 호출이 돌려주었을 값이거나 음수 오류 번호입니다. 끝나는 차례는 정해져 있지 않으니 `user_data`로 짝을 맞추라고 적습니다
+- **칸이 없을 때**: `io_uring_get_sqe`는 내는 고리가 가득 차면 널을 돌려줍니다. 적어 둔 것을 내야 새 칸이 생깁니다
+- **O_DIRECT**: open(2)에 따르면 이 플래그는 캐시의 영향을 줄이려는 것이고, 버퍼의 주소와 길이, 파일 위치에 정렬을 요구할 수 있습니다. 어긋나면 `EINVAL`로 실패하거나 캐시를 거치는 읽기로 바뀝니다. 필요한 정렬은 `statx`의 `STATX_DIOALIGN`으로 물을 수 있습니다(리눅스 6.1부터)
+- **막아 둔 기계**: 커널 문서의 `kernel.io_uring_disabled`가 0이면 누구나 고리를 만들 수 있고 이것이 기본값입니다. 1이면 권한 없는 프로세스가, 2이면 모든 프로세스가 `io_uring_setup`에서 `EPERM`을 받습니다
+
+## 정할 것
+
+- **기다림이 있는가**: 캐시에 든 것을 읽는 일에서는 얻을 것이 적습니다. 장치나 네트워크를 기다리는 일에서 큽니다
+- **버퍼의 수명**: 커널은 요청이 끝날 때 버퍼에 씁니다. 그때까지 버퍼가 살아 있어야 하므로 예제는 요청마다 제 칸을 주고, 한 묶음이 다 끝난 뒤에 다시 씁니다
+- **실패 살피기**: 예제는 `io_uring_queue_init`와 `io_uring_get_sqe`의 실패를 보지 않고, `res`가 블록 크기와 같은 것만 셉니다. 실제 코드는 음수와 모자란 길이를 따로 다룹니다
+- **코루틴과 잇기**: 꼬리표에 코루틴의 핸들을 넣으면, 결과를 거두는 곳이 그 코루틴을 깨울 줄에 넣을 수 있습니다([「코루틴 스케줄러」](#/read/cpp-parallel/paio-scheduler))
+- **다른 운영체제**: 맥에는 `liburing.h`가 없어 이 예제가 지어지지 않습니다
+
+<Note>
+`Depth`를 1, 8, 256으로 바꿔 O_DIRECT 쪽을 다시 재 봅니다. 같은 기계에서 읽기 하나에 1이면 41.2µs, 8이면 11.2µs, 64이면 3.9µs, 256이면 4.3µs였습니다. 커널에 든 횟수는 차례로 20000, 2500, 313, 79번입니다. 하나씩 내면 고리를 써도 하나씩 읽는 것과 같고, 64개를 넘겨서는 더 빨라지지 않았습니다. 캐시 쪽에서 보았듯 호출 하나는 1µs도 안 되므로, 빨라진 것은 호출이 줄어서가 아니라 여러 읽기를 함께 기다려서입니다.
+</Note>
+
+## 정리
+
+- io_uring은 요청을 적는 고리와 결과가 오는 고리를 커널과 함께 쓰고, 여러 요청을 한 번에 내고 한 번에 거둔다
+- 기다릴 것이 없는 읽기에서는 호출이 준 만큼만 빨라지고, 장치를 기다리는 읽기에서는 스레드 하나로 여러 읽기를 함께 기다려 크게 빨라진다
+- 끝나는 차례는 정해져 있지 않으므로 꼬리표로 짝을 맞추고, 버퍼는 요청이 끝날 때까지 살려 둔다
+
+## 참고 문서
+
+- [man7: io_uring(7)(두 고리, 호출 줄이기, user_data와 res, 끝나는 차례)](https://man7.org/linux/man-pages/man7/io_uring.7.html)
+- [man7: io_uring_get_sqe(3)(빈 칸과 널)](https://man7.org/linux/man-pages/man3/io_uring_get_sqe.3.html)
+- [man7: io_uring_submit_and_wait(3)(내고 기다리기)](https://man7.org/linux/man-pages/man3/io_uring_submit_and_wait.3.html)
+- [man7: open(2)(O_DIRECT와 정렬)](https://www.man7.org/linux/man-pages/man2/open.2.html)
+- [kernel.org: sysctl/kernel(io_uring_disabled)](https://docs.kernel.org/admin-guide/sysctl/kernel.html)

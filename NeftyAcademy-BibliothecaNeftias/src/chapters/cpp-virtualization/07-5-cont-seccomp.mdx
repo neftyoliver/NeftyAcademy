@@ -1,0 +1,124 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'seccomp: 부를 수 있는 시스템 호출을 스스로 줄이기, BPF로 쓴 규칙, 이름만 다른 호출로 새는 구멍';
+export const terms = [];
+
+네임스페이스와 cgroup으로 가둔 프로세스도 바깥과 같은 커널에 시스템 호출을 겁니다. 가상 머신의 손님이 제 커널을 따로 가진 것과 다른 점입니다([「컨테이너와의 차이」](#/read/cpp-virtualization/virt-containers)). 커널로 들어가는 문이 수백 개이고, 그 가운데 하나에 흠이 있으면 가둔 것이 뚫립니다. seccomp는 프로세스가 스스로 그 문을 줄이는 기능입니다. 예제는 `mkdir`과 `socket`을 실패로 돌려보내고, `unshare`를 부르면 죽게 하는 규칙을 겁니다. 리눅스 샌드박스(커널 6.18, x86-64)에서 돌렸습니다.
+
+```cpp nocheck
+// seccomp: 프로세스가 부를 수 있는 시스템 호출을 스스로 줄인다(리눅스, x86-64).
+// 규칙은 작은 BPF 프로그램이다. 시스템 호출마다 커널이 이것을 돌려 보고 정한다.
+#include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sched.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <cstring>
+#include <iterator>
+#include <print>
+
+bool install_filter() {
+    sock_filter rules[] = {
+        // 어느 CPU 구조의 호출인지부터 본다. 번호의 뜻이 구조마다 다르기 때문이다
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        // 시스템 호출 번호를 꺼내 하나씩 견준다. 맞으면 아랫줄, 아니면 한 줄 건너
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mkdir, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),  // 실패로 돌려보낸다
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_unshare, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),  // 프로세스를 죽인다
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),         // 나머지는 통과
+    };
+    sock_fprog program{.len = std::size(rules), .filter = rules};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return false;
+    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0;
+}
+
+void report(const char* what, long result) {
+    std::println("{}: {}", what, result < 0 ? std::strerror(errno) : "됨");
+}
+
+int main() {
+    const char* folder = "/tmp/seccomp-demo";
+    report("거르기 전 mkdir", mkdir(folder, 0700));
+    rmdir(folder);
+    if (!install_filter()) return std::perror("seccomp"), 1;
+
+    report("거른 뒤 mkdir", mkdir(folder, 0700));
+    report("거른 뒤 socket", socket(AF_INET, SOCK_STREAM, 0));
+    report("거른 뒤 getppid", getppid());
+    report("거른 뒤 mkdirat", mkdirat(AT_FDCWD, folder, 0700));  // 이름만 다른 호출
+    rmdir(folder);
+
+    std::fflush(stdout);
+    if (fork() == 0) {
+        unshare(CLONE_NEWUTS);  // 여기서 죽는다
+        _exit(0);
+    }
+    int status = 0;
+    wait(&status);
+    std::println("unshare를 부른 자식: {}", WIFSIGNALED(status)
+                                                ? strsignal(WTERMSIG(status))
+                                                : "살아서 끝남");
+}
+```
+
+```text nocheck
+거르기 전 mkdir: 됨
+거른 뒤 mkdir: Operation not permitted
+거른 뒤 socket: Permission denied
+거른 뒤 getppid: 됨
+거른 뒤 mkdirat: 됨
+unshare를 부른 자식: Bad system call
+```
+
+- **규칙은 프로그램**: 규칙은 명령 열한 줄짜리 BPF 프로그램입니다. 시스템 호출이 들어올 때마다 커널이 이것을 돌립니다. 구조를 확인하고, 번호를 꺼내 하나씩 견주고, 어떻게 할지를 값으로 돌려줍니다
+- **실패로 돌려보내기**: 건 뒤의 `mkdir`은 `Operation not permitted`, `socket`은 `Permission denied`입니다. 커널이 정한 오류가 아니라 규칙에 적은 번호입니다. 호출은 실행되지 않았습니다
+- **통과**: 규칙에 없는 `getppid`는 그대로 됩니다
+- **죽이기**: `unshare`를 부른 자식은 `Bad system call`로 끝났습니다. 호출 하나에 프로세스가 통째로 죽습니다
+- **새는 구멍**: `mkdirat`은 됐습니다. 폴더를 만드는 일은 같은데 번호가 다른 호출입니다. 번호를 하나씩 막는 규칙은 같은 일을 하는 다른 호출을 놓칩니다
+- **걸기 전에**: `prctl`로 `no_new_privs`를 켜야 권한 없이 규칙을 걸 수 있습니다. 그 줄을 빼고 보통 사용자로 돌리면 거는 호출이 `Permission denied`로 실패합니다. 루트로는 그 줄이 없어도 걸립니다
+
+## 문서가 말하는 것
+
+- **두 방식**: 리눅스 매뉴얼에 따르면 엄격한 방식에서는 `read`, `write`, `_exit`, `sigreturn`만 부를 수 있고 다른 호출을 부르면 죽습니다. 거르는 방식에서는 BPF 프로그램이 호출마다 어떻게 할지 정합니다
+- **걸 수 있는 조건**: 같은 매뉴얼에 따르면 거르개를 걸려면 `CAP_SYS_ADMIN` 권한이 있거나 `no_new_privs`가 켜져 있어야 합니다. 권한 없는 프로세스가 거르개로 권한 있는 프로그램을 속이지 못하게 하려는 것입니다
+- **물려주기**: 같은 매뉴얼에 따르면 거르개는 `fork`와 `clone`으로 낳은 자식에게 이어지고 `execve` 뒤에도 남습니다
+- **프로그램이 보는 것**: 같은 매뉴얼에 따르면 프로그램은 호출 번호, 구조, 호출한 명령의 주소, 인자 여섯 개를 읽을 수 있습니다. 번호의 뜻이 구조마다 다르므로 구조를 먼저 봐야 합니다
+- **여럿을 걸면**: 같은 매뉴얼에 따르면 거르개를 여러 개 걸면 모두 돌고, 그 가운데 가장 센 결과가 쓰입니다. 센 차례는 프로세스 죽이기, 스레드 죽이기, 신호 보내기, 오류 돌려주기, 감독 프로그램에 넘기기, 추적 프로그램에 알리기, 기록하기, 통과입니다
+- **허용할 것을 적어라**: 같은 매뉴얼은 막을 것을 적는 목록보다 허용할 것을 적는 목록을 강하게 권합니다. 라이브러리의 함수가 이름과 다른 호출을 쓰는 일도 까닭으로 듭니다. `open`은 `openat`을, `fork`는 `clone`을 부릅니다
+
+## 정할 것
+
+- **무엇을 적을 것인가**: 막을 호출을 적으면 짧지만 위의 `mkdirat`처럼 샙니다. 허용할 호출을 적으면 새지 않지만, 프로그램이 실제로 부르는 호출을 빠짐없이 알아야 합니다
+- **어기면 어떻게 할 것인가**: 오류를 돌려주면 프로그램이 대처할 수 있고, 죽이면 뚫린 프로그램이 다른 길을 찾을 틈이 없습니다. 목록을 다듬는 동안에는 기록만 하게 둘 수 있습니다
+- **언제 걸 것인가**: 거르개는 건 뒤의 모든 호출에 미칩니다. 파일을 열고 소켓을 만드는 준비를 마친 뒤에 걸면 허용할 목록이 짧아집니다
+
+<Note>
+거르개가 호출 하나에 더하는 시간을 재 봅니다. `getppid`를 삼백만 번 부르면 거르개 없이 한 번에 69나노초입니다. 위의 열한 줄짜리를 걸면 76나노초가 됩니다. 같은 거르개를 아홉 번 더 걸어 열 개로 만들어도 77나노초입니다. 여럿을 걸면 모두 돈다고 했는데 늘지 않았습니다. 이 커널이 번호만으로 늘 통과하는 호출을 따로 빨리 처리하는 것으로 보입니다.
+</Note>
+
+{/* 확인 필요: 거르개를 열 개 걸어도 getppid의 시간이 늘지 않은 까닭(번호만으로 통과가 정해지는 호출을 커널이 기억해 두는 것으로 짐작)은 문서로 확인하지 못했다. */}
+
+## 정리
+
+- seccomp는 프로세스가 스스로 거는 시스템 호출 거르개이고, 규칙은 호출마다 커널이 돌리는 BPF 프로그램이다
+- 규칙은 호출을 통과시키거나, 정한 오류로 돌려보내거나, 프로세스를 죽일 수 있다
+- 번호로 막는 목록은 같은 일을 하는 다른 호출을 놓치므로, 허용할 것을 적는 쪽이 안전하다
+
+## 참고 문서
+
+- [Linux man-pages: seccomp(2)(두 방식, 조건, 프로그램이 보는 것, 결과의 차례, 권고)](https://man7.org/linux/man-pages/man2/seccomp.2.html)

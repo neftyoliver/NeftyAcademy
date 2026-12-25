@@ -1,0 +1,174 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '할당자 경합: 작은 블록과 큰 블록, 스레드가 늘 때의 값, 이웃이 돌려주기, 스레드마다 두는 구역';
+export const terms = [];
+
+`new`와 `delete`는 모든 스레드가 함께 쓰는 자료 구조를 고칩니다. 그래서 스레드를 늘리면 계산이 아니라 할당이 좁은 목이 될 수 있습니다. 블록의 크기와 돌려주는 스레드를 바꿔 가며, 스레드 수에 따라 블록 하나에 드는 시간이 어떻게 변하는지 잽니다. 메모리 자원을 바꿔 끼우는 방법 자체는 앞의 책에서 보았습니다([「pmr 메모리 자원」](#/read/cpp-advanced/mm-pmr)).
+
+```cpp
+// 할당자 경합: 여러 스레드가 한꺼번에 메모리를 받고 돌려줄 때.
+// 세 가지 꼴: 제가 받아 제가 돌려주기, 이웃이 받은 것 돌려주기, 스레드마다 구역.
+// 인자로 time 을 주면 스레드 수와 블록 크기를 바꿔 가며 잰다.
+#include <algorithm>
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <cstddef>
+#include <memory_resource>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+enum class Mode { own, neighbor, arena };
+
+struct Outcome {
+    long blocks;     // 받고 돌려준 블록 수
+    double ns_each;  // 블록 하나에 걸린 시간
+};
+
+// 스레드마다 한 판에 크기 size인 블록을 batch개 받고, 모두 받은 뒤에 돌려준다
+Outcome run(Mode mode, int threads, int rounds, std::size_t size,
+            std::size_t batch) {
+    const auto count = static_cast<std::size_t>(threads);
+    std::vector<std::vector<char*>> box(count, std::vector<char*>(batch));
+    std::barrier sync(threads);
+    std::atomic<long> done{0};
+    auto t0 = std::chrono::steady_clock::now();
+    {
+        std::vector<std::jthread> pool;
+        for (std::size_t me = 0; me < count; ++me)
+            pool.emplace_back([&, me] {
+                // 이 스레드만 쓰는 구역. 1MB까지는 돌려받은 블록을 쥐고 다시 내준다
+                std::pmr::unsynchronized_pool_resource mine(
+                    std::pmr::pool_options{0, std::size_t{1} << 20});
+                const bool arena = mode == Mode::arena;
+                const std::size_t from =
+                    mode == Mode::neighbor ? (me + 1) % count : me;
+                long seen = 0;
+                for (int r = 0; r < rounds; ++r) {
+                    for (char*& p : box[me]) {
+                        p = arena ? static_cast<char*>(mine.allocate(size))
+                                  : new char[size];
+                        p[0] = 1;
+                    }
+                    sync.arrive_and_wait();  // 모두 받은 뒤에 돌려주기 시작
+                    for (char* p : box[from]) {
+                        seen += p[0];
+                        if (arena) mine.deallocate(p, size);
+                        else delete[] p;
+                    }
+                    sync.arrive_and_wait();  // 모두 돌려준 뒤에 다음 판
+                }
+                done += seen;
+            });
+    }
+    std::chrono::duration<double, std::nano> took =
+        std::chrono::steady_clock::now() - t0;
+    return {done.load(), took.count() / (rounds * static_cast<double>(batch))};
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    const char* names[] = {"제가 돌려주기  ", "이웃이 돌려주기", "스레드마다 구역"};
+    if (!timing) {
+        for (int m = 0; m < 3; ++m)
+            std::println("{}: 스레드 4개가 받고 돌려준 블록 {}개", names[m],
+                         run(static_cast<Mode>(m), 4, 20, 64, 2000).blocks);
+        return 0;
+    }
+    struct Shape {
+        std::size_t size, batch;
+        int rounds;
+    };
+    for (Shape s : {Shape{64, 2000, 300}, Shape{262144, 200, 100}}) {
+        run(Mode::own, 6, 20, s.size, s.batch);  // 재기 전에 한 번 돌려 데운다
+        std::println("블록 {}바이트, 하나에(ns)", s.size);
+        std::println("  스레드                 1       2       4       6");
+        for (int m = 0; m < 3; ++m) {
+            std::print("  {} ", names[m]);
+            for (int threads : {1, 2, 4, 6}) {
+                double best = 1e300;  // 세 번 가운데 가장 짧은 것
+                for (int k = 0; k < 3; ++k)
+                    best = std::min(best, run(static_cast<Mode>(m), threads,
+                                              s.rounds, s.size, s.batch)
+                                              .ns_each);
+                std::print("{:8.1f}", best);
+            }
+            std::println("");
+        }
+    }
+}
+```
+
+```text
+제가 돌려주기  : 스레드 4개가 받고 돌려준 블록 160000개
+이웃이 돌려주기: 스레드 4개가 받고 돌려준 블록 160000개
+스레드마다 구역: 스레드 4개가 받고 돌려준 블록 160000개
+```
+
+인자로 `time`을 준 값입니다. 스레드마다 같은 수의 블록을 받고 돌려주므로, 서로 부딪히지 않는다면 스레드가 늘어도 블록 하나의 값은 그대로여야 합니다.
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2
+블록 64바이트, 하나에(ns)
+  스레드                 1       2       4       6
+  제가 돌려주기        9.4     9.9    13.8    15.7
+  이웃이 돌려주기      8.6    10.9    14.2    15.8
+  스레드마다 구역      8.1     8.4    12.4    12.6
+블록 262144바이트, 하나에(ns)
+  스레드                 1       2       4       6
+  제가 돌려주기       71.2   960.4  2293.8  3354.9
+  이웃이 돌려주기     71.0  1192.6  2355.8  3400.1
+  스레드마다 구역      9.8    12.4    21.2    32.4
+```
+
+- **한 판의 꼴**: 스레드마다 블록을 한 묶음 받고, `std::barrier`에서 모두 모인 뒤에 돌려줍니다. 받는 구간과 돌려주는 구간이 모든 스레드에서 겹치게 하려는 것입니다
+- **제가 돌려주기**: 받은 스레드가 돌려줍니다. 64바이트 블록은 스레드 하나에서 9.4ns, 여섯에서 15.7ns입니다. 조금 오르는 데 그칩니다
+- **이웃이 돌려주기**: 옆 스레드가 받은 블록을 돌려줍니다. 생산자와 소비자가 나뉜 구조에서 생기는 꼴입니다. 이 맥에서는 제가 돌려줄 때와 거의 같았습니다
+- **큰 블록**: 262,144바이트 블록은 스레드 하나에서 71ns인데 둘에서 960ns, 여섯에서 3355ns입니다. 스레드를 늘릴수록 블록 하나가 비싸져, 여섯 스레드가 한 일이 스레드 하나가 한 일보다 적습니다
+- **스레드마다 구역**: 스레드마다 `unsynchronized_pool_resource`를 하나씩 두고, 1MB까지는 돌려받은 블록을 쥐고 있다가 다시 내주게 했습니다. 큰 블록이 9.8ns에서 32ns로, 함께 쓰는 할당자보다 여섯 스레드에서 백 배 빠릅니다
+
+큰 블록에서 시간이 어디에 쓰이는지 보려고, 블록 200개를 받았다 돌려주기를 모두 40만 쌍 하는 작은 프로그램을 `/usr/bin/time`으로 쟀습니다.
+
+```text nocheck
+스레드 1, 64바이트:      real 0.25  user 0.02  sys 0.00
+스레드 4, 64바이트:      real 0.01  user 0.01  sys 0.00
+스레드 1, 262144바이트:  real 0.04  user 0.04  sys 0.00
+스레드 2, 262144바이트:  real 0.27  user 0.44  sys 0.09
+스레드 4, 262144바이트:  real 0.21  user 0.56  sys 0.23
+```
+
+같은 40만 쌍인데 스레드 하나는 CPU 시간 0.04초, 둘은 0.53초, 넷은 0.79초를 씁니다. 늘어난 시간의 대부분은 사용자 시간입니다. 운영체제가 아니라 할당자 안에서 쓰인 시간입니다.
+
+## 문서가 말하는 것
+
+- **풀의 문턱**: cppreference에 따르면 `largest_required_pool_block`보다 큰 요청은 풀을 거치지 않고 위쪽 자원에서 바로 받습니다. 0이거나 구현의 한도보다 크면 구현의 한도를 씁니다
+- **잠금 없는 풀**: `unsynchronized_pool_resource`는 스레드에 안전하지 않아 여러 스레드가 함께 쓸 수 없습니다. 그럴 때는 `synchronized_pool_resource`를 쓰라고 적습니다. 받은 메모리는 자원이 가지고 있다가 소멸할 때 모두 돌려줍니다
+- **glibc의 아레나**: `mallopt` 설명서는 아레나가 많을수록 스레드 사이의 경합이 줄고 메모리를 더 쓴다고 적습니다. 경합이 심하면 `M_ARENA_MAX`를 스레드 수에 맞춰 올리는 것이 도움이 될 수 있다고 합니다
+- **glibc의 큰 블록**: 같은 설명서에서 `M_MMAP_THRESHOLD`의 기본값은 128KB이고, 그 이상이면서 여유 목록에서 채울 수 없는 요청은 `mmap`으로 받습니다. 문턱보다 큰 블록을 돌려주면 문턱이 그 크기로 올라가는 동적 조정이 기본입니다
+
+## 정할 것
+
+- **큰 블록은 쥐고 다시 쓰기**: 루프 안에서 큰 버퍼를 받았다 돌려주지 않습니다. 스레드마다 하나를 쥐고 다시 쓰거나, 예제처럼 스레드마다 구역을 둡니다
+- **구역의 문턱**: 풀 자원은 문턱보다 큰 블록을 그대로 위로 넘깁니다. 쓰는 크기가 풀에 드는지를 옵션과 잰 값으로 확인합니다
+- **누가 돌려주나**: 잠금 없는 구역은 받은 스레드가 돌려줘야 합니다. 블록이 스레드를 건너다니는 구조에는 전역 할당자나 `synchronized_pool_resource`를 씁니다
+- **할당자 바꾸기**: 작은 블록에서도 경합이 보이면 tcmalloc, jemalloc, mimalloc 같은 다른 할당자로 바꿔 재 봅니다. 결과는 운영체제와 할당자에 따라 다르므로 돌릴 환경에서 잽니다
+
+리눅스의 g++ 14에서 이 예제는 스레드 새니타이저에 걸리지 않습니다. 이 맥의 Clang에서는 `barrier`를 사이에 둔 접근이 경쟁으로 보고됩니다. 그 까닭은 뒤에서 봅니다([「스레드 새니타이저」](#/read/cpp-parallel/cor-tsan)).
+
+<Note>
+구역을 만드는 줄에서 `pool_options`를 빼고 기본값으로 돌려 봅니다. 이 맥에서 큰 블록의 "스레드마다 구역" 줄이 116, 901, 2263, 3371ns로 나와 다른 두 줄과 같아집니다. 기본 문턱이 262,144바이트보다 작아, 요청이 풀을 지나 함께 쓰는 할당자로 가기 때문입니다. 구역을 두었다는 것만으로는 부족하고, 쓰는 크기가 구역에 들어야 합니다.
+</Note>
+
+## 정리
+
+- 작은 블록은 스레드가 늘어도 값이 조금만 올랐지만, 큰 블록은 스레드를 늘릴수록 수십 배 느려졌다
+- 스레드마다 쥐고 다시 쓰는 구역을 두면 큰 블록도 서로 부딪히지 않는다
+- 구역에는 문턱과 돌려주는 스레드의 제약이 있으므로, 쓰는 크기와 블록의 흐름에 맞는지 확인한다
+
+## 참고 문서
+
+- [cppreference: pool_options(풀의 문턱)](https://en.cppreference.com/w/cpp/memory/pool_options)
+- [cppreference: unsynchronized_pool_resource(스레드 안전성, 소유)](https://en.cppreference.com/w/cpp/memory/unsynchronized_pool_resource)
+- [Linux man-pages: mallopt(3)(아레나, mmap 문턱)](https://man7.org/linux/man-pages/man3/mallopt.3.html)

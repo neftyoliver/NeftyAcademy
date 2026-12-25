@@ -1,0 +1,237 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '코루틴 스케줄러: 깨울 줄과 타이머, 스레드 넷으로 작업 만 개, 옮겨 다니는 코루틴, 줄 하나의 한계';
+export const terms = [];
+
+코루틴은 멈춘 자리를 기억하는 함수입니다. 멈춘 코루틴을 언제 어느 스레드에서 다시 돌릴지는 언어가 아니라 스케줄러가 정합니다([「태스크 타입 만들기」](#/read/cpp-advanced/co-task)). 기다림이 대부분인 일은 스레드가 일 하나씩을 붙들고 서 있을 까닭이 없습니다([「동시성과 병렬성」](#/read/cpp-parallel/par-vs)). 작은 스케줄러를 짜서 10ms씩 열 번 기다리는 작업 만 개를 스레드 네 개로 돌립니다.
+
+```cpp
+// 코루틴 스케줄러: 기다리는 일이 대부분인 작업 만 개를 스레드 네 개로 돌린다.
+// 스케줄러는 깨울 코루틴의 줄과 타이머를 갖고, 일꾼들이 하나씩 꺼내 이어 돌린다.
+// 인자로 time 을 주면 작업마다 스레드를 하나씩 쓰는 판과 견준다.
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <coroutine>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <print>
+#include <queue>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+struct Job {  // 스케줄러에 맡기고 잊는 코루틴. 끝나면 프레임이 스스로 사라진다
+    struct promise_type {
+        Job get_return_object() { return {}; }
+        std::suspend_never initial_suspend() noexcept { return {}; }
+        std::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() {}
+        void unhandled_exception() { std::terminate(); }
+    };
+};
+
+class Scheduler {
+    struct Timer {
+        Clock::time_point due;
+        std::coroutine_handle<> who;
+        bool operator>(const Timer& other) const { return due > other.due; }
+    };
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::coroutine_handle<>> ready;  // 지금 이어 돌릴 수 있는 코루틴
+    std::priority_queue<Timer, std::vector<Timer>, std::greater<>> timers;
+    std::atomic<long> live{0};  // 아직 끝나지 않은 작업
+    bool stopping = false;
+    std::vector<std::jthread> workers;
+
+    void work() {
+        std::unique_lock lock(m);
+        for (;;) {
+            while (!timers.empty() && timers.top().due <= Clock::now()) {
+                ready.push_back(timers.top().who);  // 때가 된 타이머를 줄로 옮긴다
+                timers.pop();
+            }
+            if (!ready.empty()) {
+                auto next = ready.front();
+                ready.pop_front();
+                lock.unlock();
+                next.resume();  // 다음에 멈추는 곳까지 이 스레드에서 돈다
+                lock.lock();
+            } else if (stopping) {
+                return;
+            } else if (timers.empty()) {
+                cv.wait(lock);
+            } else {
+                const auto due = timers.top().due;  // 기다리는 동안 큐가 바뀐다
+                cv.wait_until(lock, due);
+            }
+        }
+    }
+
+public:
+    explicit Scheduler(int threads) {
+        for (int i = 0; i < threads; ++i) workers.emplace_back([this] { work(); });
+    }
+    ~Scheduler() {
+        std::lock_guard lock(m);
+        stopping = true;
+        cv.notify_all();
+    }
+    auto hop() {  // 줄의 끝에 서서, 일꾼 가운데 하나가 이어 돌리게 한다
+        struct Awaiter {
+            Scheduler& s;
+            bool await_ready() const noexcept { return false; }
+            void await_suspend(std::coroutine_handle<> h) const {
+                std::lock_guard lock(s.m);
+                s.ready.push_back(h);
+                s.cv.notify_one();
+            }
+            void await_resume() const noexcept {}
+        };
+        return Awaiter{*this};
+    }
+    auto sleep(Clock::duration d) {  // 스레드를 붙잡지 않고 기다린다
+        struct Awaiter {
+            Scheduler& s;
+            Clock::time_point due;
+            bool await_ready() const noexcept { return false; }
+            void await_suspend(std::coroutine_handle<> h) const {
+                std::lock_guard lock(s.m);
+                s.timers.push({due, h});
+                s.cv.notify_one();
+            }
+            void await_resume() const noexcept {}
+        };
+        return Awaiter{*this, Clock::now() + d};
+    }
+    void started() { ++live; }
+    void finished() {
+        if (--live == 0) live.notify_all();
+    }
+    void wait_idle() {
+        for (long n; (n = live.load()) != 0;) live.wait(n);
+    }
+};
+
+struct Counts {
+    std::atomic<long> wakes{0}, movers{0};
+};
+Job sleeper(Scheduler& s, Counts& c) {  // 10ms씩 열 번 기다리는 작업
+    s.started();
+    co_await s.hop();
+    const auto first = std::this_thread::get_id();
+    bool moved = false;
+    for (int i = 0; i < 10; ++i) {
+        co_await s.sleep(10ms);
+        ++c.wakes;
+        moved |= std::this_thread::get_id() != first;  // 깨운 스레드가 바뀌었나
+    }
+    c.movers += moved;
+    s.finished();
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    const int jobs = 10000;
+    Counts c;
+    auto t0 = Clock::now();
+    {
+        Scheduler s(4);
+        for (int i = 0; i < jobs; ++i) sleeper(s, c);
+        s.wait_idle();
+    }
+    const std::chrono::duration<double, std::milli> took = Clock::now() - t0;
+    std::println("코루틴 {}개를 스레드 4개로: 깨어난 횟수 {}, 옮겨 다닌 작업이 {}",
+                 jobs, c.wakes.load(), c.movers > 0 ? "있다" : "없다");
+    if (!timing) return 0;
+    std::println("    걸린 시간 {:.0f}ms, 스레드를 옮겨 다닌 작업 {}개",
+                 took.count(), c.movers.load());
+    for (int threads : {1000, 4000}) {  // 견줄 것: 작업마다 스레드 하나
+        std::atomic<long> wakes{0};
+        t0 = Clock::now();
+        {
+            std::vector<std::jthread> pool;
+            for (int i = 0; i < threads; ++i)
+                pool.emplace_back([&] {
+                    for (int k = 0; k < 10; ++k) {
+                        std::this_thread::sleep_for(10ms);
+                        ++wakes;
+                    }
+                });
+        }
+        const std::chrono::duration<double, std::milli> spent = Clock::now() - t0;
+        std::println("작업마다 스레드, {}개: 깨어난 횟수 {}, 걸린 시간 {:.0f}ms",
+                     threads, wakes.load(), spent.count());
+    }
+}
+```
+
+```text
+코루틴 10000개를 스레드 4개로: 깨어난 횟수 100000, 옮겨 다닌 작업이 있다
+```
+
+- **깨울 줄**: `ready`에는 지금 이어 돌릴 수 있는 코루틴의 핸들이 있습니다. 일꾼은 하나를 꺼내 잠금을 풀고 `resume()`을 부르고, 코루틴은 다음에 멈추는 곳까지 그 스레드에서 돕니다
+- **타이머**: `sleep`은 스레드를 재우지 않고, 깨울 시각과 핸들을 힙에 넣고 돌아옵니다. 일꾼은 때가 된 타이머를 줄로 옮기고, 할 일이 없으면 가장 이른 시각까지만 기다립니다
+- **멈추는 순간**: `await_suspend`가 받은 핸들을 잠금 안에서 줄이나 힙에 넣고, 알리는 일도 잠금 안에서 끝냅니다. 잠금을 놓기 전에는 어느 일꾼도 그 핸들을 꺼내지 못합니다
+
+`time`을 주면 작업마다 스레드를 하나씩 두는 판과 견줍니다.
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2
+코루틴 10000개를 스레드 4개로: 깨어난 횟수 100000, 옮겨 다닌 작업이 있다
+    걸린 시간 104ms, 스레드를 옮겨 다닌 작업 10000개
+작업마다 스레드, 1000개: 깨어난 횟수 10000, 걸린 시간 140ms
+작업마다 스레드, 4000개: 깨어난 횟수 40000, 걸린 시간 142ms
+```
+
+- **코루틴 만 개**: 10ms씩 열 번이니 빨라도 100ms인데 104ms가 걸렸습니다. 작업은 깨어날 때마다 저를 꺼낸 일꾼의 스레드에서 돌고, 만 개 모두가 스레드를 옮겨 다녔습니다
+- **스레드 만 개**: 작업마다 스레드를 두어도 4000개는 142ms에 끝납니다. 10000개로 바꾸면 이 맥에서는 `std::system_error`로 죽습니다. 따로 세어 보니 한 프로세스의 스레드는 8191개까지였습니다
+- **프레임의 크기**: `sleeper`의 프레임 하나는 g++ 16에서 120바이트, clang 23에서 64바이트였습니다([「프레임 할당과 비용」](#/read/cpp-advanced/co-cost))
+
+작업을 10만 개로 늘리고 일꾼의 수를 바꿉니다.
+
+```text nocheck
+코루틴 10만 개, 일꾼 수를 바꾸면(세 번씩)
+  일꾼 1개: 119 ~ 131ms
+  일꾼 2개: 168 ~ 188ms
+  일꾼 4개: 242 ~ 361ms
+  일꾼 8개: 331 ~ 429ms
+```
+
+- **일꾼을 늘리면 느려진다**: 깨어난 코루틴은 수 하나를 올릴 뿐이라, 일의 거의 전부가 줄과 힙을 만지는 것입니다. 그 둘이 잠금 하나 뒤에 있으므로 일꾼이 늘면 잠금 앞에 서는 스레드만 늡니다
+
+## 문서가 말하는 것
+
+- **다른 스레드에서 깨우기**: cppreference에 따르면 코루틴은 `await_suspend`에 들어가기 전에 이미 다 멈춘 상태입니다. 그래서 그 함수가 돌아오기 전에 다른 스레드가 코루틴을 다시 돌릴 수 있습니다
+- **넘긴 뒤의 대기자**: 같은 글은 핸들을 다른 스레드에 내놓은 뒤에는 `*this`를 이미 사라진 것으로 여기라고 적습니다
+- **기다릴 시각**: cppreference의 `wait_until`은 시각을 값으로 받습니다. 예전에는 참조로 받아 자료 경쟁이 날 수 있었다는 LWG 4301이 함께 적혀 있습니다
+- **잠금을 푸는 스레드**: `std::mutex::unlock`은 잠근 스레드가 불러야 하고, 그렇지 않으면 정의되지 않은 동작입니다
+
+## 정할 것
+
+- **줄의 수**: 일꾼마다 제 줄을 두고 빈 일꾼이 남의 것을 가져가게 하면, 잠금 하나 앞에 모두가 서는 일이 없어집니다([「스레드 풀과 작업 훔치기」](#/read/cpp-parallel/task-pool))
+- **스레드에 묶인 것**: 코루틴은 `co_await` 뒤에 다른 스레드에 있을 수 있습니다. 잠금을 쥔 채 멈추면 다른 스레드가 풀게 되고, `thread_local` 값도 멈추기 전의 것이 아닙니다
+- **오래 계산하는 코루틴**: 일꾼은 코루틴이 다음에 멈출 때까지 다른 것을 깨우지 못합니다. 모두 계산에 잡히면 타이머가 늦습니다
+- **끝내기**: 예제의 소멸자는 타이머에 남은 코루틴을 기다리지 않고, 멈춘 채 버려진 프레임은 누구도 지우지 않습니다. 그래서 `wait_idle`을 먼저 부릅니다
+- **기다릴 대상**: 파일이나 소켓을 기다리려면 타이머의 자리에 커널이 알려 주는 완료를 둡니다([「io_uring」](#/read/cpp-parallel/paio-uring))
+
+<Note>
+`work`의 끝에서 시각을 `due`에 복사하지 않고 `cv.wait_until(lock, timers.top().due);`로 써 봅니다. 이 맥에서 clang 23(libc++)의 ASan 빌드는 열 번 모두 heap-use-after-free로 멈췄고, g++ 16의 ASan 빌드와 두 컴파일러의 `-O2` 빌드는 열 번 모두 같은 출력을 냈습니다. `wait_until`은 기다리는 동안 잠금을 놓고, 그 사이 다른 스레드가 힙에 타이머를 넣으면 `top()`이 가리키던 자리는 옮겨집니다. 두 라이브러리의 헤더는 시각을 아직 참조로 받고 있었습니다.
+</Note>
+
+## 정리
+
+- 스케줄러는 깨울 코루틴의 줄과 타이머를 갖고, 일꾼 스레드가 하나씩 꺼내 다음에 멈추는 곳까지 돌린다
+- 기다림이 대부분인 작업은 스레드 몇 개로 만 개를 다룰 수 있지만, 줄 하나를 잠금 하나로 지키면 일꾼을 늘릴수록 느려진다
+- 코루틴은 깨어날 때마다 다른 스레드에 있을 수 있으므로, 넘긴 뒤의 대기자와 기다리는 동안 바뀌는 큐, 쥐고 있던 잠금을 따로 살핀다
+
+## 참고 문서
+
+- [cppreference: Coroutines(await_suspend에 들어갈 때의 상태, 다른 스레드에 넘긴 뒤의 *this)](https://en.cppreference.com/w/cpp/language/coroutines)
+- [cppreference: std::condition_variable::wait_until(시각을 값으로, LWG 4301)](https://en.cppreference.com/w/cpp/thread/condition_variable/wait_until)
+- [cppreference: std::mutex::unlock(잠근 스레드가 풀기)](https://en.cppreference.com/w/cpp/thread/mutex/unlock)

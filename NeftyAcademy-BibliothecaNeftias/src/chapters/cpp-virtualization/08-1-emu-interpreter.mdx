@@ -1,0 +1,126 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '인터프리터: 손님 명령을 하나씩 꺼내고 풀고 실행하기, 지어낸 기계 하나, 1초에 도는 명령의 수';
+export const terms = [];
+
+손님의 CPU가 주인의 CPU와 다르면 하드웨어의 도움을 받을 수 없습니다. 손님의 명령을 프로그램이 대신 실행해야 합니다. 그 일을 하는 프로그램이 에뮬레이터이고, 가장 단순한 모양이 인터프리터입니다. 명령을 하나 꺼내고, 무슨 명령인지 풀고, 그 뜻대로 실행하기를 되풀이합니다. QEMU의 TCG가 하는 일([「TCG」](#/read/cpp-virtualization/qemu-tcg))의 가장 단순한 판입니다. 이 장에서는 지어낸 작은 기계를 손님으로 씁니다. 레지스터가 넷, 메모리가 256칸이고, 명령은 32비트 낱말 하나에 여덟 가지입니다.
+
+```cpp
+// 인터프리터: 손님의 명령을 하나씩 꺼내고, 풀고, 실행한다.
+// 손님은 지어낸 기계다. 레지스터 넷, 메모리 256칸, 32비트짜리 명령.
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <print>
+#include <vector>
+
+enum Op : std::uint32_t { Li, Add, Addi, Load, Store, Jnz, Out, Halt };
+
+// 명령 한 낱말: 위 8비트가 종류, 다음 4비트씩이 레지스터 둘, 아래 16비트가 수
+constexpr std::uint32_t enc(Op op, unsigned a, unsigned b, int imm) {
+    return op << 24 | a << 20 | b << 16 | (static_cast<unsigned>(imm) & 0xffff);
+}
+
+struct Machine {
+    std::array<std::uint32_t, 4> reg{};
+    std::array<std::uint32_t, 256> memory{};
+    std::uint32_t pc = 0;
+    std::uint64_t executed = 0;
+    bool halted = false;
+};
+
+void step(Machine& m, const std::vector<std::uint32_t>& rom) {
+    const std::uint32_t word = rom[m.pc++];  // 꺼내기
+    const Op op = static_cast<Op>(word >> 24);  // 풀기
+    const unsigned a = word >> 20 & 0xf, b = word >> 16 & 0xf;
+    const auto imm = static_cast<std::int16_t>(word & 0xffff);  // 부호 있는 16비트
+    ++m.executed;
+    switch (op) {  // 실행
+    case Li: m.reg[a] = static_cast<std::uint32_t>(imm); break;
+    case Add: m.reg[a] += m.reg[b]; break;
+    case Addi: m.reg[a] += static_cast<std::uint32_t>(imm); break;
+    case Load: m.reg[a] = m.memory[(m.reg[b] + imm) & 0xff]; break;
+    case Store: m.memory[(m.reg[b] + imm) & 0xff] = m.reg[a]; break;
+    case Jnz:
+        if (m.reg[a] != 0) m.pc = static_cast<std::uint16_t>(imm);
+        break;
+    case Out: std::println("손님이 내보낸 값: {}", m.reg[a]); break;
+    case Halt: m.halted = true; break;
+    }
+}
+
+int main(int argc, char** argv) {
+    const int outer = argc > 2 ? std::atoi(argv[1]) : 3;
+    const int inner = argc > 2 ? std::atoi(argv[2]) : 5;
+    const std::vector<std::uint32_t> rom = {
+        enc(Li, 2, 0, outer),  // 0: r2 = 바깥 고리를 돌 횟수
+        enc(Li, 0, 0, inner),  // 1: r0 = 안쪽 고리를 돌 횟수
+        enc(Add, 1, 0, 0),     // 2: r1 += r0
+        enc(Addi, 0, 0, -1),   // 3: r0 -= 1
+        enc(Jnz, 0, 0, 2),     // 4: r0이 0이 아니면 2번으로
+        enc(Addi, 2, 0, -1),   // 5: r2 -= 1
+        enc(Jnz, 2, 0, 1),     // 6: r2가 0이 아니면 1번으로
+        enc(Out, 1, 0, 0),     // 7: r1을 내보낸다
+        enc(Halt, 0, 0, 0),    // 8
+    };
+    Machine machine;
+    const auto begin = std::chrono::steady_clock::now();
+    while (!machine.halted) step(machine, rom);
+    const std::chrono::duration<double> took =
+        std::chrono::steady_clock::now() - begin;
+    std::println("실행한 손님 명령: {}개", machine.executed);
+    if (argc > 2)  // 횟수를 주었을 때만 속도를 찍는다
+        std::println("{:.2f}초, 1초에 {:.0f}백만 명령", took.count(),
+                     machine.executed / took.count() / 1e6);
+}
+```
+
+```text
+손님이 내보낸 값: 45
+실행한 손님 명령: 57개
+```
+
+- **꺼내기, 풀기, 실행**: `step`이 손님 명령 하나를 실행합니다. 명령 포인터가 가리키는 낱말을 꺼내고, 비트를 잘라 종류와 레지스터 번호와 수를 얻고, 종류에 따라 갈라져 그 일을 합니다
+- **손님의 상태는 변수다**: 손님의 레지스터와 메모리와 명령 포인터는 `Machine` 안의 배열과 정수입니다. 손님 명령 하나는 그 변수를 고치는 C++ 몇 줄입니다
+- **명령의 모양**: `enc`가 명령을 낱말로 짜고 `step`이 그것을 풉니다. 위 8비트가 종류, 다음 4비트씩이 레지스터 둘, 아래 16비트가 수입니다. 진짜 기계라면 이 모양이 설명서에 정해져 있습니다
+- **57개**: 손님 프로그램은 5부터 1까지 더하기를 세 번 합니다. 답은 45이고, 그러는 동안 손님 명령 57개가 실행됐습니다
+- **손님의 메모리만**: `Load`와 `Store`는 주소를 256칸 안으로 잘라 씁니다. 손님이 어떤 주소를 내도 에뮬레이터의 다른 메모리에는 닿지 않습니다
+
+고리를 만 번과 삼만 번으로 주면 손님 명령 9억 개가 돕니다. 걸린 시간입니다.
+
+```text nocheck
+./interp 10000 30000 (손님 명령 900030003개)
+이 맥(M6, g++ 16 -O2)                   0.83초, 1초에 10억 8천만 명령쯤
+x86-64 리눅스 샌드박스(g++ 14 -O2)      2.70초, 1초에 3억 3천만 명령쯤
+```
+
+- **명령 하나에 1나노초쯤**: 이 맥에서 손님 명령 하나에 0.9나노초가 듭니다. 손님 명령 하나를 실행하려고 주인은 꺼내고, 자르고, 갈라지고, 고치는 명령 여러 개를 실행합니다
+
+## 문서가 말하는 것
+
+- **짜임**: 위키백과에 따르면 에뮬레이터는 대개 CPU를 흉내 내는 부분, 메모리 부분, 입출력 장치를 흉내 내는 부분으로 나뉩니다
+- **인터프리터**: 위키백과에 따르면 CPU를 흉내 내는 가장 단순한 모양이 인터프리터입니다. 손님 프로그램의 실행 흐름을 따라가며 명령마다 뜻이 같은 연산을 주인에서 하고, 손님의 레지스터와 플래그는 주인의 변수가 됩니다
+- **메모리**: 위키백과에 따르면 메모리를 배열 하나로 둘 수 없을 때가 있습니다. 주소 변환, 메모리에 얹힌 입출력, 롬, 뱅크 전환이 있으면 읽기와 쓰기를 따로 둔 절차로 주소마다 맞는 곳을 찾습니다
+- **미리 통째로 옮기지 못하는 까닭**: 위키백과에 따르면 손님의 코드는 메모리에서 고쳐질 수 있고 자료와 코드를 늘 가를 수 없어서, 돌리기 전에 통째로 옮겨 두기는 대개 불가능합니다
+- **얼마나 정확하게**: 위키백과에 따르면 어떤 플랫폼은 클럭 사이클 하나하나와 문서에 없는 동작과 버그까지 맞춰야 돌고, 어떤 플랫폼은 훨씬 덜 맞춰도 됩니다
+
+## 정할 것
+
+- **어디까지 흉내 낼 것인가**: 설명서에 적힌 동작만으로 도는 손님이 있고, 적히지 않은 동작까지 맞춰야 도는 손님이 있습니다. 돌리려는 프로그램이 정합니다
+- **인터프리터로 충분한가**: 손님이 주인보다 훨씬 느린 기계라면 충분합니다. 모자라면 손님 명령을 주인의 기계어로 옮깁니다([「동적 재컴파일」](#/read/cpp-virtualization/emu-jit))
+- **시간을 어떻게 셀 것인가**: 위의 인터프리터는 명령의 수만 셉니다. 손님에게 타이머와 화면이 있다면 명령마다 걸리는 시간을 세어 장치와 맞춰야 합니다([「타이밍」](#/read/cpp-virtualization/emu-timing))
+
+<Note>
+풀기를 미리 해 두면 빨라질지 해 봅니다. 시작할 때 모든 낱말을 한 번씩 풀어 구조체의 배열로 만들어 두고, `step`은 그것을 읽기만 하게 바꿨습니다. 이 맥에서 0.84초로 그대로였습니다. 이 기계는 명령의 길이가 같고 풀기가 비트 자르기 몇 번뿐이라 아낄 것이 없었습니다. 이번에는 원래 예제를 최적화 없이(`-O0`) 지어 봅니다. 4.14초입니다. 인터프리터의 속도는 이 고리 하나를 컴파일러가 얼마나 잘 짜 주느냐에 달려 있습니다.
+</Note>
+
+## 정리
+
+- 인터프리터는 손님 명령을 하나씩 꺼내고 풀고 실행하는 고리이고, 손님의 상태는 에뮬레이터의 변수다
+- 손님 명령 하나에 주인 명령 여럿이 들지만, 이 맥에서 1초에 손님 명령 10억 개쯤이 돌았다
+- 손님이 내는 주소는 손님 메모리 안으로 가두어, 손님이 에뮬레이터의 메모리에 닿지 못하게 한다
+
+## 참고 문서
+
+- [Wikipedia: Emulator(짜임, 인터프리터, 메모리, 정확도)](https://en.wikipedia.org/wiki/Emulator)

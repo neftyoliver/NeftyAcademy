@@ -1,0 +1,185 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'N체 시뮬레이션: 모든 쌍의 힘, 배열의 구조체와 simd 지시문, 물체로 나눈 스레드, 같은 위치';
+export const terms = [];
+
+마지막 사례는 서로 끌어당기는 물체들입니다. 물체마다 다른 모든 물체가 주는 힘을 더해야 하므로 한 걸음의 일이 물체 수의 제곱입니다. 계산이 무겁고 메모리는 조금만 써서, 앞의 이미지와 반대쪽에 있는 문제입니다. 자료 배치와 벡터화, 스레드, 결정성을 한 번에 씁니다([「자료 배치: 구조체의 배열과 배열의 구조체」](#/read/cpp-parallel/simd-soa), [「결정성」](#/read/cpp-parallel/cor-determinism)).
+
+```cpp flags=-fopenmp-simd
+// N체 사례: 모든 쌍 사이의 중력을 구해 물체들을 한 걸음씩 옮긴다.
+// 가속도는 물체마다 다른 모든 물체를 훑어 구한다. 바깥 반복문을 스레드에 나누고,
+// 안쪽 반복문에는 simd 지시문을 붙였다(-fopenmp-simd를 줘야 듣는다).
+// 인자로 time 을 주면 물체 8192개로 잰다.
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+struct Bodies {  // 필드마다 배열 하나
+    std::vector<double> x, y, z, vx, vy, vz, ax, ay, az, m;
+    explicit Bodies(std::size_t n)
+        : x(n), y(n), z(n), vx(n), vy(n), vz(n), ax(n), ay(n), az(n), m(n) {}
+    std::size_t size() const { return x.size(); }
+};
+constexpr double Soft = 1e-3;  // 아주 가까운 쌍에서 힘이 터지지 않게 더하는 값
+
+// 물체 [lo, hi)의 가속도를 구한다. 읽는 것은 모두의 위치, 쓰는 것은 제 범위뿐이다
+void accelerate(Bodies& b, std::size_t lo, std::size_t hi) {
+    const std::size_t n = b.size();
+    const double *x = b.x.data(), *y = b.y.data(), *z = b.z.data(), *m = b.m.data();
+    for (std::size_t i = lo; i < hi; ++i) {
+        double ax = 0, ay = 0, az = 0;
+#pragma omp simd reduction(+ : ax, ay, az)
+        for (std::size_t j = 0; j < n; ++j) {
+            const double dx = x[j] - x[i], dy = y[j] - y[i], dz = z[j] - z[i];
+            const double r2 = dx * dx + dy * dy + dz * dz + Soft;
+            const double pull = m[j] / (r2 * std::sqrt(r2));
+            ax += pull * dx, ay += pull * dy, az += pull * dz;
+        }
+        b.ax[i] = ax, b.ay[i] = ay, b.az[i] = az;
+    }
+}
+void step(Bodies& b, double dt, std::size_t threads) {
+    const std::size_t n = b.size();
+    {
+        std::vector<std::jthread> pool;
+        for (std::size_t t = 0; t < threads; ++t)
+            pool.emplace_back(accelerate, std::ref(b), n * t / threads,
+                              n * (t + 1) / threads);
+    }  // 모든 가속도가 구해진 뒤에 한꺼번에 옮긴다
+    for (std::size_t i = 0; i < n; ++i) {
+        b.vx[i] += b.ax[i] * dt, b.vy[i] += b.ay[i] * dt, b.vz[i] += b.az[i] * dt;
+        b.x[i] += b.vx[i] * dt, b.y[i] += b.vy[i] * dt, b.z[i] += b.vz[i] * dt;
+    }
+}
+
+double energy(const Bodies& b) {  // 운동 에너지와 위치 에너지의 합
+    double e = 0;
+    for (std::size_t i = 0; i < b.size(); ++i) {
+        const double v2 = b.vx[i] * b.vx[i] + b.vy[i] * b.vy[i] + b.vz[i] * b.vz[i];
+        e += 0.5 * b.m[i] * v2;
+        for (std::size_t j = i + 1; j < b.size(); ++j) {
+            const double dx = b.x[j] - b.x[i], dy = b.y[j] - b.y[i];
+            const double dz = b.z[j] - b.z[i];
+            e -= b.m[i] * b.m[j] / std::sqrt(dx * dx + dy * dy + dz * dz + Soft);
+        }
+    }
+    return e;
+}
+Bodies make(std::size_t n) {  // 정해진 수열로 흩어 놓는다
+    Bodies b(n);
+    std::uint64_t s = 42;
+    auto unit = [&] {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<double>(s >> 11) * 0x1p-53 - 0.5;
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        b.x[i] = unit(), b.y[i] = unit(), b.z[i] = unit();
+        b.vx[i] = unit() * 0.1, b.vy[i] = unit() * 0.1, b.vz[i] = unit() * 0.1;
+        b.m[i] = 1.0 / static_cast<double>(n);
+    }
+    return b;
+}
+std::uint64_t fingerprint(const Bodies& b) {  // 위치의 비트를 모두 섞은 값
+    std::uint64_t h = 0;
+    for (std::size_t i = 0; i < b.size(); ++i)
+        for (double v : {b.x[i], b.y[i], b.z[i]})
+            h = h * 1099511628211ull + std::bit_cast<std::uint64_t>(v);
+    return h;
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    const std::size_t n = timing ? 8192 : 1024;
+    const int steps = 10;
+    std::uint64_t expect = 0;
+    double base = 0;
+    for (std::size_t threads : {1u, 2u, 4u, 6u, 10u}) {
+        double best = 1e300, drift = 0;
+        std::uint64_t print = 0;
+        for (int again = 0; again < (timing ? 3 : 1); ++again) {  // 가장 짧은 것
+            Bodies b = make(n);
+            const double before = energy(b);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int s = 0; s < steps; ++s) step(b, 1e-3, threads);
+            std::chrono::duration<double> took =
+                std::chrono::steady_clock::now() - t0;
+            best = std::min(best, took.count());
+            drift = std::abs((energy(b) - before) / before);
+            print = fingerprint(b);
+        }
+        if (threads == 1) expect = print, base = best;
+        std::print("스레드 {:>2}: 위치는 스레드 1과 {}, 에너지 변화는 0.1%보다 {}",
+                   threads, print == expect ? "같다" : "다르다",
+                   drift < 1e-3 ? "작다" : "크다");
+        if (timing)
+            std::print("\n    {:.3f}초, {:.1f}배, 1초에 {:.0f}백만 쌍, 변화 {:.1e}",
+                       best, base / best,
+                       static_cast<double>(n * n) * steps / best / 1e6, drift);
+        std::println("");
+    }
+}
+```
+
+```text
+스레드  1: 위치는 스레드 1과 같다, 에너지 변화는 0.1%보다 작다
+스레드  2: 위치는 스레드 1과 같다, 에너지 변화는 0.1%보다 작다
+스레드  4: 위치는 스레드 1과 같다, 에너지 변화는 0.1%보다 작다
+스레드  6: 위치는 스레드 1과 같다, 에너지 변화는 0.1%보다 작다
+스레드 10: 위치는 스레드 1과 같다, 에너지 변화는 0.1%보다 작다
+```
+
+인자로 `time`을 준 값입니다. 세 번 돌린 가운데 가장 짧은 것입니다.
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2 -fopenmp-simd, 물체 8192개, 10걸음
+스레드  1: 0.336초, 1.0배, 1초에 1997백만 쌍, 변화 1.9e-05
+스레드  2: 0.203초, 1.7배, 1초에 3303백만 쌍, 변화 1.9e-05
+스레드  4: 0.115초, 2.9배, 1초에 5827백만 쌍, 변화 1.9e-05
+스레드  6: 0.086초, 3.9배, 1초에 7775백만 쌍, 변화 1.9e-05
+스레드 10: 0.071초, 4.8배, 1초에 9496백만 쌍, 변화 1.9e-05
+같은 소스를 -fopenmp-simd 없이
+스레드  1: 0.644초, 1.0배, 1초에 1042백만 쌍, 변화 1.9e-05
+```
+
+- **배열의 구조체**: 위치, 속도, 가속도, 질량을 필드마다 배열로 두었습니다. 안쪽 반복문이 `x`, `y`, `z`, `m` 네 배열을 처음부터 끝까지 읽습니다
+- **simd 지시문**: 안쪽 반복문은 실수 셋을 더해 모읍니다. 차례를 바꿔도 된다는 지시문이 없으면 컴파일러는 벡터화하지 않습니다. 같은 소스를 `-fopenmp-simd` 없이 지으면 0.644초, 주면 0.336초로 1.9배입니다. `double`은 이 맥의 벡터에 둘씩 듭니다
+- **물체로 나누기**: 바깥 반복문의 i를 스레드 수로 나눕니다. 스레드는 모든 물체의 위치를 읽고, 제 범위의 가속도만 씁니다
+- **옮기기는 뒤에**: 모든 가속도가 구해진 뒤에 위치를 옮깁니다. 구하는 도중에 위치를 고치면 어떤 물체는 옮기기 전의 이웃을, 어떤 물체는 옮긴 뒤의 이웃을 보게 됩니다
+- **위치가 같다**: 물체 i의 가속도는 어느 스레드가 맡든 j를 0부터 차례로 더한 값입니다. 그래서 스레드 수를 바꿔도 위치가 비트까지 같습니다
+- **잰 값**: 스레드 둘에서 1.7배, 넷에서 2.9배, 여섯에서 3.9배, 열에서 4.8배입니다. 열 스레드에서 1초에 95억 쌍을 계산합니다
+- **에너지**: 열 걸음 동안 전체 에너지의 변화는 십만분의 2입니다. 물리가 맞게 돌고 있는지 보는 값싼 검사입니다
+
+## 문서가 말하는 것
+
+- **직접 계산**: 위키백과에 따르면 직접 방식은 근사 없이 모든 쌍의 중력을 구하고, 쌍의 수가 N의 제곱으로 늘어 N이 크면 감당하기 어렵습니다
+- **부드럽게 하기**: 같은 글의 소프트닝은 두 입자가 아주 가까워질 때 힘이 터지는 것을 막는 수치적 처방입니다. 실제에 가깝도록 그 값은 작게 둡니다
+- **더 빠른 방법**: 먼 입자들을 한 덩어리로 묶는 반스-헛 같은 트리 방법은 일을 N log N쯤으로 줄이고, 격자에 얹어 푸는 입자-격자 방법도 있습니다. 정확도를 얼마쯤 내줍니다
+- **적분**: 속도를 먼저 고치고 그 새 속도로 위치를 고치는 것은 반암시적 오일러 방법입니다. 위키백과는 이 방법이 1차이지만 심플렉틱이라 에너지를 거의 보존하고, 보통의 오일러 방법은 에너지가 꾸준히 늘곤 한다고 적습니다
+
+## 정할 것
+
+- **알고리즘이 먼저**: 스레드 열 개로 얻은 것은 다섯 배입니다. 물체가 열 배 늘면 일은 백 배가 됩니다. 물체가 많으면 트리 방법으로 바꾸는 것이 스레드보다 큽니다
+- **정확도와 벡터화**: 지시문은 더하는 차례를 컴파일러에 맡깁니다. 벡터화한 판과 안 한 판은 끝자리가 다를 수 있습니다. 예제는 그래서 값을 찍지 않고, 변화가 작은지만 찍습니다
+- **스레드 수와 상관없는 결과**: 물체마다 더하는 차례를 고정하면 스레드 수를 바꿔도 같은 결과가 나옵니다. 쌍마다 한 번만 계산해 두 물체에 나눠 주면 일은 반이 되지만, 쓰는 곳이 겹쳐 이 성질과 잠금 없는 구조를 잃습니다
+- **검사할 값**: 에너지나 운동량처럼 보존되어야 하는 값을 걸음마다 봅니다. 병렬화가 틀리면 이 값이 먼저 어긋납니다
+
+<Note>
+`Soft`를 0으로 바꿔 돌려 봅니다. 다섯 줄 모두 "에너지 변화는 0.1%보다 크다"가 됩니다. 안쪽 반복문은 j가 i와 같은 경우도 지나가는데, 그때 거리가 0이라 0으로 나누게 되고 가속도가 수가 아닌 값이 됩니다. 소프트닝은 가까운 쌍뿐 아니라 자기 자신과의 쌍도 막아 주고 있었습니다. 위치가 스레드 1과 같다는 줄은 그대로입니다. 틀린 값도 스레드 수와 상관없이 똑같이 틀립니다.
+</Note>
+
+## 정리
+
+- 모든 쌍의 힘을 구하는 계산은 배열의 구조체와 simd 지시문으로 벡터화하고, 바깥 반복문을 물체의 범위로 나눠 스레드에 맡긴다
+- 물체마다 더하는 차례를 고정하고 위치를 한꺼번에 옮기면 스레드 수와 상관없이 같은 결과가 나온다
+- 스레드로 얻는 것은 몇 배이고 일은 물체 수의 제곱으로 늘므로, 물체가 많으면 알고리즘을 바꾸는 것이 먼저다
+
+## 참고 문서
+
+- [Wikipedia: N-body simulation(직접 계산, 소프트닝, 트리 방법)](https://en.wikipedia.org/wiki/N-body_simulation)
+- [Wikipedia: Semi-implicit Euler method(1차, 심플렉틱, 에너지)](https://en.wikipedia.org/wiki/Semi-implicit_Euler_method)

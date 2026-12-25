@@ -1,0 +1,190 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '병렬 정렬: 합치기가 정하는 한계, 합치는 단계가 없는 표본 정렬, 구간의 고르기, 같은 값이 많을 때';
+export const terms = [];
+
+반으로 나눠 정렬하고 합치는 정렬은 스레드를 늘려도 맨 위의 합치기가 스레드 하나로 남아 한계가 됩니다([「분할 정복」](#/read/cpp-parallel/pat-divide)). 한계를 올리려면 합치는 단계 자체를 없애거나 나눠야 합니다. 표본 정렬은 없애는 쪽입니다. 먼저 값의 구간을 정해 원소를 구간별로 옮겨 놓으면, 구간끼리는 이미 차례가 맞으므로 구간마다 따로 정렬하고 끝입니다. 두 정렬을 같은 입력으로 견줍니다.
+
+```cpp
+// 병렬 정렬 사례: 반으로 나눠 정렬하고 합치는 판과, 합치는 단계가 없는 표본 정렬.
+// 표본 정렬은 값의 구간을 정해 원소를 구간별로 옮긴 뒤, 구간마다 따로 정렬한다.
+// 인자로 time 을 주면 1600만 개로 잰다.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <print>
+#include <random>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using Values = std::vector<std::uint32_t>;
+
+// 스레드 threads개가 work(t)를 하나씩 맡아 돌고, 모두 끝나면 돌아온다
+template <class Work>
+void in_parallel(std::size_t threads, Work work) {
+    std::vector<std::jthread> pool;
+    for (std::size_t t = 0; t < threads; ++t) pool.emplace_back(work, t);
+}
+
+// --- 반으로 나눠 정렬하고 합친다. 맨 위의 합치기는 스레드 하나가 한다
+void merge_sort(Values& v, std::size_t lo, std::size_t hi, int depth) {
+    const auto first = v.begin() + static_cast<std::ptrdiff_t>(lo);
+    const auto last = v.begin() + static_cast<std::ptrdiff_t>(hi);
+    if (depth == 0) return std::sort(first, last);
+    const std::size_t mid = lo + (hi - lo) / 2;
+    {
+        std::jthread left([&] { merge_sort(v, lo, mid, depth - 1); });
+        merge_sort(v, mid, hi, depth - 1);
+    }
+    std::inplace_merge(first, v.begin() + static_cast<std::ptrdiff_t>(mid), last);
+}
+
+// --- 표본 정렬. 구간을 buckets개로 나눈다. 가장 큰 구간이 차지한 몫을 돌려준다
+double sample_sort(Values& v, std::size_t threads, std::size_t buckets) {
+    const std::size_t n = v.size(), over = 256;
+    // 1) 고르게 뽑은 표본을 정렬해 구간의 경계 buckets-1개를 정한다
+    Values sample, edge;
+    for (std::size_t i = 0; i < buckets * over; ++i)
+        sample.push_back(v[i * (n / (buckets * over))]);
+    std::ranges::sort(sample);
+    for (std::size_t b = 1; b < buckets; ++b) edge.push_back(sample[b * over]);
+    auto bucket_of = [&](std::uint32_t x) {
+        const auto it = std::ranges::upper_bound(edge, x);
+        return static_cast<std::size_t>(it - edge.begin());
+    };
+    // 2) 스레드마다 제 조각을 훑어 구간별 개수를 센다
+    std::vector<std::vector<std::size_t>> at(threads,
+                                             std::vector<std::size_t>(buckets));
+    in_parallel(threads, [&](std::size_t t) {
+        for (std::size_t i = n * t / threads; i < n * (t + 1) / threads; ++i)
+            ++at[t][bucket_of(v[i])];
+    });
+    // 3) 개수를 자리로 바꾼다. 구간 b 안에서 스레드 t의 몫은 at[t][b]에서 시작한다
+    std::vector<std::size_t> start(buckets + 1);
+    for (std::size_t b = 0, next = 0; b < buckets; ++b) {
+        for (std::size_t t = 0; t < threads; ++t)
+            next += std::exchange(at[t][b], next);
+        start[b + 1] = next;
+    }
+    // 4) 스레드마다 제 조각의 원소를 제 자리로 옮긴다. 자리가 겹치지 않는다
+    Values out(n);
+    in_parallel(threads, [&](std::size_t t) {
+        for (std::size_t i = n * t / threads; i < n * (t + 1) / threads; ++i)
+            out[at[t][bucket_of(v[i])]++] = v[i];
+    });
+    // 5) 구간을 하나씩 가져가 정렬한다. 구간끼리는 차례가 맞아 합칠 것이 없다
+    std::atomic<std::size_t> next{0};
+    in_parallel(threads, [&](std::size_t) {
+        for (std::size_t b; (b = next.fetch_add(1)) < buckets;)
+            std::sort(out.begin() + static_cast<std::ptrdiff_t>(start[b]),
+                      out.begin() + static_cast<std::ptrdiff_t>(start[b + 1]));
+    });
+    std::size_t largest = 0;
+    for (std::size_t b = 0; b < buckets; ++b)
+        largest = std::max(largest, start[b + 1] - start[b]);
+    v.swap(out);
+    return static_cast<double>(largest) / static_cast<double>(n);
+}
+
+template <class Work>
+double seconds(Work work) {
+    auto t0 = std::chrono::steady_clock::now();
+    work();
+    std::chrono::duration<double> took = std::chrono::steady_clock::now() - t0;
+    return took.count();
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    Values input(timing ? 16'000'000 : 200'000);
+    std::mt19937 gen(7);
+    for (auto& x : input) x = gen();
+    Values expect = input;
+    const double base = seconds([&] { std::ranges::sort(expect); });
+    auto report = [&](std::string_view name, const Values& v, double took,
+                      double share) {
+        std::print("{:<12} 표준 정렬과 {}", name, v == expect ? "같다" : "다르다");
+        if (timing) std::print(", {:.3f}초, {:4.1f}배", took, base / took);
+        if (timing && share > 0) std::print(", 가장 큰 구간 {:.1f}%", share * 100);
+        std::println("");
+    };
+    report("std::sort", expect, base, 0);
+    for (int depth : {1, 2, 3, 4}) {
+        Values v = input;
+        const double took = seconds([&] { merge_sort(v, 0, v.size(), depth); });
+        report(std::format("합치기 {}", 1 << depth), v, took, 0);
+    }
+    for (std::size_t threads : {2u, 4u, 8u, 10u}) {
+        Values v = input;
+        double share = 0;  // 구간의 수는 스레드 수와 같게 둔다
+        const double took =
+            seconds([&] { share = sample_sort(v, threads, threads); });
+        report(std::format("표본 {}", threads), v, took, share);
+    }
+}
+```
+
+```text
+std::sort    표준 정렬과 같다
+합치기 2     표준 정렬과 같다
+합치기 4     표준 정렬과 같다
+합치기 8     표준 정렬과 같다
+합치기 16    표준 정렬과 같다
+표본 2       표준 정렬과 같다
+표본 4       표준 정렬과 같다
+표본 8       표준 정렬과 같다
+표본 10      표준 정렬과 같다
+```
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2, 1600만 개
+std::sort    표준 정렬과 같다, 0.788초,  1.0배
+합치기 2     표준 정렬과 같다, 0.445초,  1.8배
+합치기 4     표준 정렬과 같다, 0.245초,  3.2배
+합치기 8     표준 정렬과 같다, 0.173초,  4.6배
+합치기 16    표준 정렬과 같다, 0.164초,  4.8배
+표본 2       표준 정렬과 같다, 0.453초,  1.7배, 가장 큰 구간 51.0%
+표본 4       표준 정렬과 같다, 0.253초,  3.1배, 가장 큰 구간 27.7%
+표본 8       표준 정렬과 같다, 0.153초,  5.1배, 가장 큰 구간 13.4%
+표본 10      표준 정렬과 같다, 0.126초,  6.2배, 가장 큰 구간 10.6%
+```
+
+- **합치기**: 깊이 d까지 반으로 나눠 조각 2^d개를 스레드로 정렬하고 거슬러 올라오며 합칩니다. 16조각으로 나눠도 4.8배입니다. 마지막 합치기는 1600만 개를 스레드 하나가 훑습니다
+- **경계 정하기**: 입력에서 고르게 뽑은 표본을 정렬하고, 그 가운데 일정한 간격의 값을 경계로 삼습니다. 구간 하나에 표본 256개를 써서 구간의 크기가 고르게 나오게 했습니다
+- **세기와 옮기기**: 스레드마다 제 조각을 훑어 구간별 개수를 세고, 개수로부터 스레드마다 구간 안의 제 자리를 정한 뒤, 다시 훑으며 옮깁니다. 자리가 겹치지 않아 옮기는 동안 잠금이 없습니다
+- **구간마다 정렬**: 구간을 하나씩 가져가 `std::sort`합니다. 구간 0의 값은 모두 구간 1의 값보다 작으므로 합칠 것이 없습니다
+- **잰 값**: 스레드 둘과 넷에서는 합치기 쪽과 비슷하거나 조금 느립니다. 입력을 두 번 더 훑기 때문입니다. 여덟에서 5.1배, 열에서 6.2배로 합치기 쪽의 4.6배와 4.8배를 넘어섭니다
+- **가장 큰 구간**: 구간 넷에서 27.7%, 열에서 10.6%입니다. 고르게 나뉘었다면 25%와 10%입니다. 가장 큰 구간을 맡은 스레드가 끝나야 정렬이 끝납니다
+
+열 스레드에서 단계마다 시간을 따로 찍어 보면 세기 22ms, 옮기기 22ms, 구간 정렬 91ms였습니다. 구간 정렬은 가장 늦게 끝나는 스레드를 기다리는데, 이 맥에서는 효율 코어에 걸린 구간이 그 자리를 차지합니다. 구간을 스레드 수의 여덟 배로 잘게 나눠 빠른 코어가 더 많이 가져가게도 해 보았지만, 경계가 많아져 세기와 옮기기가 느려지면서 0.124초가 0.141초로 오히려 늘었습니다.
+
+## 문서가 말하는 것
+
+- **표본 정렬**: 위키백과에 따르면 1970년에 프레이저와 매켈러가 내놓았습니다. 표본을 뽑아 정렬하고, 고른 간격의 값을 경계로 삼아 원소를 통에 나눈 뒤 통마다 정렬합니다
+- **넉넉한 표본**: 같은 글은 필요한 것보다 많이 뽑으면 자료의 분포를 더 잘 알게 되어 통의 크기가 고르게 된다고 적습니다. 같은 값이 많은 자료에서는 더 많이 뽑아야 합니다
+- **병렬에 맞는 까닭**: 프로세서마다 비슷한 크기의 통을 받아 비슷한 때에 끝나기 때문이라고 적습니다. 같은 키가 많을 때의 처방으로는 경계와 같은 값만 담는 통을 따로 두는 것을 듭니다
+
+## 정할 것
+
+- **스레드가 적으면**: 둘이나 넷에서는 합치는 정렬이 더 간단하고 빠릅니다. 표본 정렬은 스레드가 많아 합치기가 한계가 될 때의 선택입니다
+- **입력의 분포**: 구간의 고르기는 입력에 달려 있습니다. 같은 값이 많은 입력을 받을 수 있으면 그 경우를 따로 다뤄야 합니다
+- **메모리**: 예제의 표본 정렬은 입력만 한 버퍼를 하나 더 씁니다. 제자리에서 하는 판은 훨씬 복잡합니다
+- **라이브러리 먼저**: 표준의 병렬 정렬이 쓰는 환경에서 실제로 병렬로 도는지부터 확인합니다([「실행 정책」](#/read/cpp-parallel/stdp-policies))
+
+<Note>
+입력을 `gen() % 2`로 바꿔 값이 두 가지뿐이게 해 봅니다. 이 맥에서 표본 정렬은 스레드 둘에서 0.8배, 넷에서 1.7배, 여덟에서 1.8배, 열에서 2.0배였습니다. 가장 큰 구간은 100%, 50%, 50%, 50%입니다. 경계를 몇 개 두든 값이 두 가지면 구간도 둘만 찹니다. 나머지 스레드는 빈 구간을 받고 일찍 끝납니다.
+</Note>
+
+## 정리
+
+- 나눠 정렬하고 합치는 정렬은 맨 위의 합치기가 순차로 남아, 조각을 늘려도 속도가 더 오르지 않는다
+- 표본 정렬은 경계로 구간을 먼저 나눠 합치는 단계를 없애고, 세기와 옮기기와 구간 정렬을 모두 스레드에 맡긴다
+- 구간이 고르게 나뉘어야 하므로 표본을 넉넉히 뽑고, 같은 값이 많은 입력은 따로 다룬다
+
+## 참고 문서
+
+- [Wikipedia: Samplesort(누가 언제, 넉넉한 표본, 같은 키)](https://en.wikipedia.org/wiki/Samplesort)

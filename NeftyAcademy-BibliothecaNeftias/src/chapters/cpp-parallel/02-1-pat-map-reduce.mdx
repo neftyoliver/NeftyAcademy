@@ -1,0 +1,156 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '맵과 리듀스: 원소마다 적용하고 둘씩 합치기, 합치는 연산이 지킬 조건, 실수 합의 끝자리, 처음 값';
+export const terms = [];
+
+병렬 프로그램에서 가장 흔한 모양은 둘입니다. 원소마다 같은 함수를 적용하는 맵, 그리고 결과를 둘씩 합쳐 값 하나로 줄이는 리듀스입니다. 맵은 원소끼리 주고받는 것이 없어서 어떻게 나눠도 됩니다. 리듀스는 합치는 연산이 조건을 지켜야 나눌 수 있습니다. 덩어리마다 스레드 하나가 맡는 작은 `map_reduce`를 만들어 그 조건을 봅니다.
+
+```cpp
+// 맵과 리듀스: 원소마다 함수를 적용하고(맵), 결과를 둘씩 합쳐 하나로 만든다.
+// 덩어리마다 스레드 하나가 맡고, 덩어리의 결과는 왼쪽부터 차례로 합친다.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <numeric>
+#include <print>
+#include <span>
+#include <thread>
+#include <vector>
+
+template <class T, class R, class Map, class Reduce>
+R map_reduce(std::span<const T> data, int chunks, R init, Map map, Reduce reduce) {
+    std::vector<R> part(chunks, init);
+    {
+        std::vector<std::jthread> pool;
+        for (int c = 0; c < chunks; ++c)
+            pool.emplace_back([&, c] {
+                std::size_t lo = data.size() * c / chunks;
+                std::size_t hi = data.size() * (c + 1) / chunks;
+                R acc = init;
+                for (std::size_t i = lo; i < hi; ++i)
+                    acc = reduce(acc, map(data[i]));
+                part[c] = acc;
+            });
+    }  // 여기서 모든 스레드가 끝나기를 기다린다
+    R all = init;
+    for (const R& p : part) all = reduce(all, p);
+    return all;
+}
+
+std::vector<double> make_data(std::size_t n) {  // 늘 같은 수: [0, 1)의 실수
+    std::vector<double> v(n);
+    std::uint64_t s = 2025;
+    for (double& x : v) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        x = static_cast<double>(s >> 11) * 0x1.0p-53;
+    }
+    return v;
+}
+
+struct Num {  // 자릿수를 이은 값과, 그 뒤에 무엇을 이을 때 곱할 자릿값
+    long long value = 0, scale = 1;
+};
+
+int main() {
+    const std::vector<double> data = make_data(1'000'000);
+    const std::span<const double> reals(data);
+    auto root = [](double x) { return std::sqrt(x); };
+    auto same = [](double x) { return x; };
+
+    std::println("제곱근의 합: 실수 덧셈은 묶는 자리에 따라 끝자리가 달라진다");
+    for (int c : {1, 2, 4, 8, 16})
+        std::println("  덩어리 {:>2}개 {:.11f}", c,
+                     map_reduce(reals, c, 0.0, root, std::plus<>{}));
+
+    std::println("가장 큰 값: 어떻게 묶어도 같다");
+    auto bigger = [](double a, double b) { return std::max(a, b); };
+    for (int c : {1, 16})
+        std::println("  덩어리 {:>2}개 {:.17g}", c,
+                     map_reduce(reals, c, 0.0, same, bigger));
+
+    const int digit[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const std::span<const int> digits(digit);
+    auto wide = [](int d) { return static_cast<long long>(d); };
+    std::println("자릿수 잇기 a*10+b: 결합 법칙이 서지 않는다");
+    auto append = [](long long a, long long b) { return a * 10 + b; };
+    for (int c : {1, 2, 4})
+        std::println("  덩어리 {}개 {}", c,
+                     map_reduce(digits, c, 0LL, wide, append));
+
+    std::println("자릿수 잇기, 값과 자릿값을 함께: 결합 법칙이 선다");
+    auto lift = [](int d) { return Num{d, 10}; };
+    auto join = [](Num a, Num b) {
+        return Num{a.value * b.scale + b.value, a.scale * b.scale};
+    };
+    for (int c : {1, 2, 4})
+        std::println("  덩어리 {}개 {}", c,
+                     map_reduce(digits, c, Num{}, lift, join).value);
+
+    std::println("처음 값을 1로 준 합: 1은 덧셈의 항등원이 아니다");
+    std::println("  차례로 {}",
+                 std::accumulate(digits.begin(), digits.end(), 1LL));
+    for (int c : {1, 2, 4})
+        std::println("  덩어리 {}개 {}", c,
+                     map_reduce(digits, c, 1LL, wide, std::plus<>{}));
+}
+```
+
+```text
+제곱근의 합: 실수 덧셈은 묶는 자리에 따라 끝자리가 달라진다
+  덩어리  1개 666468.47670449747
+  덩어리  2개 666468.47670454043
+  덩어리  4개 666468.47670452180
+  덩어리  8개 666468.47670451563
+  덩어리 16개 666468.47670451610
+가장 큰 값: 어떻게 묶어도 같다
+  덩어리  1개 0.99999982893589945
+  덩어리 16개 0.99999982893589945
+자릿수 잇기 a*10+b: 결합 법칙이 서지 않는다
+  덩어리 1개 12345678
+  덩어리 2개 18018
+  덩어리 4개 16038
+자릿수 잇기, 값과 자릿값을 함께: 결합 법칙이 선다
+  덩어리 1개 12345678
+  덩어리 2개 12345678
+  덩어리 4개 12345678
+처음 값을 1로 준 합: 1은 덧셈의 항등원이 아니다
+  차례로 37
+  덩어리 1개 38
+  덩어리 2개 39
+  덩어리 4개 41
+```
+
+- **map_reduce**: 범위를 덩어리로 자르고, 덩어리마다 처음 값에서 시작해 `reduce(acc, map(x))`로 접습니다. 덩어리의 결과는 `part`에 모았다가 왼쪽부터 차례로 합칩니다
+- **결합 법칙**: 덩어리로 자르는 것은 괄호를 다르게 치는 것입니다. (a∘b)∘c와 a∘(b∘c)가 같아야 결과가 그대로입니다. 가장 큰 값은 어떻게 묶어도 같습니다
+- **실수의 합**: 실수 덧셈은 결합 법칙이 정확히는 서지 않습니다. 합이 덩어리 수에 따라 소수 일곱째 자리부터 달라집니다. 어느 줄도 틀린 값은 아닙니다
+- **자릿수 잇기**: `a * 10 + b`는 차례로 접으면 12345678이지만, 덩어리 둘이면 1234와 5678을 합쳐 18018이 됩니다. 값과 자릿값을 함께 들고 다니게 바꾸면 결합 법칙이 서서 몇 덩어리든 같습니다
+- **처음 값**: 처음 값은 덩어리마다 한 번, 마지막에 한 번 더 쓰입니다. 항등원이 아니면 그 횟수만큼 더 들어갑니다. 1로 준 합이 38, 39, 41로 달라지는 까닭입니다
+- **교환 법칙**: 예제는 덩어리의 결과를 왼쪽부터 합치므로 결합 법칙만 있으면 됩니다. 끝나는 대로 합치려면 자리를 바꿔도 같아야 합니다
+
+## 문서가 말하는 것
+
+- **맵리듀스라는 이름**: 제프리 딘과 산제이 게마왓의 2004년 논문에서 쓰는 사람은 함수 둘만 적습니다. 맵은 열쇠와 값의 쌍에서 중간 쌍들을 만들고, 리듀스는 열쇠가 같은 중간 값들을 합칩니다. 입력을 나누고, 기계에 일을 배정하고, 고장에 대처하는 일은 실행 체계가 맡습니다
+- **표준의 transform_reduce**: cppreference는 `<numeric>`의 `std::transform_reduce`가 변환한 원소들을 정해지지 않은 차례와 묶음으로 합친다고 적습니다. 합치는 연산이 결합 법칙이나 교환 법칙을 지키지 않으면 결과가 정해지지 않으며, 실수 덧셈을 그 예로 듭니다
+- **건드리지 말 것**: 같은 문서는 변환하는 함수나 합치는 함수가 범위의 원소를 고치거나 반복자를 무효로 만들면 정의되지 않은 동작이라고 적습니다
+
+## 정할 것
+
+- **덩어리의 수**: 코어 수에 맞추면 기계마다 실수 합의 끝자리가 달라집니다. 덩어리의 수를 고정하면 어느 기계에서나 같은 값이 나옵니다([「결정성」](#/read/cpp-parallel/cor-determinism))
+- **직접 짤지 표준을 쓸지**: 표준 알고리즘에 실행 정책을 주면 같은 일을 합니다([「실행 정책」](#/read/cpp-parallel/stdp-policies)). OpenMP에서는 reduction 절입니다([「reduction」](#/read/cpp-openmp-mpi/omp-reduction))
+- **결합 법칙이 서지 않을 때**: 자릿값처럼, 합칠 때 필요한 정보를 결과에 함께 싣습니다. 평균은 합과 개수를 싣고 마지막에 한 번 나눕니다
+- **맵이 가벼울 때**: 원소 하나의 일이 덧셈 한 번이면 스레드를 만드는 값이 더 큽니다. 덩어리를 충분히 크게 잡습니다([「문제를 나누는 방식」](#/read/cpp-parallel/par-decompose))
+
+<Note>
+`main`의 첫 반복문에 덩어리 3개와 5개를 더해 돌려 봅니다. 제곱근의 합은 줄마다 끝자리가 다르고, 가장 큰 값은 그대로입니다. 그다음 `Num`을 본떠 평균을 내는 리듀스를 만들어 봅니다. 합과 개수를 함께 싣고, 덩어리 수를 바꿔도 같은 평균이 나오는지 확인합니다.
+</Note>
+
+## 정리
+
+- 맵은 원소끼리 독립이어서 마음대로 나눌 수 있고, 리듀스는 합치는 연산에 결합 법칙이 있어야 나눌 수 있다
+- 실수의 합은 묶는 자리에 따라 끝자리가 달라지므로, 같은 값을 원하면 덩어리의 수를 고정한다
+- 처음 값은 항등원이어야 하고, 결합 법칙이 서지 않는 연산은 필요한 정보를 결과에 함께 실어 고친다
+
+## 참고 문서
+
+- [Dean, Ghemawat: MapReduce: Simplified Data Processing on Large Clusters(맵과 리듀스의 뜻, 실행 체계의 일)](https://research.google/pubs/mapreduce-simplified-data-processing-on-large-clusters/)
+- [cppreference: std::transform_reduce(차례가 정해지지 않음, 연산의 조건)](https://en.cppreference.com/w/cpp/algorithm/transform_reduce)

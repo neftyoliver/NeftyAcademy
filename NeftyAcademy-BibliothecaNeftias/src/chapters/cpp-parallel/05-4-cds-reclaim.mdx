@@ -1,0 +1,195 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'RCU와 해저드 포인터: 읽히는 객체를 언제 지우나, 적어 두기와 구간 표시, 읽기의 값과 미루기';
+export const terms = [];
+
+포인터 하나가 가리키는 객체를 읽는 스레드가 여럿이고, 가끔 새 객체로 바꾸는 스레드가 있습니다. 바꾸는 것은 원자적 교환 한 번이면 됩니다. 어려운 것은 옛 객체를 지우는 때입니다. 교환 직전에 포인터를 읽은 스레드가 아직 그 객체를 보고 있을 수 있습니다. 앞의 책에서 이름만 든 두 방법을 작게 만들어 봅니다([「ABA 문제와 메모리 회수」](#/read/cpp-advanced/atm-aba)). 그 책에서 위험 포인터라고 적은 것이 해저드 포인터입니다.
+
+```cpp
+// 언제 지워도 되는가: 읽는 쪽이 아직 보고 있을지 모르는 객체를 바꾸고 지운다.
+// 해저드 포인터는 "이것을 보고 있다"를, RCU는 "지금 읽는 중이다"를 적어 둔다.
+// 인자로 time 을 주면 읽기 한 번의 값과 미뤄진 횟수를 잰다.
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <print>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+struct Config {  // 읽는 쪽이 보는 값. b는 언제나 a의 두 배다
+    long a = 0, b = 0;
+};
+constexpr int Readers = 3;
+
+struct Locked {  // 견줄 기준: 읽기도 바꾸기도 뮤텍스 하나로
+    std::mutex m;
+    Config* current = new Config;
+    long freed = 0, held = 0;
+    Config* enter(int) { return m.lock(), current; }
+    void leave(int) { m.unlock(); }
+    void replace(Config* fresh) {
+        std::lock_guard lock(m);
+        delete std::exchange(current, fresh);
+        ++freed;
+    }
+    void finish() { delete current; }
+};
+
+struct Hazard {  // 해저드 포인터
+    std::atomic<Config*> current{new Config};
+    std::atomic<Config*> watching[Readers] = {};  // 읽는 스레드마다 한 칸
+    std::vector<Config*> retired;                 // 쓰는 스레드만 만진다
+    long freed = 0, held = 0;                     // held: 누가 보고 있어 미룬 횟수
+
+    Config* enter(int me) {  // 적어 두고, 그사이 바뀌지 않았는지 다시 본다
+        for (Config* p = current.load();;) {
+            watching[me] = p;
+            Config* again = current.load();
+            if (again == p) return p;
+            p = again;
+        }
+    }
+    void leave(int me) { watching[me] = nullptr; }
+    void collect() {  // 아무도 적어 두지 않은 것만 지운다
+        std::erase_if(retired, [&](Config* p) {
+            for (auto& w : watching)
+                if (w.load() == p) return ++held, false;
+            delete p;
+            return ++freed, true;
+        });
+    }
+    void replace(Config* fresh) {
+        retired.push_back(current.exchange(fresh));
+        collect();
+    }
+    void finish() {
+        collect();
+        delete current.load();
+    }
+};
+
+struct Rcu {  // 읽는 구간을 표시한다
+    std::atomic<Config*> current{new Config};
+    std::atomic<std::uint64_t> epoch{1};
+    std::atomic<std::uint64_t> reading[Readers] = {};  // 0 이면 읽는 구간 밖
+    long freed = 0, held = 0;                          // held: 나가기를 기다린 횟수
+
+    Config* enter(int me) {
+        reading[me] = epoch.load();  // 들어온 때를 적은 뒤에 읽는다
+        return current.load();
+    }
+    void leave(int me) { reading[me] = 0; }
+    void replace(Config* fresh) {
+        Config* old = current.exchange(fresh);
+        const std::uint64_t now = ++epoch;  // 이 뒤에 들어온 읽기는 새 것만 본다
+        for (auto& r : reading)  // 그 전에 들어온 읽기가 모두 나가기를 기다린다
+            for (std::uint64_t e; (e = r.load()) != 0 && e < now; ++held)
+                std::this_thread::yield();
+        delete old;
+        ++freed;
+    }
+    void finish() { delete current.load(); }
+};
+
+template <class Scheme>
+void run(const char* name, long reads_each, bool timing) {
+    Scheme s;
+    std::atomic<long> torn{0};
+    std::atomic<int> active{Readers};
+    long writes = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    {
+        std::vector<std::jthread> readers;
+        for (int me = 0; me < Readers; ++me)
+            readers.emplace_back([&, me] {
+                long bad = 0;
+                for (long i = 0; i < reads_each; ++i) {
+                    const Config* c = s.enter(me);
+                    bad += c->b != 2 * c->a;  // 지워진 것을 읽으면 드러난다
+                    s.leave(me);
+                }
+                torn += bad;
+                --active;
+            });
+        while (active > 0) {  // 읽는 동안 이 스레드는 계속 바꾼다
+            ++writes;
+            s.replace(new Config{writes, 2 * writes});
+        }
+    }
+    std::chrono::duration<double, std::nano> took =
+        std::chrono::steady_clock::now() - t0;
+    s.finish();
+    std::print("{} 읽기 {}번, 어긋난 값 {}, 바꾼 객체 {}", name,
+               Readers * reads_each, torn.load(),
+               s.freed == writes ? "모두 지움" : "남음");
+    if (timing)
+        std::print("\n    바꾼 횟수 {}, 미룸 {}, 읽기 하나에 {:.0f}ns", writes,
+                   s.held, took.count() / static_cast<double>(reads_each));
+    std::println("");
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    const long reads = timing ? 5'000'000 : 100'000;
+    run<Locked>("잠금 하나:    ", reads, timing);
+    run<Hazard>("해저드 포인터:", reads, timing);
+    run<Rcu>("RCU:          ", reads, timing);
+}
+```
+
+```text
+잠금 하나:     읽기 300000번, 어긋난 값 0, 바꾼 객체 모두 지움
+해저드 포인터: 읽기 300000번, 어긋난 값 0, 바꾼 객체 모두 지움
+RCU:           읽기 300000번, 어긋난 값 0, 바꾼 객체 모두 지움
+```
+
+인자로 `time`을 주면 읽는 스레드 셋이 500만 번씩 읽습니다. 맥 미니(M6, g++ 16, -O2)의 값입니다.
+
+```text nocheck
+잠금 하나:     읽기 15000000번, 어긋난 값 0, 바꾼 객체 모두 지움
+    바꾼 횟수 2701337, 미룸 0, 읽기 하나에 137ns
+해저드 포인터: 읽기 15000000번, 어긋난 값 0, 바꾼 객체 모두 지움
+    바꾼 횟수 2370122, 미룸 2768743, 읽기 하나에 53ns
+RCU:           읽기 15000000번, 어긋난 값 0, 바꾼 객체 모두 지움
+    바꾼 횟수 382804, 미룸 347348, 읽기 하나에 31ns
+```
+
+- **잠금 하나**: 읽는 동안 뮤텍스를 쥐므로, 바꾸는 쪽이 잠금을 얻었다면 보는 스레드가 없습니다. 바로 지워도 됩니다. 대신 읽는 스레드끼리도 서로를 기다립니다
+- **해저드 포인터의 읽기**: 읽은 포인터를 제 칸에 적고, 그사이 포인터가 바뀌지 않았는지 다시 봅니다. 바뀌지 않았다면 이 객체는 내가 칸을 비울 때까지 지워지지 않습니다
+- **해저드 포인터의 지우기**: 떼어 낸 객체를 목록에 모으고, 어느 칸에도 적히지 않은 것만 지웁니다. 적힌 것은 다음 기회로 미룹니다
+- **RCU의 읽기**: 읽는 구간에 들어올 때 지금의 세대 번호를 제 칸에 적고, 나갈 때 0을 적습니다. 무엇을 보는지는 적지 않습니다
+- **RCU의 지우기**: 포인터를 바꾸고 세대를 올린 뒤, 그 전에 들어온 읽기가 모두 나가기를 기다렸다가 지웁니다. 세대를 올린 뒤에 들어온 읽기는 새 객체만 봅니다
+- **잰 값**: 읽기 하나에 잠금 137ns, 해저드 포인터 53ns, RCU 31ns입니다. 같은 동안 바꾼 횟수는 270만, 237만, 38만 번입니다. RCU는 읽기가 가장 싸고, 바꾸는 쪽이 읽는 쪽을 기다립니다
+
+## 문서가 말하는 것
+
+- **해저드 포인터**: 위키백과는 이 기법을 IBM의 마게드 마이클의 것으로 적습니다. 스레드마다 지금 접근하는 마디를 가리키는 포인터의 짧은 목록을 두고, 떼어 낸 마디는 나중에 지울 목록에 올려 어느 목록에도 없을 때에만 지웁니다
+- **RCU**: 위키백과에 따르면 RCU는 읽기가 대부분인 자리에 맞습니다. 읽는 쪽은 구간의 시작과 끝만 표시하고, 바꾸는 쪽은 복사본을 고쳐 포인터를 바꾼 뒤 유예 기간을 기다려 옛것을 지웁니다. 유예 기간이 끝나기 전에, 그보다 먼저 시작한 읽는 구간은 모두 끝납니다
+- **표준**: 해저드 포인터는 P2530R3으로 C++26에 들어갔습니다. P2545는 RCU를 같은 '안전한 회수' 장에 넣는 제안입니다. 이 맥의 GCC 16과 Clang 23에는 `<hazard_pointer>`와 `<rcu>`가 아직 없습니다
+
+## 정할 것
+
+- **읽기와 바꾸기의 비율**: 바꾸기가 드물고 읽기가 아주 많으면 RCU, 바꾸기도 잦으면 해저드 포인터가 맞습니다. 둘 다 드물면 잠금으로 충분합니다
+- **읽는 구간의 길이**: RCU에서 읽는 구간이 길면 지우기가 그만큼 밀리고 메모리가 쌓입니다. 구간 안에서 잠들지 않습니다
+- **스레드의 칸**: 예제는 읽는 스레드 수가 정해져 있습니다. 실제 라이브러리는 스레드가 생기고 사라질 때 칸을 주고 거둡니다
+- **직접 만들지 않기**: 예제는 생각을 보이려는 것입니다. 표준의 헤더가 올 때까지는 P2530이 참조 구현으로 드는 Folly 같은 라이브러리를 씁니다
+
+<Note>
+`Rcu::enter`에서 두 줄의 차례를 바꿔, 포인터를 먼저 읽고 세대를 나중에 적어 봅니다. 주소 새니타이저를 켜고 `time`으로 돌리면 지워진 객체를 읽었다는 보고가 나옵니다. 이 맥에서는 다섯 번 돌려 다섯 번 모두 나왔습니다. 적기 전의 틈에 바꾸는 쪽이 읽는 스레드가 없다고 보고 지워 버립니다. 적는 것이 먼저여야 합니다.
+</Note>
+
+## 정리
+
+- 객체를 바꾸는 것은 원자적 교환이면 되지만, 옛 객체는 보는 스레드가 없다는 것을 안 뒤에야 지울 수 있다
+- 해저드 포인터는 읽는 쪽이 보는 객체를 적어 두고, 지우는 쪽이 적힌 것을 미룬다
+- RCU는 읽는 구간만 표시해 읽기가 가장 싸고, 바꾸는 쪽이 앞선 읽기가 끝나기를 기다린다
+
+## 참고 문서
+
+- [Wikipedia: Hazard pointer(누가, 어떻게)](https://en.wikipedia.org/wiki/Hazard_pointer)
+- [Wikipedia: Read-copy-update(맞는 자리, 읽는 구간, 유예 기간)](https://en.wikipedia.org/wiki/Read-copy-update)
+- [P2530R3: Hazard Pointers for C++26(표준에 들어간 꼴)](https://open-std.org/jtc1/sc22/wg21/docs/papers/2023/p2530r3.pdf)
+- [P2545R4: Read-Copy Update (RCU)(제안)](https://open-std.org/JTC1/sc22/wg21/docs/papers/2023/p2545r4.pdf)

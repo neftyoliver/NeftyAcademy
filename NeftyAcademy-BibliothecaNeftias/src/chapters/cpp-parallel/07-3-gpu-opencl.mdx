@@ -1,0 +1,216 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'OpenCL: 실행 중에 짓는 커널, 장치에서 버퍼까지, M6의 GPU에서 잰 값, 보내고 받는 값이 정하는 승패';
+export const terms = [];
+
+OpenCL은 커널을 돌릴 장치를 한 제조사에 묶지 않는 표준입니다. 커널은 C에 가까운 언어로 쓴 문자열이고, 프로그램이 실행 중에 장치를 골라 거기에 맞게 짓습니다. [「CUDA」](#/read/cpp-parallel/gpu-cuda)와 같은 흐리기를 이 쪽에서는 맥 미니의 GPU로 돌렸습니다.
+
+```cpp flags=-framework,OpenCL
+// OpenCL: 커널을 문자열로 들고 있다가, 실행 중에 고른 장치에 맞게 짓는다.
+// 4096x4096 그림(픽셀 하나가 uint)의 3x3 흐리기를 GPU에 맡기고 CPU의 결과와 견준다.
+// 인자로 time 을 주면 단계마다 걸린 시간을 찍는다.
+#define CL_TARGET_OPENCL_VERSION 120
+#define CL_SILENCE_DEPRECATION  // 맥의 헤더는 OpenCL 전체에 낡았다는 표시를 달았다
+#ifdef __APPLE__
+#include <OpenCL/cl.h>
+#else
+#include <CL/cl.h>
+#endif
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <print>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+constexpr int W = 4096, H = 4096;
+using Image = std::vector<std::uint32_t>;
+
+const char* source = R"CLC(
+kernel void blur(global const uint* in, global uint* out, int w, int h) {
+    int x = get_global_id(0), y = get_global_id(1);  // 이 호출이 맡은 픽셀
+    uint sum = 0;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+            sum += in[clamp(y + dy, 0, h - 1) * w + clamp(x + dx, 0, w - 1)];
+    out[y * w + x] = sum / 9;
+}
+)CLC";
+
+void blur_rows(const Image& in, Image& out, int first, int last) {  // CPU의 기준
+    for (int y = first; y < last; ++y)
+        for (int x = 0; x < W; ++x) {
+            std::uint32_t sum = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    sum += in[std::clamp(y + dy, 0, H - 1) * W +
+                              std::clamp(x + dx, 0, W - 1)];
+            out[y * W + x] = sum / 9;
+        }
+}
+
+void must(cl_int err, const char* what) {
+    if (err == CL_SUCCESS) return;
+    std::println("{} 실패: {}", what, err);
+    std::exit(1);
+}
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0).count();
+}
+
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::string_view(argv[1]) == "time";
+    Image in(W * H), cpu(W * H), gpu(W * H);
+    for (std::uint32_t i = 0; i < in.size(); ++i) in[i] = i * 2654435761u >> 24;
+    const std::size_t bytes = in.size() * sizeof(std::uint32_t);
+
+    cl_int err;
+    cl_platform_id platform;
+    must(clGetPlatformIDs(1, &platform, nullptr), "플랫폼 찾기");
+    cl_device_id device;
+    if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 1, &device, nullptr))
+        must(clGetDeviceIDs(platform, CL_DEVICE_TYPE_ALL, 1, &device, nullptr),
+             "장치 찾기");
+    cl_context context =
+        clCreateContext(nullptr, 1, &device, nullptr, nullptr, &err);
+    must(err, "컨텍스트");
+    cl_command_queue queue = clCreateCommandQueue(context, device, 0, &err);
+    must(err, "명령 큐");
+
+    auto t0 = std::chrono::steady_clock::now();
+    cl_program program =
+        clCreateProgramWithSource(context, 1, &source, nullptr, &err);
+    must(err, "프로그램");
+    if (clBuildProgram(program, 1, &device, "", nullptr, nullptr) != CL_SUCCESS) {
+        std::string log(4096, '\0');  // 커널의 컴파일 오류는 실행 중에 나온다
+        clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, log.size(),
+                              log.data(), nullptr);
+        std::println("커널을 짓지 못함:\n{}", log.c_str());
+        return 1;
+    }
+    cl_kernel kernel = clCreateKernel(program, "blur", &err);
+    must(err, "커널");
+    const double build_ms = ms_since(t0);
+
+    t0 = std::chrono::steady_clock::now();
+    cl_mem src = clCreateBuffer(context, CL_MEM_READ_ONLY, bytes, nullptr, &err);
+    must(err, "입력 버퍼");
+    cl_mem dst = clCreateBuffer(context, CL_MEM_WRITE_ONLY, bytes, nullptr, &err);
+    must(err, "출력 버퍼");
+    must(clEnqueueWriteBuffer(queue, src, CL_TRUE, 0, bytes, in.data(), 0, nullptr,
+                              nullptr), "올리기");
+    const double up_ms = ms_since(t0);
+
+    const cl_int w = W, h = H;
+    clSetKernelArg(kernel, 0, sizeof src, &src);
+    clSetKernelArg(kernel, 1, sizeof dst, &dst);
+    clSetKernelArg(kernel, 2, sizeof w, &w);
+    clSetKernelArg(kernel, 3, sizeof h, &h);
+    const std::size_t range[2] = {W, H};  // 픽셀마다 커널을 한 번씩
+    double run_ms[2];
+    for (double& ms : run_ms) {
+        t0 = std::chrono::steady_clock::now();
+        must(clEnqueueNDRangeKernel(queue, kernel, 2, nullptr, range, nullptr, 0,
+                                    nullptr, nullptr), "커널 넣기");
+        must(clFinish(queue), "끝나기 기다리기");
+        ms = ms_since(t0);
+    }
+    t0 = std::chrono::steady_clock::now();
+    must(clEnqueueReadBuffer(queue, dst, CL_TRUE, 0, bytes, gpu.data(), 0, nullptr,
+                             nullptr), "내려받기");
+    const double down_ms = ms_since(t0);
+
+    t0 = std::chrono::steady_clock::now();
+    blur_rows(in, cpu, 0, H);
+    const double one_ms = ms_since(t0);
+    std::println("장치가 흐린 그림이 CPU의 것과 {}",
+                 gpu == cpu ? "같다" : "다르다");
+    if (!timing) return 0;
+
+    const int n = static_cast<int>(std::thread::hardware_concurrency());
+    Image all(W * H);
+    t0 = std::chrono::steady_clock::now();
+    {
+        std::vector<std::jthread> team;
+        for (int t = 0; t < n; ++t)
+            team.emplace_back(blur_rows, std::cref(in), std::ref(all), H * t / n,
+                              H * (t + 1) / n);
+    }
+    const double all_ms = ms_since(t0);
+    std::string name(128, '\0');
+    clGetDeviceInfo(device, CL_DEVICE_NAME, name.size(), name.data(), nullptr);
+    std::println("장치: {}", name.c_str());
+    std::println("커널 짓기 {:.1f}ms, 올리기 {:.1f}ms, 내려받기 {:.1f}ms", build_ms,
+                 up_ms, down_ms);
+    std::println("커널 돌리기: 첫 번째 {:.1f}ms, 두 번째 {:.1f}ms", run_ms[0],
+                 run_ms[1]);
+    std::println("CPU: 스레드 1개 {:.1f}ms, {}개 {:.1f}ms", one_ms, n, all_ms);
+}
+```
+
+```text
+장치가 흐린 그림이 CPU의 것과 같다
+```
+
+- **커널**: `source` 안의 `blur`가 픽셀 하나가 할 일입니다. 픽셀을 도는 반복문은 없고, `get_global_id`가 제가 맡은 자리를 알려 줍니다. 장치가 1677만 자리마다 이 함수를 부릅니다
+- **실행 중에 짓기**: 커널은 C++ 컴파일러가 들여다보지 않는 문자열입니다. `uint sum = 0`을 `uint sum = zero`로 바꾸어도 프로그램은 지어지고, 돌릴 때 `clBuildProgram`이 실패하며 "use of undeclared identifier 'zero'"가 든 기록을 냅니다
+- **넣기와 기다리기**: `clEnqueueNDRangeKernel`은 일을 큐에 넣기만 하고, `clFinish`가 끝나기를 기다립니다
+- **같은 결과**: 정수만 쓰는 계산이라 장치의 결과가 CPU의 것과 한 픽셀도 다르지 않습니다
+
+```text nocheck
+맥 미니(M6), g++ 16 -O2
+장치: Apple M6
+커널 짓기 0.7ms, 올리기 4.9ms, 내려받기 2.2ms
+커널 돌리기: 첫 번째 4.0ms, 두 번째 2.7ms
+CPU: 스레드 1개 54.8ms, 12개 9.4ms
+```
+
+- **커널만 보면**: 두 번째 돌리기가 2.7ms입니다. 스레드 하나(54.8ms)의 스무 배, 스레드 열둘(9.4ms)의 세 배 반입니다
+- **보내고 받기**: 64MB를 올리는 데 4.9ms, 내려받는 데 2.2ms가 듭니다. 합치면 9.8ms로 스레드 열둘과 비슷합니다. 세 번 재서 GPU 쪽의 합은 7.9~9.8ms, 스레드 열둘은 9.4~12.7ms였습니다
+- **견주는 쪽의 컴파일러**: 위의 CPU 값은 g++ 16의 `-O2`로 지은 것입니다. `-O3`나 clang 23의 `-O2`로 지으면 스레드 하나가 26~28ms, 열둘이 3.4~5.5ms로 줄어, 보내고 받는 것까지 합친 GPU보다 빠릅니다
+- **처음의 값**: 원본에 주석 하나를 더해 처음 보는 것으로 만들면 커널 짓기가 29.3ms였고, 다시 돌리면 0.7ms였습니다
+
+```text nocheck
+그림의 크기를 바꾸면(M6): 올리기 + 커널 + 내려받기 = GPU 쪽의 합
+   256x256   0.9 + 0.4 + 0.4 = 1.7ms   CPU 스레드 1개  0.2ms, 12개 0.1ms
+  1024x1024  0.9 + 0.5 + 0.3 = 1.7ms   CPU 스레드 1개  3.3ms, 12개 0.7ms
+  4096x4096  4.9 + 2.7 + 2.2 = 9.8ms   CPU 스레드 1개 54.8ms, 12개 9.4ms
+```
+
+- **작은 그림**: 256×256은 스레드 하나가 0.2ms에 끝내는 일이라, 올리는 데만 0.9ms가 드는 GPU가 집니다. 1024×1024에서도 스레드 열둘이 GPU 쪽의 합보다 빠릅니다
+
+## 문서가 말하는 것
+
+- **만든 곳**: 위키백과에 따르면 OpenCL은 애플이 처음 만들어 크로노스 그룹에 냈고, 지금은 크로노스가 관리합니다. CPU, GPU, DSP, FPGA 같은 장치를 대상으로 합니다
+- **커널의 언어**: 커널은 C99에 바탕을 둔 OpenCL C로 쓰고, 여러 장치로 옮겨 다닐 수 있게 보통 실행 중에 짓습니다
+- **범위**: 크로노스의 문서에 따르면 `global_work_size`의 차원별 곱이 일의 수이고, `local_work_size`는 일을 묶는 무리의 크기입니다. 널을 주면 구현이 고릅니다. 이 호출은 커널이 끝나기를 기다리지 않습니다
+- **짓기의 실패**: `clBuildProgram`은 컴파일에 실패하면 `CL_BUILD_PROGRAM_FAILURE`를 돌려줍니다
+- **프로그램의 메모리**: `CL_MEM_USE_HOST_PTR`은 프로그램이 준 메모리를 버퍼의 저장소로 쓰게 합니다. 그래도 구현은 그 내용을 장치 메모리에 따로 간직해 둘 수 있습니다
+
+## 정할 것
+
+- **일의 크기**: 보내고 받는 값보다 계산이 커야 합니다. 위의 표가 이 일의 경계를 보여 줍니다
+- **오가는 횟수**: 커널 여럿을 잇는 일이면 중간 결과를 장치에 둔 채 다음 커널에 넘기고, 마지막에 한 번만 내려받습니다
+- **다른 구현**: 같은 원본을 리눅스의 PoCL로 돌리면 장치가 CPU입니다. 결과는 같았고, 코어 둘인 기계에서 커널은 60.7ms로 스레드 둘(56.4ms)과 비슷했습니다
+- **맥에서의 자리**: 이 맥의 헤더는 OpenCL 함수마다 낡았다는 표시를 달고 있어, `CL_SILENCE_DEPRECATION`을 정의하지 않으면 호출마다 경고가 나옵니다
+
+<Note>
+두 버퍼를 `CL_MEM_USE_HOST_PTR`로 만들어 `in`과 `gpu`의 메모리를 그대로 쓰게 하고, 결과는 `clEnqueueReadBuffer` 대신 `clEnqueueMapBuffer`로 봅니다. 이 맥에서 올리기는 4.9ms에서 0.0ms로, 내려받기는 3.4ms에서 0.1ms로 줄었고, 맵이 돌려준 주소는 `gpu.data()`와 같았습니다. 첫 번째 커널 돌리기는 4.2ms에서 5.0ms로 늘었습니다. 합치면 5ms쯤으로, clang으로 지은 스레드 열둘과 비슷합니다. 이 맥은 CPU와 GPU가 같은 메모리를 쓰는 기계입니다. 메모리가 따로인 그래픽 카드에서는 재 보지 못했습니다.
+</Note>
+
+## 정리
+
+- OpenCL의 커널은 자리 하나가 할 일을 적은 문자열이고, 프로그램이 실행 중에 고른 장치에 맞게 짓는다
+- 커널만 보면 GPU가 빠르지만, 자료를 보내고 받는 시간과 견주는 CPU 코드를 지은 방법까지 넣어야 실제 값이 된다
+- 일이 작으면 보내는 값이 계산보다 커서 CPU가 이기므로, 크기를 바꿔 가며 재서 경계를 찾는다
+
+## 참고 문서
+
+- [Wikipedia: OpenCL(만든 곳과 관리하는 곳, 대상 장치, OpenCL C와 실행 중에 짓기)](https://en.wikipedia.org/wiki/OpenCL)
+- [Khronos: clEnqueueNDRangeKernel(범위와 무리, 널일 때, 기다리지 않음)](https://registry.khronos.org/OpenCL/sdk/3.0/docs/man/html/clEnqueueNDRangeKernel.html)
+- [Khronos: clBuildProgram(짓기와 실패)](https://registry.khronos.org/OpenCL/sdk/3.0/docs/man/html/clBuildProgram.html)
+- [Khronos: clCreateBuffer(USE_HOST_PTR와 COPY_HOST_PTR)](https://registry.khronos.org/OpenCL/sdk/3.0/docs/man/html/clCreateBuffer.html)

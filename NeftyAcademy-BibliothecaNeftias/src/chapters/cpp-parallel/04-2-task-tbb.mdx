@@ -1,0 +1,141 @@
+import { Note } from 'paragoniahex';
+
+export const summary = 'oneTBB: 범위를 자르는 parallel_for와 분할자, 값이 고정되는 reduce, task_group, 스레드 수 정하기';
+export const terms = [];
+
+oneTBB는 작업 훔치기 스케줄러 위에 반복문, 모으기, 태스크 묶음 같은 틀을 얹은 C++ 라이브러리입니다. 표준의 실행 정책이 정하게 해 주지 않던 것, 곧 범위를 어떻게 자를지와 스레드를 몇 개 쓸지를 여기서는 정할 수 있습니다. 이 책을 쓰는 맥에는 TBB가 없어서, 아래 예제는 리눅스 가상 머신(x86-64, 코어 둘, g++ 14, oneTBB 2021.11)에서 새니타이저와 함께 지어 돌렸습니다.
+
+```cpp nocheck
+// oneTBB: 범위를 덩어리로 나누는 parallel_for, 값을 모으는 parallel_reduce,
+// 재귀를 맡기는 task_group. 리눅스에서 g++ -std=c++23 tbb.cpp -ltbb 로 짓는다.
+#include <oneapi/tbb.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <print>
+#include <vector>
+
+using Range = tbb::blocked_range<std::size_t>;
+using tbb::global_control;
+
+// parallel_for 가 범위를 어떻게 잘랐는지 센다: 덩어리의 수와 가장 작은 것, 큰 것
+template <class Partitioner>
+void cuts(const char* name, std::size_t n, std::size_t grain,
+          const Partitioner& how) {
+    std::mutex m;
+    std::size_t chunks = 0, smallest = n, largest = 0;
+    tbb::parallel_for(
+        Range(0, n, grain),
+        [&](const Range& r) {
+            std::lock_guard lock(m);
+            ++chunks;
+            smallest = std::min(smallest, r.size());
+            largest = std::max(largest, r.size());
+        },
+        how);
+    std::println("  {} 덩어리 {:>4}개, {}~{}개씩", name, chunks, smallest, largest);
+}
+
+long long plain(int n) { return n < 2 ? n : plain(n - 1) + plain(n - 2); }
+
+long long fib(int n) {  // 반은 태스크로 맡기고 반은 내가 한다
+    if (n < 20) return plain(n);
+    long long a = 0, b = 0;
+    tbb::task_group group;
+    group.run([&] { a = fib(n - 1); });
+    b = fib(n - 2);
+    group.wait();  // 기다리는 동안 이 스레드도 다른 태스크를 돌린다
+    return a + b;
+}
+
+int main() {
+    std::println("oneTBB {}.{}, 기본 스레드 수 {}", TBB_VERSION_MAJOR,
+                 TBB_VERSION_MINOR, tbb::info::default_concurrency());
+
+    const std::size_t n = 1'000'000;
+    std::println("parallel_for 가 {}개를 자른 모양", n);
+    cuts("simple, grainsize 10000:", n, 10000, tbb::simple_partitioner{});
+    cuts("static, grainsize 1:    ", n, 1, tbb::static_partitioner{});
+    cuts("auto, grainsize 1:      ", n, 1, tbb::auto_partitioner{});
+
+    std::vector<double> data(n);
+    std::uint64_t s = 2025;
+    for (double& x : data) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        x = static_cast<double>(s >> 11) * 0x1.0p-53;
+    }
+    auto part = [&](const Range& r, double acc) {  // 한 덩어리를 차례로 더한다
+        for (std::size_t i = r.begin(); i != r.end(); ++i)
+            acc += std::sqrt(data[i]);
+        return acc;
+    };
+    std::println("제곱근의 합: parallel_reduce 와 parallel_deterministic_reduce");
+    for (int threads : {1, 2, 2}) {
+        global_control limit(global_control::max_allowed_parallelism, threads);
+        double a = tbb::parallel_reduce(Range(0, n), 0.0, part, std::plus<>{});
+        double b = tbb::parallel_deterministic_reduce(Range(0, n, 10000), 0.0, part,
+                                                      std::plus<>{});
+        std::println("  스레드 {}까지: {:.11f}  {:.11f}", threads, a, b);
+    }
+
+    tbb::task_arena narrow(1);  // 스레드 하나짜리 무대
+    std::println("task_group 으로 fib(32): {}, 무대를 1로 좁혀도 {}", fib(32),
+                 narrow.execute([] { return fib(32); }));
+}
+```
+
+```text nocheck
+oneTBB 2021.11, 기본 스레드 수 2
+parallel_for 가 1000000개를 자른 모양
+  simple, grainsize 10000: 덩어리  128개, 7812~7813개씩
+  static, grainsize 1:     덩어리    2개, 500000~500000개씩
+  auto, grainsize 1:       덩어리  128개, 7812~7813개씩
+제곱근의 합: parallel_reduce 와 parallel_deterministic_reduce
+  스레드 1까지: 666468.47670449747  666468.47670451622
+  스레드 2까지: 666468.47670453507  666468.47670451622
+  스레드 2까지: 666468.47670449212  666468.47670451622
+task_group 으로 fib(32): 2178309, 무대를 1로 좁혀도 2178309
+```
+
+- **blocked_range**: `Range(0, n, grain)`은 반씩 쪼개 갈 수 있는 범위입니다. 셋째 인자가 grainsize로, 이보다 작게는 쪼개지 않습니다
+- **simple_partitioner**: grainsize에 이를 때까지 끝까지 쪼갭니다. 100만 개와 10000이면 언제나 128덩어리, 7812~7813개씩입니다
+- **static_partitioner**: 스레드 수만큼만 자릅니다. 코어 둘에서 50만 개씩 둘입니다
+- **auto_partitioner**: 기본값이며, 훔치기가 일어나는 모양에 따라 쪼개는 정도가 달라집니다. 이번에는 128덩어리였고, 다른 실행에서는 140덩어리에 가장 작은 것이 1953개였습니다
+- **parallel_reduce**: 스레드를 2까지 허락한 두 줄의 합이 서로 다릅니다. 쪼개는 자리가 훔치는 때에 따라 달라지기 때문입니다. 스레드 1에서는 `for` 문으로 더한 값과 같습니다
+- **parallel_deterministic_reduce**: 세 줄 모두 같은 값입니다. 쪼개고 합치는 모양이 스레드 수와 무관하게 고정됩니다
+- **task_group**: `run`은 태스크를 맡기고 바로 돌아오고, `wait`는 기다리는 동안 다른 태스크를 돌립니다. 앞에서 손으로 만든 것과 같은 모양입니다([「스레드 풀과 작업 훔치기」](#/read/cpp-parallel/task-pool))
+- **스레드 수**: `global_control`은 프로그램 전체의 한도를, `task_arena`는 그 안에서 도는 일의 한도를 정합니다
+
+## 문서가 말하는 것
+
+- **grainsize의 보장**: oneTBB 문서는 simple_partitioner를 쓰면 덩어리의 크기가 grainsize의 절반과 grainsize 사이에 든다고 적습니다. 예제의 7812와 7813이 5000과 10000 사이입니다
+- **고정되는 모으기**: 명세는 `parallel_deterministic_reduce`가 같은 인자에 대해 스레드 수와 상관없이 같은 쪼개기와 합치기를 한다고 적습니다. 분할자는 simple과 static만 받는데, 다른 분할자는 훔치기의 우연에 반응하기 때문입니다. simple은 범위를 알아서 굵게 묶지 않으니 grainsize를 알맞게 주라고 덧붙입니다
+- **global_control**: `max_allowed_parallelism`은 일할 수 있는 일꾼 스레드를 준 값보다 하나 적게 묶습니다. 부르는 스레드까지 세면 준 값입니다
+- **task_group**: 명세에 따르면 `wait`에서 기다리는 스레드는 그 묶음과 무관한 태스크도 돌릴 수 있습니다. `wait`를 부르지 않고 묶음을 없애면 소멸자가 예외를 던집니다
+
+## 정할 것
+
+- **분할자**: 일이 고르면 static, 고르지 않으면 기본인 auto를 씁니다. 돌릴 때마다 같은 결과가 필요하면 simple에 grainsize를 줍니다([「결정성」](#/read/cpp-parallel/cor-determinism))
+- **grainsize**: 한 덩어리가 적어도 10만 클록 사이클은 걸리게 잡으라는 어림이 있습니다([「문제를 나누는 방식」](#/read/cpp-parallel/par-decompose))
+- **표준 알고리즘과 함께**: 리눅스의 libstdc++는 실행 정책을 TBB로 돌립니다. 같은 가상 머신에서 `global_control`로 한도를 1로 묶으니 `std::execution::par`도 스레드 하나만 썼습니다([「실행 정책」](#/read/cpp-parallel/stdp-policies))
+- **OpenMP와 섞을 때**: 두 실행 체계가 저마다 스레드를 만들면 코어보다 많은 스레드가 다툽니다. 한 프로그램에서는 한쪽으로 모읍니다
+
+<Note>
+`cuts`의 static 줄에서 grainsize를 600000으로 바꾸면 덩어리는 그대로 둘입니다. 한 번 쪼갠 50만 개는 더 쪼갤 수 없기 때문입니다. 1000001로 바꾸면 덩어리가 하나가 되어 스레드 하나만 일합니다. grainsize가 범위보다 크면 병렬이 사라집니다.
+</Note>
+
+## 정리
+
+- oneTBB의 parallel_for는 범위를 반씩 쪼개며, 어디까지 쪼갤지는 grainsize와 분할자가 정한다
+- parallel_reduce의 실수 합은 실행마다 달라질 수 있고, parallel_deterministic_reduce는 쪼개는 모양을 고정해 같은 값을 낸다
+- 스레드 수는 global_control과 task_arena로 정하며, 그 한도는 TBB 위에서 도는 표준 병렬 알고리즘에도 든다
+
+## 참고 문서
+
+- [oneTBB: Controlling Chunking(grainsize와 분할자, 덩어리 크기의 보장)](https://uxlfoundation.github.io/oneTBB/main/tbb_userguide/Controlling_Chunking_os.html)
+- [oneAPI 명세: parallel_deterministic_reduce(고정되는 쪼개기와 합치기, 받는 분할자)](https://oneapi-spec.uxlfoundation.org/specifications/oneapi/latest/elements/onetbb/source/algorithms/functions/parallel_deterministic_reduce_func)
+- [oneAPI 명세: global_control(max_allowed_parallelism)](https://oneapi-spec.uxlfoundation.org/specifications/oneapi/latest/elements/onetbb/source/task_scheduler/scheduling_controls/global_control_cls)
+- [oneAPI 명세: task_group(run, wait, 소멸자)](https://oneapi-spec.uxlfoundation.org/specifications/oneapi/latest/elements/onetbb/source/task_scheduler/task_group/task_group_cls)

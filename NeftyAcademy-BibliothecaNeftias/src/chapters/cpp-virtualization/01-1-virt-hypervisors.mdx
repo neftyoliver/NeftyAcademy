@@ -1,0 +1,99 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '하이퍼바이저의 두 종류: 하드웨어 위의 1형과 운영체제 위의 2형, 손님이 제 처지를 묻는 법';
+export const terms = [];
+
+가상 머신은 한 컴퓨터 안에 또 하나의 컴퓨터를 만들어, 그 안에서 운영체제를 통째로 돌리는 기술입니다. 안쪽을 손님, 바깥쪽을 주인이라 부릅니다. 손님들에게 CPU와 메모리와 장치를 나눠 주고 서로를 떼어 놓는 프로그램이 하이퍼바이저입니다. 하이퍼바이저는 놓이는 자리에 따라 둘로 나눕니다. 그 전에, 지금 이 프로그램이 손님인지부터 물어봅니다.
+
+```cpp
+// 지금 이 프로그램이 가상 머신 안에서 도는지 묻는다.
+// x86-64에서는 CPUID 명령이, 맥에서는 sysctl이 답한다.
+#include <print>
+#include <string>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+int main() {
+#if defined(__x86_64__)
+    unsigned a, b, c, d;
+    __cpuid(1, a, b, c, d);
+    const bool guest = c >> 31 & 1;  // 하이퍼바이저가 손님에게 켜 보이는 비트
+    std::println("하이퍼바이저 비트: {}", guest ? 1 : 0);
+    if (!guest) return 0;
+    __cpuid(0x40000000, a, b, c, d);  // 하이퍼바이저가 제 이름을 적어 두는 잎
+    std::string name;
+    for (unsigned reg : {b, c, d})
+        name.append(reinterpret_cast<const char*>(&reg), sizeof reg);
+    std::println("이름: {}, 마지막 잎: {:#x}", name.c_str(), a);
+#elif defined(__APPLE__)
+    for (const char* key : {"kern.hv_vmm_present", "kern.hv_support"}) {
+        int value = -1;
+        std::size_t size = sizeof value;
+        sysctlbyname(key, &value, &size, nullptr, 0);
+        std::println("{}: {}", key, value);
+    }
+#else
+    std::println("이 예제는 x86-64와 맥만 다룬다");
+#endif
+}
+```
+
+```text
+kern.hv_vmm_present: 0
+kern.hv_support: 1
+```
+
+- **맥에서**: `kern.hv_vmm_present`가 0입니다. 이 맥 미니는 손님이 아닙니다. `kern.hv_support`가 1이니 손님을 받을 수는 있습니다
+- **묻는 법이 다르다**: x86-64에는 CPUID라는 명령이 있어 권한 없이도 부를 수 있습니다. 맥에서는 커널에게 묻습니다
+
+같은 원본을 x86-64 리눅스에서 지어 돌린 결과입니다.
+
+```text nocheck
+리눅스(이 책의 리눅스 예제를 돌리는 클라우드의 기계)에서
+하이퍼바이저 비트: 1
+이름: KVMKVMKVM, 마지막 잎: 0x40000001
+같은 기계에서 에뮬레이터로: qemu-x86_64 ./where
+하이퍼바이저 비트: 1
+이름: TCGTCGTCGTCG, 마지막 잎: 0x40000001
+```
+
+- **KVM의 손님**: 이 책의 리눅스 예제를 돌리는 기계는 그 자체가 가상 머신입니다. 비트가 켜져 있고, 하이퍼바이저가 적어 둔 이름은 KVM입니다
+- **에뮬레이터 안**: 같은 프로그램을 QEMU로 돌리면 이름이 TCG로 바뀝니다. 이번에는 CPU를 흉내 내는 프로그램이 CPUID에 답한 것입니다([「에뮬레이션과 반가상화」](#/read/cpp-virtualization/virt-emulation))
+- **보이지 않는 것**: 손님은 누구의 손님인지는 알 수 있어도, 그 하이퍼바이저가 아래의 둘 가운데 어느 자리에 놓였는지는 이 값으로 알 수 없습니다
+
+## 문서가 말하는 것
+
+- **분류**: 위키백과에 따르면 로버트 골드버그가 1973년 학위 논문에서 하이퍼바이저를 둘로 나눴습니다
+- **1형**: 하드웨어 위에서 바로 돌면서 손님 운영체제들을 다룹니다. Hyper-V, Xen, VMware ESXi가 그 예입니다
+- **2형**: 보통의 운영체제 위에서 여느 프로그램처럼 돕니다. VirtualBox와 VMware Workstation이 그 예입니다
+- **흐린 경계**: 같은 글은 둘의 구분이 늘 또렷하지는 않다고 적습니다. KVM과 bhyve는 커널 모듈이고, 주인 운영체제를 사실상 1형 하이퍼바이저로 만듭니다
+- **처음**: 가장 이른 예는 1960년대 IBM의 SIMMON과 CP/CMS이고, 하이퍼바이저라는 말은 1970년 무렵 IBM이 지었습니다
+- **하이퍼바이저 비트**: 위키백과의 CPUID 표에 따르면 잎 1의 ECX 31번 비트는 실제 CPU에서는 늘 0입니다
+- **KVM의 서명**: 커널 문서에 따르면 KVM의 손님에서 잎 0x40000000은 ebx, ecx, edx에 KVM의 서명을, eax에 가장 큰 잎의 번호를 돌려줍니다. 잎 0x40000001에는 손님이 쓸 수 있는 반가상화 기능이 비트로 들어 있습니다
+- **맥**: 애플 문서에 따르면 Hypervisor 프레임워크는 커널 확장 없이 사용자 공간에서 가상 머신을 만들게 해 줍니다. 가상 머신은 프로세스로, 가상 CPU는 스레드로 나타납니다. 쓸 수 있는지는 `kern.hv_support`로 확인하고, 프로세스에 `com.apple.security.hypervisor` 권한이 있어야 합니다
+
+## 정할 것
+
+- **어느 자리에서 만들 것인가**: 이 책이 직접 만드는 가상 머신은 운영체제 위의 프로그램입니다. CPU를 손님에게 내주는 일은 커널에 든 KVM이 하고, 장치를 흉내 내는 일은 그 프로그램이 합니다([「/dev/kvm API」](#/read/cpp-virtualization/kvm-api))
+- **손님이 아는 것을 믿을 것인가**: 손님이 보는 값은 하이퍼바이저가 정해 준 값입니다. 손님인지에 따라 동작을 바꾸는 코드는 그 값이 바뀔 수 있다는 것을 알고 써야 합니다
+- **가상 머신이 맞는 도구인가**: 운영체제까지 통째로 떼어 놓을 필요가 없다면 더 가벼운 길이 있습니다([「컨테이너와의 차이」](#/read/cpp-virtualization/virt-containers))
+
+<Note>
+에뮬레이터에게 비트를 감추라고 해 봅니다. `qemu-x86_64 -cpu max,-hypervisor ./where`로 돌리면 "하이퍼바이저 비트: 0" 한 줄만 나옵니다. 프로그램은 바뀌지 않았고 여전히 에뮬레이터 안에서 돕니다. 손님에게 보이는 값은 바깥에서 정합니다.
+</Note>
+
+## 정리
+
+- 하이퍼바이저는 손님 운영체제들에게 CPU와 메모리와 장치를 나눠 주며, 하드웨어 위에 바로 놓이는 1형과 운영체제 위에 얹히는 2형으로 나눈다
+- KVM처럼 커널 모듈로 들어가는 것은 주인 운영체제를 1형으로 만들어서, 둘의 경계가 또렷하지 않다
+- 손님은 CPUID 같은 값으로 제 처지를 물을 수 있지만, 그 값은 하이퍼바이저가 정해 보여 주는 것이다
+
+## 참고 문서
+
+- [Wikipedia: Hypervisor(분류와 골드버그, 1형과 2형의 예, KVM과 bhyve, 처음)](https://en.wikipedia.org/wiki/Hypervisor)
+- [Wikipedia: CPUID(잎 1의 ECX 31번 비트)](https://en.wikipedia.org/wiki/CPUID)
+- [kernel.org: KVM CPUID bits(0x40000000의 서명, 0x40000001의 기능 비트)](https://docs.kernel.org/virt/kvm/x86/cpuid.html)
+- [Apple: Hypervisor(사용자 공간, 프로세스와 스레드, kern.hv_support, 권한)](https://developer.apple.com/documentation/hypervisor)

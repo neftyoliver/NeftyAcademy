@@ -1,0 +1,137 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '네임스페이스: 프로세스가 들어 있는 방의 종류, 새 방 만들기와 뒤따라 들어가기, 루트가 아닐 때';
+export const terms = [];
+
+컨테이너는 가상 머신처럼 커널을 따로 띄우지 않고, 커널의 기능 몇 가지를 엮어 프로세스에게 보이는 세상을 바꿉니다([「컨테이너와의 차이」](#/read/cpp-virtualization/virt-containers)). 그 첫째가 네임스페이스입니다. 호스트 이름, 프로세스 번호, 마운트, 네트워크 같은 것이 저마다 네임스페이스에 담겨 있고, 프로세스는 종류마다 하나씩에 들어 있습니다. 예제의 주석과 출력에서는 짧게 방이라고 적었습니다. 리눅스 샌드박스(커널 6.18)에서 루트로 돌렸습니다.
+
+```cpp nocheck
+// 네임스페이스는 프로세스가 들어가 있는 방이다(리눅스).
+// 새 방을 만들어 자식을 넣고, 다른 프로세스가 그 방에 뒤따라 들어가 본다.
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <format>
+#include <map>
+#include <print>
+#include <string>
+
+using Rooms = std::map<std::string, std::string>;
+
+Rooms rooms_of(pid_t pid) {  // /proc/<pid>/ns 안의 링크가 방의 종류와 번호다
+    Rooms rooms;
+    const std::string folder = std::format("/proc/{}/ns", pid);
+    for (const auto& entry : std::filesystem::directory_iterator(folder))
+        rooms[entry.path().filename()] = read_symlink(entry.path());
+    return rooms;
+}
+
+std::string hostname() {
+    char name[64] = {};
+    gethostname(name, sizeof name - 1);
+    return name;
+}
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // 남은 글이 자식에서 또 찍히지 않게
+    if (getuid() != 0) {  // 루트가 아니면 사용자 방부터 만들어 그 안의 루트가 된다
+        const std::string map = std::format("0 {} 1", getuid());
+        if (unshare(CLONE_NEWUSER) < 0) return std::perror("사용자 방"), 1;
+        const int file = open("/proc/self/uid_map", O_WRONLY);
+        if (write(file, map.data(), map.size()) < 0)
+            return std::perror("uid_map"), 1;
+        close(file);
+        std::println("사용자 방 안에서의 uid: {}", getuid());
+    }
+    const Rooms mine = rooms_of(getpid());
+    std::print("방의 종류 {}가지:\n ", mine.size());
+    for (const auto& [kind, id] : mine) std::print(" {}", kind);
+    std::println("\n내 uts 방: {}", mine.at("uts"));
+
+    int ready[2], done[2];
+    char byte = 0;
+    if (pipe(ready) < 0 || pipe(done) < 0) return 1;
+    const pid_t child = fork();
+    if (child == 0) {  // 새 방 넷을 만든다. 프로세스 방에는 이 뒤의 자식부터 든다
+        const int kinds = CLONE_NEWUTS | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWPID;
+        if (unshare(kinds) < 0) return std::perror("unshare"), 1;
+        if (sethostname("inside", 6) < 0) return std::perror("sethostname"), 1;
+        if (fork() == 0) {
+            std::println("새 프로세스 방에서 본 내 번호: {}", getpid());
+            return 0;
+        }
+        wait(nullptr);
+        if (write(ready[1], &byte, 1) < 0 || read(done[0], &byte, 1) < 0) return 1;
+        return 0;  // 부모가 다 볼 때까지 살아 있다가 끝난다
+    }
+    if (read(ready[0], &byte, 1) < 0) return 1;
+    std::print("자식과 번호가 다른 방:");
+    for (const auto& [kind, id] : rooms_of(child))
+        if (mine.at(kind) != id) std::print(" {}", kind);
+    std::println("\n밖에서 본 호스트 이름: {}", hostname());
+
+    if (fork() == 0) {  // 뒤따라 들어가기: 방을 가리키는 파일을 열어 setns에 넘긴다
+        const std::string path = std::format("/proc/{}/ns/uts", child);
+        if (setns(open(path.c_str(), O_RDONLY), CLONE_NEWUTS) < 0)
+            return std::perror("setns"), 1;
+        std::println("들어가서 본 호스트 이름: {}", hostname());
+        return 0;
+    }
+    wait(nullptr);
+    std::println("다시 밖에서 본 호스트 이름: {}", hostname());
+    if (write(done[1], &byte, 1) < 0) return 1;
+    wait(nullptr);
+}
+```
+
+```text nocheck
+방의 종류 10가지:
+  cgroup ipc mnt net pid pid_for_children time time_for_children user uts
+내 uts 방: uts:[4026531838]
+새 프로세스 방에서 본 내 번호: 1
+자식과 번호가 다른 방: mnt net pid_for_children uts
+밖에서 본 호스트 이름: vm
+들어가서 본 호스트 이름: inside
+다시 밖에서 본 호스트 이름: vm
+```
+
+- **열 가지 이름**: `/proc/self/ns`에는 이름이 열 개 있습니다. 네임스페이스의 종류는 여덟이고, `pid_for_children`과 `time_for_children`은 이 프로세스가 앞으로 낳을 자식이 들어갈 곳을 가리킵니다
+- **번호가 같으면 같은 방**: 링크의 글이 `uts:[4026531838]` 같은 꼴입니다. 두 프로세스의 이 번호가 같으면 둘은 같은 네임스페이스에 있습니다
+- **한 번에 넷**: `unshare` 한 번으로 호스트 이름, 마운트, 네트워크, 프로세스 번호의 네임스페이스를 새로 만들었습니다. 부모와 견주니 `mnt`, `net`, `pid_for_children`, `uts`의 번호가 다릅니다
+- **1번이 된 자식**: `pid`는 다른 방 목록에 없습니다. `unshare`를 부른 프로세스 자신은 옛 프로세스 번호 네임스페이스에 남고, 그 뒤에 낳은 자식부터 새것에 듭니다. 그 자식이 본 제 번호가 1입니다
+- **밖은 그대로**: 자식이 호스트 이름을 `inside`로 바꿨지만 밖에서 본 이름은 `vm` 그대로입니다
+- **뒤따라 들어가기**: 다른 프로세스가 `/proc/<번호>/ns/uts`를 열어 `setns`에 넘기자 그 프로세스에게도 이름이 `inside`로 보였습니다. 돌고 있는 컨테이너 안에서 명령을 하나 더 돌리는 일이 이렇게 됩니다
+
+## 문서가 말하는 것
+
+- **뜻**: 리눅스 매뉴얼에 따르면 네임스페이스는 시스템 전체의 자원 하나를 감싸서, 그 안의 프로세스에게 저만 쓰는 것이 따로 있는 듯이 보이게 합니다. 바꾼 것은 같은 네임스페이스의 프로세스에게만 보입니다
+- **여덟 종류**: 같은 매뉴얼에 따르면 종류는 cgroup, IPC, 네트워크, 마운트, PID, 시간, 사용자, UTS입니다. UTS는 호스트 이름을, 시간은 부팅 뒤로 잰 시계를 가릅니다
+- **세 호출**: 같은 매뉴얼에 따르면 `clone`은 새 프로세스를 새 네임스페이스에 만들고, `unshare`는 부르는 프로세스를 새 네임스페이스로 옮기고, `setns`는 `/proc/<번호>/ns`의 파일을 가리키는 디스크립터로 이미 있는 네임스페이스에 들어갑니다
+- **수명**: 같은 매뉴얼에 따르면 네임스페이스는 마지막 프로세스가 끝나거나 떠나면 없어집니다. 그 파일을 연 디스크립터가 있거나 그 파일을 다른 곳에 마운트해 두면 프로세스가 없어도 남습니다
+- **권한**: 같은 매뉴얼에 따르면 네임스페이스를 만들려면 대개 `CAP_SYS_ADMIN` 권한이 필요하고, 사용자 네임스페이스만은 리눅스 3.8부터 권한 없이 만들 수 있습니다
+- **사용자 네임스페이스**: 리눅스 매뉴얼에 따르면 프로세스는 밖에서 보통 사용자이면서 사용자 네임스페이스 안에서는 0번일 수 있고, 그 권한은 그 네임스페이스에 딸린 자원에만 미칩니다. 안팎의 번호는 `uid_map`에 안의 번호, 밖의 번호, 길이의 세 수로 적고, 한 번만 쓸 수 있습니다
+
+## 정할 것
+
+- **무엇을 가를 것인가**: 종류마다 따로 고릅니다. 모두 새로 만들면 바깥과 가장 멀어지고, 네트워크만 바깥과 같이 쓰는 식으로 일부를 남길 수도 있습니다
+- **누구 권한으로 만들 것인가**: 루트로 만들거나, 사용자 네임스페이스를 먼저 만들어 그 안의 0번으로 만듭니다. 뒤의 길에서는 컨테이너 안의 루트가 밖에서는 보통 사용자입니다
+- **어떻게 붙들어 둘 것인가**: 안의 프로세스가 모두 끝나면 네임스페이스도 없어집니다. 비워 둔 채 남기려면 파일을 열어 두거나 마운트해 둡니다
+
+<Note>
+같은 예제를 루트가 아닌 사용자(번호 65534)로 돌려 봅니다. 첫 줄에 `사용자 방 안에서의 uid: 0`이 나오고 나머지는 루트로 돌렸을 때와 같았습니다. 예제가 사용자 네임스페이스부터 만들고 `uid_map`에 `0 65534 1`을 적어, 그 안의 0번이 된 뒤에 나머지를 했기 때문입니다. 같은 사용자로 사용자 네임스페이스 없이 `unshare --uts true`만 돌리면 `Operation not permitted`로 끝납니다.
+</Note>
+
+## 정리
+
+- 프로세스는 종류마다 네임스페이스 하나씩에 들어 있고, `/proc/<번호>/ns`의 링크 번호로 어디에 있는지 알 수 있다
+- `unshare`와 `clone`으로 새 네임스페이스를 만들고, `setns`로 이미 있는 네임스페이스에 들어간다
+- 사용자 네임스페이스를 먼저 만들면 루트가 아니어도 그 안에서 나머지 네임스페이스를 만들 수 있다
+
+## 참고 문서
+
+- [Linux man-pages: namespaces(7)(뜻, 종류, 호출, /proc의 파일, 수명)](https://man7.org/linux/man-pages/man7/namespaces.7.html)
+- [Linux man-pages: user_namespaces(7)(안팎의 번호, uid_map, 권한이 미치는 곳)](https://man7.org/linux/man-pages/man7/user_namespaces.7.html)

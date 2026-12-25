@@ -1,0 +1,151 @@
+import { Note } from 'paragoniahex';
+
+export const summary = '실행 정책: 넷이 허락하는 것, 구현마다 다른 실제, 스레드 수로 확인하기, 예외와 seq의 차이';
+export const terms = [];
+
+표준 알고리즘에 실행 정책을 주는 법과 지킬 규칙은 앞의 책에서 보았습니다([「실행 정책」](#/read/cpp-stl/alg-parallel)). 여기서는 한 걸음 더 들어갑니다. 정책은 라이브러리에 주는 허락일 뿐이어서, 실제로 스레드 몇 개가 일하는지는 표준 라이브러리의 구현과 설치된 것에 따라 다릅니다. 같은 프로그램을 세 환경에서 돌려 확인합니다.
+
+```cpp
+// 실행 정책 넷으로 같은 일을 시키고, 일이 스레드 몇 개에 어떻게 나뉘었는지 센다.
+// 결과는 표준 라이브러리의 구현에 따라 다르다.
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <execution>
+#include <numeric>
+#include <print>
+#include <vector>
+
+struct alignas(128) Cell {
+    long long calls = 0;
+};
+Cell share[256];  // 스레드마다 한 칸. 자기 칸만 고친다
+std::atomic<int> next_slot{0};
+
+int my_slot() {  // 이 스레드의 칸 번호. 처음 불릴 때 하나 받는다
+    thread_local int slot = next_slot.fetch_add(1) % 256;
+    return slot;
+}
+
+template <class Policy>
+void survey(const char* name, Policy&& policy, const std::vector<double>& data) {
+    for (Cell& c : share) c.calls = 0;
+    auto root = [](double x) {
+        ++share[my_slot()].calls;  // 잠금도 할당도 없다: unseq 에서도 된다
+        return std::sqrt(x);
+    };
+    double sum = std::transform_reduce(policy, data.begin(), data.end(), 0.0,
+                                       std::plus<>{}, root);
+    int used = 0;
+    long long most = 0;
+    for (const Cell& c : share) {
+        used += c.calls > 0;
+        most = std::max(most, c.calls);
+    }
+    std::println("{:<10} {:.11f} {:>6} {:>9}", name, sum, used, most);
+}
+
+int main() {
+    std::vector<double> data(8'000'000);
+    std::uint64_t s = 2025;
+    for (double& x : data) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        x = static_cast<double>(s >> 11) * 0x1.0p-53;
+    }
+#if defined(_LIBCPP_VERSION)
+    std::println("표준 라이브러리: libc++ {}", _LIBCPP_VERSION);
+#elif defined(__GLIBCXX__)
+    std::println("표준 라이브러리: libstdc++ {}", __GLIBCXX__);
+#endif
+#ifdef __cpp_lib_parallel_algorithm
+    std::println("__cpp_lib_parallel_algorithm = {}", __cpp_lib_parallel_algorithm);
+#else
+    std::println("__cpp_lib_parallel_algorithm 은 정의되지 않음");
+#endif
+    std::println("정책       제곱근의 합         스레드  가장 많이");
+    double folded = 0;
+    for (double x : data) folded += std::sqrt(x);
+    std::println("{:<10} {:.11f}", "for 문", folded);
+    survey("seq", std::execution::seq, data);
+    survey("unseq", std::execution::unseq, data);
+    survey("par", std::execution::par, data);
+    survey("par_unseq", std::execution::par_unseq, data);
+}
+```
+
+맥 미니(M6)에서 g++ 16으로 지은 출력입니다. 이 맥에는 TBB가 없습니다.
+
+```text nocheck
+표준 라이브러리: libstdc++ 20260807
+__cpp_lib_parallel_algorithm = 201603
+정책       제곱근의 합         스레드  가장 많이
+for 문     5334533.64036948141
+seq        5334533.64037038293      1   8000000
+unseq      5334533.64037042763      1   8000000
+par        5334533.64037038293      1   8000000
+par_unseq  5334533.64037042763      1   8000000
+```
+
+같은 맥에서 Homebrew Clang 23에 `-fexperimental-library`를 주고 지은 출력입니다.
+
+```text nocheck
+표준 라이브러리: libc++ 230106
+__cpp_lib_parallel_algorithm 은 정의되지 않음
+정책       제곱근의 합         스레드  가장 많이
+for 문     5334533.64036948141
+seq        5334533.64036948141      1   8000000
+unseq      5334533.64037042670      1   8000000
+par        5334533.64037039224     11    936192
+par_unseq  5334533.64037039038     10   1008384
+```
+
+리눅스 가상 머신(코어 둘)에서 g++ 14로 짓고 `-ltbb`로 링크한 출력입니다.
+
+```text nocheck
+표준 라이브러리: libstdc++ 20240908
+__cpp_lib_parallel_algorithm = 201603
+정책       제곱근의 합         스레드  가장 많이
+for 문     5334533.64036948141
+seq        5334533.64037038293      1   8000000
+unseq      5334533.64037042763      1   8000000
+par        5334533.64037018456      2   4000000
+par_unseq  5334533.64037040435      2   4000000
+```
+
+- **세는 법**: 원소마다 불리는 함수가 제 스레드의 칸을 하나 올립니다. 칸 번호는 `thread_local`과 원자적 덧셈으로 받으므로 잠금이 없습니다. 0이 아닌 칸의 수가 일한 스레드의 수입니다
+- **TBB가 없는 libstdc++**: `par`도 `par_unseq`도 스레드 하나에서 돕니다. 오류도 경고도 없고 `__cpp_lib_parallel_algorithm`도 정의되어 있습니다. 빨라지지 않을 뿐입니다
+- **libc++**: 옵션을 주면 `par`가 스레드 11개에 일을 나눕니다. 옵션이 없으면 `std::execution::par`라는 이름이 없어 컴파일되지 않습니다. 옵션을 줘도 매크로는 정의되지 않습니다
+- **TBB가 있는 libstdc++**: 코어 둘에 400만 개씩 나눕니다. TBB의 헤더가 있는데 `-ltbb`를 빼면 링크 오류가 납니다
+- **합이 여덟 가지**: 스레드가 하나인 `unseq`도 `for` 문과 다릅니다. libstdc++의 `seq`도 `for` 문과 다른데, 헤더를 보면 원소를 네 개씩 묶어 더합니다. `transform_reduce`는 어느 정책에서도 묶는 차례를 약속하지 않습니다([「맵과 리듀스」](#/read/cpp-parallel/pat-map-reduce))
+
+## 문서가 말하는 것
+
+- **넷이 허락하는 것**: cppreference에 따르면 `seq`는 병렬도 벡터 명령도 허락하지 않습니다. `par`는 부른 스레드와 라이브러리가 만든 스레드에 일을 나눌 수 있고, 한 스레드 안의 호출은 차례만 정해지지 않을 뿐 서로 섞이지 않습니다. `par_unseq`는 한 스레드 안에서도 호출이 섞일 수 있습니다. C++20의 `unseq`는 스레드 하나에서 섞이는 것만 허락합니다
+- **섞일 때 못 하는 것**: 호출이 한 스레드 안에서 섞이는 정책에서는 뮤텍스를 잡거나 메모리를 할당하면 안 됩니다. 잠금 없는 원자적 연산은 됩니다
+- **예외**: 원소에 불리는 함수가 예외로 빠져나오면 네 정책 모두에서 `std::terminate`가 불립니다
+- **libstdc++**: GCC의 문서는 병렬 알고리즘이 TBB 2018 이상에 기대며, `<execution>`을 쓰면 `-ltbb`로 링크해야 한다고 적습니다
+- **libc++**: libc++의 문서는 병렬 알고리즘을 실험 기능으로 두고 기본으로는 끕니다. API와 ABI가 굳지 않았기 때문이며, `-fexperimental-library`로 켭니다
+
+## 정할 것
+
+- **병렬인지 확인하기**: 빌드가 됐다고 병렬로 도는 것이 아닙니다. 예제처럼 스레드를 세거나 시간을 재서 확인합니다
+- **어느 구현에 기댈지**: 리눅스의 GCC는 TBB를 깔아 씁니다. 맥의 기본 컴파일러인 Apple Clang에는 `par`가 없습니다. 맥에서도 돌아야 하면 직접 짠 풀이나 다른 라이브러리를 씁니다([「스레드 풀과 작업 훔치기」](#/read/cpp-parallel/task-pool))
+- **par인가 par_unseq인가**: 넘기는 함수가 잠그지도 할당하지도 않으면 `par_unseq`를 줄 수 있습니다. 확신이 없으면 `par`입니다
+- **예외가 날 수 있으면**: 함수 안에서 잡아 값으로 바꿉니다. 밖으로 나가면 프로그램이 끝납니다
+
+<Note>
+정책 없이 부른 `std::for_each`와 `seq`를 준 `std::for_each`에 예외를 던지는 함수를 넘겨 봅니다. 앞의 것은 `catch`가 잡지만, 뒤의 것은 잡히지 않고 프로그램이 끝납니다. 이 맥의 두 컴파일러에서 모두 그랬습니다. `seq`는 정책이 없는 것과 같지 않습니다.
+</Note>
+
+## 정리
+
+- 실행 정책은 허락이며, 실제로 병렬로 도는지는 표준 라이브러리의 구현과 설치된 것에 달려 있다
+- 같은 코드가 TBB 없는 libstdc++에서는 스레드 하나로, libc++와 TBB 있는 libstdc++에서는 여러 스레드로 돌았다
+- 정책을 준 알고리즘에서 예외가 빠져나오면 seq를 포함한 네 정책 모두에서 프로그램이 끝난다
+
+## 참고 문서
+
+- [cppreference: 실행 정책(네 정책의 허락, 예외, 섞일 때의 제약)](https://en.cppreference.com/w/cpp/algorithm/execution_policy_tag_t)
+- [GCC libstdc++: C++17 지원 상태(병렬 알고리즘과 TBB, -ltbb)](https://gcc.gnu.org/onlinedocs/libstdc++/manual/status.html#status.iso.2017)
+- [libc++: Using libc++(실험 기능과 -fexperimental-library)](https://libcxx.llvm.org/UserDocumentation.html)
